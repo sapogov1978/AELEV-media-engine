@@ -1,0 +1,74 @@
+import json
+
+import pytest
+from conftest import run_cli
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr, ValidationError
+
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+
+
+def test_database_url_normalizes_postgresql_driver() -> None:
+    settings = Settings(database_url=SecretStr("postgres://editor@localhost/media"))
+    assert settings.sqlalchemy_url().drivername == "postgresql+psycopg"
+
+
+def test_validation_does_not_reveal_connection_string() -> None:
+    invalid_url = "sqlite://secret-value@localhost/data"
+    with pytest.raises(ValidationError) as captured:
+        Settings(database_url=SecretStr(invalid_url))
+    assert invalid_url not in str(captured.value)
+
+
+async def test_live_process_can_report_unready_database() -> None:
+    settings = Settings(
+        database_url=SecretStr("postgresql://editor@127.0.0.1:1/media"),
+        readiness_timeout_seconds=0.1,
+    )
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        assert (await client.get("/healthz")).json() == {"status": "ok"}
+        readiness = await client.get("/readyz")
+        assert readiness.status_code == 503
+        assert readiness.json() == {"status": "not_ready"}
+
+
+@pytest.mark.postgres
+async def test_ready_after_migration(postgres_schema: Settings) -> None:
+    app = create_app(postgres_schema)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        assert (await client.get("/healthz")).status_code == 200
+        assert (await client.get("/readyz")).status_code == 503
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        readiness = await client.get("/readyz")
+        assert readiness.status_code == 200
+        assert readiness.json() == {"status": "ready"}
+
+
+@pytest.mark.postgres
+def test_cli_probe_and_repeat_migration(migrated_schema: Settings) -> None:
+    probe_command = ("aelev_media_engine", "enqueue-probe", "--key", "probe")
+    original = json.loads(run_cli(migrated_schema, *probe_command))
+    assert original["created"] is True
+
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    run_cli(migrated_schema, "alembic", "check")
+    assert json.loads(run_cli(migrated_schema, *probe_command)) == {
+        "id": original["id"],
+        "created": False,
+    }
+
+    run_cli(migrated_schema, "aelev_media_engine", "enqueue-probe", "--key", "next")
+    worker = ("aelev_media_engine", "worker", "--once", "--max-jobs", "1", "--max-seconds", "2")
+    result = json.loads(run_cli(migrated_schema, *worker))
+    assert result["claimed"] == result["succeeded"] == 1
+    assert result["timed_out"] is False
+    assert json.loads(run_cli(migrated_schema, *worker))["succeeded"] == 1
+    assert json.loads(run_cli(migrated_schema, *worker))["claimed"] == 0

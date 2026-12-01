@@ -1,0 +1,47 @@
+x-app: &app
+  build: .
+  environment:
+    AELEV_MEDIA_DATABASE_URL: postgresql://media_engine:media_engine_local@db:5432/media_engine
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: media_engine
+      POSTGRES_USER: media_engine
+      POSTGRES_PASSWORD: media_engine_local
+    ports:
+      - "127.0.0.1:${AELEV_MEDIA_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    <<: *app
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+
+  web:
+    <<: *app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${AELEV_MEDIA_HTTP_PORT:-8080}:8000"
+
+  worker:
+    <<: *app
+    profiles: ["worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["python", "-m", "aelev_media_engine", "worker", "--once"]
+
+volumes:
+  postgres_data:

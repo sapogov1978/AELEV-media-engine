@@ -45,3 +45,48 @@ git diff --cached --check
 ```
 
 Состояние прикладной программы и её проверок отражается в [плане разработки](implementation-plan.md). Автоматизация запускается по явно настроенному процессу репозитория.
+
+## Локальный запуск основы приложения
+
+Для запуска проверьте наличие Python 3.12, uv, Docker и Compose. Compose публикует приложение на `127.0.0.1:8080` и PostgreSQL на `127.0.0.1:55432`. Значения портов можно задать через `AELEV_MEDIA_HTTP_PORT` и `AELEV_MEDIA_POSTGRES_PORT`. Подключение к базе для отдельных команд задаётся через `AELEV_MEDIA_DATABASE_URL`, локальный пример есть в [.env.example](../.env.example).
+
+```sh
+uv sync --locked --python 3.12
+docker compose config --quiet
+docker compose up --build -d db web
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+Сервис `migrate` устанавливает схему до запуска приложения. `/healthz` проверяет отклик процесса. `/readyz` возвращает HTTP 503, пока соединение с PostgreSQL или схема очереди недоступны. Для подключения к уже запущенной локальной базе задайте URL и выполните `uv run alembic upgrade head` до запуска веб-приложения.
+
+Проверка очереди через обычную команду приложения ставит задачу чтения PostgreSQL и обрабатывает её отдельным процессом. Повтор команды постановки с тем же ключом возвращает тот же идентификатор задачи.
+
+```sh
+docker compose exec web python -m aelev_media_engine enqueue-probe --key local-probe
+docker compose run --rm worker
+```
+
+Команда `python -m aelev_media_engine worker --once --max-jobs 20 --max-seconds 30` обрабатывает ограниченную по размеру и времени порцию. При остановке процесса незавершённая попытка остаётся в журнале. Следующий обработчик может принять задачу после истечения её аренды. Обработчик задачи на этом этапе выполняет локальное действие в транзакции PostgreSQL. Граница для внешней отправки описана в [ADR-0004](adr/20261201-0004-publication-approval-and-delivery.md).
+
+### Проверки основы
+
+```sh
+uv run ruff check src migrations tests
+uv run ruff format --check src migrations tests
+uv run mypy src migrations tests
+uv run alembic upgrade head --sql
+uv run pytest -q
+```
+
+Для полной проверки укажите `AELEV_MEDIA_TEST_DATABASE_URL` с адресом отдельной тестовой PostgreSQL 16. Тестовая роль должна иметь право создавать схемы. Каждый тест создаёт и удаляет свою временную схему. При запуске без этого параметра проверки PostgreSQL отмечаются как пропущенные.
+
+```sh
+uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
+```
+
+### Результаты проверки DEV-01
+
+На Python 3.12.15 и временной PostgreSQL 16.16 прошли 14 тестов. Покрытие очереди и обработчика составило 92,66%. Проверены готовность до и после миграции, повтор миграции с данными, конкурентный захват, восстановление аренды, отмена транзакции при превышении времени, дубли и предельное число попыток. Отдельный прогон подтвердил, что поставленная задача переживает перезапуск PostgreSQL.
+
+Также выполнены Ruff, mypy, проверка `uv.lock`, генерация SQL миграции, `alembic check`, `docker compose config --quiet` и локальная сборка Docker-образа. Временная PostgreSQL остановлена после проверки. Измерения холодного старта и квот на Render относятся к INT-05.
