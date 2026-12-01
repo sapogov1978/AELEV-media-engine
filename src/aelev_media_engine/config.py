@@ -12,6 +12,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     database_url: SecretStr
+    bootstrap_token: SecretStr | None = None
     readiness_timeout_seconds: float = Field(default=2, gt=0, le=30)
 
     @field_validator("database_url")
@@ -32,9 +33,10 @@ class Settings(BaseModel):
                 name: os.environ[key]
                 for name, key in {
                     "database_url": "AELEV_MEDIA_DATABASE_URL",
+                    "bootstrap_token": "AELEV_MEDIA_BOOTSTRAP_TOKEN",
                     "readiness_timeout_seconds": "AELEV_MEDIA_READINESS_TIMEOUT_SECONDS",
                 }.items()
-                if key in os.environ
+                if os.environ.get(key)
             }
         )
 

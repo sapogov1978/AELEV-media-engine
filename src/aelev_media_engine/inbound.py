@@ -1,0 +1,257 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+from dataclasses import asdict
+from datetime import datetime
+from typing import Literal, Self
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.requests import ClientDisconnect
+
+from aelev_media_engine.inbound_models import InboundEvent, InboundProvider
+from aelev_media_engine.job_handlers import PROBE_KIND, database_probe
+from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.worker import Clock, run_batch
+
+TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
+GITHUB_EVENT = re.compile(r"[a-z][a-z0-9_]{0,63}")
+TICK_TIMESTAMP = re.compile(r"[0-9]{1,12}")
+TICK_WINDOW_SECONDS = 300
+BODY_TIMEOUT_SECONDS = 10.0
+EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+class InboundSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    github_webhook_secret: SecretStr | None = None
+    telegram_webhook_secret: SecretStr | None = None
+    tick_secret: SecretStr | None = None
+    webhook_max_bytes: int = Field(default=1_048_576, ge=1, le=25_000_000)
+    tick_max_jobs: int = Field(default=20, ge=1, le=100)
+    tick_max_seconds: float = Field(default=30, gt=0, le=60)
+
+    @field_validator("telegram_webhook_secret")
+    @classmethod
+    def validate_telegram_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if (
+            value
+            and value.get_secret_value()
+            and not TELEGRAM_TOKEN.fullmatch(value.get_secret_value())
+        ):
+            raise ValueError("Недопустимый формат секрета вебхука Telegram")
+        return value
+
+    @classmethod
+    def from_environment(cls) -> Self:
+        names = {
+            "github_webhook_secret": "AELEV_MEDIA_GITHUB_WEBHOOK_SECRET",
+            "telegram_webhook_secret": "AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET",
+            "tick_secret": "AELEV_MEDIA_TICK_SECRET",
+            "webhook_max_bytes": "AELEV_MEDIA_WEBHOOK_MAX_BYTES",
+            "tick_max_jobs": "AELEV_MEDIA_TICK_MAX_JOBS",
+            "tick_max_seconds": "AELEV_MEDIA_TICK_MAX_SECONDS",
+        }
+        return cls.model_validate(
+            {name: value for name, key in names.items() if (value := os.environ.get(key))}
+        )
+
+
+class WebhookResponse(BaseModel):
+    status: Literal["accepted", "duplicate"]
+
+
+class TickResponse(BaseModel):
+    status: Literal["processed", "duplicate"]
+    claimed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    exhausted: int = 0
+    lost_lease: int = 0
+    timed_out: bool = False
+
+
+def build_inbound_router(
+    sessions: async_sessionmaker[AsyncSession], settings: InboundSettings, *, clock: Clock = utc_now
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/webhooks/github", status_code=202, responses={200: {"model": WebhookResponse}})
+    async def github(request: Request, response: Response) -> WebhookResponse:
+        secret = _configured_secret(settings.github_webhook_secret)
+        signature = _auth_header(request, "X-Hub-Signature-256")
+        body = await _read_body(request, settings.webhook_max_bytes)
+        _verify_hmac(secret, signature, body)
+
+        delivery = _uuid_header(request, "X-GitHub-Delivery")
+        event_name = _single_header(request, "X-GitHub-Event")
+        if delivery is None or event_name is None or not GITHUB_EVENT.fullmatch(event_name):
+            raise HTTPException(400, "Некорректные заголовки доставки GitHub")
+
+        accepted = await _store_event(
+            sessions, "github", delivery, event_name, hashlib.sha256(body).hexdigest(), clock()
+        )
+        return _webhook_response(accepted, response)
+
+    @router.post("/webhooks/telegram", status_code=202, responses={200: {"model": WebhookResponse}})
+    async def telegram(request: Request, response: Response) -> WebhookResponse:
+        secret = _configured_secret(settings.telegram_webhook_secret)
+        supplied = _auth_header(request, "X-Telegram-Bot-Api-Secret-Token")
+        if not hmac.compare_digest(supplied.encode("utf-8"), secret):
+            raise HTTPException(401, "Подлинность запроса не подтверждена")
+
+        body = await _read_body(request, settings.webhook_max_bytes)
+        update_id = _telegram_update_id(body)
+        accepted = await _store_event(
+            sessions, "telegram", update_id, "update", hashlib.sha256(body).hexdigest(), clock()
+        )
+        return _webhook_response(accepted, response)
+
+    @router.post("/internal/tick", include_in_schema=False)
+    async def tick(request: Request) -> TickResponse:
+        secret = _configured_secret(settings.tick_secret)
+        accepted_at = as_utc(clock())
+        tick_id = _verify_tick(request, secret, accepted_at)
+        await _read_body(request, 0, overflow_status=400)
+
+        accepted = await _store_event(
+            sessions, "tick", tick_id, "tick", EMPTY_BODY_SHA256, accepted_at
+        )
+        if not accepted:
+            return TickResponse(status="duplicate")
+
+        try:
+            result = await run_batch(
+                sessions,
+                {PROBE_KIND: database_probe},
+                max_jobs=settings.tick_max_jobs,
+                max_seconds=settings.tick_max_seconds,
+                clock=clock,
+            )
+        except SQLAlchemyError:
+            raise HTTPException(503, "Обработка очереди недоступна") from None
+        return TickResponse(status="processed", **asdict(result))
+
+    return router
+
+
+async def _read_body(request: Request, limit: int, *, overflow_status: int = 413) -> bytes:
+    body = bytearray()
+    try:
+        async with asyncio.timeout(BODY_TIMEOUT_SECONDS):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    raise HTTPException(overflow_status, "Недопустимый размер тела запроса")
+                body.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "Превышено время чтения запроса") from None
+    except ClientDisconnect:
+        raise HTTPException(400, "Тело запроса передано не полностью") from None
+    return bytes(body)
+
+
+def _single_header(request: Request, name: str) -> str | None:
+    values = request.headers.getlist(name)
+    return values[0] if len(values) == 1 else None
+
+
+def _auth_header(request: Request, name: str) -> str:
+    value = _single_header(request, name)
+    if not value:
+        raise HTTPException(401, "Подлинность запроса не подтверждена")
+    return value
+
+
+def _configured_secret(secret: SecretStr | None) -> bytes:
+    if secret is None or not secret.get_secret_value():
+        raise HTTPException(503, "Входящий маршрут недоступен")
+    return secret.get_secret_value().encode("utf-8")
+
+
+def _verify_hmac(secret: bytes, signature: str, body: bytes) -> None:
+    expected = b"sha256=" + hmac.digest(secret, body, "sha256").hex().encode("ascii")
+    if not hmac.compare_digest(signature.encode("utf-8"), expected):
+        raise HTTPException(401, "Подлинность запроса не подтверждена")
+
+
+def _uuid_header(request: Request, name: str) -> str | None:
+    value = _single_header(request, name)
+    if value is None or len(value) != 36:
+        return None
+    try:
+        parsed = str(UUID(value))
+    except ValueError:
+        return None
+    return parsed if parsed == value.lower() else None
+
+
+def _telegram_update_id(body: bytes) -> str:
+    try:
+        update = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Некорректное событие Telegram") from None
+
+    update_id = update.get("update_id") if isinstance(update, dict) else None
+    if type(update_id) is not int or not 1 <= update_id <= 2**63 - 1:
+        raise HTTPException(400, "Некорректный идентификатор события Telegram")
+    return str(update_id)
+
+
+def _verify_tick(request: Request, secret: bytes, now: datetime) -> str:
+    tick_id = _auth_header(request, "X-AELEV-Tick-ID")
+    timestamp = _auth_header(request, "X-AELEV-Tick-Timestamp")
+    signature = _auth_header(request, "X-AELEV-Tick-Signature")
+    if _uuid_header(request, "X-AELEV-Tick-ID") != tick_id or not TICK_TIMESTAMP.fullmatch(
+        timestamp
+    ):
+        raise HTTPException(401, "Подлинность запроса не подтверждена")
+    if abs(int(timestamp) - int(now.timestamp())) > TICK_WINDOW_SECONDS:
+        raise HTTPException(401, "Подлинность запроса не подтверждена")
+
+    envelope = f"v1\n{timestamp}\n{tick_id}\n{EMPTY_BODY_SHA256}".encode()
+    _verify_hmac(secret, signature, envelope)
+    return tick_id
+
+
+async def _store_event(
+    sessions: async_sessionmaker[AsyncSession],
+    provider: InboundProvider,
+    external_id: str,
+    event_name: str,
+    body_sha256: str,
+    now: datetime,
+) -> bool:
+    statement = (
+        insert(InboundEvent)
+        .values(
+            id=uuid4(),
+            provider=provider,
+            external_id=external_id,
+            event_name=event_name,
+            body_sha256=body_sha256,
+            accepted_at=as_utc(now),
+        )
+        .on_conflict_do_nothing(constraint="uq_inbound_events_provider_id")
+        .returning(InboundEvent.id)
+    )
+    try:
+        async with sessions.begin() as session:
+            created = await session.scalar(statement)
+    except SQLAlchemyError:
+        raise HTTPException(503, "Журнал входящих событий недоступен") from None
+    return created is not None
+
+
+def _webhook_response(accepted: bool, response: Response) -> WebhookResponse:
+    if accepted:
+        return WebhookResponse(status="accepted")
+    response.status_code = 200
+    return WebhookResponse(status="duplicate")

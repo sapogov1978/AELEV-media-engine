@@ -5,21 +5,13 @@ from dataclasses import asdict
 from datetime import timedelta
 from math import isfinite
 
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
-from aelev_media_engine.jobs import Lease, enqueue, utc_now
-from aelev_media_engine.worker import InvalidJobPayload, run_batch
-
-PROBE_KIND = "system.database_probe"
-
-
-async def database_probe(session: AsyncSession, lease: Lease) -> None:
-    if lease.payload:
-        raise InvalidJobPayload("Проверка базы принимает пустой объект")
-    await session.execute(text("SELECT 1"))
+from aelev_media_engine.job_handlers import PROBE_KIND, database_probe
+from aelev_media_engine.jobs import enqueue, utc_now
+from aelev_media_engine.worker import run_batch
 
 
 async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]) -> None:
