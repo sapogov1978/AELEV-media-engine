@@ -6,15 +6,15 @@ INT-01 · 1 декабря 2026 года
 
 ## Пять кандидатов GitHub
 
-В полученных публичных представлениях GitHub у всех пяти кандидатов показаны статус `Public` и корневой `CHANGELOG.md` в ветке `main`. Ревизии и структура заголовков ниже относятся к локальным копиям. Прямое чтение файлов и проверку идентичности локальных и удалённых ревизий через GitHub Contents API предстоит выполнить в среде с доступом к API.
+Публичные страницы GitHub показывают статус `Public` у всех пяти кандидатов. Чтение корневого `CHANGELOG.md` из `main` через GitHub Contents API подтверждено для всей пятёрки. В таблице отдельно указаны локальная ревизия, идентификатор прочитанного файла на GitHub и результат сравнения содержимого.
 
-| Кандидат | Локальная ревизия `main` | Локальный корневой `CHANGELOG.md` |
-| --- | --- | --- |
-| [AELEV Advance Screening Provider](https://github.com/sapogov1978/AELEV-advance-screening-provider) | `9ba758d3c80d` | Один раздел второго уровня без календарной даты, помеченный как невыпущенный |
-| [AELEV Deep Screening Provider](https://github.com/sapogov1978/AELEV-deep-screening-provider) | `488b1d5a7dcb` | Один раздел второго уровня без календарной даты, помеченный как невыпущенный |
-| [AELEV Discovery Research Platform](https://github.com/sapogov1978/AELEV-discovery-research-platform) | `d807b6e3a6b5` | 18 датированных разделов второго уровня, есть повтор даты |
-| [AELEV Platform Infrastructure](https://github.com/sapogov1978/AELEV-platform-infrastructure) | `b9cb8b77be16` | 22 раздела второго уровня, из них 19 с датой, есть повторения дат |
-| [AELEV Translation Provider](https://github.com/sapogov1978/AELEV-translation-provider) | `beeb572135d1` | Один датированный и один невыпущенный раздел второго уровня |
+| Кандидат | Локальная ревизия `main` | Идентификатор файла на GitHub | Результат сверки |
+| --- | --- | --- | --- |
+| [AELEV Advance Screening Provider](https://github.com/sapogov1978/AELEV-advance-screening-provider) | `9ba758d3c80d` | `cf70a3132818daddbc528eac8b0771d7f3e67477` | Содержимое совпадает. Один раздел без календарной даты, помеченный как невыпущенный |
+| [AELEV Deep Screening Provider](https://github.com/sapogov1978/AELEV-deep-screening-provider) | `488b1d5a7dcb` | `a3a443a0206088e9d2c73370f516fd933573651b` | Содержимое совпадает. Один раздел без календарной даты, помеченный как невыпущенный |
+| [AELEV Discovery Research Platform](https://github.com/sapogov1978/AELEV-discovery-research-platform) | `d807b6e3a6b5` | `12d2e0fb502c8a0e51a452ef718ee72eae509cd9` | Содержимое отличается от локального. На GitHub 18 датированных разделов, одна дата повторяется |
+| [AELEV Platform Infrastructure](https://github.com/sapogov1978/AELEV-platform-infrastructure) | `b9cb8b77be16` | `170bf487c2d41ed5298075f15c6a608764a8b56b` | Содержимое отличается от локального. На GitHub 23 раздела, из них 20 с датой, есть повторения дат |
+| [AELEV Translation Provider](https://github.com/sapogov1978/AELEV-translation-provider) | `beeb572135d1` | `7d3f7c4ad3ed6625a4ba0b324947871ede2fdfe3` | Содержимое совпадает. Один датированный и один невыпущенный раздел |
 
 Перед импортом владелец подтверждает состав пяти источников, ветку и путь каждого файла. Для каждого подтверждённого репозитория проверить текущую публичность без учётных данных, определить полный SHA снимка и получить файл по этому SHA. Сохранить идентификатор репозитория, ветку, путь, SHA, ссылку, хеш содержимого, отчёт о разборе и явное решение редактора. Опрос публичного файла поддерживает GitHub Contents API, а при использовании GitHub App достаточно разрешения чтения содержимого. Подписанные события проходят проверку заголовка `X-Hub-Signature-256` на исходном теле. [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content), [проверка webhook GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
 
