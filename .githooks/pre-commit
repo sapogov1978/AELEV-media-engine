@@ -1,0 +1,42 @@
+#!/bin/sh
+
+set -eu
+
+repository_root=$(git rev-parse --show-toplevel)
+cd "$repository_root"
+
+if git diff --cached --quiet; then
+    exit 0
+fi
+
+git diff --cached --check
+python3 tools/check_documentation.py
+
+for tool in graphify rms-memory; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf '[pre-commit] Команда %s отсутствует в PATH.\n' "$tool" >&2
+        exit 1
+    fi
+done
+
+project_info=$(rms-memory projects locate --project AELEVMediaEngine)
+rms_scope=$(printf '%s\n' "$project_info" | sed -n 's/^Code path:[[:space:]]*//p')
+if [ -z "$rms_scope" ]; then
+    printf '[pre-commit] Зарегистрируйте AELEVMediaEngine в RMS и отключите индексацию кода.\n' >&2
+    exit 1
+fi
+
+printf '[pre-commit] Обновление структурного графа Graphify.\n'
+if [ -s graphify-out/graph.json ]; then
+    graphify update .
+else
+    graphify extract . --code-only
+fi
+
+if ! git diff --cached --quiet -- '*.md' '*.mmd' '*.rst'; then
+    printf '1\n' > graphify-out/needs_update
+    graphify check-update .
+fi
+
+printf '[pre-commit] Синхронизация хранилища RMS проекта AELEVMediaEngine.\n'
+rms-memory sync --scope "$rms_scope"

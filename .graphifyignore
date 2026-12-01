@@ -1,0 +1,9 @@
+graphify-out/
+.codex/
+.rms-memory/
+.venv/
+backups/
+runtime-data/
+secrets/
+docs/draft.txt
+**/obsolete/
