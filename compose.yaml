@@ -1,6 +1,6 @@
 x-app: &app
   build: .
-  environment:
+  environment: &database-env
     AELEV_MEDIA_DATABASE_URL: postgresql://media_engine:media_engine_local@db:5432/media_engine
 
 services:
@@ -29,6 +29,12 @@ services:
 
   web:
     <<: *app
+    environment:
+      <<: *database-env
+      AELEV_MEDIA_BOOTSTRAP_TOKEN: ${AELEV_MEDIA_BOOTSTRAP_TOKEN:-}
+      AELEV_MEDIA_GITHUB_WEBHOOK_SECRET: ${AELEV_MEDIA_GITHUB_WEBHOOK_SECRET:-}
+      AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET: ${AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET:-}
+      AELEV_MEDIA_TICK_SECRET: ${AELEV_MEDIA_TICK_SECRET:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

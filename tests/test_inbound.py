@@ -1,0 +1,296 @@
+import asyncio
+import hashlib
+import hmac
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import select
+
+from aelev_media_engine import inbound
+from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.inbound import InboundSettings, build_inbound_router
+from aelev_media_engine.inbound_models import InboundEvent
+from aelev_media_engine.job_handlers import PROBE_KIND
+from aelev_media_engine.job_models import Job, JobState
+from aelev_media_engine.jobs import enqueue
+
+NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)
+GITHUB_SECRET = "fixture-github-key"
+TELEGRAM_SECRET = "fixture_telegram_token"
+TICK_SECRET = "fixture-tick-key"
+GITHUB_ID = "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+
+
+def _signature(secret: str, message: bytes) -> str:
+    return f"sha256={hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()}"
+
+
+def _github_headers(body: bytes, delivery: str = GITHUB_ID) -> dict[str, str]:
+    return {
+        "X-GitHub-Delivery": delivery,
+        "X-GitHub-Event": "push",
+        "X-Hub-Signature-256": _signature(GITHUB_SECRET, body),
+    }
+
+
+def _tick_headers(tick_id: str, *, drift: int = 0) -> dict[str, str]:
+    timestamp = str(int(NOW.timestamp()) + drift)
+    digest = hashlib.sha256(b"").hexdigest()
+    message = f"v1\n{timestamp}\n{tick_id}\n{digest}".encode()
+    return {
+        "X-AELEV-Tick-ID": tick_id,
+        "X-AELEV-Tick-Timestamp": timestamp,
+        "X-AELEV-Tick-Signature": _signature(TICK_SECRET, message),
+    }
+
+
+def _settings() -> InboundSettings:
+    return InboundSettings(
+        github_webhook_secret=SecretStr(GITHUB_SECRET),
+        telegram_webhook_secret=SecretStr(TELEGRAM_SECRET),
+        tick_secret=SecretStr(TICK_SECRET),
+        webhook_max_bytes=128,
+        tick_max_jobs=1,
+        tick_max_seconds=2,
+    )
+
+
+@asynccontextmanager
+async def _client(
+    inbound: InboundSettings, database: Settings | None = None
+) -> AsyncIterator[AsyncClient]:
+    configured = database or Settings(
+        database_url=SecretStr("postgresql://fixture@127.0.0.1:1/unreachable")
+    )
+    engine = create_engine(configured)
+    try:
+        app = FastAPI()
+        app.include_router(
+            build_inbound_router(create_sessions(engine), inbound, clock=lambda: NOW)
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            yield client
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ("/webhooks/github", "/webhooks/telegram", "/internal/tick"),
+)
+async def test_unconfigured_endpoints_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("AELEV_MEDIA_GITHUB_WEBHOOK_SECRET", "")
+    monkeypatch.setenv("AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET", "")
+    monkeypatch.setenv("AELEV_MEDIA_TICK_SECRET", "")
+    inbound = InboundSettings.from_environment()
+    assert inbound.github_webhook_secret is None
+    assert inbound.telegram_webhook_secret is None
+    assert inbound.tick_secret is None
+    async with _client(inbound) as client:
+        assert (await client.post(url)).status_code == 503
+
+
+async def test_github_authenticates_exact_bytes_and_rejects_duplicate_signature_headers() -> None:
+    body = b'{"ref": "refs/heads/main"}'
+    headers = _github_headers(body)
+    changed = b'{"ref":"refs/heads/main"}'
+    duplicated = list(headers.items()) + [("X-Hub-Signature-256", headers["X-Hub-Signature-256"])]
+    async with _client(_settings()) as client:
+        assert (
+            await client.post("/webhooks/github", content=changed, headers=headers)
+        ).status_code == 401
+        assert (
+            await client.post("/webhooks/github", content=body, headers=duplicated)
+        ).status_code == 401
+        assert (await client.post("/webhooks/github", content=body)).status_code == 401
+
+
+async def test_github_requires_delivery_metadata_after_authentication() -> None:
+    body = b"{}"
+    headers = _github_headers(body, delivery="not-a-guid")
+    async with _client(_settings()) as client:
+        response = await client.post("/webhooks/github", content=body, headers=headers)
+    assert response.status_code == 400
+
+
+async def test_github_enforces_size_on_chunked_request() -> None:
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"a" * 64
+        yield b"b" * 65
+
+    async with _client(_settings()) as client:
+        response = await client.post(
+            "/webhooks/github", content=stream(), headers=_github_headers(b"a" * 64 + b"b" * 65)
+        )
+    assert response.status_code == 413
+
+
+async def test_webhook_returns_timeout_for_slow_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def slow_body() -> AsyncIterator[bytes]:
+        await asyncio.sleep(1)
+        yield b"{}"
+
+    monkeypatch.setattr(inbound, "BODY_TIMEOUT_SECONDS", 0.01)
+    async with _client(_settings()) as client:
+        response = await client.post(
+            "/webhooks/github", content=slow_body(), headers=_github_headers(b"{}")
+        )
+    assert response.status_code == 408
+
+
+async def test_telegram_rejects_wrong_secret_before_parsing_body() -> None:
+    async with _client(_settings()) as client:
+        response = await client.post(
+            "/webhooks/telegram",
+            content=b"invalid JSON",
+            headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
+        )
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("body", (b"[]", b"invalid", b'{"update_id":true}', b'{"update_id":0}'))
+async def test_telegram_rejects_invalid_update_id(body: bytes) -> None:
+    async with _client(_settings()) as client:
+        response = await client.post(
+            "/webhooks/telegram",
+            content=body,
+            headers={"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_SECRET},
+        )
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("drift", (-301, 301))
+async def test_tick_rejects_timestamp_outside_window(drift: int) -> None:
+    async with _client(_settings()) as client:
+        response = await client.post(
+            "/internal/tick", headers=_tick_headers(str(uuid4()), drift=drift)
+        )
+    assert response.status_code == 401
+
+
+async def test_tick_rejects_noncanonical_id_bad_signature_and_nonempty_body() -> None:
+    valid_id = "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+    headers = _tick_headers(valid_id)
+    changed = {**headers, "X-AELEV-Tick-Timestamp": str(int(NOW.timestamp()) + 1)}
+    async with _client(_settings()) as client:
+        assert (
+            await client.post("/internal/tick", headers=_tick_headers(valid_id.upper()))
+        ).status_code == 401
+        assert (await client.post("/internal/tick", headers=changed)).status_code == 401
+        assert (
+            await client.post("/internal/tick", headers=headers, content=b"{}")
+        ).status_code == 400
+
+
+@pytest.mark.postgres
+async def test_webhooks_store_only_metadata_and_deduplicate_by_provider_id(
+    migrated_schema: Settings,
+) -> None:
+    github = '{"ref": "ветка"}'.encode()
+    telegram = '{"update_id": 1234, "message":{"text":"пример"}}'.encode()
+    token_header = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_SECRET}
+    async with _client(_settings(), migrated_schema) as client:
+        first_github = await client.post(
+            "/webhooks/github", content=github, headers=_github_headers(github)
+        )
+        repeated_github = await client.post(
+            "/webhooks/github", content=github, headers=_github_headers(github, GITHUB_ID.upper())
+        )
+        first_telegram = await client.post(
+            "/webhooks/telegram", content=telegram, headers=token_header
+        )
+        repeated_telegram = await client.post(
+            "/webhooks/telegram", content=b'{"update_id":1234}', headers=token_header
+        )
+        assert (first_github.status_code, first_github.json()) == (202, {"status": "accepted"})
+        assert (first_telegram.status_code, first_telegram.json()) == (202, {"status": "accepted"})
+        assert (repeated_github.status_code, repeated_github.json()) == (
+            200,
+            {"status": "duplicate"},
+        )
+        assert (repeated_telegram.status_code, repeated_telegram.json()) == (
+            200,
+            {"status": "duplicate"},
+        )
+
+    engine = create_engine(migrated_schema)
+    try:
+        async with create_sessions(engine)() as session:
+            saved = (await session.scalars(select(InboundEvent))).all()
+        actual = {
+            (event.provider, event.external_id, event.event_name, event.body_sha256)
+            for event in saved
+        }
+        assert actual == {
+            ("github", GITHUB_ID, "push", hashlib.sha256(github).hexdigest()),
+            ("telegram", "1234", "update", hashlib.sha256(telegram).hexdigest()),
+        }
+        assert all(event.accepted_at == NOW for event in saved)
+        expected_fields = {
+            "id",
+            "provider",
+            "external_id",
+            "event_name",
+            "body_sha256",
+            "accepted_at",
+        }
+        assert set(InboundEvent.__table__.columns.keys()) == expected_fields
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.postgres
+async def test_concurrent_tick_replay_runs_only_one_bounded_batch(
+    migrated_schema: Settings,
+) -> None:
+    engine = create_engine(migrated_schema)
+    sessions = create_sessions(engine)
+    try:
+        async with sessions.begin() as session:
+            for key in ("probe-first", "probe-second"):
+                await enqueue(session, kind=PROBE_KIND, idempotency_key=key, payload={}, now=NOW)
+        headers = _tick_headers(str(uuid4()), drift=-300)
+        async with _client(_settings(), migrated_schema) as client:
+            first, concurrent = await asyncio.gather(
+                client.post("/internal/tick", headers=headers),
+                client.post("/internal/tick", headers=headers),
+            )
+        assert first.status_code == concurrent.status_code == 200
+        replies = sorted((first.json(), concurrent.json()), key=lambda value: value["status"])
+        assert replies == [
+            {
+                "status": "duplicate",
+                "claimed": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "exhausted": 0,
+                "lost_lease": 0,
+                "timed_out": False,
+            },
+            {
+                "status": "processed",
+                "claimed": 1,
+                "succeeded": 1,
+                "failed": 0,
+                "exhausted": 0,
+                "lost_lease": 0,
+                "timed_out": False,
+            },
+        ]
+        async with sessions() as session:
+            states = sorted((await session.scalars(select(Job.state))).all())
+            assert states == [JobState.QUEUED, JobState.SUCCEEDED]
+            saved = (await session.scalars(select(InboundEvent))).one()
+            assert saved.external_id == headers["X-AELEV-Tick-ID"]
+            assert saved.provider == "tick"
+    finally:
+        await engine.dispose()
