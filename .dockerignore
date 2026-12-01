@@ -11,6 +11,7 @@
 *.pyc
 .env
 .env.*
+**/.dev.vars*
 secrets
 runtime-data
 backups

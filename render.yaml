@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: aelev-media-engine
+    runtime: docker
+    plan: free
+    autoDeployTrigger: 'off'
+    healthCheckPath: /healthz
+    dockerCommand: >-
+      sh -c 'exec uvicorn aelev_media_engine.app:create_app --factory
+      --host 0.0.0.0 --port "${PORT:-10000}"'
+    envVars:
+      - key: AELEV_MEDIA_DATABASE_URL
+        sync: false
+      - key: AELEV_MEDIA_TICK_SECRET
+        sync: false
