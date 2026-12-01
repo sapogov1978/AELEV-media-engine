@@ -21,3 +21,6 @@ __pycache__/
 *.session-*
 *.pem
 *.key
+
+.coverage
+/htmlcov/

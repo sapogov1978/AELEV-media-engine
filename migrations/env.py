@@ -1,0 +1,37 @@
+import asyncio
+
+from alembic import context
+from sqlalchemy.engine import Connection
+
+from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine
+from aelev_media_engine.job_models import Job  # Регистрирует модели очереди.
+
+metadata = Job.metadata
+
+
+def _run_migrations(connection: Connection) -> None:
+    context.configure(connection=connection, target_metadata=metadata, compare_type=True)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def _run_online() -> None:
+    engine = create_engine(Settings.from_environment())
+    try:
+        async with engine.connect() as connection:
+            await connection.run_sync(_run_migrations)
+    finally:
+        await engine.dispose()
+
+
+def _run_offline() -> None:
+    context.configure(dialect_name="postgresql", target_metadata=metadata, literal_binds=True)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+if context.is_offline_mode():
+    _run_offline()
+else:
+    asyncio.run(_run_online())
