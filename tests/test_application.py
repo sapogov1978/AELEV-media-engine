@@ -7,6 +7,8 @@ from pydantic import SecretStr, ValidationError
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.security.api import ActorCreateRequest, ActorUpdateRequest
+from aelev_media_engine.security.models import Role
 
 
 def test_database_url_normalizes_postgresql_driver() -> None:
@@ -116,6 +118,36 @@ async def test_live_process_can_report_unready_database() -> None:
         readiness = await client.get("/readyz")
         assert readiness.status_code == 503
         assert readiness.json() == {"status": "not_ready"}
+
+
+def test_openapi_documents_actor_roles_and_update_examples() -> None:
+    schema = create_app(
+        Settings(database_url=SecretStr("postgresql://editor@localhost/media"))
+    ).openapi()
+    create = schema["paths"]["/api/v1/auth/actors"]["post"]
+    patch = schema["paths"]["/api/v1/auth/actors/{actor_id}"]["patch"]
+    for role in Role:
+        assert f"`{role.value}`" in create["description"]
+        assert f"`{role.value}`" in patch["description"]
+    assert "заменяет весь набор" in patch["description"]
+    assert schema["components"]["schemas"]["Request_Role"]["enum"] == [role.value for role in Role]
+
+    patch_json = patch["requestBody"]["content"]["application/json"]
+    roles = patch_json["schema"]["properties"]["roles"]
+    assert roles["$ref"] == "#/components/schemas/Request_Roles"
+    assert "roles" not in patch_json["schema"].get("required", [])
+    for example in patch_json["examples"].values():
+        assert ActorUpdateRequest.model_validate_json(
+            json.dumps(example["value"]), strict=True
+        ).roles
+
+    create_json = create["requestBody"]["content"]["application/json"]
+    sample = create_json["examples"]["editor"]["value"]
+    assert sample["password"] == ""
+    draft = dict(sample, password="only-test-password")
+    assert ActorCreateRequest.model_validate_json(json.dumps(draft), strict=True).roles == {
+        Role.EDITOR
+    }
 
 
 @pytest.mark.postgres

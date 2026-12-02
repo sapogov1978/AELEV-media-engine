@@ -3,7 +3,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 _ASSETS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0"
 _SCRIPT_HASH = "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+"
@@ -22,16 +22,21 @@ SwaggerUIBundle({
 """
 
 
-def json_request_body(model: type[BaseModel]) -> dict[str, Any]:
+def json_request_body(
+    model: type[BaseModel], *, examples: dict[str, JsonValue] | None = None
+) -> dict[str, Any]:
     """Показать схему тела, которое обработчик сам читает с ограничением размера."""
     schema = model.model_json_schema(ref_template="#/components/schemas/Request_{model}")
     definitions = {
         f"Request_{name}": definition for name, definition in schema.pop("$defs", {}).items()
     }
+    media_type: dict[str, Any] = {"schema": schema}
+    if examples is not None:
+        media_type["examples"] = examples
     return {
         "requestBody": {
             "required": True,
-            "content": {"application/json": {"schema": schema}},
+            "content": {"application/json": media_type},
         },
         _REQUEST_DEFINITIONS: definitions,
     }

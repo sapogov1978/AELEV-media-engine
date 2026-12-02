@@ -16,6 +16,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,10 +54,23 @@ _MAX_JSON_BYTES = 16 * 1024
 # Один замок для инициализации и проверок, сохраняющих действующего администратора.
 _ACTOR_ADMIN_LOCK = 0x4145_4C45_564D_4544
 
+_ROLE_DESCRIPTIONS = {
+    Role.AUTHOR: "создаёт материалы и редактирует собственные",
+    Role.EDITOR: "ведёт редакцию, управляет источниками и площадками, согласует публикации",
+    Role.ADMINISTRATOR: "управляет пользователями и настройками, просматривает отчёты",
+}
+_ROLE_CHOICES = "**Роли Media Engine**\n\n" + "\n".join(
+    f"- `{role.value}` — {_ROLE_DESCRIPTIONS[role]}." for role in Role
+)
+_ROLE_REPLACEMENT = (
+    "Переданный массив `roles` заменяет весь набор ролей пользователя. "
+    "Чтобы сохранить роли, опустите поле."
+)
+
 type LoginName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")]
 type Password = Annotated[SecretStr, Field(min_length=12, max_length=256)]
 type TelegramID = Annotated[int, Field(gt=0, le=MAX_TELEGRAM_USER_ID)]
-type Roles = Annotated[frozenset[Role], Field(min_length=1)]
+type Roles = Annotated[frozenset[Role], Field(min_length=1, description=_ROLE_CHOICES)]
 BearerCredentials = Annotated[
     HTTPAuthorizationCredentials | None,
     Security(
@@ -91,9 +105,9 @@ class ActorCreateRequest(LoginRequest):
 class ActorUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    password: Password | None = None
-    roles: Roles | None = None
-    enabled: bool | None = None
+    password: Password | SkipJsonSchema[None] = None
+    roles: Roles | SkipJsonSchema[None] = Field(default=None, description=_ROLE_REPLACEMENT)
+    enabled: bool | SkipJsonSchema[None] = None
     telegram_user_id: TelegramID | None = None
 
     @model_validator(mode="after")
@@ -410,7 +424,22 @@ def build_security_router(
         response.headers["Cache-Control"] = "no-store"
         return result
 
-    @router.post("/actors", status_code=201, openapi_extra=json_request_body(ActorCreateRequest))
+    @router.post(
+        "/actors",
+        status_code=201,
+        summary="Создать учётную запись",
+        description=_ROLE_CHOICES,
+        openapi_extra=json_request_body(
+            ActorCreateRequest,
+            examples={
+                "editor": {
+                    "summary": "Создать редактора",
+                    "description": "Введите пароль длиной не менее 12 символов.",
+                    "value": {"login": "new-editor", "password": "", "roles": [Role.EDITOR.value]},
+                }
+            },
+        ),
+    )
     async def add_actor(request: Request, bearer: BearerCredentials) -> ActorResponse:
         async with sessions() as probe:
             await _require_administrator(probe, request, bearer, now=utc_now(), mutation=True)
@@ -435,7 +464,28 @@ def build_security_router(
         except IntegrityError:
             raise HTTPException(409, "Логин или идентификатор Telegram уже используется") from None
 
-    @router.patch("/actors/{actor_id}", openapi_extra=json_request_body(ActorUpdateRequest))
+    @router.patch(
+        "/actors/{actor_id}",
+        summary="Изменить учётную запись",
+        description=_ROLE_REPLACEMENT + "\n\n" + _ROLE_CHOICES,
+        openapi_extra=json_request_body(
+            ActorUpdateRequest,
+            examples={
+                "editor": {
+                    "summary": "Назначить редактора",
+                    "value": {"roles": [Role.EDITOR.value]},
+                },
+                "administrator-editor": {
+                    "summary": "Совместить роли администратора и редактора",
+                    "value": {"roles": [Role.ADMINISTRATOR.value, Role.EDITOR.value]},
+                },
+                "author": {
+                    "summary": "Назначить автора",
+                    "value": {"roles": [Role.AUTHOR.value]},
+                },
+            },
+        ),
+    )
     async def update_actor(
         actor_id: str, request: Request, bearer: BearerCredentials
     ) -> ActorResponse:

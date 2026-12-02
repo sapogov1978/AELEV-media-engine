@@ -99,7 +99,7 @@ uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
 
 Запросы с явным `Authorization: Bearer <token>` проверяются по выданному Bearer-токену. Запросы с браузерной сессией проверяют cookie и CSRF на изменениях. Смена пароля и отключение учётной записи отзывают все её сессии и токены. Миграция `0006_bearer_sessions` сохраняет существующие браузерные сессии.
 
-Администратор просматривает учётные записи через `GET /api/v1/auth/actors`, создаёт через `POST /api/v1/auth/actors` и обновляет через `PATCH /api/v1/auth/actors/{actor_id}`. В этой же учётной записи хранится числовой ID Telegram-пользователя. [Границы полномочий](security-contracts.md)
+Администратор просматривает учётные записи через `GET /api/v1/auth/actors`, создаёт через `POST /api/v1/auth/actors` и обновляет через `PATCH /api/v1/auth/actors/{actor_id}`. Swagger показывает роли `author`, `editor`, `administrator`, их назначение и примеры JSON. Если в `PATCH` передан массив `roles`, он целиком заменяет прежний набор. Чтобы сохранить роли, опустите поле. В учётной записи хранится числовой ID Telegram-пользователя. [Границы полномочий](security-contracts.md)
 
 Хранилище учётных данных привязывает каждый секрет к провайдеру, аккаунту и операции. Версии ключей AES-GCM настраиваются через `AELEV_MEDIA_CREDENTIAL_KEYS_JSON`, текущая версия указывается в `AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY`. Новая версия ключа используется для записи и ротации, а предыдущие версии нужны для чтения ещё действующих записей. Ключи хранятся в защищённой конфигурации, а токены сохраняются зашифрованными в PostgreSQL. HTTP-ответы содержат только разрешённые метаданные. [Документация AES-GCM](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
 
