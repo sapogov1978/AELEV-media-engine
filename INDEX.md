@@ -9,7 +9,7 @@
 | [Прикладные контракты](docs/application-contracts.md) | Общие точки входа, версии, состояния и доставка |
 | [Контракты безопасности](docs/security-contracts.md) | Права, источники, учётные данные и допуск к публикации |
 | [Квалификация интеграций](docs/integration-qualification.md) | Публичные контракты, зависимости и проверки доступа |
-| [Пилот Render Free](docs/render-pilot.md) | Конфигурация окружения, Cron Worker и доказательства срока выполнения |
+| [Развёртывание пилота Render Free](docs/render-pilot.md) | Роли и миграции Neon, настройки Render и Cloudflare Worker, диагностика и протокол проверки |
 | [Интеграции](docs/integrations.md) | Публичные контракты и приёмка внешних интеграций |
 | [Разработка](docs/development.md) | Git, Graphify, RMS и локальные проверки |
 | [Архитектурные решения](docs/adr/README.md) | Реестр ADR |

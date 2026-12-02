@@ -1,55 +1,264 @@
 # Пилот Render Free
 
-INT-05 · 1 декабря 2026 года
+INT-05 · Руководство по развёртыванию и настройке
 
-[Blueprint](../render.yaml) описывает один Docker Web Service на Render Free. Внешний PostgreSQL остаётся источником состояния. [Cloudflare Worker](../deploy/cloudflare/wrangler.toml) каждые 20 минут по UTC запускает ограниченную порцию задач через `POST /internal/tick`. Результат вызова подтверждается структурированным ответом приложения и записью попытки в базе. [Render Blueprint](https://render.com/docs/blueprint-spec), [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+Профиль поднимает FastAPI на Render Free, хранит очередь и результаты в Neon PostgreSQL 18 и запускает обработку из Cloudflare Workers Free. Worker каждые 20 минут отправляет подписанный `POST /internal/tick`. Приложение сохраняет идентификатор сигнала и выполняет ограниченную порцию задач. Контрольная задача читает базу. [Архитектура профиля](adr/20261201-0006-render-and-durable-services.md)
 
-Живая готовность определяется по отдельному прогону после согласования владельцем. Локальный стенд подтверждает формирование сигнала, проверку ответа и расчёт задержки. Лимиты и условия бесплатного профиля перечислены в [квалификации интеграций](integration-qualification.md).
+## 1. Подготовить окружение
 
-## Конфигурация профиля
-
-| Компонент | Входы от владельца | Настройка |
-| --- | --- | --- |
-| Render | Выбранный workspace, регион, GitHub-репозиторий и ревизия для тестового развёртывания | `AELEV_MEDIA_DATABASE_URL` и `AELEV_MEDIA_TICK_SECRET` вводятся в защищённые поля. Порт берётся из выданного Render `PORT`, стандартное значение — `10000`. Автоматическое развёртывание выключено. |
-| Neon | Тестовый проект PostgreSQL 18, ветка, база, выделенная схема и две роли | Для пилота использовать прямой URL из окна Connect с сохранением параметров TLS. `AELEV_MEDIA_DATABASE_URL` веб-сервиса получает роль приложения. Миграции выполняет владелец схемы с отдельным URL. |
-| Cloudflare R2 | Одобренный аккаунт, подписка R2, закрытый bucket Standard, адрес и разрешения тестового S3-клиента | Зафиксировать фактический HTTPS endpoint и имя bucket. Стандартный адрес имеет вид `https://<account-id>.r2.cloudflarestorage.com`, регион клиента `auto`. Ключи хранятся в защищённых настройках среды. В пилоте с очередью выбор R2 документируется отдельно от последующей реализации вложений и резервного копирования. |
-| Cloudflare Workers | Одобренный аккаунт и размещённый HTTPS-адрес тестового Render | `AELEV_MEDIA_TICK_URL` — полный URL `/internal/tick` без параметров. `AELEV_MEDIA_TICK_SECRET` — secret binding с тем же UTF-8 значением, что на Render. В конфигурации Worker заданы Cron Trigger и отключены публичный адрес `workers.dev` и адреса предпросмотра. |
-
-Для Neon контролируйте число подключений, время активных вычислений и сетевой расход. Для R2 подтвердите регион, подписку и ограничения ключа тестовым bucket. [Подключение Neon](https://neon.com/docs/connect/connect-from-any-app), [S3 API R2](https://developers.cloudflare.com/r2/api/s3/api/), [секреты Workers](https://developers.cloudflare.com/workers/configuration/secrets/)
-
-Обе роли используют одну выделенную схему первой в `search_path`. После выполнения миграций владелец схемы предоставляет роли веб-приложения `USAGE` на схему и `SELECT`, `INSERT`, `UPDATE`, `DELETE` на используемые таблицы. Точки входа `/readyz` и `POST /internal/tick` проверяются с ролью веб-приложения.
-
-## Локальная проверка
-
-В корне репозитория выполните проверки Node.js и Python. Они используют контролируемый транспорт и синтетические значения. Проверены POST с пустым телом, точная HMAC SHA256 на UTF-8, повтор того же планового сигнала, реакция на HTML при пробуждении, HTTP-ошибку и некорректные счётчики. Порог первой попытки включителен при 25 минутах. Выполнение должно завершиться успешно, чтобы проба прошла.
+Согласуйте тестовую ревизию, ветку Neon и развёртывание. Для первого запуска используйте ревизию с SEC-02 и INT-05. Нужны локальный клон с Python 3.12 и uv, тестовая база Neon PostgreSQL 18, Web Service на Render Free и аккаунт Cloudflare с Workers Free. Команды выполняются из корня клона. [Проверки и Git](development.md)
 
 ```sh
-node --test deploy/cloudflare/worker.test.mjs
-uv run --locked pytest -q tests/test_render_pilot.py
+uv sync --locked --python 3.12
 ```
 
-Для проверки результата на PostgreSQL используйте мигрированную локальную базу и команду `python -m aelev_media_engine enqueue-probe --key <новый-ключ>`. Она выводит идентификатор контрольной задачи. До обработки зафиксируйте её исходное `jobs.available_at` в UTC. Для измерения используйте `python -m aelev_media_engine.render_pilot <job-id> --due-at <исходное-время-ISO-8601>` через то же окружение приложения. Команда читает время первой попытки в `job_attempts`, считает разницу между ним и исходным сроком и сохраняет общий статус задачи в машиночитаемом JSON. Код завершения `0` означает успешную задачу со стартом в пределах порога, `1` — невыполненный критерий, `2` — ошибку чтения или отсутствие задачи.
+| Где | Имя | Значение |
+| --- | --- | --- |
+| Локальный `.env.neon` | `AELEV_MEDIA_DATABASE_URL` | Прямой URL Neon для владельца схемы. Используется при миграциях. |
+| Локальный `.env.render`, Render → Environment | `AELEV_MEDIA_DATABASE_URL` | Прямой URL той же базы для `aelev_media_app`. Используется веб-сервисом. |
+| Локальный `.env`, Render → Environment, Cloudflare → Variables and Secrets | `AELEV_MEDIA_TICK_SECRET` | Один общий секрет для конкретного окружения. В Cloudflare тип **Secret**. |
+| Cloudflare → Variables and Secrets | `AELEV_MEDIA_TICK_URL` | Публичный HTTPS-адрес Render с точным путём `/internal/tick`. Тип **Text**. |
 
-Локально прошли пять проверок Worker и шесть проверок измерителя. Дополнительно Worker отправил подписанный сигнал через loopback в FastAPI из SEC-02. FastAPI вернул `processed` и выполнил одну контрольную задачу. Повтор вернул `duplicate` с нулём захваченных задач. Измеритель прочитал в PostgreSQL 16.16 одну успешную попытку с задержкой 0,47 секунды от запланированного времени. Для приёмки нужен повтор на PostgreSQL 18. Фактические задержки Cron, холодный старт и расход квот измеряются на Render по сценарию ниже.
+Локальные файлы с реквизитами исключены из Git. Для создания `.env.neon` с правами `0600` используйте команду ниже, затем впишите URL после знака `=`. Если секрет планировщика уже есть, сохраните его значение. Для нового окружения создайте случайную строку, например `openssl rand -hex 32`, и сохраните её в защищённом локальном файле или менеджере паролей. В панели провайдера вставляйте только значение переменной.
 
-## Настройка планировщика через Workers Free
+```sh
+if [ ! -e .env.neon ]; then
+  (umask 077; printf 'AELEV_MEDIA_DATABASE_URL=\n' > .env.neon)
+fi
+git check-ignore .env .env.neon .env.render
+```
 
-Планировщик использует Workers Free и обращается напрямую к Render. Подготовить Worker можно заранее. Расписание включается после того, как на Render развёрнута ревизия с SEC-02, установлена схема базы и `GET /readyz` возвращает `200`.
+## 2. Создать схему и роль в Neon PostgreSQL 18
 
-1. В Cloudflare откройте **Workers & Pages**, создайте Worker по шаблону **Hello World** с именем `aelev-media-engine-tick` и нажмите **Deploy**. [Создание Worker](https://developers.cloudflare.com/d1/get-started/#with-the-dashboard)
-2. В карточке Worker откройте **Settings → Variables and Secrets**. Добавьте `AELEV_MEDIA_TICK_URL` как **Text** со значением `https://<render-service>.onrender.com/internal/tick`. Добавьте `AELEV_MEDIA_TICK_SECRET` как **Secret** и вставьте значение из локального `.env`, совпадающее со значением на Render. Сохраните настройки через **Deploy**. [Переменные и секреты Worker](https://developers.cloudflare.com/workers/configuration/secrets/)
-3. В **Edit code** замените содержимое редактора полным кодом из [worker.mjs](../deploy/cloudflare/worker.mjs) и нажмите **Deploy**. В **Settings → Domains & Routes** отключите `workers.dev` и **Preview URLs**, если они включены. Триггер использует обработчик `scheduled` и обходится без публичного маршрута. [Редактор Worker](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/), [маршрут workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/), [Preview URLs](https://developers.cloudflare.com/workers/versions-and-deployments/preview-urls/)
-4. После проверки Render откройте **Settings → Triggers → Cron Triggers** и добавьте `*/20 * * * *`. Сигнал будет отправляться каждые 20 минут по UTC. Распространение нового расписания в Cloudflare может занять до 15 минут. [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
-5. Проверьте **Cron Events** и журнал Worker. Запись `aelev_tick` со статусом `processed` подтверждает ответ приложения. При пустой очереди ожидается `claimed=0`. При поставленной контрольной задаче подтвердите `succeeded=1` и запись об успешной попытке в PostgreSQL. [Журнал запуска](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events), [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+В консоли Neon откройте **Connect**, выберите тестовую ветку, базу и роль владельца схемы. Выключите **Connection pooling** и скопируйте полный `postgresql://…` с параметрами TLS. Вставьте его в `.env.neon`. Запуск ниже создаёт схему `aelev_media`, роль `aelev_media_app` с правом входа и записывает её URL в `.env.render` с правами `0600`. Команда предназначена для первичной настройки. Если схема и роль уже подготовлены, используйте их существующие реквизиты и переходите к миграциям. [Подключение Neon](https://neon.com/docs/connect/connect-from-any-app), [роли Neon](https://neon.com/docs/manage/roles)
 
-## Живой прогон после согласования
+```sh
+env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.neon python - <<'PY'
+import os
+import secrets
+from pathlib import Path
 
-1. Получить разрешение владельца на тестовое развёртывание и подтвердить аккаунты и условия биллинга. Выбрать ревизию, которая включает SEC-02 и INT-05. Проверить тарификацию, лимиты workspace Render и наличие места в квотах Neon, R2 и Workers. Профиль с бесплатным Render ограничивается одним экземпляром.
-2. Подключиться к выделенной Neon с TLS, записать результат `SHOW server_version` и подтвердить PostgreSQL 18. Выполнить `alembic upgrade head` и `alembic check` из согласованной ревизии ролью миграций до активации сервиса. Затем применить Blueprint и ввести защищённые переменные. Бесплатный Render имеет ограничения на запуск вспомогательных задач и доступ к оболочке. [Условия Render Free](https://render.com/docs/free)
-3. Проверить `GET /healthz` и однократно `GET /readyz` на развёрнутом приложении. `/healthz` подтверждает работу процесса и используется штатной проверкой Render. `/readyz` проверяет схему и соединение PostgreSQL по запросу оператора. Зафиксировать HTTPS-адрес и ревизию приложения. [Проверки состояния Render](https://render.com/docs/health-checks), [порт Render](https://render.com/docs/web-services#port-binding)
-4. Развернуть согласованную версию по [инструкции Workers Free](#настройка-планировщика-через-workers-free). Worker один раз вызывает прикладную точку входа за событие расписания, подписывая запрос текущим epoch-временем. Повтор одного запланированного времени использует тот же канонический UUID. В ответе проверяются HTTP-статус, тип JSON, `status=processed|duplicate`, пять целочисленных счётчиков и `timed_out`.
-5. Проверить прогретый и холодный циклы без ручных HTTP-запросов в измеряемом интервале. Поставить контрольную задачу после предыдущего сигнала, зафиксировать `due_at` и дождаться плановой обработки. Сохранить плановое время Cron, фактические отметки запроса и ответа из записи `aelev_tick`, идентификатор сигнала, счётчики и JSON измерителя. Засчитать успешное выполнение, если первая попытка началась от исходного срока до 25 минут включительно. Для интервала Cron 20 минут резерв на пробуждение, ожидание и начало выполнения составляет до 5 минут. Отдельно записать продолжительность обработки и проверить, что `succeeded` и состояния PostgreSQL подтверждают полезную работу.
-6. Проверить повтор запланированного события и восстановление после согласованного прерывания в тестовой среде. Сохранить статус обработки и проверить, что повтор с тем же идентификатором не открывает новую порцию. Временно прерванную порцию подтвердить по записи попыток и правилам аренды. При HTTP-ошибке, тайм-ауте или HTML-ответе отдельно зафиксировать результат и оценить задержку следующего полезного сигнала.
-7. Собрать измеренные часы и сетевой трафик Render, использование CU, объём БД и трафик Neon, размер объектов и операции R2, длительность CPU и число запусков Worker. Сравнить фактическую и месячную проекцию с квотами владельца. Результат живой пробы и открытые ограничения оформить отдельным протоколом. Работа S3-операций, защищённых резервных копий и восстановления проверяется с доступом к выбранному тестовому bucket.
+import psycopg
+from psycopg import sql
+from sqlalchemy.engine import make_url
 
-Записи Cloudflare Cron Events и Workers Logs служат дополнительным подтверждением времени и результата сигнала. В них сохраняются идентификатор, отметки UTC, итог и счётчики при успешном ответе. Для итоговой готовности нужны также запись попытки из базы и доказательство срока. [Журнал Cron Trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events)
+field = 'AELEV_MEDIA_DATABASE_URL'
+owner = make_url(os.environ[field])
+app_file = Path('.env.render')
+if owner.drivername != 'postgresql' or (owner.host or '').split('.', 1)[0].endswith('-pooler'):
+    raise SystemExit('Укажите прямой URL PostgreSQL из Neon Connect.')
+if owner.query.get('sslmode') not in {'require', 'verify-ca', 'verify-full'}:
+    raise SystemExit('Сохраните параметры TLS из Neon Connect.')
+if app_file.exists() or app_file.is_symlink():
+    raise SystemExit('Файл .env.render уже есть. Проверьте состояние схемы и роли в Neon.')
+
+password = secrets.token_urlsafe(36)
+app = owner.set(username='aelev_media_app', password=password).difference_update_query(['options'])
+try:
+    with psycopg.connect(os.environ[field], connect_timeout=10) as conn:
+        database, major, database_owner = conn.execute('''
+            SELECT current_database(), current_setting('server_version_num')::int / 10000,
+                   pg_get_userbyid(datdba) = current_user
+            FROM pg_database WHERE datname = current_database()
+        ''').fetchone()
+        if major != 18 or not database_owner:
+            raise SystemExit('Для первичной настройки нужен владелец выделенной базы PostgreSQL 18.')
+        schema_exists, role_exists = conn.execute('''
+            SELECT to_regnamespace('aelev_media') IS NOT NULL,
+                   EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aelev_media_app')
+        ''').fetchone()
+        if schema_exists or role_exists:
+            raise SystemExit('Схема или роль уже существует. Используйте действующее подключение.')
+        conn.execute('CREATE SCHEMA aelev_media')
+        conn.execute('REVOKE ALL ON SCHEMA aelev_media FROM PUBLIC')
+        conn.execute(sql.SQL('''
+            CREATE ROLE aelev_media_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+            NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}
+        ''').format(sql.Literal(password)))
+        conn.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO aelev_media_app').format(sql.Identifier(database)))
+        conn.execute('GRANT USAGE ON SCHEMA aelev_media TO aelev_media_app')
+        conn.execute(sql.SQL('''
+            ALTER ROLE aelev_media_app IN DATABASE {} SET search_path TO aelev_media, pg_catalog
+        ''').format(sql.Identifier(database)))
+        fd = os.open(app_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as output:
+            output.write('# Render → Environment Variables\n')
+            output.write(f'{field}={app.render_as_string(hide_password=False)}\n')
+            output.flush()
+            os.fsync(output.fileno())
+except psycopg.Error as error:
+    raise SystemExit(f'Не удалось подготовить Neon. SQLSTATE {error.sqlstate or "не указан"}.') from None
+print('Схема и роль созданы. Строка подключения приложения записана в .env.render.')
+PY
+```
+
+Neon принимает пароль при создании SQL-роли через TLS. При прерванной настройке сначала проверьте наличие схемы и роли в Neon. Сохраните уже выданную строку подключения приложения, чтобы повторная настройка использовала действующий пароль. [Условия создания ролей](https://neon.com/docs/manage/roles)
+
+### Применить миграции и выдать права на таблицы
+
+Выполните команды из ревизии, которую будете развёртывать. Для владельца установите `search_path` в строке подключения процесса миграции. Код проверяет текущую схему перед Alembic. После миграции роль приложения получает `SELECT`, `INSERT`, `UPDATE`, `DELETE` на таблицы приложения. Таблица `alembic_version` доступна владельцу схемы. При следующих обновлениях повторите этот шаг до вывода новой сборки в Render.
+
+```sh
+env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.neon python - <<'PY'
+import os
+
+import psycopg
+from alembic import command
+from alembic.config import Config
+from alembic.util.exc import CommandError
+from psycopg import sql
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
+
+field = 'AELEV_MEDIA_DATABASE_URL'
+owner = make_url(os.environ[field])
+if owner.drivername != 'postgresql' or (owner.host or '').split('.', 1)[0].endswith('-pooler'):
+    raise SystemExit('Для миграции нужен прямой URL PostgreSQL.')
+if owner.query.get('sslmode') not in {'require', 'verify-ca', 'verify-full'}:
+    raise SystemExit('Сохраните параметры TLS из Neon Connect.')
+scoped = owner.update_query_dict({'options': '-csearch_path=aelev_media,pg_catalog'})
+os.environ[field] = scoped.render_as_string(hide_password=False)
+try:
+    with psycopg.connect(os.environ[field], connect_timeout=10) as conn:
+        scope = conn.execute('''
+            SELECT current_schema(), current_setting('server_version_num')::int / 10000,
+                   pg_get_userbyid(nspowner) = current_user
+            FROM pg_namespace WHERE nspname = current_schema()
+        ''').fetchone()
+        if scope != ('aelev_media', 18, True):
+            raise SystemExit('Миграции ожидают владельца схемы aelev_media на PostgreSQL 18.')
+    config = Config('alembic.ini')
+    command.upgrade(config, 'head')
+    command.check(config)
+    with psycopg.connect(os.environ[field], connect_timeout=10) as conn:
+        tables = conn.execute('''
+            SELECT tablename FROM pg_tables
+            WHERE schemaname = 'aelev_media' AND tablename <> 'alembic_version'
+            ORDER BY tablename
+        ''').fetchall()
+        if not tables:
+            raise SystemExit('В схеме нет таблиц приложения.')
+        relations = sql.SQL(', ').join(sql.Identifier('aelev_media', name) for (name,) in tables)
+        conn.execute(sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO aelev_media_app').format(relations))
+        revision = conn.execute('SELECT version_num FROM alembic_version').fetchall()
+    print('Ревизии Alembic:', ', '.join(row[0] for row in revision))
+    print('Таблиц приложения:', len(tables))
+except (psycopg.Error, SQLAlchemyError, CommandError):
+    raise SystemExit('Миграция или выдача прав не завершилась. Проверьте схему и роль владельца.') from None
+PY
+```
+
+Проверьте вход через `aelev_media_app`. Команда использует ту же строку, которую затем получит Render, показывает версию и схему и проверяет чтение таблиц очереди. Целевые значения — PostgreSQL 18, `aelev_media`, `aelev_media_app` и `False` для создания объектов схемы.
+
+```sh
+env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.render python - <<'PY'
+import os
+
+import psycopg
+from psycopg import sql
+
+try:
+    with psycopg.connect(os.environ['AELEV_MEDIA_DATABASE_URL'], connect_timeout=7) as conn:
+        conn.execute('SET TRANSACTION READ ONLY')
+        print(conn.execute('''
+            SELECT current_setting('server_version'), current_schema(), current_user,
+                   has_schema_privilege(current_user, 'aelev_media', 'CREATE')
+        ''').fetchone())
+        for table in ('jobs', 'job_attempts', 'inbound_events'):
+            conn.execute(sql.SQL('SELECT * FROM {} LIMIT 0').format(sql.Identifier(table)))
+except psycopg.Error as error:
+    raise SystemExit(f'Роль приложения не прошла проверку. SQLSTATE {error.sqlstate or "не указан"}.') from None
+PY
+```
+
+## 3. Развернуть Web Service в Render
+
+1. В Render выберите **New → Web Service**, подключите GitHub-репозиторий и ветку согласованной ревизии. Выберите **Docker** и тип инстанса **Free**. Живой пилот развёрнут вручную из корня репозитория с [Dockerfile](../Dockerfile). Для управляемого развёртывания в репозитории также есть [Blueprint](../render.yaml) с отключённым автодеплоем и настроенным HTTP health check. [Web Services](https://render.com/docs/web-services), [Blueprint](https://render.com/docs/blueprint-spec)
+2. В **Environment** укажите `AELEV_MEDIA_DATABASE_URL` из `.env.render` для `aelev_media_app` и `AELEV_MEDIA_TICK_SECRET` из локального `.env`. Для существующего сервиса проверьте переменные именно в карточке нужного Web Service. **Save and deploy** применяет изменения к существующей сборке. Для новой ревизии используйте **Manual Deploy → Deploy latest commit**. [Переменные Render](https://render.com/docs/configure-environment-variables), [развёртывание Render](https://render.com/docs/deploys)
+3. В **Health Check Path** укажите `/healthz`. Он проверяет процесс. Для готовности базы вручную используйте `/readyz`. При ручном запуске Dockerfile слушает порт `8000`, который Render обнаружил на пилоте. При запуске через Blueprint команда берёт порт из системной переменной `PORT`, которую предоставляет Render. Прикладные переменные используют префикс `AELEV_MEDIA_`. [Проверки состояния](https://render.com/docs/health-checks), [порт веб-сервиса](https://render.com/docs/web-services#port-binding)
+4. Откройте публичный HTTPS-адрес после статуса **Live** и выполните проверки ниже. Оба эндпоинта должны вернуть HTTP `200`. Публичный `GET /` или `HEAD /` получает `404`, поскольку приложение обслуживает маршруты API. [Диагностика](#диагностика)
+
+```sh
+render_url='https://<render-service>.onrender.com'
+curl -fsS "$render_url/healthz"
+curl -fsS "$render_url/readyz"
+```
+
+## 4. Настройка планировщика через Workers Free
+
+Подготовить Worker можно до развёртывания Render. Расписание включается после запуска SEC-02, применения миграций и HTTP `200` на `/readyz`. Планировщик отправляет HTTPS-запрос в Render с двумя настройками из таблицы выше. S3-совместимое хранилище проверяется отдельным сценарием, описанным в конце руководства.
+
+1. В **Workers & Pages → Create application** создайте Worker по шаблону **Hello World** с именем `aelev-media-engine-tick`. Нажмите **Deploy**. [Создание Worker](https://developers.cloudflare.com/workers/get-started/dashboard/)
+2. В **Settings → Variables and Secrets** добавьте `AELEV_MEDIA_TICK_URL` как **Text**. Используйте `https://<render-service>.onrender.com/internal/tick` без завершающего `/` и параметров. Добавьте `AELEV_MEDIA_TICK_SECRET` как **Secret** с тем же значением, что в Render. Сохраните изменения через **Deploy**. [Переменные и секреты Worker](https://developers.cloudflare.com/workers/configuration/secrets/)
+3. В **Edit code** замените шаблон полным содержимым [worker.mjs](../deploy/cloudflare/worker.mjs) и нажмите **Deploy**. В **Settings → Domains & Routes** отключите `workers.dev` и **Preview URLs**, если они включены. Плановый запуск использует обработчик `scheduled`. [Редактор Worker](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/), [маршрут workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/), [Preview URLs](https://developers.cloudflare.com/workers/versions-and-deployments/preview-urls/)
+4. Откройте **Settings → Triggers → Cron Triggers** и добавьте `*/20 * * * *`. Это три запуска в час по UTC. Распространение настройки может занять до 15 минут. При поставке через Wrangler расписание и отключённые публичные маршруты уже заданы в [wrangler.toml](../deploy/cloudflare/wrangler.toml). [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+5. Проверьте **Cron Events** и **Workers Logs**. Запись `aelev_tick` со статусом `processed` подтверждает ответ приложения. Для пустой очереди ожидается `claimed=0`. Повтор сигнала с тем же идентификатором возвращает `duplicate`. [История запусков](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events), [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+
+## 5. Проверить контрольную задачу
+
+Поставьте задачу вскоре после подтверждённого сигнала. Это проверит почти полное ожидание очередного 20-минутного интервала. Для измерения холодного старта используйте отдельный прогон с подтверждённым простоем Render и зафиксированным временем пробуждения. [Условия простоя Render Free](https://render.com/docs/free)
+
+```sh
+probe_key="int05-$(date -u +%Y%m%dT%H%M%SZ)"
+probe_id=$(env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.render \
+  python -m aelev_media_engine enqueue-probe --key "$probe_key" | \
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+due_at=$(env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.render \
+  python - "$probe_id" <<'PY'
+import os
+import sys
+from datetime import timezone
+
+import psycopg
+
+with psycopg.connect(os.environ['AELEV_MEDIA_DATABASE_URL']) as conn:
+    conn.execute('SET TRANSACTION READ ONLY')
+    due = conn.execute('SELECT available_at FROM jobs WHERE id = %s', (sys.argv[1],)).fetchone()[0]
+    print(due.astimezone(timezone.utc).isoformat())
+PY
+)
+printf 'Job ID %s\nСрок UTC %s\n' "$probe_id" "$due_at"
+```
+
+Зафиксируйте исходный `due_at`, дождитесь следующего планового сигнала и проверьте журнал Worker. При успешном выполнении контрольной задачи в порции ожидается `succeeded=1`. Измеритель ниже читает время первой попытки из PostgreSQL и возвращает JSON. Код завершения `0` означает успешную задачу со стартом в пределах 25 минут включительно, `1` означает невыполненный критерий, `2` означает ошибку чтения или отсутствие задачи.
+
+```sh
+env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.render \
+  python -m aelev_media_engine.render_pilot "$probe_id" --due-at "$due_at"
+```
+
+В протоколе сохраните ревизию, часовой пояс, `job_id`, плановое время Worker, первое принятое событие этой порции, исходный `due_at`, начало первой попытки, итог задачи и задержку. Сопоставьте запись `aelev_tick` и `inbound_events` по идентификатору сигнала. В PostgreSQL время хранится в UTC. [Контракт подписанного сигнала](development.md#учётные-записи-и-входящие-события-sec-02)
+
+## Диагностика
+
+| Симптом | Что проверить |
+| --- | --- |
+| `/` возвращает `404` | Используйте `/healthz` как **Health Check Path**, а `/readyz` для проверки базы. |
+| `/healthz` возвращает `200`, `/readyz` возвращает `503` | Сначала повторите проверку входа через `.env.render`. Сверьте версию Alembic и права на таблицы. Если локальная проверка проходит, проверьте в **Events** активный деплой и применённую конфигурацию сервиса. `AELEV_MEDIA_DATABASE_URL` должен указывать на `aelev_media_app`; эффективная схема — `aelev_media`. Значение из `.env.neon` использует роль владельца, у которой схема выбирается только на время миграции. В пилоте после обновления переменной потребовалось повторное развёртывание. |
+| `tick_http_404` | Проверьте точный URL `/internal/tick`, ревизию с SEC-02 и наличие `AELEV_MEDIA_TICK_SECRET` в запущенном экземпляре Render. |
+| `missing_tick_secret` или `tick_http_401` | Проверьте привязку типа **Secret** в активной версии Worker и совпадение значения с Render. |
+| `tick_request_failed` | Проверьте доступность Render, время от сигнала до ответа и журнал вызова Worker. Затем проверьте наличие идентификатора сигнала в `inbound_events` и состояние контрольной задачи. |
+| `invalid_tick_result` | Проверьте, что Render отвечает JSON приложения и что развёрнуты совместимые ревизии Worker и SEC-02. |
+| Нет события Cron | Проверьте активный триггер `*/20 * * * *` в карточке нужного Worker и дождитесь следующего интервала после распространения конфигурации. |
+
+## Результат живой проверки
+
+2 декабря 2026 года проверена ревизия `a7926c1` на Render Free с Neon PostgreSQL 18.7. Alembic доведён до `0003_inbound_events`, проверен вход под `aelev_media_app` в схему `aelev_media`. Публичные `/healthz` и `/readyz` вернули HTTP `200`. Планировщик работал на Cloudflare Workers Free.
+
+| Показатель | Результат |
+| --- | --- |
+| Контрольная задача | `73eeee0c-c7d0-4c3c-a74c-ebb3a245b00d` |
+| Готовность задачи | `2026-12-02 01:00:44.992` Europe/Belgrade (`00:00:44.992` UTC) |
+| Временные отметки двух подписанных сигналов Worker | `01:00:36` и `01:20:36` Europe/Belgrade, интервал 20 минут |
+| Сигнал, запустивший работу | `0838290b-90a2-8195-8a74-1e10b2956cbf`, принят в `01:21:03.768` Europe/Belgrade |
+| Начало первой попытки | `01:21:04.684` Europe/Belgrade (`00:21:04.684` UTC) |
+| Итог | `succeeded`, одна попытка |
+| Задержка от готовности до старта | `1219.693 с` / 20 мин 20 с при лимите `1500 с` |
+
+На изолированной PostgreSQL 18.7 также прошли 49 проверок Python и 5 проверок Worker. В локальном сквозном сценарии Worker обработал задачу под ограниченной ролью и получил `duplicate` при повторе сигнала. [Тесты Worker](../deploy/cloudflare/worker.test.mjs), [проверка входящего сигнала](../tests/test_security_integration.py)
+
+## Оставшиеся проверки INT-05
+
+Для полной квалификации профиля отдельно измерьте прогретый и подтверждённый холодный запуск, расход квот Render, Neon и Workers, обработку повтора в живой среде и возобновление после перезапуска. При прерывании подтвердите запись попытки и восстановление аренды. [Критерии квалификации](integration-qualification.md#бесплатный-профиль-и-проверка-расписания)
+
+S3-совместимое хранилище проверяется отдельным прогоном с согласованным бакетом и условиями биллинга. При выборе R2 зафиксируйте HTTPS endpoint, регион клиента `auto`, ограниченные права тестового ключа, расход квот, запись, чтение и восстановление защищённой копии. [R2 S3 API](https://developers.cloudflare.com/r2/api/s3/api/), [права R2](https://developers.cloudflare.com/r2/api/tokens/)
