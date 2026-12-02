@@ -21,7 +21,7 @@ from aelev_media_engine.inbound_models import InboundEvent, InboundProvider
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.source_polling import enqueue_due_polls
-from aelev_media_engine.worker import Clock, run_batch
+from aelev_media_engine.worker import Clock, JobHandler, run_batch
 
 TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
 GITHUB_EVENT = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -89,6 +89,7 @@ def build_inbound_router(
     *,
     clock: Clock = utc_now,
     webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
+    job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
 ) -> APIRouter:
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
@@ -148,7 +149,7 @@ def build_inbound_router(
         try:
             result = await run_batch(
                 sessions,
-                JOB_HANDLERS,
+                job_handlers,
                 max_jobs=settings.tick_max_jobs,
                 max_seconds=settings.tick_max_seconds,
                 clock=clock,

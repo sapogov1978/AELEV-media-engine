@@ -11,7 +11,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
-from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.editorial.translation_jobs import TranslationJob, enqueue_translations
+from aelev_media_engine.jobs import EnqueuedJob, as_utc, utc_now
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -306,18 +307,18 @@ async def create_draft(
             raise DraftConflict("Состояние черновика изменилось. Повторите запрос.")
         return existing
 
-    session.add(
-        DraftRevision(
-            id=uuid4(),
-            draft_id=draft.id,
-            number=1,
-            language=language,
-            text=original,
-            author_id=principal.actor_id,
-            created_at=now,
-        )
+    revision = DraftRevision(
+        id=uuid4(),
+        draft_id=draft.id,
+        number=1,
+        language=language,
+        text=original,
+        author_id=principal.actor_id,
+        created_at=now,
     )
+    session.add(revision)
     await session.flush()
+    await enqueue_translations(session, draft, revision, [revision])
     return draft
 
 
@@ -397,21 +398,75 @@ async def edit_draft(
     is_original = language is draft.language
     previous = original if is_original else await _current_revision(session, draft_id, language)
     updated_text = _draft_text(text, draft.reader_impact if is_original else None)
+    revision = DraftRevision(
+        id=uuid4(),
+        draft_id=draft_id,
+        language=language,
+        number=1 if previous is None else previous.number + 1,
+        text=updated_text,
+        original_revision_id=None if is_original else original.id,
+        author_id=principal.actor_id,
+        created_at=utc_now(),
+    )
+    session.add(revision)
+    draft.version += 1
+    await session.flush()
+    if is_original:
+        await enqueue_translations(
+            session, draft, revision, await current_revisions(session, draft.id)
+        )
+    return draft
+
+
+async def request_translations(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    *,
+    expected_version: int,
+    request_id: UUID,
+) -> list[EnqueuedJob]:
+    draft = await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
+    if type(expected_version) is not int or draft.version != expected_version:
+        raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
+    check_external_freshness(draft.kind, draft.published_at, utc_now())
+    revisions = await current_revisions(session, draft.id)
+    original = next((item for item in revisions if item.language == draft.language), None)
+    if original is None:
+        raise DraftConflict("Отсутствует исходная ревизия черновика")
+    return await enqueue_translations(session, draft, original, revisions, request_id=request_id)
+
+
+async def save_generated_translation(
+    session: AsyncSession,
+    job: TranslationJob,
+    *,
+    author_id: UUID,
+    text: str,
+    job_id: UUID,
+    provider: str,
+) -> None:
+    """Сохранить результат после повторной проверки под блокировкой черновика."""
+    draft = await session.get(Draft, job.draft_id)
+    if draft is None:
+        raise DraftNotFound("Черновик не найден")
+    previous = await _current_revision(session, draft.id, job.target_language)
     session.add(
         DraftRevision(
             id=uuid4(),
-            draft_id=draft_id,
-            language=language,
+            draft_id=draft.id,
+            language=job.target_language,
             number=1 if previous is None else previous.number + 1,
-            text=updated_text,
-            original_revision_id=None if is_original else original.id,
-            author_id=principal.actor_id,
+            text=_draft_text(text),
+            original_revision_id=job.original_revision_id,
+            translation_job_id=job_id,
+            translation_provider=_checked_text(provider, 80, "Некорректное имя поставщика"),
+            author_id=author_id,
             created_at=utc_now(),
         )
     )
     draft.version += 1
     await session.flush()
-    return draft
 
 
 def _revision_query(draft_id: UUID) -> Select[tuple[DraftRevision]]:
