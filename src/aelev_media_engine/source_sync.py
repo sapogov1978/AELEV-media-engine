@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import require_web_session
 from aelev_media_engine.security.credentials import CredentialScope
@@ -48,7 +48,9 @@ from aelev_media_engine.sources.service import (
     register_source,
     revoke_source_access,
 )
+from aelev_media_engine.worker import Handler, InvalidJobPayload, RetryJob
 
+SOURCE_REFRESH_KIND = "sources.refresh"
 GITHUB_CONTENT_TYPES = ("application/json", "application/vnd.github+json")
 FEED_CONTENT_TYPES = ("application/atom+xml", "application/rss+xml", "application/xml", "text/xml")
 WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
@@ -93,7 +95,7 @@ def _fetch_for(provider: str, account: str, origin: str, content_types: tuple[st
     return fetch
 
 
-def _github_changelog(url: str, external_id: str) -> GitHubSource:
+def github_changelog(url: str, external_id: str) -> GitHubSource:
     parsed = urlsplit(url)
     parts = parsed.path.split("/", 5)
     if (parsed.scheme, parsed.netloc) != ("https", "github.com") or (
@@ -110,7 +112,7 @@ def _github_changelog(url: str, external_id: str) -> GitHubSource:
 
 async def _read_public_source(source: SourceSnapshot) -> SourceBatch:
     if source.adapter == "github":
-        changelog = _github_changelog(source.url, source.external_id)
+        changelog = github_changelog(source.url, source.external_id)
         adapter = GitHubAdapter(
             _fetch_for("github", str(source.id), API_ORIGIN, GITHUB_CONTENT_TYPES)
         )
@@ -168,7 +170,6 @@ async def _match_source(session: AsyncSession, snapshot: SourceSnapshot) -> None
 async def _import_read(
     session: AsyncSession, snapshot: SourceSnapshot, batch: SourceBatch
 ) -> SourceImportResult:
-    await _match_source(session, snapshot)
     records = tuple(SourceImportEvent.model_validate(record.as_event()) for record in batch.records)
     results = []
     for offset in range(0, max(len(records), 1), 100):
@@ -189,6 +190,56 @@ async def _import_read(
         )
         results.extend(result.records)
     return result.model_copy(update={"records": results})
+
+
+async def _skip_refresh(_session: AsyncSession, _lease: Lease) -> None:
+    """Завершить задачу для утратившего допуск источника."""
+
+
+async def prepare_source_refresh(
+    sessions: async_sessionmaker[AsyncSession], lease: Lease
+) -> Handler:
+    raw_id = lease.payload.get("source_id")
+    version = lease.payload.get("policy_version")
+    if not isinstance(raw_id, str) or type(version) is not int or version < 1:
+        raise InvalidJobPayload("Требуются идентификатор источника и версия правил")
+    try:
+        source_id = UUID(raw_id)
+    except ValueError:
+        raise InvalidJobPayload("Некорректный идентификатор источника") from None
+    try:
+        async with sessions() as session:
+            snapshot = _snapshot(await get_source(session, source_id))
+    except (SourceNotFound, SourcePermissionDenied):
+        return _skip_refresh
+    if snapshot.policy_version != version:
+        return _skip_refresh
+
+    try:
+        async with asyncio.timeout(20):
+            batch = await _read_public_source(snapshot)
+    except SourceUnavailable:
+        batch = None
+    except SourceRateLimited as error:
+        if error.retry_at is not None:
+            raise RetryJob(error.retry_at) from None
+        raise
+
+    async def apply(session: AsyncSession, _lease: Lease) -> None:
+        try:
+            current = _snapshot(await get_source(session, source_id, lock=True))
+        except (SourceNotFound, SourcePermissionDenied):
+            return
+        if current.policy_version != snapshot.policy_version:
+            return
+        if current != snapshot:
+            raise SourceConflict("Курсор источника изменился во время фонового чтения")
+        if batch is None:
+            await revoke_source_access(session, source_id)
+        else:
+            await _import_read(session, snapshot, batch)
+
+    return apply
 
 
 def _rate_limited(error: SourceRateLimited) -> HTTPException:
@@ -268,6 +319,7 @@ def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
                 ) from None
             async with sessions.begin() as session:
                 await _editor(session, request)
+                await _match_source(session, snapshot)
                 return await _import_read(session, snapshot, batch)
         except SourceNotFound:
             raise HTTPException(404, "Источник не найден") from None

@@ -244,6 +244,8 @@ def test_github_push_identifies_path_and_requires_recheck_on_incomplete_delivery
     assert not github_changelog_push(_push(), SOURCE)
     assert github_changelog_push(_push(size=2), SOURCE)
     assert github_changelog_push(_push(deleted=True), SOURCE)
+    assert github_changelog_push(_push(forced=True), SOURCE)
+    assert github_changelog_push(_push(created=True), SOURCE)
     assert github_changelog_push(_push(commits=[{"added": ["docs/CHANGELOG.md"]}]), SOURCE)
     assert not github_changelog_push(_push(ref="refs/heads/main", deleted=True), SOURCE)
     assert not github_changelog_push(

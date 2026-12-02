@@ -3,7 +3,8 @@ import hashlib
 import hmac
 import json
 from collections.abc import AsyncIterator, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from time import time
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -11,12 +12,16 @@ import pytest
 from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import select
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
+from test_security_integration import TICK_SECRET, tick_headers
 
 from aelev_media_engine import source_sync
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings
+from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
 
@@ -34,6 +39,7 @@ async def source_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]
             {
                 "github_webhook_secret": GITHUB_KEY,
                 "telegram_webhook_secret": TELEGRAM_KEY,
+                "tick_secret": TICK_SECRET,
             }
         ),
     )
@@ -57,6 +63,15 @@ async def _confirm(client: AsyncClient, source_id: str, headers: dict[str, str])
         json={"access": "public", "permissions": ["view"]},
     )
     assert response.status_code == 200, response.text
+
+
+def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
+    signature = hmac.digest(GITHUB_KEY.encode(), payload, hashlib.sha256).hex()
+    return {
+        "X-GitHub-Delivery": str(uuid4()),
+        "X-GitHub-Event": event,
+        "X-Hub-Signature-256": f"sha256={signature}",
+    }
 
 
 @pytest.mark.postgres
@@ -130,10 +145,12 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
 
 @pytest.mark.postgres
 async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
-    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, migrated_schema: Settings
 ) -> None:
     calls: list[str] = []
     head = "a" * 40
+    limited = False
+    revoke_during_read = False
     changelog = "# Changelog\n\n## 2026-10-01 · Первая версия\n\nОписание\n"
     repository = {
         "id": 106,
@@ -161,6 +178,14 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
         assert headers["Accept"] == "application/vnd.github+json"
         calls.append(endpoint)
         address = urlsplit(endpoint)
+        if limited:
+            return ExternalResponse(
+                status_code=429,
+                headers={"retry-after": "60"},
+                body=b"",
+                url=endpoint,
+                content_type=None,
+            )
         value: object
         if address.path == "/users/AELEV/repos":
             value = [
@@ -168,6 +193,16 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
                 {**repository, "id": 107, "private": True, "visibility": "private"},
             ]
         elif address.path == "/repos/AELEV/Example":
+            if revoke_during_read:
+                payload = json.dumps(
+                    {"action": "privatized", "repository": {"id": 106, "private": True}}
+                ).encode()
+                received = await source_client.post(
+                    "/webhooks/github",
+                    content=payload,
+                    headers=_github_headers(payload, "repository"),
+                )
+                assert received.status_code == 202
             value = repository
         elif address.path == "/repos/AELEV/Example/git/ref/heads/main":
             value = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": head}}
@@ -225,22 +260,85 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
         first.json()["records"][0]["revision_id"]
     )
 
-    payload = json.dumps(
-        {"action": "privatized", "repository": {"id": 106, "private": True}}
+    await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    head = "c" * 40
+    changelog += "\n## 2026-12-01 · Из webhook\n\nНовая запись\n"
+
+    event = {"repository": repository, "ref": "refs/heads/main"}
+    ignored_payload = json.dumps(
+        {**event, "commits": [{"added": [], "modified": ["README.md"], "removed": []}]}
     ).encode()
-    signature = hmac.digest(GITHUB_KEY.encode(), payload, hashlib.sha256).hex()
+    changed_payload = json.dumps(
+        {
+            **event,
+            "after": "d" * 40,
+            "commits": [{"added": [], "modified": ["CHANGELOG.md"], "removed": []}],
+        }
+    ).encode()
+    webhook = "/webhooks/github"
+    call_count = len(calls)
+    ignored = await source_client.post(
+        webhook, content=ignored_payload, headers=_github_headers(ignored_payload)
+    )
+    assert ignored.status_code == 202
+    before = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert before.json()["claimed"] == 0 and len(calls) == call_count
+    delivery = _github_headers(changed_payload)
+    queued = await source_client.post(webhook, content=changed_payload, headers=delivery)
+    replay = await source_client.post(webhook, content=changed_payload, headers=delivery)
+    assert (queued.status_code, replay.json()["status"]) == (202, "duplicate")
+    same_event = await source_client.post(
+        webhook, content=changed_payload, headers=_github_headers(changed_payload)
+    )
+    assert same_event.status_code == 202
+    assert len(calls) == call_count
+
+    limited = True
+    limited_at = datetime.now(UTC)
+    postponed = await source_client.post(
+        "/internal/tick", headers=tick_headers(uuid4(), int(time()))
+    )
+    assert postponed.json()["claimed"] == postponed.json()["failed"] == 1
+    limited = False
+    waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert waiting.json()["claimed"] == 0
+    engine = create_engine(migrated_schema)
+    try:
+        async with create_sessions(engine).begin() as session:
+            job = await session.scalar(
+                select(Job).where(Job.kind == source_sync.SOURCE_REFRESH_KIND)
+            )
+            assert job is not None and job.state is JobState.QUEUED
+            assert job.available_at >= limited_at + timedelta(seconds=60)
+            job.available_at = datetime.now(UTC)
+    finally:
+        await engine.dispose()
+
+    recovered = await source_client.post(
+        "/internal/tick", headers=tick_headers(uuid4(), int(time()))
+    )
+    assert recovered.json()["claimed"] == recovered.json()["succeeded"] == 2
+    assert calls[-1].endswith(f"/contents/CHANGELOG.md?ref={head}")
+    active = await source_client.get(f"{SOURCE_API}/{source_id}")
+    assert active.json()["cursor"] == head
+    revisions = await source_client.get(f"{SOURCE_API}/{source_id}/revisions")
+    assert len(revisions.json()) == 3
+    assert any(f"/blob/{head}/" in revision["url"] for revision in revisions.json())
+
+    head = "e" * 40
+    changelog += "\n## 2026-12-02 · Доступ отозван во время чтения\n\nТекст\n"
+    changed_payload = json.dumps({**event, "after": head, "forced": True}).encode()
     received = await source_client.post(
-        "/webhooks/github",
-        content=payload,
-        headers={
-            "X-GitHub-Delivery": str(uuid4()),
-            "X-GitHub-Event": "repository",
-            "X-Hub-Signature-256": f"sha256={signature}",
-        },
+        webhook, content=changed_payload, headers=_github_headers(changed_payload)
     )
     assert received.status_code == 202
+    revoke_during_read = True
+    ignored = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert ignored.json()["claimed"] == ignored.json()["succeeded"] == 1
     active = await source_client.get(f"{SOURCE_API}/{source_id}")
     assert active.json()["status"] == "paused" and active.json()["access"] == "revoked"
+    assert active.json()["cursor"] == "c" * 40
+    assert len((await source_client.get(f"{SOURCE_API}/{source_id}/revisions")).json()) == 3
 
 
 @pytest.mark.postgres

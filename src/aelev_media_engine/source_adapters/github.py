@@ -174,7 +174,10 @@ def github_changelog_push(payload: bytes, source: GitHubSource) -> bool:
         or push.get("ref") != f"refs/heads/{source.branch}"
     ):
         return False
-    if push.get("deleted") is True or repository.get("private") is True:
+    if (
+        any(push.get(flag) is True for flag in ("created", "deleted", "forced"))
+        or repository.get("private") is True
+    ):
         return True
 
     commits = push.get("commits")
@@ -187,9 +190,10 @@ def github_changelog_push(payload: bytes, source: GitHubSource) -> bool:
     ):
         return True
     for item in commits:
-        commit = object_value(item)
+        if not isinstance(item, dict):
+            return True
         for field in ("added", "modified", "removed"):
-            paths = commit.get(field)
+            paths = item.get(field)
             if (
                 not isinstance(paths, list)
                 or any(not isinstance(path, str) for path in paths)
