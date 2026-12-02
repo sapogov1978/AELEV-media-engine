@@ -65,8 +65,8 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     paused_id = await _register(source_client, headers, adapter="web", name="paused")
     for source_id in (feed_id, page_id, paused_id):
         await _confirm(source_client, str(source_id), headers)
-    paused = await source_client.patch(
-        f"{SOURCE_API}/{paused_id}", headers=headers, json={"status": "paused"}
+    paused = await source_client.put(
+        f"{SOURCE_API}/{paused_id}/enabled", headers=headers, json={"enabled": False}
     )
     assert paused.status_code == 200
 

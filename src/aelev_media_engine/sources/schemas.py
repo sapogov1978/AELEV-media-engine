@@ -104,10 +104,8 @@ class SourceDraft(SourceRegistration):
     kind: SourceKind = SourceKind.EXTERNAL
 
 
-class SourceConfirmation(InputModel):
-    access: SourceAccess
-    permissions: frozenset[SourceOperation] = frozenset()
-    credential_id: UUID | None = None
+class SourceEnabledUpdate(InputModel):
+    enabled: bool
 
 
 class SourceUpdate(InputModel):
@@ -115,7 +113,6 @@ class SourceUpdate(InputModel):
     url: WebURL | None = None
     permissions: frozenset[SourceOperation] | None = None
     poll_interval_seconds: PollInterval | None = None
-    status: Literal[SourceStatus.ACTIVE, SourceStatus.PAUSED] | None = None
     access: (
         Literal[
             SourceAccess.PUBLIC,
@@ -127,21 +124,13 @@ class SourceUpdate(InputModel):
     ) = None
     credential_id: UUID | None = None
 
-    @property
-    def confirms_access(self) -> bool:
-        return self.access is not None and self.access is not SourceAccess.REVOKED
-
     @model_validator(mode="after")
     def validate_patch(self) -> Self:
         if not self.model_fields_set or any(
             field in self.model_fields_set and getattr(self, field) is None
-            for field in ("display_name", "url", "permissions", "status", "access")
+            for field in ("display_name", "url", "permissions", "access")
         ):
             raise ValueError("Укажите изменяемые поля")
-        if self.status is SourceStatus.ACTIVE and not self.confirms_access:
-            raise ValueError("Для активации укажите доступ к источнику")
-        if self.status is SourceStatus.PAUSED and self.access is not None:
-            raise ValueError("При паузе опустите поле access")
         if "credential_id" in self.model_fields_set and self.access is not SourceAccess.AUTHORIZED:
             raise ValueError("Учётная запись доступна при авторизованном доступе")
         return self
@@ -199,6 +188,7 @@ class SourceView(BaseModel):
     kind: SourceKind
     access: SourceAccess
     status: SourceStatus
+    enabled: bool
     permissions: list[SourceOperation]
     poll_interval_seconds: int | None
     has_credentials: bool

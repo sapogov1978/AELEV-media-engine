@@ -17,6 +17,7 @@ from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
     SourceDraft,
+    SourceEnabledUpdate,
     SourceKind,
     SourceOperation,
     SourceRegistration,
@@ -31,6 +32,7 @@ from aelev_media_engine.sources.service import (
     archive_source,
     get_source,
     register_source,
+    set_source_enabled,
     update_source,
 )
 
@@ -71,6 +73,7 @@ def source_view(source: Source) -> SourceView:
         kind=SourceKind(source.kind),
         access=SourceAccess(source.access),
         status=SourceStatus(source.status),
+        enabled=source.status == SourceStatus.ACTIVE,
         permissions=[SourceOperation(item) for item in source.permissions],
         poll_interval_seconds=source.poll_interval_seconds,
         has_credentials=source.credential_id is not None,
@@ -144,7 +147,7 @@ def build_source_router(
     @router.patch(
         "/{source_id:uuid}",
         summary="Изменить источник",
-        description="Укажите access для подтверждения доступа или status: paused для паузы.",
+        description="Укажите access для подтверждения или отзыва доступа.",
         openapi_extra=json_request_body(
             SourceUpdate,
             examples={
@@ -153,7 +156,6 @@ def build_source_router(
                     "summary": "Подтвердить публичный доступ",
                     "value": {"access": "public"},
                 },
-                "pause": {"summary": "Приостановить сбор", "value": {"status": "paused"}},
                 "revoke": {"summary": "Отозвать доступ", "value": {"access": "revoked"}},
             },
         ),
@@ -162,6 +164,28 @@ def build_source_router(
         async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceUpdate)
             return source_view(await update_source(session, source_id, data, principal, kind=kind))
+
+    @router.put(
+        "/{source_id:uuid}/enabled",
+        summary="Включить или выключить источник",
+        description="Включение требует подтверждённого доступа.",
+        openapi_extra=json_request_body(
+            SourceEnabledUpdate,
+            examples={
+                "enable": {"summary": "Включить", "value": {"enabled": True}},
+                "disable": {"summary": "Выключить", "value": {"enabled": False}},
+            },
+        ),
+    )
+    async def set_enabled(
+        request: Request, source_id: UUID, bearer: BearerCredentials
+    ) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
+            data = await read_source_json(request, SourceEnabledUpdate)
+            source = await set_source_enabled(
+                session, source_id, data.enabled, principal, kind=kind
+            )
+            return source_view(source)
 
     @router.delete("/{source_id:uuid}", status_code=204, summary="Удалить источник")
     async def remove(request: Request, source_id: UUID, bearer: BearerCredentials) -> Response:

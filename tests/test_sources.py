@@ -91,7 +91,7 @@ async def _register(
     )
     assert response.status_code == 201, response.text
     registered = SourceView.model_validate(response.json())
-    assert registered.status is SourceStatus.CANDIDATE
+    assert registered.status is SourceStatus.CANDIDATE and not registered.enabled
     return registered
 
 
@@ -105,6 +105,11 @@ async def _confirm(
         json={"access": "public", "permissions": [permission.value for permission in permissions]},
     )
     assert response.status_code == 200, response.text
+    response = await client.put(
+        f"{base}/{source_id}/enabled", headers=_csrf(client), json={"enabled": True}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["enabled"]
     return SourceView.model_validate(response.json())
 
 
@@ -202,12 +207,14 @@ async def test_source_registry_authorization_and_history(
                 source_revision_id=imported.records[0].revision_id,
             )
 
-    for payload in ({"status": "paused"}, {"access": "revoked"}):
-        response = await editor_client.patch(
-            f"{_BASE}/{source.id}", headers=_csrf(editor_client), json=payload
-        )
-        assert response.status_code == 200, response.text
-        assert SourceView.model_validate(response.json()).status is SourceStatus.PAUSED
+    disabled = await editor_client.put(
+        f"{_BASE}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": False}
+    )
+    assert disabled.status_code == 200 and not disabled.json()["enabled"]
+    revoked = await editor_client.patch(
+        f"{_BASE}/{source.id}", headers=_csrf(editor_client), json={"access": "revoked"}
+    )
+    assert revoked.status_code == 200 and not revoked.json()["enabled"]
     archived = await editor_client.delete(f"{_BASE}/{source.id}", headers=_csrf(editor_client))
     assert archived.status_code == 204
     assert (await editor_client.get(f"{_BASE}/{source.id}")).status_code == 404
@@ -222,8 +229,9 @@ async def test_source_registry_authorization_and_history(
     assert [change.action for change in changes] == [
         "archived",
         "access_revoked",
-        "paused",
+        "disabled",
         "updated",
+        "enabled",
         "confirmed",
         "registered",
     ]
@@ -348,8 +356,12 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
     assert [item.external_id for item in ready.undated] == ["unverified-date"]
 
     sixth = await _register(editor_client, "repo-extra", kind=SourceKind.DEVELOPMENT)
-    conflict = await editor_client.patch(
+    access = await editor_client.patch(
         f"{_INTERNAL}/{sixth.id}", headers=_csrf(editor_client), json={"access": "public"}
+    )
+    assert access.status_code == 200 and not access.json()["enabled"]
+    conflict = await editor_client.put(
+        f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
     assert conflict.status_code == 409
 
@@ -365,6 +377,19 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
         public = await development_history(session, limit=100)
     assert not public.available and not public.events and not public.undated
     assert (await _revisions(database_sessions, fifth.id))[0].external_id == "unverified-date"
+
+    denied = await editor_client.put(
+        f"{_INTERNAL}/{fifth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+    )
+    assert denied.status_code == 409
+    assert not paused.enabled
+    replacement = await editor_client.put(
+        f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+    )
+    assert replacement.status_code == 200 and replacement.json()["enabled"]
+    async with database_sessions.begin() as session:
+        state = await development_history(session, limit=100)
+        assert not state.available and (state.confirmed, state.completed) == (5, 4)
 
 
 @pytest.mark.postgres
@@ -428,7 +453,7 @@ async def test_source_import_deduplication_and_atomic_rollback(
             await import_source_batch(session, wrong)
         assert await session.scalar(select(func.count()).select_from(Job)) == 1
         assert await session.scalar(select(func.count()).select_from(SourceRevision)) == 1
-        assert await session.scalar(select(func.count()).select_from(SourceHistory)) == 2
+        assert await session.scalar(select(func.count()).select_from(SourceHistory)) == 3
 
 
 @pytest.mark.postgres
@@ -452,6 +477,10 @@ async def test_source_authorized_access_checks_credential_scope_and_revocation(
         assert response.status_code == expected, response.text
         assert "test-token-source-only" not in response.text
         assert str(item) not in response.text
+    activated = await editor_client.put(
+        f"{_BASE}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+    )
+    assert activated.status_code == 200 and activated.json()["enabled"]
     async with database_sessions() as session:
         await require_source_permission(session, source.id, SourceOperation.VIEW)
     async with database_sessions.begin() as session:

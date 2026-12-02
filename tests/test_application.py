@@ -101,6 +101,7 @@ async def test_swagger_serves_login_form_script_and_describes_bearer_api() -> No
         "/api/v1/sources/external": "post",
         "/api/v1/sources/internal/{source_id}": "patch",
         "/api/v1/sources/external/{source_id}": "patch",
+        "/api/v1/sources/external/{source_id}/enabled": "put",
     }
     for path, method in expected_json.items():
         assert paths[path][method]["requestBody"]["required"]
@@ -125,7 +126,7 @@ async def test_live_process_can_report_unready_database() -> None:
         assert readiness.json() == {"status": "not_ready"}
 
 
-async def test_source_sections_only_mount_crud() -> None:
+async def test_source_sections_mount_crud_and_enable_switch() -> None:
     app = create_app(Settings(database_url=SecretStr("postgresql://editor@localhost/media")))
     paths = app.openapi()["paths"]
     prefix = "/api/v1/sources"
@@ -134,9 +135,13 @@ async def test_source_sections_only_mount_crud() -> None:
         root = f"{prefix}/{section}"
         expected[root] = {"get", "post"}
         expected[root + "/{source_id}"] = {"get", "patch", "delete"}
+        toggle = root + "/{source_id}/enabled"
+        expected[toggle] = {"put"}
         body = paths[root]["post"]["requestBody"]["content"]["application/json"]["schema"]
-        assert "kind" not in body["properties"]
-        for endpoint in (root, root + "/{source_id}"):
+        assert not {"kind", "enabled"}.intersection(body["properties"])
+        patch = paths[root + "/{source_id}"]["patch"]["requestBody"]["content"]["application/json"]
+        assert not {"status", "enabled"}.intersection(patch["schema"]["properties"])
+        for endpoint in (root, root + "/{source_id}", toggle):
             assert all(op["tags"] == [f"{section}-sources"] for op in paths[endpoint].values())
 
     assert {path: set(methods) for path, methods in paths.items() if path.startswith(prefix)} == (

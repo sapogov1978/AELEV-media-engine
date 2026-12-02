@@ -70,6 +70,12 @@ async def _confirm(
     )
     assert response.status_code == 200, response.text
 
+    assert not response.json()["enabled"]
+    response = await client.put(
+        f"{base}/{source_id}/enabled", headers=headers, json={"enabled": True}
+    )
+    assert response.status_code == 200 and response.json()["enabled"]
+
 
 async def _source_revisions(
     sessions: async_sessionmaker[AsyncSession], source_id: str
@@ -119,7 +125,7 @@ async def test_source_crud_is_scoped_in_api(source_client: AsyncClient) -> None:
         assert created.status_code == 201, created.text
         source = created.json()
         assert source["kind"] == ("development" if path == internal else "external")
-        assert source["status"] == "candidate"
+        assert source["status"] == "candidate" and not source["enabled"]
         ids[path] = source["id"]
 
     for path, other, draft in ((internal, external, repository), (external, internal, feed)):
@@ -132,12 +138,39 @@ async def test_source_crud_is_scoped_in_api(source_client: AsyncClient) -> None:
             await source_client.patch(wrong, headers=headers, json={"access": "public"})
         ).status_code == 404
         assert (await source_client.delete(wrong, headers=headers)).status_code == 404
+        toggle = source_url + "/enabled"
+        enabled = {"enabled": True}
+        disabled = {"enabled": False}
+        assert (
+            await source_client.put(wrong + "/enabled", headers=headers, json=enabled)
+        ).status_code == 404
+        assert (await source_client.put(toggle, headers=headers, json=enabled)).status_code == 409
+        assert (
+            await source_client.put(toggle, headers=headers, json={"enabled": "true"})
+        ).status_code == 422
+        assert (
+            await source_client.patch(source_url, headers=headers, json=enabled)
+        ).status_code == 422
+        assert (
+            await source_client.patch(source_url, headers=headers, json={"status": "paused"})
+        ).status_code == 422
 
         updated = await source_client.patch(
             source_url, headers=headers, json={"access": "public", "display_name": "Обновлено"}
         )
-        assert updated.status_code == 200 and updated.json()["status"] == "active"
+        assert updated.status_code == 200 and not updated.json()["enabled"]
         assert updated.json()["display_name"] == "Обновлено"
+        active = await source_client.put(toggle, headers=headers, json=enabled)
+        assert active.status_code == 200 and active.json()["enabled"]
+        again = await source_client.put(toggle, headers=headers, json=enabled)
+        assert again.status_code == 200 and again.json() == active.json()
+        stopped = await source_client.put(toggle, headers=headers, json=disabled)
+        assert stopped.status_code == 200 and not stopped.json()["enabled"]
+        assert stopped.json()["access"] == "public"
+        still_stopped = await source_client.put(toggle, headers=headers, json=disabled)
+        assert still_stopped.status_code == 200 and still_stopped.json() == stopped.json()
+        resumed = await source_client.put(toggle, headers=headers, json=enabled)
+        assert resumed.status_code == 200 and resumed.json()["enabled"]
         for _ in range(2):
             removed = await source_client.delete(source_url, headers=headers)
             assert removed.status_code == 204 and not removed.content
@@ -145,10 +178,11 @@ async def test_source_crud_is_scoped_in_api(source_client: AsyncClient) -> None:
         assert (await source_client.get(path)).json() == []
         archived = await source_client.patch(source_url, headers=headers, json={"access": "public"})
         assert archived.status_code == 404
+        assert (await source_client.put(toggle, headers=headers, json=enabled)).status_code == 404
 
         restored = await source_client.post(path, headers=headers, json=draft)
         assert restored.status_code == 201 and restored.json()["id"] == ids[path]
-        assert restored.json()["status"] == "candidate"
+        assert restored.json()["status"] == "candidate" and not restored.json()["enabled"]
         assert restored.json()["access"] == "unverified"
         assert restored.json()["cursor"] is None
 
@@ -425,7 +459,7 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
 
 
 @pytest.mark.postgres
-async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
+async def test_feed_batch_is_discarded_if_editor_disables_source_during_fetch(
     source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     headers = await _editor(source_client)
@@ -446,10 +480,10 @@ async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
 
     async def transport(operation: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
         assert operation.provider == "rss" and endpoint == feed_url
-        paused = await source_client.patch(
-            f"{SOURCE_API}/{source_id}", headers=headers, json={"status": "paused"}
+        stopped = await source_client.put(
+            f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": False}
         )
-        assert paused.status_code == 200
+        assert stopped.status_code == 200 and not stopped.json()["enabled"]
         return ExternalResponse(
             status_code=200,
             headers={"content-type": "application/rss+xml"},
@@ -465,4 +499,6 @@ async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
     )
     assert interrupted.status_code == 200 and interrupted.json()["succeeded"] == 1
     value = (await source_client.get(f"{SOURCE_API}/{source_id}")).json()
-    assert value["cursor"] is None and value["status"] == "paused"
+    assert value["cursor"] is None and not value["enabled"]
+    skipped = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert skipped.json()["claimed"] == 0
