@@ -1,0 +1,681 @@
+from datetime import datetime
+from hashlib import sha256
+from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID, uuid4
+
+from sqlalchemy import exists, func, select, tuple_
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, defer
+from sqlalchemy.sql.selectable import Exists
+
+from aelev_media_engine.jobs import Lease, as_utc, enqueue, utc_now
+from aelev_media_engine.security.access import Action, Principal, authorize
+from aelev_media_engine.security.models import Credential
+from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
+from aelev_media_engine.sources.schemas import (
+    DevelopmentHistory,
+    ImportedSourceRevision,
+    ManualImport,
+    SourceAccess,
+    SourceConfirmation,
+    SourceDraft,
+    SourceImportBatch,
+    SourceImportEvent,
+    SourceImportResult,
+    SourceKind,
+    SourceOperation,
+    SourceRevisionView,
+    SourceStatus,
+    SourceUpdate,
+)
+from aelev_media_engine.worker import InvalidJobPayload
+
+SOURCE_REVISION_KIND = "sources.prepare_revision"
+SOURCE_CREDENTIAL_OPERATION = "source.read"
+DEVELOPMENT_SOURCE_COUNT = 5
+_DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
+
+
+class SourceNotFound(LookupError):
+    pass
+
+
+class SourceConflict(ValueError):
+    pass
+
+
+class SourcePermissionDenied(PermissionError):
+    pass
+
+
+def _now(value: datetime | None) -> datetime:
+    return utc_now() if value is None else as_utc(value)
+
+
+def _policy(source: Source) -> dict[str, object]:
+    return {
+        "display_name": source.display_name,
+        "url": source.url,
+        "access": source.access,
+        "status": source.status,
+        "permissions": list(source.permissions),
+        "poll_interval_seconds": source.poll_interval_seconds,
+        "has_credentials": source.credential_id is not None,
+    }
+
+
+def _append_history(
+    session: AsyncSession, source: Source, action: str, principal: Principal | None, now: datetime
+) -> None:
+    session.add(
+        SourceHistory(
+            source_id=source.id,
+            version=source.policy_version,
+            actor_id=principal.actor_id if principal else None,
+            credential_id=source.credential_id,
+            action=action,
+            occurred_at=now,
+            settings=_policy(source),
+        )
+    )
+
+
+def _record_policy_change(
+    session: AsyncSession, source: Source, action: str, principal: Principal | None, now: datetime
+) -> None:
+    source.policy_version += 1
+    _append_history(session, source, action, principal, now)
+
+
+def _require_development_source(adapter: str, url: str) -> None:
+    parsed = urlsplit(url)
+    if adapter != "github" or parsed.scheme != "https" or parsed.hostname != "github.com":
+        raise SourceConflict("Для разработки нужен публичный репозиторий GitHub")
+
+
+async def get_source_by_external_id(
+    session: AsyncSession, adapter: str, external_id: str
+) -> Source | None:
+    results = await session.scalars(
+        select(Source).where(Source.adapter == adapter, Source.external_id == external_id)
+    )
+    return results.one_or_none()
+
+
+async def get_source(session: AsyncSession, source_id: UUID, *, lock: bool = False) -> Source:
+    statement = (
+        select(Source).where(Source.id == source_id).execution_options(populate_existing=True)
+    )
+    if lock:
+        statement = statement.with_for_update()
+    source = await session.scalar(statement)
+    if source is None:
+        raise SourceNotFound("Источник не найден")
+    return source
+
+
+async def register_source(
+    session: AsyncSession,
+    draft: SourceDraft,
+    *,
+    principal: Principal | None = None,
+    now: datetime | None = None,
+) -> Source:
+    """Редактор или адаптер может предложить кандидат для последующего подтверждения."""
+    if principal is not None:
+        authorize(principal, Action.MANAGE_SOURCES)
+    if draft.kind is SourceKind.DEVELOPMENT:
+        _require_development_source(draft.adapter, draft.url)
+    now = _now(now)
+    source = await session.scalar(
+        insert(Source)
+        .values(
+            id=uuid4(),
+            adapter=draft.adapter,
+            external_id=draft.external_id,
+            display_name=draft.display_name,
+            url=draft.url,
+            kind=draft.kind.value,
+            access=SourceAccess.UNVERIFIED.value,
+            status=SourceStatus.CANDIDATE.value,
+            permissions=[],
+            poll_interval_seconds=draft.poll_interval_seconds,
+            policy_version=1,
+            observation_number=0,
+            created_at=now,
+        )
+        .on_conflict_do_nothing(constraint="uq_sources_adapter_external")
+        .returning(Source)
+    )
+    if source is not None:
+        _append_history(session, source, "registered", principal, now)
+        return source
+    existing = await get_source_by_external_id(session, draft.adapter, draft.external_id)
+    if existing is None or existing.kind != draft.kind:
+        raise SourceConflict("Подключение уже используется")
+    return existing
+
+
+async def _require_credential(
+    session: AsyncSession, source: Source, credential_id: UUID | None, now: datetime
+) -> None:
+    if credential_id is None:
+        raise SourcePermissionDenied("Для авторизации нужна учётная запись источника")
+    credential = await session.scalar(
+        select(Credential.id).where(
+            Credential.id == credential_id,
+            Credential.provider == source.adapter,
+            Credential.account == source.external_id,
+            Credential.operation == SOURCE_CREDENTIAL_OPERATION,
+            Credential.revoked_at.is_(None),
+            (Credential.expires_at.is_(None)) | (Credential.expires_at > now),
+        )
+    )
+    if credential is None:
+        raise SourcePermissionDenied("Учётная запись источника недоступна")
+
+
+async def confirm_source(
+    session: AsyncSession,
+    source_id: UUID,
+    confirmation: SourceConfirmation,
+    principal: Principal,
+    *,
+    now: datetime | None = None,
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    now = _now(now)
+    # Подтверждение состава пяти репозиториев должно быть последовательным.
+    await session.execute(select(func.pg_advisory_xact_lock(_DEVELOPMENT_SELECTION_LOCK)))
+    source = await get_source(session, source_id, lock=True)
+    if source.status == SourceStatus.ARCHIVED:
+        raise SourceConflict("Архивный источник")
+    access = confirmation.access
+    if access is not SourceAccess.PUBLIC and source.kind == SourceKind.DEVELOPMENT:
+        raise SourcePermissionDenied("Репозиторий разработки должен быть публичным")
+    if access is SourceAccess.AUTHORIZED:
+        await _require_credential(session, source, confirmation.credential_id, now)
+    elif confirmation.credential_id is not None:
+        raise SourceConflict("Связь с учётной записью доступна при авторизованном доступе")
+    if access not in {SourceAccess.PUBLIC, SourceAccess.AUTHORIZED} and not (
+        access is SourceAccess.EDITOR_PROVIDED and source.adapter == "manual"
+    ):
+        raise SourcePermissionDenied("Подтвердите права доступа к источнику")
+    if source.kind == SourceKind.DEVELOPMENT and source.status == SourceStatus.CANDIDATE:
+        selected = await session.scalar(
+            select(func.count())
+            .select_from(Source)
+            .where(
+                Source.kind == SourceKind.DEVELOPMENT,
+                Source.status.in_([SourceStatus.ACTIVE, SourceStatus.PAUSED]),
+            )
+        )
+        if selected is not None and selected >= DEVELOPMENT_SOURCE_COUNT:
+            raise SourceConflict("Пять репозиториев разработки уже выбраны")
+
+    previous = _policy(source)
+    previous_credential_id = source.credential_id
+    source.access = access.value
+    source.status = SourceStatus.ACTIVE.value
+    source.permissions = sorted(operation.value for operation in confirmation.permissions)
+    source.credential_id = confirmation.credential_id
+    if previous != _policy(source) or previous_credential_id != source.credential_id:
+        _record_policy_change(session, source, "confirmed", principal, now)
+    return source
+
+
+async def update_source(
+    session: AsyncSession,
+    source_id: UUID,
+    update: SourceUpdate,
+    principal: Principal,
+    *,
+    now: datetime | None = None,
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    source = await get_source(session, source_id, lock=True)
+    if source.status == SourceStatus.ARCHIVED:
+        raise SourceConflict("Архивный источник")
+    previous = _policy(source)
+    if update.display_name is not None:
+        source.display_name = update.display_name
+    if update.url is not None and update.url != source.url:
+        if source.kind == SourceKind.DEVELOPMENT:
+            _require_development_source(source.adapter, update.url)
+        source.url = update.url
+        source.access = SourceAccess.UNVERIFIED.value
+        source.credential_id = None
+        source.cursor = None
+        source.last_read_at = None
+        source.initial_completed_at = None
+        if source.status == SourceStatus.ACTIVE:
+            source.status = SourceStatus.PAUSED.value
+    if update.permissions is not None:
+        source.permissions = sorted(operation.value for operation in update.permissions)
+    if "poll_interval_seconds" in update.model_fields_set:
+        source.poll_interval_seconds = update.poll_interval_seconds
+    if previous != _policy(source):
+        _record_policy_change(session, source, "updated", principal, _now(now))
+    return source
+
+
+async def pause_source(
+    session: AsyncSession, source_id: UUID, principal: Principal, *, now: datetime | None = None
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    source = await get_source(session, source_id, lock=True)
+    if source.status == SourceStatus.PAUSED:
+        return source
+    if source.status != SourceStatus.ACTIVE:
+        raise SourceConflict("Приостановка доступна для активного источника")
+    source.status = SourceStatus.PAUSED.value
+    _record_policy_change(session, source, "paused", principal, _now(now))
+    return source
+
+
+async def revoke_source_access(
+    session: AsyncSession,
+    source_id: UUID,
+    *,
+    principal: Principal | None = None,
+    now: datetime | None = None,
+) -> Source:
+    if principal is not None:
+        authorize(principal, Action.MANAGE_SOURCES)
+    source = await get_source(session, source_id, lock=True)
+    if source.status == SourceStatus.ARCHIVED or source.access == SourceAccess.REVOKED:
+        return source
+    source.access = SourceAccess.REVOKED.value
+    if source.status == SourceStatus.ACTIVE:
+        source.status = SourceStatus.PAUSED.value
+    _record_policy_change(session, source, "access_revoked", principal, _now(now))
+    return source
+
+
+async def archive_source(
+    session: AsyncSession, source_id: UUID, principal: Principal, *, now: datetime | None = None
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    source = await get_source(session, source_id, lock=True)
+    if source.status != SourceStatus.ARCHIVED:
+        source.status = SourceStatus.ARCHIVED.value
+        _record_policy_change(session, source, "archived", principal, _now(now))
+    return source
+
+
+async def _require_available(session: AsyncSession, source: Source, now: datetime) -> None:
+    if source.status != SourceStatus.ACTIVE:
+        raise SourcePermissionDenied("Источник не активен")
+    if source.access == SourceAccess.AUTHORIZED:
+        await _require_credential(session, source, source.credential_id, now)
+    elif source.access not in {SourceAccess.PUBLIC, SourceAccess.EDITOR_PROVIDED}:
+        raise SourcePermissionDenied("Доступ к источнику недоступен")
+
+
+def _check_version(source: Source, expected_version: int | None) -> None:
+    if expected_version is not None and source.policy_version != expected_version:
+        raise SourceConflict("Правила источника изменились с начала синхронизации")
+
+
+def _newer_revision_exists() -> Exists:
+    newer = aliased(SourceRevision)
+    return exists().where(
+        newer.source_id == SourceRevision.source_id,
+        newer.external_id == SourceRevision.external_id,
+        newer.observation_number > SourceRevision.observation_number,
+    )
+
+
+async def require_source_permission(
+    session: AsyncSession,
+    source_id: UUID,
+    operation: SourceOperation,
+    *,
+    source_revision_id: UUID | None = None,
+    expected_version: int | None = None,
+    now: datetime | None = None,
+) -> Source:
+    source = await get_source(session, source_id)
+    _check_version(source, expected_version)
+    await _require_available(session, source, _now(now))
+    if operation.value not in source.permissions:
+        raise SourcePermissionDenied("Операция не разрешена для источника")
+    if source_revision_id is not None:
+        snapshot = await session.scalar(
+            select(SourceHistory.settings)
+            .join(
+                SourceRevision,
+                (SourceRevision.source_id == SourceHistory.source_id)
+                & (SourceRevision.source_version == SourceHistory.version),
+            )
+            .where(
+                SourceRevision.id == source_revision_id,
+                SourceRevision.source_id == source_id,
+                SourceRevision.deleted.is_(False),
+                ~_newer_revision_exists(),
+            )
+        )
+        if (
+            snapshot is None
+            or snapshot.get("url") != source.url
+            or not _snapshot_allows(snapshot, operation)
+        ):
+            raise SourcePermissionDenied("Операция не разрешена для этой ревизии")
+    return source
+
+
+def _snapshot_allows(snapshot: dict[str, object] | None, operation: SourceOperation) -> bool:
+    allowed = snapshot.get("permissions") if snapshot else None
+    return isinstance(allowed, list) and operation.value in allowed
+
+
+def _check_replay(revision: SourceRevision, event: SourceImportEvent, may_store: bool) -> None:
+    # Источники доставки могут давать разный объём метаданных. Первая запись неизменяема.
+    conflict = revision.deleted != event.deleted or (
+        revision.published_at is not None
+        and event.published_at is not None
+        and revision.published_at != event.published_at
+    )
+    if may_store and any(
+        left is not None and right is not None and left != right
+        for left, right in ((revision.title, event.title), (revision.text, event.text))
+    ):
+        conflict = True
+    if conflict:
+        raise SourceConflict("Эта ревизия уже записана с другим содержимым")
+
+
+async def _existing_revisions(
+    session: AsyncSession, source_id: UUID, records: tuple[SourceImportEvent, ...]
+) -> dict[tuple[str, str], SourceRevision]:
+    if not records:
+        return {}
+    matches = await session.scalars(
+        select(SourceRevision).where(
+            SourceRevision.source_id == source_id,
+            tuple_(SourceRevision.external_id, SourceRevision.revision).in_(
+                list({(event.external_id, event.revision) for event in records})
+            ),
+        )
+    )
+    return {(revision.external_id, revision.revision): revision for revision in matches}
+
+
+async def _store_revision(
+    session: AsyncSession,
+    source: Source,
+    event: SourceImportEvent,
+    *,
+    now: datetime,
+    may_store: bool,
+) -> SourceRevision:
+    revision_id = uuid4()
+    job = await enqueue(
+        session,
+        kind=SOURCE_REVISION_KIND,
+        idempotency_key=str(revision_id),
+        payload={"revision_id": str(revision_id)},
+        now=now,
+    )
+    source.observation_number += 1
+    revision = SourceRevision(
+        id=revision_id,
+        source_id=source.id,
+        source_version=source.policy_version,
+        source_name=source.display_name,
+        source_external_id=source.external_id,
+        external_id=event.external_id,
+        revision=event.revision,
+        url=event.url,
+        published_at=as_utc(event.published_at) if event.published_at is not None else None,
+        received_at=now,
+        observation_number=source.observation_number,
+        deleted=event.deleted,
+        title=event.title if may_store and not event.deleted else None,
+        text=event.text if may_store and not event.deleted else None,
+        job_id=job.id,
+    )
+    session.add(revision)
+    return revision
+
+
+async def import_source_batch(
+    session: AsyncSession, batch: SourceImportBatch, *, now: datetime | None = None
+) -> SourceImportResult:
+    """Импорт и контрольная точка входят в транзакцию вызывающей команды."""
+    async with session.begin_nested():
+        now = _now(now)
+        source = await get_source(session, batch.source_id, lock=True)
+        _check_version(source, batch.expected_version)
+        await _require_available(session, source, now)
+        existing = await _existing_revisions(session, source.id, batch.records)
+        stale_checkpoint = batch.advance_cursor and source.cursor != batch.expected_cursor
+        if stale_checkpoint and (
+            source.cursor != batch.next_cursor
+            or (batch.initial_complete and source.initial_completed_at is None)
+            or any((event.external_id, event.revision) not in existing for event in batch.records)
+        ):
+            raise SourceConflict("Курсор источника изменился")
+        may_store = SourceOperation.STORE.value in source.permissions
+        results: list[ImportedSourceRevision] = []
+        for event in batch.records:
+            key = (event.external_id, event.revision)
+            revision = existing.get(key)
+            created = revision is None
+            if revision is None:
+                revision = await _store_revision(
+                    session, source, event, now=now, may_store=may_store
+                )
+                existing[key] = revision
+            else:
+                _check_replay(revision, event, may_store)
+            results.append(
+                ImportedSourceRevision(
+                    revision_id=revision.id, job_id=revision.job_id, created=created
+                )
+            )
+        if not stale_checkpoint:
+            if source.last_read_at is None or now > source.last_read_at:
+                source.last_read_at = now
+            if batch.advance_cursor:
+                source.cursor = batch.next_cursor
+                if batch.initial_complete and source.initial_completed_at is None:
+                    source.initial_completed_at = now
+        return SourceImportResult(
+            source_id=source.id,
+            cursor=source.cursor,
+            initial_completed_at=source.initial_completed_at,
+            records=results,
+        )
+
+
+async def import_manual_source(
+    session: AsyncSession,
+    manual: ManualImport,
+    principal: Principal,
+    *,
+    now: datetime | None = None,
+) -> SourceImportResult:
+    authorize(principal, Action.MANAGE_SOURCES)
+    now = _now(now)
+    parsed = urlsplit(manual.url)
+    origin = urlunsplit((parsed.scheme, parsed.netloc.lower(), "", "", ""))
+    source = await register_source(
+        session,
+        SourceDraft(
+            adapter="manual", external_id=origin, display_name=manual.source_name, url=origin
+        ),
+        principal=principal,
+        now=now,
+    )
+    if source.status == SourceStatus.CANDIDATE:
+        await confirm_source(
+            session,
+            source.id,
+            SourceConfirmation(access=SourceAccess.EDITOR_PROVIDED),
+            principal,
+            now=now,
+        )
+    published = as_utc(manual.published_at) if manual.published_at is not None else None
+    event = SourceImportEvent(
+        external_id=sha256(manual.url.encode()).hexdigest(),
+        revision=published.isoformat() if published else "undated",
+        url=manual.url,
+        published_at=published,
+    )
+    return await import_source_batch(
+        session, SourceImportBatch(source_id=source.id, records=(event,)), now=now
+    )
+
+
+async def prepare_source_revision(session: AsyncSession, lease: Lease) -> None:
+    """Зафиксировать готовность ревизии в транзакции обработки задачи."""
+    payload_id = lease.payload.get("revision_id")
+    if not isinstance(payload_id, str) or set(lease.payload) != {"revision_id"}:
+        raise InvalidJobPayload("Задача требует идентификатор ревизии источника")
+    try:
+        revision_id = UUID(payload_id)
+    except ValueError:
+        raise InvalidJobPayload("Недопустимый идентификатор ревизии источника") from None
+    revision = await session.scalar(
+        select(SourceRevision)
+        .where(SourceRevision.id == revision_id, SourceRevision.job_id == lease.job_id)
+        .with_for_update()
+    )
+    if revision is None:
+        raise InvalidJobPayload("Ревизия источника не связана с задачей")
+    if revision.prepared_at is None:
+        revision.prepared_at = utc_now()
+
+
+def revision_view(revision: SourceRevision, *, view_content: bool = False) -> SourceRevisionView:
+    return SourceRevisionView(
+        id=revision.id,
+        source_id=revision.source_id,
+        source_version=revision.source_version,
+        source_name=revision.source_name,
+        source_external_id=revision.source_external_id,
+        external_id=revision.external_id,
+        revision=revision.revision,
+        url=revision.url,
+        published_at=revision.published_at,
+        received_at=revision.received_at,
+        prepared_at=revision.prepared_at,
+        deleted=revision.deleted,
+        title=revision.title if view_content else None,
+        text=revision.text if view_content else None,
+    )
+
+
+async def read_source_revisions(
+    session: AsyncSession, source_id: UUID, *, limit: int, offset: int = 0
+) -> list[SourceRevisionView]:
+    source = await get_source(session, source_id, lock=True)
+    try:
+        await require_source_permission(session, source_id, SourceOperation.VIEW)
+    except SourcePermissionDenied:
+        can_view = False
+    else:
+        can_view = True
+
+    if not can_view:
+        rows = await session.scalars(
+            select(SourceRevision)
+            .where(SourceRevision.source_id == source.id)
+            .options(defer(SourceRevision.title), defer(SourceRevision.text))
+            .order_by(SourceRevision.observation_number.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return [revision_view(row) for row in rows]
+
+    records = await session.execute(
+        select(SourceRevision, SourceHistory.settings, _newer_revision_exists().label("superseded"))
+        .join(
+            SourceHistory,
+            (SourceRevision.source_id == SourceHistory.source_id)
+            & (SourceRevision.source_version == SourceHistory.version),
+        )
+        .where(SourceRevision.source_id == source.id)
+        .order_by(SourceRevision.observation_number.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    return [
+        revision_view(
+            row,
+            view_content=(
+                not row.deleted
+                and not superseded
+                and policy.get("url") == source.url
+                and _snapshot_allows(policy, SourceOperation.VIEW)
+            ),
+        )
+        for row, policy, superseded in records
+    ]
+
+
+async def development_history(
+    session: AsyncSession, *, limit: int, offset: int = 0
+) -> DevelopmentHistory:
+    sources = list(
+        await session.scalars(
+            select(Source)
+            .where(
+                Source.kind == SourceKind.DEVELOPMENT,
+                Source.status.in_([SourceStatus.ACTIVE, SourceStatus.PAUSED]),
+            )
+            .order_by(Source.id)
+            .with_for_update(read=True)
+        )
+    )
+    active = [
+        source
+        for source in sources
+        if source.status == SourceStatus.ACTIVE and source.access == SourceAccess.PUBLIC
+    ]
+    completed = sum(source.initial_completed_at is not None for source in active)
+    available = len(sources) == DEVELOPMENT_SOURCE_COUNT and completed == DEVELOPMENT_SOURCE_COUNT
+    events: list[SourceRevisionView] = []
+    undated: list[SourceRevisionView] = []
+    if available:
+        latest = (
+            select(SourceRevision)
+            .join(Source, Source.id == SourceRevision.source_id)
+            .join(
+                SourceHistory,
+                (SourceRevision.source_id == SourceHistory.source_id)
+                & (SourceRevision.source_version == SourceHistory.version),
+            )
+            .where(
+                SourceRevision.source_id.in_([source.id for source in active]),
+                SourceHistory.settings["url"].as_string() == Source.url,
+                SourceRevision.deleted.is_(False),
+                ~_newer_revision_exists(),
+            )
+            .order_by(
+                SourceRevision.published_at,
+                SourceRevision.source_external_id,
+                SourceRevision.external_id,
+                SourceRevision.id,
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+        for condition, target in (
+            (SourceRevision.published_at.is_not(None), events),
+            (SourceRevision.published_at.is_(None), undated),
+        ):
+            target.extend(
+                revision_view(row) for row in await session.scalars(latest.where(condition))
+            )
+
+    return DevelopmentHistory(
+        available=available,
+        required=DEVELOPMENT_SOURCE_COUNT,
+        confirmed=len(sources),
+        completed=completed,
+        events=events,
+        undated=undated,
+    )

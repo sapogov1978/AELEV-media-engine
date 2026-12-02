@@ -1,8 +1,11 @@
+from collections.abc import Mapping
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.jobs import Lease
-from aelev_media_engine.worker import InvalidJobPayload
+from aelev_media_engine.sources.service import SOURCE_REVISION_KIND, prepare_source_revision
+from aelev_media_engine.worker import Handler, InvalidJobPayload
 
 PROBE_KIND = "system.database_probe"
 
@@ -11,3 +14,9 @@ async def database_probe(session: AsyncSession, lease: Lease) -> None:
     if lease.payload:
         raise InvalidJobPayload("Проверка базы принимает пустой объект")
     await session.execute(text("SELECT 1"))
+
+
+JOB_HANDLERS: Mapping[str, Handler] = {
+    PROBE_KIND: database_probe,
+    SOURCE_REVISION_KIND: prepare_source_revision,
+}

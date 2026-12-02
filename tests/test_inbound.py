@@ -7,15 +7,16 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine import inbound
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
-from aelev_media_engine.inbound import InboundSettings, build_inbound_router
+from aelev_media_engine.inbound import InboundSettings, WebhookCallback, build_inbound_router
 from aelev_media_engine.inbound_models import InboundEvent
 from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.job_models import Job, JobState
@@ -64,7 +65,10 @@ def _settings() -> InboundSettings:
 
 @asynccontextmanager
 async def _client(
-    inbound: InboundSettings, database: Settings | None = None
+    inbound: InboundSettings,
+    database: Settings | None = None,
+    *,
+    github_callback: WebhookCallback | None = None,
 ) -> AsyncIterator[AsyncClient]:
     configured = database or Settings(
         database_url=SecretStr("postgresql://fixture@127.0.0.1:1/unreachable")
@@ -73,7 +77,12 @@ async def _client(
     try:
         app = FastAPI()
         app.include_router(
-            build_inbound_router(create_sessions(engine), inbound, clock=lambda: NOW)
+            build_inbound_router(
+                create_sessions(engine),
+                inbound,
+                clock=lambda: NOW,
+                webhook_callbacks={"github": github_callback} if github_callback else None,
+            )
         )
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             yield client
@@ -244,6 +253,39 @@ async def test_webhooks_store_only_metadata_and_deduplicate_by_provider_id(
             "accepted_at",
         }
         assert set(InboundEvent.__table__.columns.keys()) == expected_fields
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.postgres
+async def test_webhook_and_callback_roll_back_together(migrated_schema: Settings) -> None:
+    deliveries = 0
+    body = b'{"ref":"refs/heads/main"}'
+
+    async def ingest(session: AsyncSession, event: str, payload: bytes, now: datetime) -> None:
+        nonlocal deliveries
+        deliveries += 1
+        assert (event, payload, now) == ("push", body, NOW)
+        await enqueue(
+            session, kind=PROBE_KIND, idempotency_key=f"callback-{deliveries}", payload={}, now=now
+        )
+        if deliveries == 1:
+            raise HTTPException(503, "Источник временно недоступен")
+
+    async with _client(_settings(), migrated_schema, github_callback=ingest) as client:
+        failed = await client.post("/webhooks/github", content=body, headers=_github_headers(body))
+        retry = await client.post("/webhooks/github", content=body, headers=_github_headers(body))
+        replay = await client.post("/webhooks/github", content=body, headers=_github_headers(body))
+    assert (failed.status_code, retry.status_code, replay.status_code) == (503, 202, 200)
+    assert retry.json() == {"status": "accepted"}
+    assert replay.json() == {"status": "duplicate"}
+    assert deliveries == 2
+
+    engine = create_engine(migrated_schema)
+    try:
+        async with create_sessions(engine)() as session:
+            assert (await session.scalars(select(Job.idempotency_key))).all() == ["callback-2"]
+            assert (await session.scalars(select(InboundEvent.external_id))).all() == [GITHUB_ID]
     finally:
         await engine.dispose()
 
