@@ -49,17 +49,17 @@ git diff --cached --check
 
 ## Локальный запуск основы приложения
 
-Для запуска проверьте наличие Python 3.12, uv, Docker и Compose. Compose публикует приложение на `127.0.0.1:8080` и PostgreSQL на `127.0.0.1:55432`. Значения портов можно задать через `AELEV_MEDIA_HTTP_PORT` и `AELEV_MEDIA_POSTGRES_PORT`. Подключение к базе для отдельных команд задаётся через `AELEV_MEDIA_DATABASE_URL`, локальный пример есть в [.env.example](../.env.example).
+Для запуска проверьте наличие Python 3.12, uv, Docker и Compose. Compose публикует приложение на `127.0.0.1:8080` и PostgreSQL 18 на `127.0.0.1:55432`. Значения портов можно задать через `AELEV_MEDIA_HTTP_PORT` и `AELEV_MEDIA_POSTGRES_PORT`. Подключение к базе для отдельных команд задаётся через `AELEV_MEDIA_DATABASE_URL`, локальный пример есть в [.env.example](../.env.example). Владельцам данных из Compose на PostgreSQL 16 следует начать с [переноса тома](#перенос-локальных-данных-с-postgresql-16).
 
 ```sh
 uv sync --locked --python 3.12
 docker compose config --quiet
-docker compose up --build -d db web
+docker compose up --build --wait db web
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/readyz
 ```
 
-Сервис `migrate` устанавливает схему до запуска приложения. `/healthz` проверяет отклик процесса. `/readyz` возвращает HTTP 503, пока соединение с PostgreSQL или схема очереди недоступны. Для подключения к уже запущенной локальной базе задайте URL и выполните `uv run alembic upgrade head` до запуска веб-приложения.
+Сервис `db` проверяет готовность PostgreSQL по TCP. После его готовности `migrate` устанавливает схему. При запуске с `--wait` Compose ожидает успешной миграции и HTTP `200` от `/readyz` внутри `web`. `/healthz` проверяет отклик процесса. Для подключения к уже запущенной локальной базе задайте URL и выполните `uv run alembic upgrade head` до запуска веб-приложения.
 
 Проверка очереди через обычную команду приложения ставит задачу чтения PostgreSQL и обрабатывает её отдельным процессом. Повтор команды постановки с тем же ключом возвращает тот же идентификатор задачи.
 
@@ -69,6 +69,52 @@ docker compose run --rm worker
 ```
 
 Команда `python -m aelev_media_engine worker --once --max-jobs 20 --max-seconds 30` обрабатывает ограниченную по размеру и времени порцию. При остановке процесса незавершённая попытка остаётся в журнале. Следующий обработчик может принять задачу после истечения её аренды. Обработчик задачи на этом этапе выполняет локальное действие в транзакции PostgreSQL. Граница для внешней отправки описана в [ADR-0004](adr/20261201-0004-publication-approval-and-delivery.md).
+
+### Перенос локальных данных с PostgreSQL 16
+
+PostgreSQL 18 хранит данные в `/var/lib/postgresql/18/docker` в томе, смонтированном в `/var/lib/postgresql`. Старый Compose монтировал том в `/var/lib/postgresql/data`. При подстановке старого физического тома под PostgreSQL 18 entrypoint останавливает запуск, обнаружив старый `PG_VERSION`. Переносите данные через логическую копию в отдельный проект Compose. Имя тома содержит имя проекта, поэтому исходный том остаётся доступен по прежнему имени. [Официальный образ PostgreSQL](https://github.com/docker-library/docs/blob/master/postgres/content.md#pgdata), [обновление кластера](https://www.postgresql.org/docs/18/upgrading.html), [именованные тома Compose](https://docs.docker.com/reference/compose-file/volumes/)
+
+1. Найдите имя исходного проекта через `docker compose ls --all` и сохраните его старый файл Compose. При необходимости запускайте остановленную базу именно прежней конфигурацией. Перед снятием копии остановите `web` и другие процессы, записывающие в исходную базу. Команды ниже рассчитаны на локальную базу `media_engine` с ролью `media_engine` и предполагают, что исходный `db` уже работает. Подставьте имена своих проектов в первые две строки и выберите свободные порты для PostgreSQL 18 и веб-приложения.
+
+   ```sh
+   pg16_project=aelevmediaengine
+   pg18_project=aelevmediaengine-pg18
+   export AELEV_MEDIA_POSTGRES_PORT=55433
+   export AELEV_MEDIA_HTTP_PORT=8081
+
+   docker compose -p "$pg16_project" exec -T db \
+     psql -X -U media_engine -d media_engine -c 'SHOW server_version'
+   docker volume ls --filter "label=com.docker.compose.project=$pg18_project"
+   ```
+
+2. Убедитесь, что исходный сервер использует версию `16.x`, а у нового проекта ещё нет томов. Из корня клона с новым Compose снимите копию и поднимите только базу PostgreSQL 18. Восстановление выполняется одной транзакцией в пустой `media_engine`. Для локальной установки владельцем восстановленных объектов становится стандартная роль `media_engine`. Если в исходной базе есть отдельные прикладные роли или гранты, перенесите и проверьте их отдельно перед переключением потребителей.
+
+   ```sh
+   mkdir -p runtime-data
+   pg16_dump=$(mktemp runtime-data/postgres16.XXXXXX)
+   docker compose -p "$pg16_project" stop web &&
+   docker compose -p "$pg16_project" exec -T db \
+     pg_dump -U media_engine -d media_engine --format=custom > "$pg16_dump" &&
+   docker compose -p "$pg18_project" up --wait db &&
+   docker compose -p "$pg18_project" exec -T db \
+     pg_restore -U media_engine -d media_engine --no-owner --no-privileges \
+     --exit-on-error --single-transaction < "$pg16_dump"
+   ```
+
+3. После успешного восстановления запустите `web`. Зависимость `migrate` применит недостающие ревизии из текущего клона. Сравните количество задач и их попыток в обеих базах и проверьте необходимые идентификаторы, статусы и ожидающие задачи. Затем направьте локальных потребителей на новые порты и обновите URL PostgreSQL для команд, которые запускаете вне Compose.
+
+   ```sh
+   docker compose -p "$pg18_project" up --build --wait web
+   docker compose -p "$pg18_project" exec -T web alembic check
+   for compose_project in "$pg16_project" "$pg18_project"; do
+     docker compose -p "$compose_project" exec -T db \
+       psql -X -U media_engine -d media_engine -c 'SHOW server_version' \
+       -c 'SELECT (SELECT count(*) FROM jobs) AS jobs, (SELECT count(*) FROM job_attempts) AS attempts'
+   done
+   curl -fsS "http://127.0.0.1:$AELEV_MEDIA_HTTP_PORT/readyz"
+   ```
+
+Сохраните логическую копию, исходный том и старую конфигурацию до приёмки переноса. Для возврата до допуска записей в PostgreSQL 18 остановите записывающие процессы нового проекта и запустите прежние контейнеры командой `docker compose -p "$pg16_project" start db web`. Если прежние контейнеры требуется пересоздать, используйте сохранённый файл PostgreSQL 16 и прежние порты. После появления записей на PostgreSQL 18 решение о возврате должно учитывать их перенос.
 
 ### Проверки основы
 
@@ -80,7 +126,7 @@ uv run alembic upgrade head --sql
 uv run pytest -q
 ```
 
-Для полной проверки укажите `AELEV_MEDIA_TEST_DATABASE_URL` с адресом отдельной тестовой базы. Целевая версия для приёмки — PostgreSQL 18. Проверки перед живым прогоном INT-05 выполнены на отдельной PostgreSQL 18.7. Compose из DEV-01 запускает PostgreSQL 16, его перевод на 18 описан в плане. Тестовая роль должна иметь право создавать схемы. Каждый тест создаёт и удаляет свою временную схему. При запуске без этого параметра проверки PostgreSQL отмечаются как пропущенные. [План разработки](implementation-plan.md#контракты-проверки-и-допуск), [развёртывание пилота](render-pilot.md)
+Для полной проверки укажите `AELEV_MEDIA_TEST_DATABASE_URL` с адресом отдельной тестовой базы PostgreSQL 18. Тестовая роль должна иметь право создавать схемы. Каждый тест создаёт и удаляет свою временную схему. При запуске без этого параметра проверки PostgreSQL отмечаются как пропущенные. [План разработки](implementation-plan.md#контракты-проверки-и-допуск), [развёртывание пилота](render-pilot.md)
 
 ```sh
 uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
