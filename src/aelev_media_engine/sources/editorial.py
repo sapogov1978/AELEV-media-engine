@@ -25,6 +25,7 @@ from aelev_media_engine.sources.service import (
     SOURCE_CREDENTIAL_OPERATION,
     SourceConflict,
     SourceNotFound,
+    SourcePermissionDenied,
     _newer_revision_exists,
     _require_available,
     _snapshot_allows,
@@ -215,8 +216,9 @@ async def list_editorial_sources(
     return sources
 
 
-async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> EditorialSource:
-    """Проверить пригодность ревизии для редакции в транзакции вызывающей команды."""
+async def _locked_editorial_source(
+    session: AsyncSession, revision_id: UUID, *, operation: SourceOperation | None = None
+) -> tuple[EditorialSource, datetime | None]:
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
     )
@@ -224,9 +226,10 @@ async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> Edit
         raise SourceNotFound("Ревизия источника не найдена")
     # Импорт и изменение политики берут строку источника первыми.
     source = await get_source(session, source_id, lock=True)
+    credential_expires_at = None
     if source.access == SourceAccess.AUTHORIZED and source.credential_id is not None:
-        await session.execute(
-            select(Credential.id)
+        credential_expires_at = await session.scalar(
+            select(Credential.expires_at)
             .where(Credential.id == source.credential_id)
             .with_for_update(read=True)
         )
@@ -237,7 +240,26 @@ async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> Edit
         .tuples()
         .one_or_none()
     )
-    view = _view(metadata) if metadata is not None else None
+    if metadata is None:
+        raise SourceConflict("Ревизия источника недоступна для редакционной работы")
+    if operation is not None and (
+        operation.value not in source.permissions or not _snapshot_allows(metadata[-1], operation)
+    ):
+        raise SourcePermissionDenied("Операция не разрешена для этой ревизии")
+    view = _view(metadata)
     if view is None:
         raise SourceConflict("Ревизия источника недоступна для редакционной работы")
-    return view
+    return view, credential_expires_at
+
+
+async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> EditorialSource:
+    """Проверить пригодность ревизии для редакции в транзакции вызывающей команды."""
+    source, _ = await _locked_editorial_source(session, revision_id)
+    return source
+
+
+async def get_editorial_source_for_model(
+    session: AsyncSession, revision_id: UUID
+) -> tuple[EditorialSource, datetime | None]:
+    """Проверить ревизию для передачи модели и вернуть срок текущей учётной записи."""
+    return await _locked_editorial_source(session, revision_id, operation=SourceOperation.MODEL)

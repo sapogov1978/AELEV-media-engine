@@ -8,11 +8,14 @@ import pytest
 from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine
+from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -309,3 +312,62 @@ async def test_editorial_upgrade_preserves_existing_queue(postgres_schema: Setti
     run_cli(postgres_schema, "alembic", "upgrade", "head")
     run_cli(postgres_schema, "alembic", "check")
     assert json.loads(run_cli(postgres_schema, *probe)) == {"id": before["id"], "created": False}
+
+
+@pytest.mark.postgres
+async def test_review_upgrade_preserves_existing_draft(postgres_schema: Settings) -> None:
+    run_cli(postgres_schema, "alembic", "upgrade", "0007_editorial_drafts")
+    app = create_app(
+        postgres_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        actor_id = UUID(await create_owner(client))
+        await login(client, "owner", _OWNER_PASSWORD)
+        draft_id, revision_id, now = uuid4(), uuid4(), utc_now()
+        engine = create_engine(postgres_schema)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    insert(Draft).values(
+                        id=draft_id,
+                        owner_id=actor_id,
+                        kind=MaterialKind.OWN,
+                        language=Language.RU,
+                        version=1,
+                        request_id=uuid4(),
+                        request_fingerprint=bytes(32),
+                        created_at=now,
+                    )
+                )
+                await connection.execute(
+                    insert(DraftRevision).values(
+                        id=revision_id,
+                        draft_id=draft_id,
+                        language=Language.RU,
+                        number=1,
+                        text="Черновик до обновления.",
+                        author_id=actor_id,
+                        created_at=now,
+                    )
+                )
+        finally:
+            await engine.dispose()
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        url = f"{_CONTENT}/{draft_id}"
+        assert (await client.get("/readyz")).status_code == 200
+        saved = (await client.get(url)).json()
+        assert saved["id"] == str(draft_id) and saved["version"] == 1
+        assert saved["revisions"][0]["id"] == str(revision_id)
+        assert saved["revisions"][0]["text"] == "Черновик до обновления."
+        assert saved["revisions"][0]["translation_provider"] is None
+        review = await client.get(url + "/review")
+        assert review.status_code == 200, review.text
+        assert review.json()["decision"] is None
+        scheduled = await client.post(
+            url + "/translations", headers=csrf(client), json={"version": 1}
+        )
+        assert scheduled.status_code == 202, scheduled.text
+        assert len(scheduled.json()["job_ids"]) == 2

@@ -112,6 +112,13 @@ class DraftRevision(Base):
         CheckConstraint(
             "length(text) BETWEEN 1 AND 100000", name="ck_editorial_draft_revisions_text"
         ),
+        UniqueConstraint("translation_job_id", name="uq_editorial_draft_revisions_translation"),
+        CheckConstraint(
+            "(translation_job_id IS NULL AND translation_provider IS NULL) OR "
+            "(translation_job_id IS NOT NULL AND original_revision_id IS NOT NULL "
+            "AND translation_provider IS NOT NULL AND length(translation_provider) > 0)",
+            name="ck_editorial_draft_revisions_translation",
+        ),
         Index("ix_editorial_draft_revisions_created", "draft_id", "created_at", "id"),
     )
 
@@ -121,5 +128,9 @@ class DraftRevision(Base):
     number: Mapped[int]
     text: Mapped[str] = mapped_column(Text)
     original_revision_id: Mapped[UUID | None]
+    translation_job_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("jobs.id", name="fk_editorial_draft_revisions_translation_job")
+    )
+    translation_provider: Mapped[str | None] = mapped_column(String(80))
     author_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
