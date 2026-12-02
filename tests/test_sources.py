@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import run_cli
+from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
@@ -19,7 +19,7 @@ from aelev_media_engine.security.access import principal_for_actor
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
-from aelev_media_engine.sources.models import SourceHistory, SourceRevision
+from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
     ManualImport,
     SourceAccess,
@@ -31,7 +31,7 @@ from aelev_media_engine.sources.schemas import (
     SourceOperation,
     SourceRevisionView,
     SourceStatus,
-    SourceView,
+    SourceUpdate,
 )
 from aelev_media_engine.sources.service import (
     SOURCE_CREDENTIAL_OPERATION,
@@ -39,6 +39,7 @@ from aelev_media_engine.sources.service import (
     SourceConflict,
     SourcePermissionDenied,
     development_history,
+    get_source,
     import_manual_source,
     import_source_batch,
     prepare_source_revision,
@@ -47,6 +48,7 @@ from aelev_media_engine.sources.service import (
     register_source,
     require_source_permission,
     revoke_source_access,
+    update_source,
 )
 from aelev_media_engine.worker import run_batch
 
@@ -79,38 +81,42 @@ async def editor_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]
         yield client
 
 
-async def _register(client: AsyncClient, name: str) -> SourceView:
-    response = await client.post(
-        _BASE,
-        headers=_csrf(client),
-        json={
-            "adapter": "web",
-            "external_id": name,
-            "display_name": name,
-            "url": f"https://{name}.test/",
-        },
-    )
-    assert response.status_code == 201, response.text
-    registered = SourceView.model_validate(response.json())
-    assert registered.status is SourceStatus.CANDIDATE and not registered.enabled
-    return registered
+async def _register(
+    client: AsyncClient, sessions: async_sessionmaker[AsyncSession], name: str
+) -> Source:
+    principal = await editor_principal(client, sessions)
+    async with sessions.begin() as session:
+        source = await register_source(
+            session,
+            SourceDraft(
+                adapter="web", external_id=name, display_name=name, url=f"https://{name}.test/"
+            ),
+            principal=principal,
+        )
+        assert source.status == SourceStatus.CANDIDATE
+        return source
 
 
 async def _confirm(
-    client: AsyncClient, source_id: UUID, *permissions: SourceOperation
-) -> SourceView:
-    response = await client.patch(
-        f"{_BASE}/{source_id}",
-        headers=_csrf(client),
-        json={"access": "public", "permissions": [permission.value for permission in permissions]},
-    )
-    assert response.status_code == 200, response.text
+    client: AsyncClient,
+    sessions: async_sessionmaker[AsyncSession],
+    source_id: UUID,
+    *permissions: SourceOperation,
+) -> Source:
+    principal = await editor_principal(client, sessions)
+    async with sessions.begin() as session:
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(access=SourceAccess.PUBLIC, permissions=frozenset(permissions)),
+            principal,
+        )
     response = await client.put(
         f"{_BASE}/{source_id}/enabled", headers=_csrf(client), json={"enabled": True}
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["enabled"]
-    return SourceView.model_validate(response.json())
+    assert response.status_code == 200 and response.json()["enabled"], response.text
+    async with sessions() as session:
+        return await get_source(session, source_id)
 
 
 async def _import(
@@ -152,21 +158,27 @@ async def test_source_registry_authorization_and_history(
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     assert (await editor_client.post(_BASE, json={})).status_code == 403
-    source = await _register(editor_client, "site")
+    source = await _register(editor_client, database_sessions, "site")
 
     batch = SourceImportBatch(source_id=source.id, records=(_event("first", text="hidden"),))
     with pytest.raises(SourcePermissionDenied):
         await _import(database_sessions, batch)
-    await _confirm(editor_client, source.id)
+    await _confirm(editor_client, database_sessions, source.id)
     await _import(database_sessions, batch)
     assert (await _revisions(database_sessions, source.id))[0].text is None
 
-    update = await editor_client.patch(
-        f"{_BASE}/{source.id}",
-        headers=_csrf(editor_client),
-        json={"permissions": ["view", "store", "model"]},
-    )
-    assert update.status_code == 200, update.text
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source.id,
+            SourceUpdate(
+                permissions=frozenset(
+                    {SourceOperation.VIEW, SourceOperation.STORE, SourceOperation.MODEL}
+                )
+            ),
+            principal,
+        )
     imported = await _import(
         database_sessions,
         SourceImportBatch(source_id=source.id, records=(_event("second", text="visible"),)),
@@ -211,10 +223,8 @@ async def test_source_registry_authorization_and_history(
         f"{_BASE}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": False}
     )
     assert disabled.status_code == 200 and not disabled.json()["enabled"]
-    revoked = await editor_client.patch(
-        f"{_BASE}/{source.id}", headers=_csrf(editor_client), json={"access": "revoked"}
-    )
-    assert revoked.status_code == 200 and not revoked.json()["enabled"]
+    async with database_sessions.begin() as session:
+        await revoke_source_access(session, source.id, principal=principal)
     archived = await editor_client.delete(f"{_BASE}/{source.id}", headers=_csrf(editor_client))
     assert archived.status_code == 204
     assert (await editor_client.get(f"{_BASE}/{source.id}")).status_code == 404
@@ -273,10 +283,9 @@ async def test_manual_import_metadata_and_idempotent_preparation(
     assert first.records[0].revision_id == second.records[0].revision_id
     assert first.records[0].job_id == second.records[0].job_id
     assert (first.records[0].created, second.records[0].created) == (True, False)
-    source = SourceView.model_validate(
-        (await editor_client.get(f"{_BASE}/{first.source_id}")).json()
-    )
-    assert source.access is SourceAccess.EDITOR_PROVIDED
+    async with database_sessions() as session:
+        source = await get_source(session, first.source_id)
+        assert source.access == SourceAccess.EDITOR_PROVIDED
     revision = (await _revisions(database_sessions, source.id))[0]
     assert revision.source_name == link["source_name"]
     assert revision.url == link["url"]
@@ -399,7 +408,8 @@ async def test_source_import_deduplication_and_atomic_rollback(
     editor_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    source = await _confirm(editor_client, (await _register(editor_client, "versions")).id)
+    registered = await _register(editor_client, database_sessions, "versions")
+    source = await _confirm(editor_client, database_sessions, registered.id)
     original_date = datetime(2026, 11, 1, tzinfo=UTC)
     first_event = _event("article", published_at=original_date)
     batch = SourceImportBatch(
@@ -445,9 +455,10 @@ async def test_source_import_deduplication_and_atomic_rollback(
     )
     with pytest.raises(SourceConflict):
         await _import(database_sessions, wrong)
-    current = SourceView.model_validate((await editor_client.get(f"{_BASE}/{source.id}")).json())
-    assert current.cursor == "page-two"
-    assert current.initial_completed_at is None
+    async with database_sessions() as session:
+        current = await get_source(session, source.id)
+        assert current.cursor == "page-two"
+        assert current.initial_completed_at is None
     assert len(await _revisions(database_sessions, source.id)) == 1
     async with database_sessions.begin() as session:
         # Callback может признать транспортную доставку, обработав конфликт импорта отдельно.
@@ -463,26 +474,39 @@ async def test_source_authorized_access_checks_credential_scope_and_revocation(
     editor_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    source = await _register(editor_client, "private-source")
+    source = await _register(editor_client, database_sessions, "private-source")
     vault = CredentialVault({"v1": b"\x15" * 32}, active_version="v1")
     wrong_scope = CredentialScope("web", "different", SOURCE_CREDENTIAL_OPERATION)
     scope = CredentialScope("web", source.external_id, SOURCE_CREDENTIAL_OPERATION)
     async with database_sessions.begin() as session:
         wrong_id = await vault.store(session, wrong_scope, SecretStr("different-account"))
         credential_id = await vault.store(session, scope, SecretStr("test-token-source-only"))
-    for item, expected in ((wrong_id, 403), (credential_id, 200)):
-        response = await editor_client.patch(
-            f"{_BASE}/{source.id}",
-            headers=_csrf(editor_client),
-            json={"access": "authorized", "credential_id": str(item), "permissions": ["view"]},
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        with pytest.raises(SourcePermissionDenied):
+            await update_source(
+                session,
+                source.id,
+                SourceUpdate(access=SourceAccess.AUTHORIZED, credential_id=wrong_id),
+                principal,
+            )
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source.id,
+            SourceUpdate(
+                access=SourceAccess.AUTHORIZED,
+                credential_id=credential_id,
+                permissions=frozenset({SourceOperation.VIEW}),
+            ),
+            principal,
         )
-        assert response.status_code == expected, response.text
-        assert "test-token-source-only" not in response.text
-        assert str(item) not in response.text
     activated = await editor_client.put(
         f"{_BASE}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
     assert activated.status_code == 200 and activated.json()["enabled"]
+    assert "test-token-source-only" not in activated.text
+    assert str(credential_id) not in activated.text
     async with database_sessions() as session:
         await require_source_permission(session, source.id, SourceOperation.VIEW)
     async with database_sessions.begin() as session:
@@ -507,9 +531,9 @@ async def test_changing_source_url_restarts_import_and_revokes_old_content_acces
     editor_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    source = await _register(editor_client, "initial-origin")
+    source = await _register(editor_client, database_sessions, "initial-origin")
     permissions = (SourceOperation.VIEW, SourceOperation.STORE, SourceOperation.MODEL)
-    await _confirm(editor_client, source.id, *permissions)
+    await _confirm(editor_client, database_sessions, source.id, *permissions)
     imported = await _import(
         database_sessions,
         SourceImportBatch(
@@ -520,17 +544,15 @@ async def test_changing_source_url_restarts_import_and_revokes_old_content_acces
             initial_complete=True,
         ),
     )
-    response = await editor_client.patch(
-        f"{_BASE}/{source.id}",
-        headers=_csrf(editor_client),
-        json={"url": "https://replacement.test/"},
-    )
-    assert response.status_code == 200, response.text
-    changed = SourceView.model_validate(response.json())
-    assert changed.status is SourceStatus.PAUSED
-    assert changed.cursor is None
-    assert changed.initial_completed_at is None
-    await _confirm(editor_client, source.id, *permissions)
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        changed = await update_source(
+            session, source.id, SourceUpdate(url="https://replacement.test/"), principal
+        )
+        assert changed.status == SourceStatus.PAUSED
+        assert changed.cursor is None
+        assert changed.initial_completed_at is None
+    await _confirm(editor_client, database_sessions, source.id, *permissions)
     historical = (await _revisions(database_sessions, source.id))[0]
     assert historical.id == imported.records[0].revision_id and historical.text is None
     async with database_sessions() as session:

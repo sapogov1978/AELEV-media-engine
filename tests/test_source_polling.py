@@ -4,13 +4,13 @@ from time import time
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import run_cli
+from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_integration import TICK_SECRET, tick_headers
-from test_source_provider_flow import SOURCE_API, _confirm, _editor, _source_revisions
+from test_source_provider_flow import SOURCE_API, _editor, _enable, _source_revisions
 from test_source_provider_flow import source_client as source_client
 
 from aelev_media_engine import source_sync
@@ -26,29 +26,30 @@ from aelev_media_engine.source_adapters.contracts import SourceBatch
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND, SourceSnapshot
 from aelev_media_engine.sources.models import Source
+from aelev_media_engine.sources.schemas import SourceAccess, SourceDraft, SourceUpdate
+from aelev_media_engine.sources.service import get_source, register_source, update_source
 
 
 async def _register(
     client: AsyncClient,
-    headers: dict[str, str],
+    sessions: async_sessionmaker[AsyncSession],
     *,
     adapter: str,
     name: str,
     poll_seconds: int | None = None,
 ) -> UUID:
-    response = await client.post(
-        SOURCE_API,
-        headers=headers,
-        json={
-            "adapter": adapter,
-            "external_id": name,
-            "display_name": name,
-            "url": f"https://sources.example.test/{name}",
-            "poll_interval_seconds": poll_seconds,
-        },
-    )
-    assert response.status_code == 201, response.text
-    return UUID(response.json()["id"])
+    principal = await editor_principal(client, sessions)
+    async with sessions.begin() as session:
+        draft = SourceDraft(
+            adapter=adapter,
+            external_id=name,
+            display_name=name,
+            url=f"https://sources.example.test/{name}",
+            poll_interval_seconds=poll_seconds,
+        )
+        source = await register_source(session, draft, principal=principal)
+        await update_source(session, source.id, SourceUpdate(access=SourceAccess.PUBLIC), principal)
+        return source.id
 
 
 @pytest.mark.postgres
@@ -59,12 +60,14 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
-    feed_id = await _register(source_client, headers, adapter="rss", name="feed", poll_seconds=120)
-    page_id = await _register(source_client, headers, adapter="web", name="page")
-    pending_id = await _register(source_client, headers, adapter="rss", name="pending")
-    paused_id = await _register(source_client, headers, adapter="web", name="paused")
+    feed_id = await _register(
+        source_client, database_sessions, adapter="rss", name="feed", poll_seconds=120
+    )
+    page_id = await _register(source_client, database_sessions, adapter="web", name="page")
+    pending_id = await _register(source_client, database_sessions, adapter="rss", name="pending")
+    paused_id = await _register(source_client, database_sessions, adapter="web", name="paused")
     for source_id in (feed_id, page_id, paused_id):
-        await _confirm(source_client, str(source_id), headers)
+        await _enable(source_client, str(source_id), headers)
     paused = await source_client.put(
         f"{SOURCE_API}/{paused_id}/enabled", headers=headers, json={"enabled": False}
     )
@@ -107,10 +110,11 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     assert all(reply.status_code == 200 and reply.json()["failed"] == 0 for reply in first_results)
     assert sum(reply.json()["succeeded"] for reply in first_results) == 4
     assert sorted(observed) == sorted([(feed_id, None), (page_id, None)])
-    first = (await source_client.get(f"{SOURCE_API}/{feed_id}")).json()["cursor"]
-    assert first
-    for source_id in (pending_id, paused_id):
-        assert (await source_client.get(f"{SOURCE_API}/{source_id}")).json()["cursor"] is None
+    async with database_sessions() as session:
+        first = (await get_source(session, feed_id)).cursor
+        assert first
+        for source_id in (pending_id, paused_id):
+            assert (await get_source(session, source_id)).cursor is None
 
     engine = create_engine(migrated_schema)
     try:
@@ -142,19 +146,23 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
 
     assert observed[-1] == (feed_id, first)
     assert len(observed) == 3
-    refreshed = await source_client.get(f"{SOURCE_API}/{feed_id}")
-    assert refreshed.json()["cursor"] != first
+    async with database_sessions() as session:
+        assert (await get_source(session, feed_id)).cursor != first
     revisions = await _source_revisions(database_sessions, str(feed_id))
     assert {item.external_id for item in revisions} == {"first", "second"}
 
 
 @pytest.mark.postgres
 async def test_poll_resumes_lost_lease_and_waits_for_provider_after_terminal_error(
-    source_client: AsyncClient, migrated_schema: Settings
+    source_client: AsyncClient,
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
-    source_id = await _register(source_client, headers, adapter="rss", name="feed", poll_seconds=60)
-    await _confirm(source_client, str(source_id), headers)
+    source_id = await _register(
+        source_client, database_sessions, adapter="rss", name="feed", poll_seconds=60
+    )
+    await _enable(source_client, str(source_id), headers)
     engine = create_engine(migrated_schema)
     sessions = create_sessions(engine)
     start = utc_now()

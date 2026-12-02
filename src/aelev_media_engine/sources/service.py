@@ -34,6 +34,7 @@ SOURCE_REVISION_KIND = "sources.prepare_revision"
 SOURCE_CREDENTIAL_OPERATION = "source.read"
 DEVELOPMENT_SOURCE_COUNT = 5
 _DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
+_EXTERNAL_REGISTRATION_LOCK = 0x4145_4C45_5654_454C
 
 
 class SourceNotFound(LookupError):
@@ -194,6 +195,110 @@ async def _require_credential(
         raise SourcePermissionDenied("Учётная запись источника недоступна")
 
 
+async def register_external_source(
+    session: AsyncSession, draft: SourceDraft, principal: Principal
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
+    known = await session.scalar(
+        select(Source)
+        .where(
+            Source.kind == SourceKind.EXTERNAL,
+            Source.adapter == draft.adapter,
+            Source.url == draft.url,
+        )
+        .order_by(Source.status == SourceStatus.ARCHIVED, Source.created_at)
+        .limit(1)
+        .with_for_update()
+    )
+    if known is not None:
+        # Сохраняем ID канала или ранее настроенного источника при повторном добавлении.
+        draft = draft.model_copy(update={"external_id": known.external_id})
+    source = await register_source(session, draft, principal=principal, restore_archived=True)
+    return await _record_external_access(session, source, draft, principal)
+
+
+async def reconfigure_external_source(
+    session: AsyncSession,
+    source_id: UUID,
+    address: str,
+    draft: SourceDraft,
+    principal: Principal,
+    *,
+    expected_version: int,
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
+    source = await get_source(session, source_id, kind=SourceKind.EXTERNAL, lock=True)
+    if source.status == SourceStatus.ARCHIVED:
+        raise SourceNotFound("Источник не найден")
+    if source.policy_version != expected_version:
+        raise SourceConflict("Источник изменился во время проверки. Повторите запрос.")
+    if source.adapter != draft.adapter or source.url not in {address, draft.url}:
+        raise SourceConflict("Это другой источник. Добавьте его отдельной записью.")
+    if source.adapter == "telegram" and source.access == SourceAccess.REVOKED:
+        source.status = SourceStatus.CANDIDATE.value
+        source.access = SourceAccess.UNVERIFIED.value
+        source.credential_id = None
+        _record_policy_change(session, source, "updated", principal, utc_now())
+        return source
+    if source.url != draft.url:
+        known = await session.scalar(
+            select(Source.id)
+            .where(
+                Source.kind == SourceKind.EXTERNAL,
+                Source.adapter == draft.adapter,
+                Source.url == draft.url,
+                Source.id != source_id,
+                Source.status != SourceStatus.ARCHIVED,
+            )
+            .limit(1)
+        )
+        if known is not None:
+            raise SourceConflict("Этот адрес уже подключён")
+    return await _record_external_access(session, source, draft, principal)
+
+
+async def _record_external_access(
+    session: AsyncSession, source: Source, draft: SourceDraft, principal: Principal
+) -> Source:
+    if draft.adapter not in {"web", "rss"} or source.access == SourceAccess.AUTHORIZED:
+        return source
+    return await update_source(
+        session,
+        source.id,
+        SourceUpdate(url=draft.url, access=SourceAccess.PUBLIC),
+        principal,
+        kind=SourceKind.EXTERNAL,
+    )
+
+
+async def resolve_telegram_channel(
+    session: AsyncSession, chat_id: int, username: str | None, now: datetime
+) -> Source | None:
+    source = await get_source_by_external_id(session, "telegram", str(chat_id))
+    if username is None or (source is not None and source.access != SourceAccess.UNVERIFIED):
+        return source
+    # Сопрягаем ссылку с неизменяемым ID только по подтверждённому событию Telegram.
+    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
+    name = username.lower()
+    source = await get_source_by_external_id(session, "telegram", str(chat_id))
+    pending = source or await get_source_by_external_id(session, "telegram", f"@{name}")
+    if pending is None:
+        return None
+    source = await get_source(session, pending.id, lock=True)
+    if (
+        source.status != SourceStatus.CANDIDATE
+        or source.access != SourceAccess.UNVERIFIED
+        or source.url != f"https://t.me/{name}"
+    ):
+        return source
+    source.external_id = str(chat_id)
+    source.access = SourceAccess.PUBLIC.value
+    _record_policy_change(session, source, "confirmed", None, now)
+    return source
+
+
 async def _validate_source_access(
     session: AsyncSession,
     source: Source,
@@ -288,6 +393,8 @@ async def set_source_enabled(
         return source
     now = _now(now)
     if enabled:
+        if source.adapter == "telegram" and source.access == SourceAccess.UNVERIFIED:
+            raise SourceConflict("Для подключения бот должен получить пост из этого канала")
         if source.access in {SourceAccess.UNVERIFIED, SourceAccess.REVOKED}:
             raise SourceConflict("Подтвердите доступ к источнику перед включением")
         await _validate_source_access(

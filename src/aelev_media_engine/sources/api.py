@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,19 +21,19 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceUnavailable,
 )
 from aelev_media_engine.source_adapters.github import github_repository_address
-from aelev_media_engine.source_sync import resolve_github_source
+from aelev_media_engine.source_sync import (
+    normalize_external_address,
+    resolve_external_source,
+    resolve_github_source,
+)
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
-    InternalSourceAddress,
-    InternalSourceView,
     SourceAccess,
+    SourceAddress,
     SourceDraft,
     SourceEnabledUpdate,
     SourceKind,
-    SourceOperation,
-    SourceRegistration,
     SourceStatus,
-    SourceUpdate,
     SourceView,
 )
 from aelev_media_engine.sources.service import (
@@ -42,10 +42,11 @@ from aelev_media_engine.sources.service import (
     SourcePermissionDenied,
     archive_source,
     get_source,
+    reconfigure_external_source,
     reconfigure_internal_source,
+    register_external_source,
     register_source,
     set_source_enabled,
-    update_source,
 )
 
 type PageSize = Annotated[int, Query(ge=1, le=100)]
@@ -77,33 +78,11 @@ async def read_source_json[T: BaseModel](request: Request, schema: type[T]) -> T
 
 
 def source_view(source: Source) -> SourceView:
-    return SourceView(
-        id=source.id,
-        adapter=source.adapter,
-        external_id=source.external_id,
-        display_name=source.display_name,
-        url=source.url,
-        kind=SourceKind(source.kind),
-        access=SourceAccess(source.access),
-        status=SourceStatus(source.status),
-        enabled=source.status == SourceStatus.ACTIVE,
-        permissions=[SourceOperation(item) for item in source.permissions],
-        poll_interval_seconds=source.poll_interval_seconds,
-        has_credentials=source.credential_id is not None,
-        cursor=source.cursor,
-        policy_version=source.policy_version,
-        last_read_at=source.last_read_at,
-        initial_completed_at=source.initial_completed_at,
-    )
-
-
-def internal_source_view(source: Source) -> InternalSourceView:
-    repository = "/".join(urlsplit(source.url).path.split("/")[:3])
-    return InternalSourceView(
-        id=source.id,
-        url=f"https://github.com{repository}",
-        enabled=source.status == SourceStatus.ACTIVE,
-    )
+    url = source.url
+    if source.kind == SourceKind.DEVELOPMENT:
+        repository = "/".join(urlsplit(url).path.split("/")[:3])
+        url = f"https://github.com{repository}"
+    return SourceView(id=source.id, url=url, enabled=source.status == SourceStatus.ACTIVE)
 
 
 async def _resolve_repository(address: str) -> SourceDraft:
@@ -124,13 +103,31 @@ async def _resolve_repository(address: str) -> SourceDraft:
         raise HTTPException(502, "Не удалось проверить репозиторий через GitHub") from None
 
 
+async def _resolve_external(url: str) -> tuple[str, SourceDraft]:
+    try:
+        address = normalize_external_address(url)
+        return address, await resolve_external_source(address)
+    except SourceUnavailable as error:
+        raise HTTPException(404, str(error)) from None
+    except SourceRateLimited:
+        raise HTTPException(503, "Источник ограничил запросы. Попробуйте позже.") from None
+    except SourceAdapterError:
+        raise HTTPException(
+            422, "Укажите адрес доступной страницы, ленты или Telegram-канала"
+        ) from None
+    except ExternalRequestError as error:
+        if error.code in {"invalid_url", "blocked_address", "unsupported_response"}:
+            raise HTTPException(422, "Укажите публичный HTTPS-адрес страницы или ленты") from None
+        raise HTTPException(502, "Не удалось проверить внешний источник") from None
+    except ValidationError:
+        raise HTTPException(422, "Некорректные данные источника") from None
+
+
 def build_source_router(
     sessions: async_sessionmaker[AsyncSession], *, kind: SourceKind
 ) -> APIRouter:
     internal = kind is SourceKind.DEVELOPMENT
     section = "internal" if internal else "external"
-    view = internal_source_view if internal else source_view
-    view_model = InternalSourceView if internal else SourceView
     router = APIRouter(prefix=f"/api/v1/sources/{section}", tags=[f"{section}-sources"])
 
     @asynccontextmanager
@@ -151,14 +148,10 @@ def build_source_router(
         except SourceConflict as error:
             raise HTTPException(409, str(error)) from None
 
-    @router.get(
-        "",
-        summary="Список источников",
-        response_model=list[InternalSourceView] if internal else list[SourceView],
-    )
+    @router.get("", summary="Список источников")
     async def list_sources(
         request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
-    ) -> list[InternalSourceView | SourceView]:
+    ) -> list[SourceView]:
         async with editor(request, bearer) as (session, _):
             sources = await session.scalars(
                 select(Source)
@@ -167,118 +160,85 @@ def build_source_router(
                 .offset(offset)
                 .limit(limit)
             )
-            return [view(source) for source in sources]
+            return [source_view(source) for source in sources]
 
-    @router.get("/{source_id:uuid}", summary="Получить источник", response_model=view_model)
-    async def show(
-        request: Request, source_id: UUID, bearer: BearerCredentials
-    ) -> InternalSourceView | SourceView:
+    @router.get("/{source_id:uuid}", summary="Получить источник")
+    async def show(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer) as (session, _):
             source = await get_source(session, source_id, kind=kind)
             if source.status == SourceStatus.ARCHIVED:
                 raise SourceNotFound("Источник не найден")
-            return view(source)
+            return source_view(source)
 
-    if internal:
-        address_body = json_request_body(
-            InternalSourceAddress,
-            examples={
-                "repository": {
-                    "summary": "Репозиторий AELEV",
-                    "value": {"url": _REPOSITORY_EXAMPLE},
-                }
-            },
-        )
+    examples: dict[str, JsonValue] = (
+        {"repository": {"summary": "Репозиторий AELEV", "value": {"url": _REPOSITORY_EXAMPLE}}}
+        if internal
+        else {
+            "page": {"summary": "Веб-страница", "value": {"url": "https://www.w3.org/blog/"}},
+            "feed": {"summary": "Лента RSS", "value": {"url": "https://www.w3.org/blog/feed/"}},
+            "telegram": {"summary": "Telegram-канал", "value": {"url": "https://t.me/telegram"}},
+        }
+    )
+    address_body = json_request_body(SourceAddress, examples=examples)
 
-        @router.post(
-            "", status_code=201, summary="Добавить репозиторий", openapi_extra=address_body
-        )
-        async def register_repository(
-            request: Request, bearer: BearerCredentials
-        ) -> InternalSourceView:
-            async with editor(request, bearer, mutation=True):
-                address = await read_source_json(request, InternalSourceAddress)
+    @router.post(
+        "",
+        status_code=201,
+        name="register_repository" if internal else "register",
+        summary="Добавить репозиторий" if internal else "Добавить внешний источник",
+        openapi_extra=address_body,
+    )
+    async def register(request: Request, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True):
+            address = await read_source_json(request, SourceAddress)
+        if internal:
             draft = await _resolve_repository(address.url)
-            async with editor(request, bearer, mutation=True) as (session, principal):
+        else:
+            _, draft = await _resolve_external(address.url)
+        async with editor(request, bearer, mutation=True) as (session, principal):
+            if internal:
                 source = await register_source(
                     session, draft, principal=principal, restore_archived=True
                 )
                 if source.access != SourceAccess.PUBLIC:
                     source = await reconfigure_internal_source(session, source.id, draft, principal)
-                return internal_source_view(source)
+            else:
+                source = await register_external_source(session, draft, principal)
+            return source_view(source)
 
-        @router.patch(
-            "/{source_id:uuid}",
-            summary="Обновить адрес репозитория",
-            description="Укажите актуальный адрес этого же репозитория.",
-            openapi_extra=address_body,
-        )
-        async def update_repository(
-            request: Request, source_id: UUID, bearer: BearerCredentials
-        ) -> InternalSourceView:
-            async with editor(request, bearer, mutation=True) as (session, _):
-                source = await get_source(session, source_id, kind=kind)
-                if source.status == SourceStatus.ARCHIVED:
-                    raise SourceNotFound("Источник не найден")
-                version = source.policy_version
-                address = await read_source_json(request, InternalSourceAddress)
+    @router.patch(
+        "/{source_id:uuid}",
+        name="update_repository" if internal else "update",
+        summary="Обновить адрес источника",
+        description="Укажите актуальный адрес этого же источника.",
+        openapi_extra=address_body,
+    )
+    async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, _):
+            source = await get_source(session, source_id, kind=kind)
+            if source.status == SourceStatus.ARCHIVED:
+                raise SourceNotFound("Источник не найден")
+            version = source.policy_version
+            address = await read_source_json(request, SourceAddress)
+        if internal:
             draft = await _resolve_repository(address.url)
-            async with editor(request, bearer, mutation=True) as (session, principal):
+        else:
+            resolved_address, draft = await _resolve_external(address.url)
+        async with editor(request, bearer, mutation=True) as (session, principal):
+            if internal:
                 source = await reconfigure_internal_source(
                     session, source_id, draft, principal, expected_version=version
                 )
-                return internal_source_view(source)
-    else:
-
-        @router.post(
-            "",
-            status_code=201,
-            summary="Создать источник",
-            openapi_extra=json_request_body(SourceRegistration),
-        )
-        async def register(request: Request, bearer: BearerCredentials) -> SourceView:
-            async with editor(request, bearer, mutation=True) as (session, principal):
-                registration = await read_source_json(request, SourceRegistration)
-                draft = SourceDraft(**registration.model_dump(), kind=kind)
-                return source_view(
-                    await register_source(
-                        session, draft, principal=principal, restore_archived=True
-                    )
+            else:
+                source = await reconfigure_external_source(
+                    session, source_id, resolved_address, draft, principal, expected_version=version
                 )
-
-        @router.patch(
-            "/{source_id:uuid}",
-            summary="Изменить источник",
-            description="Укажите access для подтверждения или отзыва доступа.",
-            openapi_extra=json_request_body(
-                SourceUpdate,
-                examples={
-                    "settings": {
-                        "summary": "Изменить название",
-                        "value": {"display_name": "Источник"},
-                    },
-                    "activate": {
-                        "summary": "Подтвердить публичный доступ",
-                        "value": {"access": "public"},
-                    },
-                    "revoke": {"summary": "Отозвать доступ", "value": {"access": "revoked"}},
-                },
-            ),
-        )
-        async def update(
-            request: Request, source_id: UUID, bearer: BearerCredentials
-        ) -> SourceView:
-            async with editor(request, bearer, mutation=True) as (session, principal):
-                data = await read_source_json(request, SourceUpdate)
-                return source_view(
-                    await update_source(session, source_id, data, principal, kind=kind)
-                )
+            return source_view(source)
 
     @router.put(
         "/{source_id:uuid}/enabled",
         summary="Включить или выключить источник",
         description="Включение требует подтверждённого доступа.",
-        response_model=view_model,
         openapi_extra=json_request_body(
             SourceEnabledUpdate,
             examples={
@@ -289,13 +249,13 @@ def build_source_router(
     )
     async def set_enabled(
         request: Request, source_id: UUID, bearer: BearerCredentials
-    ) -> InternalSourceView | SourceView:
+    ) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceEnabledUpdate)
             source = await set_source_enabled(
                 session, source_id, data.enabled, principal, kind=kind
             )
-            return view(source)
+            return source_view(source)
 
     @router.delete("/{source_id:uuid}", status_code=204, summary="Удалить источник")
     async def remove(request: Request, source_id: UUID, bearer: BearerCredentials) -> Response:

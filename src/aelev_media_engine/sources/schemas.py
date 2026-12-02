@@ -104,11 +104,11 @@ class SourceDraft(SourceRegistration):
     kind: SourceKind = SourceKind.EXTERNAL
 
 
-class InternalSourceAddress(InputModel):
+class SourceAddress(InputModel):
     url: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=1, max_length=2048),
-        Field(title="Адрес репозитория GitHub"),
+        Field(title="Адрес источника"),
     ]
 
 
@@ -187,29 +187,10 @@ class ManualImport(InputModel):
     published_at: AwareDatetime | None = None
 
 
-class InternalSourceView(BaseModel):
-    id: UUID
-    url: str
-    enabled: bool
-
-
 class SourceView(BaseModel):
     id: UUID
-    adapter: str
-    external_id: str
-    display_name: str
     url: str
-    kind: SourceKind
-    access: SourceAccess
-    status: SourceStatus
     enabled: bool
-    permissions: list[SourceOperation]
-    poll_interval_seconds: int | None
-    has_credentials: bool
-    cursor: str | None
-    policy_version: int
-    last_read_at: datetime | None
-    initial_completed_at: datetime | None
 
 
 class ImportedSourceRevision(BaseModel):

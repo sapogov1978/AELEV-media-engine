@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,6 +17,8 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceBatch,
     SourceRateLimited,
     SourceUnavailable,
+    https_url,
+    revision_digest,
 )
 from aelev_media_engine.source_adapters.feeds import read_feed
 from aelev_media_engine.source_adapters.github import (
@@ -26,6 +28,7 @@ from aelev_media_engine.source_adapters.github import (
     GitHubSource,
 )
 from aelev_media_engine.source_adapters.pages import read_web_page
+from aelev_media_engine.source_adapters.telegram import telegram_channel_address
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -52,6 +55,55 @@ GITHUB_CONTENT_TYPES = ("application/json", "application/vnd.github+json")
 DEFAULT_CHANGELOG = "CHANGELOG.md"
 FEED_CONTENT_TYPES = ("application/atom+xml", "application/rss+xml", "application/xml", "text/xml")
 WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
+_PUBLIC_SOURCE_TYPES = (*FEED_CONTENT_TYPES, *WEB_CONTENT_TYPES)
+
+
+def normalize_external_address(value: str) -> str:
+    url = https_url(value if "://" in value else f"https://{value}")
+    parsed = urlsplit(url)
+    if "\\" in url or any(character.isspace() for character in url):
+        raise SourceAdapterError("Некорректный адрес источника")
+    return urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, ""))
+
+
+async def resolve_external_source(address: str) -> SourceDraft:
+    username = telegram_channel_address(address)
+    if username is not None:
+        return SourceDraft(
+            adapter="telegram",
+            external_id=f"@{username}",
+            display_name=f"@{username}",
+            url=f"https://t.me/{username}",
+        )
+
+    response = await request_external(
+        CredentialScope("web", "source-registration", "read"),
+        address,
+        allowed_content_types=_PUBLIC_SOURCE_TYPES,
+    )
+    if response.status_code == 429:
+        raise SourceRateLimited()
+    if response.status_code in {401, 403, 404, 410, 451}:
+        raise SourceUnavailable("Страница или лента недоступна публично")
+    if response.status_code != 200 or response.content_type not in _PUBLIC_SOURCE_TYPES:
+        raise SourceAdapterError("По адресу должна быть доступна веб-страница или лента RSS/Atom")
+    resolved = normalize_external_address(response.url)
+
+    async def fetched(url: str, *, headers: Mapping[str, str], max_bytes: int) -> AdapterResponse:
+        return AdapterResponse(response.status_code, response.headers, response.body, resolved)
+
+    if response.content_type in FEED_CONTENT_TYPES:
+        await read_feed(fetched, resolved)
+        adapter = "rss"
+    else:
+        await read_web_page(fetched, resolved)
+        adapter = "web"
+    return SourceDraft(
+        adapter=adapter,
+        external_id="sha256:" + revision_digest(resolved),
+        display_name=urlsplit(resolved).netloc,
+        url=resolved,
+    )
 
 
 @dataclass(frozen=True, slots=True)

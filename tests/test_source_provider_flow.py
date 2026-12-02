@@ -26,7 +26,11 @@ from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.sources.models import SourceHistory
 from aelev_media_engine.sources.schemas import SourceRevisionView
-from aelev_media_engine.sources.service import get_source, read_source_revisions
+from aelev_media_engine.sources.service import (
+    get_source,
+    read_source_revisions,
+    revoke_source_access,
+)
 
 GITHUB_KEY = "github-fixture-secret"
 TELEGRAM_KEY = "telegram_fixture_secret"
@@ -60,19 +64,11 @@ async def _editor(client: AsyncClient) -> dict[str, str]:
     return csrf(client)
 
 
-async def _confirm(client: AsyncClient, source_id: str, headers: dict[str, str]) -> None:
-    response = await client.patch(
-        f"{SOURCE_API}/{source_id}",
-        headers=headers,
-        json={"access": "public", "permissions": ["view"]},
-    )
-    assert response.status_code == 200, response.text
-
-    assert not response.json()["enabled"]
+async def _enable(client: AsyncClient, source_id: str, headers: dict[str, str]) -> None:
     response = await client.put(
         f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": True}
     )
-    assert response.status_code == 200 and response.json()["enabled"]
+    assert response.status_code == 200 and response.json()["enabled"], response.text
 
 
 async def _source_revisions(
@@ -107,6 +103,12 @@ async def test_source_crud_is_scoped_in_api(
     async def transport(
         scope: CredentialScope, endpoint: str, **options: object
     ) -> ExternalResponse:
+        if scope.provider == "web":
+            calls.append(endpoint)
+            feed = urlsplit(endpoint).path.endswith(".xml")
+            media = "application/rss+xml" if feed else "text/html"
+            content = b"<rss><channel/></rss>" if feed else b"<html><title>Source</title></html>"
+            return ExternalResponse(200, media, {"content-type": media}, content, endpoint)
         assert scope.provider == "github"
         assert options["allowed_origins"] == ("https://api.github.com",)
         address = urlsplit(endpoint)
@@ -171,8 +173,21 @@ async def test_source_crud_is_scoped_in_api(
         external, headers=headers, json={**feed, "kind": "development"}
     )
     assert invalid.status_code == 422
+    assert (await source_client.post(external, headers=headers, json=feed)).status_code == 422
+    feed = {"url": feed["url"]}
     created = await source_client.post(external, headers=headers, json=feed)
     assert created.status_code == 201 and not created.json()["enabled"]
+    assert set(created.json()) == {"id", "url", "enabled"}
+    page = await source_client.post(
+        external, headers=headers, json={"url": "news.example.test/analysis"}
+    )
+    assert page.status_code == 201 and not page.json()["enabled"]
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(page.json()["id"]))).adapter == "web"
+        item = await get_source(session, UUID(created.json()["id"]))
+        assert item.adapter == "rss" and item.access == "public" and not item.permissions
+    removed_page = await source_client.delete(f"{external}/{page.json()['id']}", headers=headers)
+    assert removed_page.status_code == 204
     external_id = created.json()["id"]
     for root, key, other in (
         (internal, internal_id, external_id),
@@ -183,7 +198,7 @@ async def test_source_crud_is_scoped_in_api(
         assert (await source_client.get(path)).json()["id"] == key
         assert [row["id"] for row in (await source_client.get(root)).json()] == [key]
         assert (await source_client.get(wrong)).status_code == 404
-        change = repository if root == internal else {"display_name": "Проверка"}
+        change = repository if root == internal else feed
         assert (await source_client.patch(wrong, headers=headers, json=change)).status_code == 404
         assert (
             await source_client.put(wrong + "/enabled", headers=headers, json={"enabled": True})
@@ -204,14 +219,12 @@ async def test_source_crud_is_scoped_in_api(
     assert (await source_client.get(source_url)).json() == canonical
 
     external_url = f"{external}/{external_id}"
-    assert (
-        await source_client.put(external_url + "/enabled", headers=headers, json={"enabled": True})
-    ).status_code == 409
-    access = await source_client.patch(
-        external_url, headers=headers, json={"access": "public", "display_name": "Обновлено"}
-    )
+    access = await source_client.patch(external_url, headers=headers, json=feed)
     assert access.status_code == 200 and not access.json()["enabled"]
-
+    other = await source_client.patch(
+        external_url, headers=headers, json={"url": "https://news.example.test/different.xml"}
+    )
+    assert other.status_code == 409
     for root, path, draft in ((internal, source_url, repository), (external, external_url, feed)):
         toggle = path + "/enabled"
         invalid = await source_client.put(toggle, headers=headers, json={"enabled": "true"})
@@ -229,7 +242,7 @@ async def test_source_crud_is_scoped_in_api(
             assert removed.status_code == 204 and not removed.content
         assert (await source_client.get(path)).status_code == 404
         assert (await source_client.get(root)).json() == []
-        change = repository if root == internal else {"display_name": "Проверка"}
+        change = repository if root == internal else feed
         assert (await source_client.patch(path, headers=headers, json=change)).status_code == 404
         assert (
             await source_client.put(toggle, headers=headers, json={"enabled": True})
@@ -249,16 +262,15 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     candidate = await source_client.post(
         SOURCE_API,
         headers=headers,
-        json={
-            "adapter": "telegram",
-            "external_id": "-1001234567890",
-            "display_name": "Канал",
-            "url": "https://t.me/testchan",
-        },
+        json={"url": "https://t.me/s/TestChan/25"},
     )
     assert candidate.status_code == 201, candidate.text
     source_id = candidate.json()["id"]
-    await _confirm(source_client, source_id, headers)
+    assert candidate.json() == {"id": source_id, "url": "https://t.me/testchan", "enabled": False}
+    waiting = await source_client.put(
+        f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": True}
+    )
+    assert waiting.status_code == 409
     post = {
         "message_id": 25,
         "date": 1_796_128_000,
@@ -268,6 +280,17 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     payload = {"update_id": 201, "channel_post": post}
     path = "/webhooks/telegram"
     webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
+    failed = await source_client.post(path, headers={}, json=payload)
+    assert failed.status_code == 401
+    proof = await source_client.post(path, headers=webhook, json={**payload, "update_id": 200})
+    assert proof.status_code == 202
+    assert (await source_client.get(f"{SOURCE_API}/{source_id}")).json()["enabled"] is False
+    assert not await _source_revisions(database_sessions, source_id)
+    await _enable(source_client, source_id, headers)
+    repeated = await source_client.post(
+        SOURCE_API, headers=headers, json={"url": "https://t.me/testchan"}
+    )
+    assert repeated.status_code == 201 and repeated.json()["id"] == source_id
     first = await source_client.post(path, headers=webhook, json=payload)
     replay = await source_client.post(path, headers=webhook, json=payload)
     assert (first.status_code, replay.status_code) == (202, 200)
@@ -296,10 +319,8 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     assert {item.revision for item in revisions} == {"1796128000:201", "1796128005:203"}
     assert all(item.published_at == current.published_at for item in revisions)
 
-    withdrawn = await source_client.patch(
-        f"{SOURCE_API}/{source_id}", headers=headers, json={"access": "revoked"}
-    )
-    assert withdrawn.status_code == 200
+    async with database_sessions.begin() as session:
+        await revoke_source_access(session, UUID(source_id))
     edited = {"update_id": 204, "edited_channel_post": {**post, "edit_date": 1_796_128_006}}
     ignored = await source_client.post(path, headers=webhook, json=edited)
     assert ignored.status_code == 202
@@ -311,6 +332,15 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
             .limit(1)
         )
     assert action == "access_revoked"
+    assert len(await _source_revisions(database_sessions, source_id)) == 2
+
+    recheck = await source_client.patch(
+        f"{SOURCE_API}/{source_id}", headers=headers, json={"url": "https://t.me/testchan"}
+    )
+    assert recheck.status_code == 200 and not recheck.json()["enabled"]
+    proof = await source_client.post(path, headers=webhook, json={**edited, "update_id": 205})
+    assert proof.status_code == 202
+    await _enable(source_client, source_id, headers)
     assert len(await _source_revisions(database_sessions, source_id)) == 2
 
 
@@ -522,30 +552,21 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
 
 @pytest.mark.postgres
 async def test_feed_batch_is_discarded_if_editor_disables_source_during_fetch(
-    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     feed_url = "https://feed.example.test/news.xml"
-    candidate = await source_client.post(
-        SOURCE_API,
-        headers=headers,
-        json={
-            "adapter": "rss",
-            "external_id": "editorial-feed",
-            "display_name": "Лента",
-            "url": feed_url,
-        },
-    )
-    assert candidate.status_code == 201
-    source_id = candidate.json()["id"]
-    await _confirm(source_client, source_id, headers)
 
     async def transport(operation: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
-        assert operation.provider == "rss" and endpoint == feed_url
-        stopped = await source_client.put(
-            f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": False}
-        )
-        assert stopped.status_code == 200 and not stopped.json()["enabled"]
+        assert endpoint == feed_url
+        if operation.provider != "web":
+            assert operation.provider == "rss"
+            stopped = await source_client.put(
+                f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": False}
+            )
+            assert stopped.status_code == 200 and not stopped.json()["enabled"]
         return ExternalResponse(
             status_code=200,
             headers={"content-type": "application/rss+xml"},
@@ -556,11 +577,17 @@ async def test_feed_batch_is_discarded_if_editor_disables_source_during_fetch(
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
+    candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": feed_url})
+    assert candidate.status_code == 201, candidate.text
+    source_id = candidate.json()["id"]
+    await _enable(source_client, source_id, headers)
     interrupted = await source_client.post(
         "/internal/tick", headers=tick_headers(uuid4(), int(time()))
     )
     assert interrupted.status_code == 200 and interrupted.json()["succeeded"] == 1
     value = (await source_client.get(f"{SOURCE_API}/{source_id}")).json()
-    assert value["cursor"] is None and not value["enabled"]
+    assert not value["enabled"]
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(source_id))).cursor is None
     skipped = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert skipped.json()["claimed"] == 0

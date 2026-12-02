@@ -2,15 +2,18 @@ import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from httpx import AsyncClient
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.security.access import Principal, principal_for_actor
+from aelev_media_engine.security.models import Actor
 
 
 def run_cli(settings: Settings, *args: str) -> str:
@@ -70,3 +73,13 @@ async def database_sessions(
         yield create_sessions(engine)
     finally:
         await engine.dispose()
+
+
+async def editor_principal(
+    client: AsyncClient, sessions: async_sessionmaker[AsyncSession]
+) -> Principal:
+    actor_id = UUID((await client.get("/api/v1/auth/session")).json()["actor"]["actor_id"])
+    async with sessions() as session:
+        actor = await session.get(Actor, actor_id)
+        assert actor is not None
+        return await principal_for_actor(session, actor)

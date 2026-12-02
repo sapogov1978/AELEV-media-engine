@@ -256,12 +256,7 @@ async def test_bearer_api_and_cookie_sessions_are_separate(client: AsyncClient) 
     response = await client.post(
         "/api/v1/sources/external",
         headers=headers,
-        json={
-            "adapter": "rss",
-            "external_id": "bearer-test",
-            "display_name": "Bearer test",
-            "url": "https://example.test/feed",
-        },
+        json={"url": "https://t.me/bearer_test_channel"},
     )
     assert response.status_code == 201
 
