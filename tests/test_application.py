@@ -21,6 +21,35 @@ def test_validation_does_not_reveal_connection_string() -> None:
     assert invalid_url not in str(captured.value)
 
 
+async def test_openapi_groups_routes_by_responsibility() -> None:
+    settings = Settings(database_url=SecretStr("postgresql://editor@localhost/media"))
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        response = await client.get("/openapi.json")
+
+    assert response.status_code == 200
+    schema = response.json()
+    assert [tag["name"] for tag in schema["tags"]][:3] == [
+        "default",
+        "authorization",
+        "webhooks",
+    ]
+    paths = schema["paths"]
+    assert "/internal/tick" not in paths
+    assert paths["/healthz"]["get"]["tags"] == ["default"]
+    assert paths["/readyz"]["get"]["tags"] == ["default"]
+    assert paths["/webhooks/github"]["post"]["tags"] == ["webhooks"]
+    assert paths["/webhooks/telegram"]["post"]["tags"] == ["webhooks"]
+    for path, methods in paths.items():
+        for operation in methods.values():
+            tags = operation["tags"]
+            assert ("default" in tags) == (path in {"/healthz", "/readyz"})
+            assert ("authorization" in tags) == path.startswith("/api/v1/auth/")
+
+
 async def test_live_process_can_report_unready_database() -> None:
     settings = Settings(
         database_url=SecretStr("postgresql://editor@127.0.0.1:1/media"),

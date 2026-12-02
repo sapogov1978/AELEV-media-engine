@@ -92,7 +92,12 @@ def build_inbound_router(
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
 
-    @router.post("/webhooks/github", status_code=202, responses={200: {"model": WebhookResponse}})
+    @router.post(
+        "/webhooks/github",
+        tags=["webhooks"],
+        status_code=202,
+        responses={200: {"model": WebhookResponse}},
+    )
     async def github(request: Request, response: Response) -> WebhookResponse:
         secret = _configured_secret(settings.github_webhook_secret)
         signature = _auth_header(request, "X-Hub-Signature-256")
@@ -109,7 +114,12 @@ def build_inbound_router(
         )
         return _webhook_response(accepted, response)
 
-    @router.post("/webhooks/telegram", status_code=202, responses={200: {"model": WebhookResponse}})
+    @router.post(
+        "/webhooks/telegram",
+        tags=["webhooks"],
+        status_code=202,
+        responses={200: {"model": WebhookResponse}},
+    )
     async def telegram(request: Request, response: Response) -> WebhookResponse:
         secret = _configured_secret(settings.telegram_webhook_secret)
         supplied = _auth_header(request, "X-Telegram-Bot-Api-Secret-Token")

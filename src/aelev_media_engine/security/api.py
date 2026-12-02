@@ -209,7 +209,7 @@ def build_security_router(
     )
     if bootstrap_bytes is not None and not 32 <= len(bootstrap_bytes) <= 512:
         raise ValueError("Некорректная конфигурация токена начальной настройки")
-    router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+    router = APIRouter(prefix="/api/v1/auth", tags=["authorization"])
 
     @router.post("/bootstrap", status_code=201)
     async def bootstrap(request: Request) -> ActorResponse:

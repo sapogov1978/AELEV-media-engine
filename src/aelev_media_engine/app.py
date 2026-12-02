@@ -32,7 +32,15 @@ def create_app(
         finally:
             await engine.dispose()
 
-    app = FastAPI(title="AELEV Media Engine", lifespan=lifespan)
+    app = FastAPI(
+        title="AELEV Media Engine",
+        lifespan=lifespan,
+        openapi_tags=[
+            {"name": "default", "description": "Проверки состояния сервиса."},
+            {"name": "authorization", "description": "Учётные записи, роли и сессии сервиса."},
+            {"name": "webhooks", "description": "Входящие события внешних интеграций."},
+        ],
+    )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
     app.include_router(build_source_router(sessions))
     app.include_router(build_source_sync_router(sessions))
@@ -47,11 +55,11 @@ def create_app(
         )
     )
 
-    @app.get("/healthz")
+    @app.get("/healthz", tags=["default"])
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/readyz")
+    @app.get("/readyz", tags=["default"])
     async def readiness() -> JSONResponse:
         try:
             async with (
