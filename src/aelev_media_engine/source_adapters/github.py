@@ -1,0 +1,395 @@
+import base64
+import binascii
+import re
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+from aelev_media_engine.source_adapters.contracts import (
+    AdapterResponse,
+    Fetch,
+    SourceAdapterError,
+    SourceBatch,
+    SourceRateLimited,
+    SourceRecord,
+    SourceUnavailable,
+    https_url,
+    json_value,
+    object_value,
+    revision_digest,
+    text_value,
+)
+
+API_ORIGIN = "https://api.github.com"
+API_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2026-03-10",
+}
+_MAX_LIST_BYTES = 2 * 1024 * 1024
+_MAX_FILE_BYTES = 1024 * 1024
+_MAX_ENCODED_FILE_BYTES = 2 * _MAX_FILE_BYTES
+_MAX_RECORDS = 200
+_OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
+_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
+_SHA = re.compile(r"[a-f0-9]{40}\Z")
+_NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel\s*=\s*"?next"?(?:\s*[,;]|\s*$)')
+_USER_REPOS = re.compile(r"/user/[1-9][0-9]*/repos\Z")
+_SECTION = re.compile(r"^ {0,3}##[ \t]+(.+?)\s*$")
+_LIST_ITEM = re.compile(r"^[-+*][ \t]+(.*)$")
+_ISO_DATE = re.compile(r"(?:^|\D)(\d{4}-\d{2}-\d{2})(?!\d)")
+_LEADING_DATE = re.compile(r"^\[?\d{4}-\d{2}-\d{2}(?:\]|\s|$)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubSource:
+    owner: str
+    repository: str
+    branch: str
+    path: str
+    repository_id: int | None = None
+
+    def __post_init__(self) -> None:
+        _repository_endpoint(self.owner, self.repository)
+        for part in (self.branch, self.path):
+            _encoded_path(part)
+        if self.repository_id is not None:
+            _repository_id(self.repository_id)
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubCandidate:
+    repository_id: int
+    owner: str
+    repository: str
+    default_branch: str
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubDiscoveryPage:
+    candidates: tuple[GitHubCandidate, ...]
+    next_page: int | None
+
+
+class GitHubAdapter:
+    def __init__(self, fetch: Fetch) -> None:
+        self._fetch = fetch
+
+    async def discover(self, account: str, *, page: int = 1) -> GitHubDiscoveryPage:
+        if not _OWNER.fullmatch(account) or not 1 <= page <= 10_000:
+            raise SourceAdapterError("Некорректный аккаунт или страница GitHub")
+        endpoint = f"/users/{account}/repos"
+        query = urlencode({"type": "owner", "per_page": 100, "page": page})
+        response = await self._get(f"{endpoint}?{query}", max_bytes=_MAX_LIST_BYTES)
+        data = json_value(response.body)
+        if not isinstance(data, list):
+            raise SourceAdapterError("Ожидается страница репозиториев GitHub")
+        candidates = []
+        for raw in data:
+            repository = object_value(raw)
+            if not _is_public(repository):
+                continue
+            candidate = _candidate(repository)
+            if candidate.owner.casefold() == account.casefold():
+                candidates.append(candidate)
+        return GitHubDiscoveryPage(
+            tuple(candidates),
+            _next_page(response.header("link"), endpoint=endpoint, current=page),
+        )
+
+    async def read_changelog(
+        self,
+        source: GitHubSource,
+        *,
+        cursor: str | None = None,
+        include_content: bool = False,
+    ) -> SourceBatch:
+        repository = _repository_endpoint(source.owner, source.repository)
+        info = object_value(json_value((await self._get(repository)).body))
+        if not _is_public(info):
+            raise SourceUnavailable("Репозиторий GitHub больше не публичный")
+        current = _candidate(info)
+        if (
+            current.owner.casefold() != source.owner.casefold()
+            or current.repository.casefold() != source.repository.casefold()
+            or source.repository_id not in (None, current.repository_id)
+        ):
+            raise SourceUnavailable("Репозиторий GitHub не совпадает с подтверждённым")
+
+        branch = _encoded_path(source.branch)
+        response = await self._get(f"{repository}/git/ref/heads/{branch}")
+        ref = object_value(json_value(response.body))
+        head = object_value(ref.get("object"))
+        if ref.get("ref") != f"refs/heads/{source.branch}" or head.get("type") != "commit":
+            raise SourceAdapterError("GitHub не подтвердил ожидаемую ветку")
+        sha = _commit_sha(head.get("sha"))
+        if sha == cursor:
+            return SourceBatch((), sha)
+
+        path = _encoded_path(source.path)
+        file = await self._get(
+            f"{repository}/contents/{path}?ref={sha}", max_bytes=_MAX_ENCODED_FILE_BYTES
+        )
+        document = _decode_file(file.body, source.path)
+        base = f"https://github.com/{current.owner}/{current.repository}/blob/{sha}/{path}"
+        records = _changelog_records(document, base, include_content=include_content)
+        return SourceBatch(records, sha, advance_cursor=True, initial_complete=True)
+
+    async def _get(self, endpoint: str, *, max_bytes: int = _MAX_FILE_BYTES) -> AdapterResponse:
+        response = await self._fetch(
+            f"{API_ORIGIN}{endpoint}", headers=API_HEADERS, max_bytes=max_bytes
+        )
+        remaining = response.header("x-ratelimit-remaining")
+        retry_after = response.header("retry-after")
+        if response.status_code == 429 or (
+            response.status_code == 403 and (remaining == "0" or retry_after is not None)
+        ):
+            raise SourceRateLimited(_github_retry_at(response))
+        if response.status_code in (401, 404, 410, 451):
+            raise SourceUnavailable("Публичный ресурс GitHub недоступен")
+        if response.status_code != 200 or len(response.body) > max_bytes:
+            raise SourceAdapterError("Не удалось прочитать ответ GitHub")
+        return response
+
+
+def github_push_identity(payload: bytes) -> int:
+    """Получить ID репозитория подтверждённой доставки push для поиска источника."""
+    return _repository_id(
+        object_value(object_value(json_value(payload)).get("repository")).get("id")
+    )
+
+
+def github_changelog_push(payload: bytes, source: GitHubSource) -> bool:
+    """Решить, нужна ли синхронизация после проверенного webhook GitHub push."""
+    push = object_value(json_value(payload))
+    repository = object_value(push.get("repository"))
+    name = repository.get("full_name")
+    if (
+        not isinstance(name, str)
+        or name.casefold() != f"{source.owner}/{source.repository}".casefold()
+        or source.repository_id not in (None, _repository_id(repository.get("id")))
+        or push.get("ref") != f"refs/heads/{source.branch}"
+    ):
+        return False
+    if push.get("deleted") is True or repository.get("private") is True:
+        return True
+
+    commits = push.get("commits")
+    size = push.get("size")
+    if (
+        not isinstance(commits, list)
+        or not commits
+        or len(commits) >= 2048
+        or (isinstance(size, int) and size > len(commits))
+    ):
+        return True
+    for item in commits:
+        commit = object_value(item)
+        for field in ("added", "modified", "removed"):
+            paths = commit.get(field)
+            if (
+                not isinstance(paths, list)
+                or any(not isinstance(path, str) for path in paths)
+                or source.path in paths
+            ):
+                return True
+    return False
+
+
+def _repository_endpoint(owner: str, name: str) -> str:
+    if not _OWNER.fullmatch(owner) or not _REPOSITORY.fullmatch(name) or name in {".", ".."}:
+        raise SourceAdapterError("Некорректное имя репозитория GitHub")
+    return f"/repos/{owner}/{name}"
+
+
+def _repository_id(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 < value < 2**63:
+        raise SourceAdapterError("GitHub не вернул идентификатор репозитория")
+    return value
+
+
+def _is_public(repository: dict[str, object]) -> bool:
+    return repository.get("private") is False and repository.get("visibility", "public") == "public"
+
+
+def _candidate(repository: dict[str, object]) -> GitHubCandidate:
+    owner = object_value(repository.get("owner")).get("login")
+    name = repository.get("name")
+    branch = repository.get("default_branch")
+    if not isinstance(owner, str) or not isinstance(name, str) or not isinstance(branch, str):
+        raise SourceAdapterError("GitHub не вернул имя репозитория или ветки")
+    _repository_endpoint(owner, name)
+    _encoded_path(branch)
+    return GitHubCandidate(
+        _repository_id(repository.get("id")),
+        owner,
+        name,
+        branch,
+        f"https://github.com/{owner}/{name}",
+    )
+
+
+def _encoded_path(value: str) -> str:
+    parts = value.split("/")
+    if (
+        any(part in {"", ".", ".."} for part in parts)
+        or any(ord(character) < 32 or character == "\\" for character in value)
+        or len(value) > 1000
+    ):
+        raise SourceAdapterError("Некорректная ветка или путь GitHub")
+    return "/".join(quote(part, safe="") for part in parts)
+
+
+def _commit_sha(value: object) -> str:
+    if not isinstance(value, str) or not _SHA.fullmatch(value):
+        raise SourceAdapterError("GitHub не вернул полный SHA коммита")
+    return value
+
+
+def _next_page(value: str | None, *, endpoint: str, current: int) -> int | None:
+    match = _NEXT_LINK.search(value or "")
+    if match is None:
+        return None
+    try:
+        url = urlsplit(match[1])
+        query = parse_qs(url.query, max_num_fields=10)
+        pages = query.get("page", [])
+        if (
+            url.scheme != "https"
+            or url.netloc != "api.github.com"
+            or (url.path.casefold() != endpoint.casefold() and not _USER_REPOS.fullmatch(url.path))
+            or len(pages) != 1
+            or not pages[0].isascii()
+            or not pages[0].isdecimal()
+            or not current < int(pages[0]) <= 10_000
+        ):
+            raise ValueError
+    except ValueError as error:
+        raise SourceAdapterError("GitHub вернул некорректную ссылку следующей страницы") from error
+    return int(pages[0])
+
+
+def _github_retry_at(response: AdapterResponse) -> datetime | None:
+    seconds = response.header("retry-after")
+    if seconds is not None and seconds.isascii() and seconds.isdecimal() and len(seconds) <= 8:
+        return datetime.fromtimestamp(datetime.now(UTC).timestamp() + int(seconds), UTC)
+    reset = response.header("x-ratelimit-reset")
+    if reset is not None and reset.isascii() and reset.isdecimal() and len(reset) <= 11:
+        return datetime.fromtimestamp(int(reset), UTC)
+    return None
+
+
+def _decode_file(body: bytes, path: str) -> str:
+    file = object_value(json_value(body))
+    encoded = file.get("content")
+    size = file.get("size")
+    if (
+        file.get("type") != "file"
+        or file.get("path") != path
+        or file.get("encoding") != "base64"
+        or not isinstance(encoded, str)
+        or not isinstance(size, int)
+        or isinstance(size, bool)
+        or not 0 <= size <= _MAX_FILE_BYTES
+    ):
+        raise SourceAdapterError("GitHub вернул неподдерживаемый формат ченджлога")
+    try:
+        decoded = base64.b64decode("".join(encoded.split()), validate=True)
+        if len(decoded) != size:
+            raise ValueError
+        return decoded.decode("utf-8-sig")
+    except (ValueError, UnicodeError, binascii.Error) as error:
+        raise SourceAdapterError("Некорректная кодировка ченджлога GitHub") from error
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    line: int
+    title: str
+    date_only: bool
+
+
+def _entries(lines: list[str]) -> Iterator[_Entry]:
+    fence: str | None = None
+    section = False
+    for index, line in enumerate(lines):
+        fence_match = _FENCE.match(line)
+        if fence_match:
+            marker = fence_match[1]
+            if fence is None:
+                fence = marker
+            elif marker.startswith(fence):
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        heading = _SECTION.fullmatch(line)
+        if heading:
+            section = True
+            title = heading[1].strip()
+            if title:
+                yield _Entry(index, title, bool(re.fullmatch(r"\[?\d{4}-\d{2}-\d{2}\]?", title)))
+        elif not section and (item := _LIST_ITEM.fullmatch(line)):
+            title = item[1].strip()
+            yield _Entry(index, title if _LEADING_DATE.match(title) else "", True)
+
+
+def _changelog_records(
+    document: str, base: str, *, include_content: bool
+) -> tuple[SourceRecord, ...]:
+    lines = document.splitlines()
+    entries = list(_entries(lines))
+    names = Counter(entry.title.casefold() for entry in entries)
+    records: dict[str, SourceRecord] = {}
+    for index, entry in enumerate(entries):
+        if not entry.title:
+            continue
+        stop = entries[index + 1].line if index + 1 < len(entries) else len(lines)
+        while stop > entry.line + 1 and not lines[stop - 1].strip():
+            stop -= 1
+        body = "\n".join(lines[entry.line : stop]).strip()
+        revision = revision_digest(body)
+        identity = entry.title.casefold()
+        if entry.date_only or names[identity] > 1:
+            identity = revision_digest(identity, revision)
+        external_id = revision_digest("github-changelog", identity)
+        published_at = _published_at(entry.title)
+        start = entry.line + 1
+        anchor = f"L{start}" if start == stop else f"L{start}-L{stop}"
+        title = text_value(entry.title, max_length=300)
+        if not include_content and _LIST_ITEM.fullmatch(lines[entry.line]):
+            date_label = published_at.date().isoformat() if published_at is not None else ""
+            title = f"Запись ченджлога {date_label}".strip()
+        records.setdefault(
+            external_id,
+            SourceRecord(
+                external_id=external_id,
+                revision=revision,
+                url=https_url(f"{base}#{anchor}"),
+                published_at=published_at,
+                title=title,
+                text=text_value(body, max_length=100_000) if include_content else None,
+            ),
+        )
+    if not records or len(records) > _MAX_RECORDS:
+        raise SourceAdapterError("В ченджлоге нет записей или превышен лимит первичного импорта")
+    return tuple(records.values())
+
+
+def _published_at(heading: str) -> datetime | None:
+    if (
+        heading.lstrip("[")
+        .casefold()
+        .startswith(("unreleased", "ещё не выпущено", "еще не выпущено"))
+    ):
+        return None
+    match = _ISO_DATE.search(heading)
+    if match is None:
+        return None
+    try:
+        return datetime.combine(date.fromisoformat(match[1]), time(), tzinfo=UTC)
+    except ValueError:
+        return None
