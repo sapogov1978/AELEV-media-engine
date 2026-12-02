@@ -182,11 +182,11 @@ async def fail(
     job.updated_at = now
     if can_retry:
         job.available_at = now + retry_delay(job.attempts)
-        if retry_at is not None:
-            job.available_at = max(job.available_at, as_utc(retry_at))
         _clear_lease(job, JobState.QUEUED)
     else:
         _clear_lease(job, JobState.DEAD_LETTER)
+    if retry_at is not None:
+        job.available_at = max(job.available_at, as_utc(retry_at))
     return True
 
 

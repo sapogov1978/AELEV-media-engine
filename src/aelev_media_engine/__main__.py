@@ -11,6 +11,7 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.job_handlers import JOB_HANDLERS, PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
+from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import run_batch
 
 
@@ -22,6 +23,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
             max_jobs=args.max_jobs,
             max_seconds=args.max_seconds,
             lease_for=timedelta(seconds=args.lease_seconds),
+            schedule_due=enqueue_due_polls,
         )
         if args.once or result.claimed or result.exhausted or result.timed_out:
             print(json.dumps(asdict(result)), flush=True)

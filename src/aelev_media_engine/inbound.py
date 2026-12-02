@@ -20,6 +20,7 @@ from starlette.requests import ClientDisconnect
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import Clock, run_batch
 
 TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -151,6 +152,7 @@ def build_inbound_router(
                 max_jobs=settings.tick_max_jobs,
                 max_seconds=settings.tick_max_seconds,
                 clock=clock,
+                schedule_due=enqueue_due_polls,
             )
         except SQLAlchemyError:
             raise HTTPException(503, "Обработка очереди недоступна") from None

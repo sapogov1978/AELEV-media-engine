@@ -248,6 +248,7 @@ async def update_source(
         source.credential_id = None
         source.cursor = None
         source.last_read_at = None
+        source.poll_job_id = None
         source.initial_completed_at = None
         if source.status == SourceStatus.ACTIVE:
             source.status = SourceStatus.PAUSED.value

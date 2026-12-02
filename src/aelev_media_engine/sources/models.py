@@ -60,6 +60,9 @@ class Source(Base):
     permissions: Mapped[list[str]] = mapped_column(ARRAY(String(5)))
     credential_id: Mapped[UUID | None] = mapped_column(ForeignKey("credentials.id"))
     poll_interval_seconds: Mapped[int | None]
+    poll_job_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("jobs.id", name="fk_sources_poll_job", ondelete="SET NULL")
+    )
     cursor: Mapped[str | None] = mapped_column(String(2048))
     policy_version: Mapped[int]
     observation_number: Mapped[int] = mapped_column(BigInteger)

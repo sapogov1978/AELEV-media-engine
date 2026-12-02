@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 type Handler = Callable[[AsyncSession, Lease], Awaitable[None]]
 type Clock = Callable[[], datetime]
+type ScheduleDue = Callable[[AsyncSession, datetime, int], Awaitable[None]]
 type Prepare = Callable[[async_sessionmaker[AsyncSession], Lease], Awaitable[Handler]]
 
 
@@ -73,6 +74,7 @@ async def run_batch(
     max_seconds: float = 30,
     lease_for: timedelta = timedelta(seconds=60),
     clock: Clock = utc_now,
+    schedule_due: ScheduleDue | None = None,
 ) -> BatchResult:
     """Обработать ограниченную порцию задач с транзакционным завершением."""
     if max_jobs < 1 or not isfinite(max_seconds) or max_seconds <= 0:
@@ -81,6 +83,9 @@ async def run_batch(
     result = BatchResult()
     try:
         async with asyncio.timeout(max_seconds):
+            if schedule_due is not None:
+                async with sessions.begin() as session:
+                    await schedule_due(session, clock(), max_jobs)
             for _ in range(max_jobs):
                 async with sessions.begin() as session:
                     claimed = await claim_next(
