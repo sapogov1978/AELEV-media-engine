@@ -10,6 +10,7 @@ AELEV Media Engine помогает редакции AELEV готовить, п�
 
 - [Техническая спецификация](SPEC.md)
 - [Карта репозитория](INDEX.md)
+- [Очередь целей и параллельный запуск агентов](GOALS.md)
 - [План разработки и приёмки](docs/implementation-plan.md)
 - [Установка инструментов для разработки](docs/development.md)
 - [Развёртывание Render Free, Neon и Cloudflare Workers](docs/render-pilot.md)
