@@ -9,9 +9,6 @@ if git diff --cached --quiet; then
     exit 0
 fi
 
-git diff --cached --check
-python3 tools/check_documentation.py
-
 for tool in graphify rms-memory; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '[pre-commit] Команда %s отсутствует в PATH.\n' "$tool" >&2
@@ -26,6 +23,13 @@ if [ -z "$rms_scope" ]; then
     exit 1
 fi
 
+python3 tools/update_changelog.py
+git diff --cached --check
+python3 tools/check_documentation.py
+
+printf '[pre-commit] Синхронизация хранилища RMS проекта AELEVMediaEngine.\n'
+rms-memory sync --scope "$rms_scope"
+
 printf '[pre-commit] Обновление структурного графа Graphify.\n'
 if [ -s graphify-out/graph.json ]; then
     graphify update .
@@ -37,6 +41,3 @@ if ! git diff --cached --quiet -- '*.md' '*.mmd' '*.rst'; then
     printf '1\n' > graphify-out/needs_update
     graphify check-update .
 fi
-
-printf '[pre-commit] Синхронизация хранилища RMS проекта AELEVMediaEngine.\n'
-rms-memory sync --scope "$rms_scope"
