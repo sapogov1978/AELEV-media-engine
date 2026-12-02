@@ -7,6 +7,7 @@ from aelev_media_engine import inbound_models, job_models  # noqa: F401
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine
 from aelev_media_engine.editorial import models as editorial_models  # noqa: F401
+from aelev_media_engine.editorial import review_models  # noqa: F401
 from aelev_media_engine.security import models  # noqa: F401
 from aelev_media_engine.sources import models as source_models  # noqa: F401
 

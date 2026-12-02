@@ -131,12 +131,22 @@ def _normal_origin(origin: DraftOrigin) -> DraftOrigin:
     )
 
 
+def check_external_freshness(
+    kind: MaterialKind, published_at: datetime | None, now: datetime
+) -> None:
+    if (
+        kind is MaterialKind.EXTERNAL
+        and published_at is not None
+        and published_at <= now - _EXTERNAL_LIFETIME
+    ):
+        raise DraftConflict("Срок актуальности внешнего материала истёк")
+
+
 async def _resolve_origin(
     session: AsyncSession, origin: DraftOrigin, *, now: datetime
 ) -> DraftOrigin:
     if origin.source_revision_id is None:
-        if origin.published_at is not None and origin.published_at <= now - _EXTERNAL_LIFETIME:
-            raise DraftConflict("Срок актуальности внешнего материала истёк")
+        check_external_freshness(origin.kind, origin.published_at, now)
         return origin
 
     from aelev_media_engine.sources.editorial import get_editorial_source

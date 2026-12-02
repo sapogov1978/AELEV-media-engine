@@ -11,6 +11,7 @@ from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.editorial.api import build_editorial_router
+from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
@@ -44,13 +45,17 @@ def create_app(
             {"name": "webhooks", "description": "Входящие события внешних интеграций."},
             {"name": "internal-sources", "description": "Репозитории и новости разработки AELEV."},
             {"name": "external-sources", "description": "Сторонние каналы, ленты, сайты и ссылки."},
-            {"name": "content", "description": "Приём материалов, черновики и языковые версии."},
+            {
+                "name": "content",
+                "description": "Приём материалов, языковые версии и редакторская проверка.",
+            },
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_editorial_router(sessions))
+    app.include_router(build_review_router(sessions))
     app.include_router(
         build_inbound_router(
             sessions,

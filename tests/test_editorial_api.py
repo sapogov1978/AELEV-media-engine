@@ -309,3 +309,31 @@ async def test_editorial_upgrade_preserves_existing_queue(postgres_schema: Setti
     run_cli(postgres_schema, "alembic", "upgrade", "head")
     run_cli(postgres_schema, "alembic", "check")
     assert json.loads(run_cli(postgres_schema, *probe)) == {"id": before["id"], "created": False}
+
+
+@pytest.mark.postgres
+async def test_review_upgrade_preserves_existing_draft(postgres_schema: Settings) -> None:
+    run_cli(postgres_schema, "alembic", "upgrade", "0007_editorial_drafts")
+    app = create_app(
+        postgres_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        created = await client.post(
+            _CONTENT,
+            headers=csrf(client),
+            json={"language": "ru", "text": "Черновик до обновления."},
+        )
+        assert created.status_code == 201, created.text
+        saved = created.json()
+        url = f"{_CONTENT}/{saved['id']}"
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        assert (await client.get("/readyz")).status_code == 200
+        assert (await client.get(url)).json() == saved
+        review = await client.get(url + "/review")
+        assert review.status_code == 200, review.text
+        assert review.json()["decision"] is None
