@@ -17,6 +17,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import (
     MAX_TELEGRAM_USER_ID,
@@ -211,7 +212,7 @@ def build_security_router(
         raise ValueError("Некорректная конфигурация токена начальной настройки")
     router = APIRouter(prefix="/api/v1/auth", tags=["authorization"])
 
-    @router.post("/bootstrap", status_code=201)
+    @router.post("/bootstrap", status_code=201, openapi_extra=json_request_body(BootstrapRequest))
     async def bootstrap(request: Request) -> ActorResponse:
         if bootstrap_bytes is None:
             raise HTTPException(404, "Начальная настройка недоступна")
@@ -242,7 +243,7 @@ def build_security_router(
                 now=utc_now(),
             )
 
-    @router.post("/login")
+    @router.post("/login", openapi_extra=json_request_body(LoginRequest))
     async def login(request: Request, response: Response) -> SessionResponse:
         now = utc_now()
         if not await take_authentication_slots(
@@ -327,7 +328,7 @@ def build_security_router(
         response.headers["Cache-Control"] = "no-store"
         return result
 
-    @router.post("/actors", status_code=201)
+    @router.post("/actors", status_code=201, openapi_extra=json_request_body(ActorCreateRequest))
     async def add_actor(request: Request) -> ActorResponse:
         async with sessions() as probe:
             await _require_administrator(probe, request, now=utc_now(), mutation=True)
@@ -350,7 +351,7 @@ def build_security_router(
         except IntegrityError:
             raise HTTPException(409, "Логин или идентификатор Telegram уже используется") from None
 
-    @router.patch("/actors/{actor_id}")
+    @router.patch("/actors/{actor_id}", openapi_extra=json_request_body(ActorUpdateRequest))
     async def update_actor(actor_id: str, request: Request) -> ActorResponse:
         try:
             subject_id = UUID(actor_id)

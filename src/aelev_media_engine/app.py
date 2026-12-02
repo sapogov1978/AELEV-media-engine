@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
@@ -35,6 +36,7 @@ def create_app(
     app = FastAPI(
         title="AELEV Media Engine",
         lifespan=lifespan,
+        docs_url=None,
         openapi_tags=[
             {"name": "default", "description": "Проверки состояния сервиса."},
             {"name": "authorization", "description": "Учётные записи, роли и сессии сервиса."},
@@ -72,4 +74,5 @@ def create_app(
             return JSONResponse({"status": "not_ready"}, status_code=503)
         return JSONResponse({"status": "ready"})
 
+    install_api_docs(app)
     return app
