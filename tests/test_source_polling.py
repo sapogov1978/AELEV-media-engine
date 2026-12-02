@@ -8,8 +8,9 @@ from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_integration import TICK_SECRET, tick_headers
-from test_source_provider_flow import SOURCE_API, _confirm, _editor
+from test_source_provider_flow import SOURCE_API, _confirm, _editor, _source_revisions
 from test_source_provider_flow import source_client as source_client
 
 from aelev_media_engine import source_sync
@@ -52,7 +53,10 @@ async def _register(
 
 @pytest.mark.postgres
 async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
-    source_client: AsyncClient, migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
+    source_client: AsyncClient,
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     feed_id = await _register(source_client, headers, adapter="rss", name="feed", poll_seconds=120)
@@ -61,7 +65,9 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     paused_id = await _register(source_client, headers, adapter="web", name="paused")
     for source_id in (feed_id, page_id, paused_id):
         await _confirm(source_client, str(source_id), headers)
-    paused = await source_client.post(f"{SOURCE_API}/{paused_id}/pause", headers=headers)
+    paused = await source_client.patch(
+        f"{SOURCE_API}/{paused_id}", headers=headers, json={"status": "paused"}
+    )
     assert paused.status_code == 200
 
     observed: list[tuple[UUID, str | None]] = []
@@ -138,8 +144,8 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     assert len(observed) == 3
     refreshed = await source_client.get(f"{SOURCE_API}/{feed_id}")
     assert refreshed.json()["cursor"] != first
-    revisions = await source_client.get(f"{SOURCE_API}/{feed_id}/revisions")
-    assert {item["external_id"] for item in revisions.json()} == {"first", "second"}
+    revisions = await _source_revisions(database_sessions, str(feed_id))
+    assert {item.external_id for item in revisions} == {"first", "second"}
 
 
 @pytest.mark.postgres

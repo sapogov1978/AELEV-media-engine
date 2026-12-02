@@ -129,6 +129,7 @@ async def register_source(
     *,
     principal: Principal | None = None,
     now: datetime | None = None,
+    restore_archived: bool = False,
 ) -> Source:
     """Редактор или адаптер может предложить кандидат для последующего подтверждения."""
     if principal is not None:
@@ -162,6 +163,16 @@ async def register_source(
     existing = await get_source_by_external_id(session, draft.adapter, draft.external_id)
     if existing is None or existing.kind != draft.kind:
         raise SourceConflict("Подключение уже используется")
+    if restore_archived and principal is not None:
+        existing = await get_source(session, existing.id, lock=True)
+        if existing.status == SourceStatus.ARCHIVED:
+            existing.display_name = draft.display_name
+            existing.url = draft.url
+            existing.poll_interval_seconds = draft.poll_interval_seconds
+            existing.status = SourceStatus.CANDIDATE.value
+            existing.permissions = []
+            _reset_source_access(existing)
+            _record_policy_change(session, existing, "restored", principal, now)
     return existing
 
 
@@ -199,6 +210,17 @@ async def confirm_source(
     source = await get_source(session, source_id, lock=True)
     if source.status == SourceStatus.ARCHIVED:
         raise SourceConflict("Архивный источник")
+    previous = _policy(source)
+    previous_credential_id = source.credential_id
+    await _confirm_source_policy(session, source, confirmation, now)
+    if previous != _policy(source) or previous_credential_id != source.credential_id:
+        _record_policy_change(session, source, "confirmed", principal, now)
+    return source
+
+
+async def _confirm_source_policy(
+    session: AsyncSession, source: Source, confirmation: SourceConfirmation, now: datetime
+) -> None:
     access = confirmation.access
     if access is not SourceAccess.PUBLIC and source.kind == SourceKind.DEVELOPMENT:
         raise SourcePermissionDenied("Репозиторий разработки должен быть публичным")
@@ -222,15 +244,19 @@ async def confirm_source(
         if selected is not None and selected >= DEVELOPMENT_SOURCE_COUNT:
             raise SourceConflict("Пять репозиториев разработки уже выбраны")
 
-    previous = _policy(source)
-    previous_credential_id = source.credential_id
     source.access = access.value
     source.status = SourceStatus.ACTIVE.value
     source.permissions = sorted(operation.value for operation in confirmation.permissions)
     source.credential_id = confirmation.credential_id
-    if previous != _policy(source) or previous_credential_id != source.credential_id:
-        _record_policy_change(session, source, "confirmed", principal, now)
-    return source
+
+
+def _reset_source_access(source: Source) -> None:
+    source.access = SourceAccess.UNVERIFIED.value
+    source.credential_id = None
+    source.cursor = None
+    source.last_read_at = None
+    source.poll_job_id = None
+    source.initial_completed_at = None
 
 
 async def update_source(
@@ -240,47 +266,63 @@ async def update_source(
     principal: Principal,
     *,
     now: datetime | None = None,
+    kind: SourceKind | None = None,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
-    source = await get_source(session, source_id, lock=True)
+    now = _now(now)
+    if update.confirms_access and kind is not SourceKind.EXTERNAL:
+        await session.execute(select(func.pg_advisory_xact_lock(_DEVELOPMENT_SELECTION_LOCK)))
+    source = await get_source(session, source_id, lock=True, kind=kind)
     if source.status == SourceStatus.ARCHIVED:
-        raise SourceConflict("Архивный источник")
+        raise SourceNotFound("Источник не найден")
     previous = _policy(source)
+    previous_credential_id = source.credential_id
     if update.display_name is not None:
         source.display_name = update.display_name
     if update.url is not None and update.url != source.url:
         if source.kind == SourceKind.DEVELOPMENT:
             _require_development_source(source.adapter, update.url)
         source.url = update.url
-        source.access = SourceAccess.UNVERIFIED.value
-        source.credential_id = None
-        source.cursor = None
-        source.last_read_at = None
-        source.poll_job_id = None
-        source.initial_completed_at = None
+        _reset_source_access(source)
         if source.status == SourceStatus.ACTIVE:
             source.status = SourceStatus.PAUSED.value
     if update.permissions is not None:
         source.permissions = sorted(operation.value for operation in update.permissions)
     if "poll_interval_seconds" in update.model_fields_set:
         source.poll_interval_seconds = update.poll_interval_seconds
-    if previous != _policy(source):
-        _record_policy_change(session, source, "updated", principal, _now(now))
+    action = "updated"
+    if update.status is SourceStatus.PAUSED:
+        if source.status not in {SourceStatus.ACTIVE, SourceStatus.PAUSED}:
+            raise SourceConflict("Приостановка доступна для активного источника")
+        source.status = SourceStatus.PAUSED.value
+        action = "paused"
+    elif update.access is SourceAccess.REVOKED:
+        _revoke_source_policy(source)
+        action = "access_revoked"
+    elif update.access is not None:
+        credential = update.credential_id
+        if "credential_id" not in update.model_fields_set and update.access == source.access:
+            credential = source.credential_id
+        await _confirm_source_policy(
+            session,
+            source,
+            SourceConfirmation(
+                access=update.access,
+                permissions=frozenset(SourceOperation(value) for value in source.permissions),
+                credential_id=credential,
+            ),
+            now,
+        )
+        action = "confirmed"
+    if previous != _policy(source) or previous_credential_id != source.credential_id:
+        _record_policy_change(session, source, action, principal, now)
     return source
 
 
-async def pause_source(
-    session: AsyncSession, source_id: UUID, principal: Principal, *, now: datetime | None = None
-) -> Source:
-    authorize(principal, Action.MANAGE_SOURCES)
-    source = await get_source(session, source_id, lock=True)
-    if source.status == SourceStatus.PAUSED:
-        return source
-    if source.status != SourceStatus.ACTIVE:
-        raise SourceConflict("Приостановка доступна для активного источника")
-    source.status = SourceStatus.PAUSED.value
-    _record_policy_change(session, source, "paused", principal, _now(now))
-    return source
+def _revoke_source_policy(source: Source) -> None:
+    source.access = SourceAccess.REVOKED.value
+    if source.status == SourceStatus.ACTIVE:
+        source.status = SourceStatus.PAUSED.value
 
 
 async def revoke_source_access(
@@ -295,18 +337,21 @@ async def revoke_source_access(
     source = await get_source(session, source_id, lock=True)
     if source.status == SourceStatus.ARCHIVED or source.access == SourceAccess.REVOKED:
         return source
-    source.access = SourceAccess.REVOKED.value
-    if source.status == SourceStatus.ACTIVE:
-        source.status = SourceStatus.PAUSED.value
+    _revoke_source_policy(source)
     _record_policy_change(session, source, "access_revoked", principal, _now(now))
     return source
 
 
 async def archive_source(
-    session: AsyncSession, source_id: UUID, principal: Principal, *, now: datetime | None = None
+    session: AsyncSession,
+    source_id: UUID,
+    principal: Principal,
+    *,
+    now: datetime | None = None,
+    kind: SourceKind | None = None,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
-    source = await get_source(session, source_id, lock=True)
+    source = await get_source(session, source_id, lock=True, kind=kind)
     if source.status != SourceStatus.ARCHIVED:
         source.status = SourceStatus.ARCHIVED.value
         _record_policy_change(session, source, "archived", principal, _now(now))

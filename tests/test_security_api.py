@@ -251,10 +251,10 @@ async def test_bearer_api_and_cookie_sessions_are_separate(client: AsyncClient) 
     assert token.json()["token_type"] == "Bearer" and token.json()["expires_in"] == 900
     bearer = token.json()["access_token"]
     headers = {"Authorization": f"Bearer {bearer}"}
-    assert (await client.get("/api/v1/sources", headers=headers)).status_code == 200
+    assert (await client.get("/api/v1/sources/external", headers=headers)).status_code == 200
     assert (await client.get(_BASE + "/actors", headers=headers)).status_code == 200
     response = await client.post(
-        "/api/v1/sources",
+        "/api/v1/sources/external",
         headers=headers,
         json={
             "adapter": "rss",
@@ -304,7 +304,7 @@ async def test_bearer_respects_roles_expiry_and_password_change(
         "login"
     ] == "writer"
     assert (await client.get(_BASE + "/actors", headers=headers)).status_code == 403
-    assert (await client.get("/api/v1/sources", headers=headers)).status_code == 403
+    assert (await client.get("/api/v1/sources/external", headers=headers)).status_code == 403
 
     engine = create_engine(migrated_schema)
     try:

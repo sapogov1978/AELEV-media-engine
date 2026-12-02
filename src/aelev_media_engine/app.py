@@ -13,7 +13,6 @@ from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
-from aelev_media_engine.source_sync import build_source_sync_router
 from aelev_media_engine.sources.api import build_source_router
 from aelev_media_engine.sources.schemas import SourceKind
 
@@ -47,9 +46,8 @@ def create_app(
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
-    for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL, None):
+    for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
-        app.include_router(build_source_sync_router(sessions, kind=kind))
     app.include_router(
         build_inbound_router(
             sessions,

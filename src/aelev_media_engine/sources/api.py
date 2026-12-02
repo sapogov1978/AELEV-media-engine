@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,20 +13,13 @@ from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
-from aelev_media_engine.sources.models import Source, SourceHistory
+from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
-    DevelopmentHistory,
-    ManualImport,
     SourceAccess,
-    SourceConfirmation,
     SourceDraft,
-    SourceHistoryView,
-    SourceImportBatch,
-    SourceImportResult,
     SourceKind,
     SourceOperation,
     SourceRegistration,
-    SourceRevisionView,
     SourceStatus,
     SourceUpdate,
     SourceView,
@@ -36,15 +29,8 @@ from aelev_media_engine.sources.service import (
     SourceNotFound,
     SourcePermissionDenied,
     archive_source,
-    confirm_source,
-    development_history,
     get_source,
-    import_manual_source,
-    import_source_batch,
-    pause_source,
-    read_source_revisions,
     register_source,
-    revoke_source_access,
     update_source,
 )
 
@@ -95,26 +81,15 @@ def source_view(source: Source) -> SourceView:
     )
 
 
-def source_router(kind: SourceKind | None) -> APIRouter:
-    prefix = "/api/v1/sources"
-    if kind is None:
-        return APIRouter(prefix=prefix, include_in_schema=False)
-    segment = "internal" if kind is SourceKind.DEVELOPMENT else "external"
-    return APIRouter(prefix=f"{prefix}/{segment}", tags=[f"{segment}-sources"])
-
-
 def build_source_router(
-    sessions: async_sessionmaker[AsyncSession], *, kind: SourceKind | None
+    sessions: async_sessionmaker[AsyncSession], *, kind: SourceKind
 ) -> APIRouter:
-    router = source_router(kind)
+    section = "internal" if kind is SourceKind.DEVELOPMENT else "external"
+    router = APIRouter(prefix=f"/api/v1/sources/{section}", tags=[f"{section}-sources"])
 
     @asynccontextmanager
     async def editor(
-        request: Request,
-        bearer: BearerCredentials,
-        *,
-        source_id: UUID | None = None,
-        mutation: bool = False,
+        request: Request, bearer: BearerCredentials, *, mutation: bool = False
     ) -> AsyncIterator[tuple[AsyncSession, Principal]]:
         try:
             async with sessions.begin() as session:
@@ -122,8 +97,6 @@ def build_source_router(
                     session, request, bearer, now=utc_now(), mutation=mutation
                 )
                 authorize(principal, Action.MANAGE_SOURCES)
-                if kind is not None and source_id is not None:
-                    await get_source(session, source_id, kind=kind)
                 yield session, principal
         except (AuthorizationError, SourcePermissionDenied) as error:
             raise HTTPException(403, str(error)) from None
@@ -132,173 +105,68 @@ def build_source_router(
         except SourceConflict as error:
             raise HTTPException(409, str(error)) from None
 
-    list_descriptions = {
-        SourceKind.DEVELOPMENT: (
-            "Репозитории AELEV для новостей разработки. "
-            "Чтобы наполнить список, найдите репозитории через POST /github/discover "
-            "или добавьте известный репозиторий в этом разделе."
-        ),
-        SourceKind.EXTERNAL: (
-            "Сторонние каналы, ленты и сайты. "
-            "В этом разделе можно добавить источник или импортировать ссылку вручную."
-        ),
-    }
-
-    @router.get(
-        "", description=list_descriptions[kind] if kind is not None else "Список источников."
-    )
+    @router.get("", summary="Список источников")
     async def list_sources(
         request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
     ) -> list[SourceView]:
         async with editor(request, bearer) as (session, _):
-            query = (
-                select(Source).order_by(Source.created_at, Source.id).offset(offset).limit(limit)
+            sources = await session.scalars(
+                select(Source)
+                .where(Source.kind == kind, Source.status != SourceStatus.ARCHIVED)
+                .order_by(Source.created_at, Source.id)
+                .offset(offset)
+                .limit(limit)
             )
-            if kind is not None:
-                query = query.where(Source.kind == kind)
-            sources = await session.scalars(query)
             return [source_view(source) for source in sources]
 
     @router.post(
         "",
         status_code=201,
-        openapi_extra=json_request_body(SourceDraft if kind is None else SourceRegistration),
+        summary="Создать источник",
+        openapi_extra=json_request_body(SourceRegistration),
     )
     async def register(request: Request, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, principal):
-            if kind is None:
-                data = await read_source_json(request, SourceDraft)
-            else:
-                registration = await read_source_json(request, SourceRegistration)
-                data = SourceDraft.model_validate({**registration.model_dump(), "kind": kind})
-            return source_view(await register_source(session, data, principal=principal))
+            registration = await read_source_json(request, SourceRegistration)
+            draft = SourceDraft(**registration.model_dump(), kind=kind)
+            return source_view(
+                await register_source(session, draft, principal=principal, restore_archived=True)
+            )
 
-    async def manual_import(request: Request, bearer: BearerCredentials) -> SourceImportResult:
-        async with editor(request, bearer, mutation=True) as (session, principal):
-            data = await read_source_json(request, ManualImport)
-            return await import_manual_source(session, data, principal)
-
-    async def development(
-        request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
-    ) -> DevelopmentHistory:
-        async with editor(request, bearer) as (session, _):
-            return await development_history(session, limit=limit, offset=offset)
-
-    if kind is not SourceKind.DEVELOPMENT:
-        router.add_api_route(
-            "/manual-import",
-            manual_import,
-            methods=["POST"],
-            status_code=202,
-            openapi_extra=json_request_body(ManualImport),
-        )
-    if kind is not SourceKind.EXTERNAL:
-        router.add_api_route(
-            "/development" if kind is None else "/timeline", development, methods=["GET"]
-        )
-
-    @router.get("/{source_id}")
+    @router.get("/{source_id:uuid}", summary="Получить источник")
     async def show(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer) as (session, _):
-            return source_view(await get_source(session, source_id, kind=kind))
+            source = await get_source(session, source_id, kind=kind)
+            if source.status == SourceStatus.ARCHIVED:
+                raise SourceNotFound("Источник не найден")
+            return source_view(source)
 
-    @router.patch("/{source_id}", openapi_extra=json_request_body(SourceUpdate))
+    @router.patch(
+        "/{source_id:uuid}",
+        summary="Изменить источник",
+        description="Укажите access для подтверждения доступа или status: paused для паузы.",
+        openapi_extra=json_request_body(
+            SourceUpdate,
+            examples={
+                "settings": {"summary": "Изменить название", "value": {"display_name": "Источник"}},
+                "activate": {
+                    "summary": "Подтвердить публичный доступ",
+                    "value": {"access": "public"},
+                },
+                "pause": {"summary": "Приостановить сбор", "value": {"status": "paused"}},
+                "revoke": {"summary": "Отозвать доступ", "value": {"access": "revoked"}},
+            },
+        ),
+    )
     async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, source_id=source_id, mutation=True) as (
-            session,
-            principal,
-        ):
+        async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceUpdate)
-            return source_view(await update_source(session, source_id, data, principal))
+            return source_view(await update_source(session, source_id, data, principal, kind=kind))
 
-    @router.post("/{source_id}/confirm", openapi_extra=json_request_body(SourceConfirmation))
-    async def confirm(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, source_id=source_id, mutation=True) as (
-            session,
-            principal,
-        ):
-            data = await read_source_json(request, SourceConfirmation)
-            return source_view(await confirm_source(session, source_id, data, principal))
-
-    @router.post("/{source_id}/pause")
-    async def pause(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, source_id=source_id, mutation=True) as (
-            session,
-            principal,
-        ):
-            return source_view(await pause_source(session, source_id, principal))
-
-    @router.post("/{source_id}/revoke")
-    async def revoke(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, source_id=source_id, mutation=True) as (
-            session,
-            principal,
-        ):
-            return source_view(await revoke_source_access(session, source_id, principal=principal))
-
-    @router.post("/{source_id}/archive")
-    async def archive(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, source_id=source_id, mutation=True) as (
-            session,
-            principal,
-        ):
-            return source_view(await archive_source(session, source_id, principal))
-
-    async def import_batch(
-        request: Request, source_id: UUID, bearer: BearerCredentials
-    ) -> SourceImportResult:
-        async with editor(request, bearer, source_id=source_id, mutation=True) as (session, _):
-            data = await read_source_json(request, SourceImportBatch)
-            if data.source_id != source_id:
-                raise SourceConflict("Источник запроса не совпадает с пакетом")
-            return await import_source_batch(session, data)
-
-    if kind is not SourceKind.DEVELOPMENT:
-        router.add_api_route(
-            "/{source_id}/import",
-            import_batch,
-            methods=["POST"],
-            status_code=202,
-            openapi_extra=json_request_body(SourceImportBatch),
-        )
-
-    @router.get("/{source_id}/history")
-    async def history(
-        request: Request,
-        source_id: UUID,
-        bearer: BearerCredentials,
-        limit: PageSize = 100,
-        offset: PageOffset = 0,
-    ) -> list[SourceHistoryView]:
-        async with editor(request, bearer) as (session, _):
-            await get_source(session, source_id, kind=kind)
-            changes = await session.scalars(
-                select(SourceHistory)
-                .where(SourceHistory.source_id == source_id)
-                .order_by(SourceHistory.version.desc())
-                .offset(offset)
-                .limit(limit)
-            )
-            return [
-                SourceHistoryView(
-                    version=change.version,
-                    action=change.action,
-                    actor_id=change.actor_id,
-                    occurred_at=change.occurred_at,
-                    settings=change.settings,
-                )
-                for change in changes
-            ]
-
-    @router.get("/{source_id}/revisions")
-    async def revisions(
-        request: Request,
-        source_id: UUID,
-        bearer: BearerCredentials,
-        limit: PageSize = 100,
-        offset: PageOffset = 0,
-    ) -> list[SourceRevisionView]:
-        async with editor(request, bearer, source_id=source_id) as (session, _):
-            return await read_source_revisions(session, source_id, limit=limit, offset=offset)
+    @router.delete("/{source_id:uuid}", status_code=204, summary="Удалить источник")
+    async def remove(request: Request, source_id: UUID, bearer: BearerCredentials) -> Response:
+        async with editor(request, bearer, mutation=True) as (session, principal):
+            await archive_source(session, source_id, principal, kind=kind)
+        return Response(status_code=204)
 
     return router

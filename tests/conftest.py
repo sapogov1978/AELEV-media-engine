@@ -6,10 +6,11 @@ from uuid import uuid4
 
 import pytest
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from aelev_media_engine.config import Settings
-from aelev_media_engine.db import create_engine
+from aelev_media_engine.db import create_engine, create_sessions
 
 
 def run_cli(settings: Settings, *args: str) -> str:
@@ -58,3 +59,14 @@ async def postgres_schema() -> AsyncIterator[Settings]:
 def migrated_schema(postgres_schema: Settings) -> Settings:
     run_cli(postgres_schema, "alembic", "upgrade", "head")
     return postgres_schema
+
+
+@pytest.fixture
+async def database_sessions(
+    migrated_schema: Settings,
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = create_engine(migrated_schema)
+    try:
+        yield create_sessions(engine)
+    finally:
+        await engine.dispose()

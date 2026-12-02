@@ -99,17 +99,13 @@ async def test_swagger_serves_login_form_script_and_describes_bearer_api() -> No
         "/api/v1/auth/actors/{actor_id}": "patch",
         "/api/v1/sources/internal": "post",
         "/api/v1/sources/external": "post",
-        "/api/v1/sources/external/manual-import": "post",
-        "/api/v1/sources/internal/github/discover": "post",
         "/api/v1/sources/internal/{source_id}": "patch",
-        "/api/v1/sources/external/{source_id}/confirm": "post",
-        "/api/v1/sources/external/{source_id}/import": "post",
+        "/api/v1/sources/external/{source_id}": "patch",
     }
     for path, method in expected_json.items():
         assert paths[path][method]["requestBody"]["required"]
     models = schema["components"]["schemas"]
-    assert "Request_SourceImportEvent" in models and "Request_SourceOperation" in models
-    assert "requestBody" not in paths["/api/v1/sources/external/{source_id}/sync"]["post"]
+    assert "Request_SourceOperation" in models
     assert "x-aelev-request-definitions" not in json.dumps(schema)
 
 
@@ -129,30 +125,40 @@ async def test_live_process_can_report_unready_database() -> None:
         assert readiness.json() == {"status": "not_ready"}
 
 
-def test_openapi_exposes_separate_source_workflows() -> None:
-    schema = create_app(
-        Settings(database_url=SecretStr("postgresql://editor@localhost/media"))
-    ).openapi()
-    paths = schema["paths"]
-    base = "/api/v1/sources"
-    internal = base + "/internal"
-    external = base + "/external"
-    assert base not in paths
-    assert internal + "/github/discover" in paths
-    assert internal + "/timeline" in paths
-    assert external + "/manual-import" in paths
-    assert internal + "/manual-import" not in paths
-    assert internal + "/{source_id}/import" not in paths
-    assert external + "/github/discover" not in paths
-    assert external + "/timeline" not in paths
-    for path, methods in paths.items():
-        if path.startswith(internal):
-            assert all(method["tags"] == ["internal-sources"] for method in methods.values())
-        elif path.startswith(external):
-            assert all(method["tags"] == ["external-sources"] for method in methods.values())
-    for root in (internal, external):
+async def test_source_sections_only_mount_crud() -> None:
+    app = create_app(Settings(database_url=SecretStr("postgresql://editor@localhost/media")))
+    paths = app.openapi()["paths"]
+    prefix = "/api/v1/sources"
+    expected = {}
+    for section in ("internal", "external"):
+        root = f"{prefix}/{section}"
+        expected[root] = {"get", "post"}
+        expected[root + "/{source_id}"] = {"get", "patch", "delete"}
         body = paths[root]["post"]["requestBody"]["content"]["application/json"]["schema"]
         assert "kind" not in body["properties"]
+        for endpoint in (root, root + "/{source_id}"):
+            assert all(op["tags"] == [f"{section}-sources"] for op in paths[endpoint].values())
+
+    assert {path: set(methods) for path, methods in paths.items() if path.startswith(prefix)} == (
+        expected
+    )
+    source_id = "b098db87-6479-4cad-af2e-3b2d33c7cb9e"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as client:
+        assert (await client.get(prefix)).status_code == 404
+        assert (await client.post(prefix)).status_code == 404
+        assert (await client.get(f"{prefix}/{source_id}")).status_code == 404
+        for root in (prefix, f"{prefix}/internal", f"{prefix}/external"):
+            for suffix in (
+                "development",
+                "timeline",
+                f"{source_id}/history",
+                f"{source_id}/revisions",
+            ):
+                assert (await client.get(f"{root}/{suffix}")).status_code == 404
+            for action in ("confirm", "pause", "revoke", "archive", "import", "sync"):
+                assert (await client.post(f"{root}/{source_id}/{action}")).status_code == 404
+            assert (await client.post(f"{root}/manual-import")).status_code == 404
+            assert (await client.post(f"{root}/github/discover")).status_code == 404
 
 
 def test_openapi_documents_actor_roles_and_update_examples() -> None:

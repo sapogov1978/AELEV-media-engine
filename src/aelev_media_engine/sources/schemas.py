@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -115,14 +115,35 @@ class SourceUpdate(InputModel):
     url: WebURL | None = None
     permissions: frozenset[SourceOperation] | None = None
     poll_interval_seconds: PollInterval | None = None
+    status: Literal[SourceStatus.ACTIVE, SourceStatus.PAUSED] | None = None
+    access: (
+        Literal[
+            SourceAccess.PUBLIC,
+            SourceAccess.AUTHORIZED,
+            SourceAccess.REVOKED,
+            SourceAccess.EDITOR_PROVIDED,
+        ]
+        | None
+    ) = None
+    credential_id: UUID | None = None
+
+    @property
+    def confirms_access(self) -> bool:
+        return self.access is not None and self.access is not SourceAccess.REVOKED
 
     @model_validator(mode="after")
     def validate_patch(self) -> Self:
         if not self.model_fields_set or any(
             field in self.model_fields_set and getattr(self, field) is None
-            for field in ("display_name", "url", "permissions")
+            for field in ("display_name", "url", "permissions", "status", "access")
         ):
             raise ValueError("Укажите изменяемые поля")
+        if self.status is SourceStatus.ACTIVE and not self.confirms_access:
+            raise ValueError("Для активации укажите доступ к источнику")
+        if self.status is SourceStatus.PAUSED and self.access is not None:
+            raise ValueError("При паузе опустите поле access")
+        if "credential_id" in self.model_fields_set and self.access is not SourceAccess.AUTHORIZED:
+            raise ValueError("Учётная запись доступна при авторизованном доступе")
         return self
 
 
@@ -185,14 +206,6 @@ class SourceView(BaseModel):
     policy_version: int
     last_read_at: datetime | None
     initial_completed_at: datetime | None
-
-
-class SourceHistoryView(BaseModel):
-    version: int
-    action: str
-    actor_id: UUID | None
-    occurred_at: datetime
-    settings: dict[str, object]
 
 
 class ImportedSourceRevision(BaseModel):

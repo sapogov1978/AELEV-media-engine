@@ -13,21 +13,25 @@ from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 from test_security_integration import TICK_SECRET, tick_headers
 
 from aelev_media_engine import source_sync
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
+from aelev_media_engine.sources.models import SourceHistory
+from aelev_media_engine.sources.schemas import SourceRevisionView
+from aelev_media_engine.sources.service import read_source_revisions
 
 GITHUB_KEY = "github-fixture-secret"
 TELEGRAM_KEY = "telegram_fixture_secret"
-SOURCE_API = "/api/v1/sources"
+SOURCE_API = "/api/v1/sources/external"
+INTERNAL_API = "/api/v1/sources/internal"
 
 
 @pytest.fixture
@@ -56,13 +60,22 @@ async def _editor(client: AsyncClient) -> dict[str, str]:
     return csrf(client)
 
 
-async def _confirm(client: AsyncClient, source_id: str, headers: dict[str, str]) -> None:
-    response = await client.post(
-        f"{SOURCE_API}/{source_id}/confirm",
+async def _confirm(
+    client: AsyncClient, source_id: str, headers: dict[str, str], *, base: str = SOURCE_API
+) -> None:
+    response = await client.patch(
+        f"{base}/{source_id}",
         headers=headers,
         json={"access": "public", "permissions": ["view"]},
     )
     assert response.status_code == 200, response.text
+
+
+async def _source_revisions(
+    sessions: async_sessionmaker[AsyncSession], source_id: str
+) -> list[SourceRevisionView]:
+    async with sessions.begin() as session:
+        return await read_source_revisions(session, UUID(source_id), limit=100)
 
 
 def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
@@ -75,107 +88,76 @@ def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
 
 
 @pytest.mark.postgres
-async def test_source_workflows_are_scoped_in_api(
-    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_source_crud_is_scoped_in_api(source_client: AsyncClient) -> None:
     headers = await _editor(source_client)
-    internal = f"{SOURCE_API}/internal"
-    external = f"{SOURCE_API}/external"
+    internal, external = INTERNAL_API, SOURCE_API
     for path in (internal, external):
         empty = await source_client.get(path)
         assert empty.status_code == 200 and empty.json() == []
-    calls: list[str] = []
 
-    async def github(scope: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
-        assert scope.provider == "github"
-        assert urlsplit(endpoint).path == "/users/AELEV/repos"
-        calls.append(endpoint)
-        return ExternalResponse(
-            status_code=200,
-            headers={"content-type": "application/json"},
-            body=json.dumps(
-                [
-                    {
-                        "id": 106,
-                        "private": False,
-                        "visibility": "public",
-                        "name": "Example",
-                        "owner": {"login": "AELEV"},
-                        "default_branch": "main",
-                    }
-                ]
-            ).encode(),
-            url=endpoint,
-            content_type="application/json",
-        )
-
-    monkeypatch.setattr(source_sync, "request_external", github)
-    found = await source_client.post(
-        f"{internal}/github/discover", headers=headers, json={"account": "AELEV"}
-    )
-    assert found.status_code == 200, found.text
-    (candidate,) = found.json()["candidates"]
-    internal_id = candidate["id"]
-    assert candidate["kind"] == "development" and candidate["status"] == "candidate"
-
-    rss = {
+    repository = {
+        "adapter": "github",
+        "external_id": "106",
+        "display_name": "AELEV",
+        "url": "https://github.com/AELEV/example/blob/main/CHANGELOG.md",
+    }
+    feed = {
         "adapter": "rss",
         "external_id": "external-feed",
         "display_name": "Внешний источник",
         "url": "https://news.example.test/feed.xml",
     }
-    assert (await source_client.post(internal, headers=headers, json=rss)).status_code == 409
+    assert (await source_client.post(internal, headers=headers, json=feed)).status_code == 409
     invalid = await source_client.post(
-        external, headers=headers, json={**rss, "kind": "development"}
+        external, headers=headers, json={**feed, "kind": "development"}
     )
     assert invalid.status_code == 422
-    created = await source_client.post(external, headers=headers, json=rss)
-    assert created.status_code == 201
-    external_id = created.json()["id"]
-    confirmed = await source_client.post(
-        f"{external}/{external_id}/confirm",
-        headers=headers,
-        json={"access": "public", "permissions": ["view"]},
-    )
-    assert confirmed.status_code == 200
-    manual = await source_client.post(
-        f"{external}/manual-import",
-        headers=headers,
-        json={"source_name": "Материал редактора", "url": "https://example.test/posts/1"},
-    )
-    assert manual.status_code == 202
-    manual_id = manual.json()["source_id"]
 
-    assert {row["id"] for row in (await source_client.get(internal)).json()} == {internal_id}
-    assert {row["id"] for row in (await source_client.get(external)).json()} == {
-        external_id,
-        manual_id,
-    }
-    assert (await source_client.get(f"{internal}/timeline")).status_code == 200
+    ids = {}
+    for path, draft in ((internal, repository), (external, feed)):
+        created = await source_client.post(path, headers=headers, json=draft)
+        assert created.status_code == 201, created.text
+        source = created.json()
+        assert source["kind"] == ("development" if path == internal else "external")
+        assert source["status"] == "candidate"
+        ids[path] = source["id"]
 
-    for path, wrong_id in ((internal, external_id), (external, internal_id)):
-        wrong_source = f"{path}/{wrong_id}"
-        assert (await source_client.get(wrong_source)).status_code == 404
-        assert (await source_client.get(wrong_source + "/revisions")).status_code == 404
+    for path, other, draft in ((internal, external, repository), (external, internal, feed)):
+        source_url = f"{path}/{ids[path]}"
+        assert (await source_client.get(source_url)).json()["id"] == ids[path]
+        assert [row["id"] for row in (await source_client.get(path)).json()] == [ids[path]]
+        wrong = f"{path}/{ids[other]}"
+        assert (await source_client.get(wrong)).status_code == 404
         assert (
-            await source_client.patch(
-                wrong_source, headers=headers, json={"display_name": "Другой"}
-            )
+            await source_client.patch(wrong, headers=headers, json={"access": "public"})
         ).status_code == 404
-        assert (
-            await source_client.post(wrong_source + "/revoke", headers=headers)
-        ).status_code == 404
-        assert (
-            await source_client.post(wrong_source + "/sync", headers=headers)
-        ).status_code == 404
-    assert len(calls) == 1
-    combined = await source_client.get(SOURCE_API)
-    assert {row["id"] for row in combined.json()} == {internal_id, external_id, manual_id}
+        assert (await source_client.delete(wrong, headers=headers)).status_code == 404
+
+        updated = await source_client.patch(
+            source_url, headers=headers, json={"access": "public", "display_name": "Обновлено"}
+        )
+        assert updated.status_code == 200 and updated.json()["status"] == "active"
+        assert updated.json()["display_name"] == "Обновлено"
+        for _ in range(2):
+            removed = await source_client.delete(source_url, headers=headers)
+            assert removed.status_code == 204 and not removed.content
+        assert (await source_client.get(source_url)).status_code == 404
+        assert (await source_client.get(path)).json() == []
+        archived = await source_client.patch(source_url, headers=headers, json={"access": "public"})
+        assert archived.status_code == 404
+
+        restored = await source_client.post(path, headers=headers, json=draft)
+        assert restored.status_code == 201 and restored.json()["id"] == ids[path]
+        assert restored.json()["status"] == "candidate"
+        assert restored.json()["access"] == "unverified"
+        assert restored.json()["cursor"] is None
 
 
 @pytest.mark.postgres
 async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
-    migrated_schema: Settings, source_client: AsyncClient
+    migrated_schema: Settings,
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     candidate = await source_client.post(
@@ -186,7 +168,6 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
             "external_id": "-1001234567890",
             "display_name": "Канал",
             "url": "https://t.me/testchan",
-            "kind": "external",
         },
     )
     assert candidate.status_code == 201, candidate.text
@@ -208,16 +189,13 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     result = json.loads(run_cli(migrated_schema, "aelev_media_engine", "worker", "--once"))
     assert result["claimed"] == result["succeeded"] == 1
 
-    revisions_path = f"{SOURCE_API}/{source_id}/revisions"
-    revisions = (await source_client.get(revisions_path)).json()
+    revisions = await _source_revisions(database_sessions, source_id)
     assert len(revisions) == 1
     current = revisions[0]
-    assert current["url"] == "https://t.me/testchan/25"
-    assert datetime.fromisoformat(current["published_at"]) == datetime.fromtimestamp(
-        1_796_128_000, UTC
-    )
-    assert current["prepared_at"] is not None
-    assert current["text"] is None
+    assert current.url == "https://t.me/testchan/25"
+    assert current.published_at == datetime.fromtimestamp(1_796_128_000, UTC)
+    assert current.prepared_at is not None
+    assert current.text is None
 
     edited_post = {**post, "edit_date": 1_796_128_005}
     edit = await source_client.post(
@@ -228,23 +206,33 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
         path, headers=webhook, json={"update_id": 202, "channel_post": post}
     )
     assert out_of_order.status_code == 202
-    revisions = (await source_client.get(revisions_path)).json()
-    assert {item["revision"] for item in revisions} == {"1796128000:201", "1796128005:203"}
-    assert all(item["published_at"] == current["published_at"] for item in revisions)
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert {item.revision for item in revisions} == {"1796128000:201", "1796128005:203"}
+    assert all(item.published_at == current.published_at for item in revisions)
 
-    withdrawn = await source_client.post(f"{SOURCE_API}/{source_id}/revoke", headers=headers)
+    withdrawn = await source_client.patch(
+        f"{SOURCE_API}/{source_id}", headers=headers, json={"access": "revoked"}
+    )
     assert withdrawn.status_code == 200
     edited = {"update_id": 204, "edited_channel_post": {**post, "edit_date": 1_796_128_006}}
     ignored = await source_client.post(path, headers=webhook, json=edited)
     assert ignored.status_code == 202
-    history = await source_client.get(f"{SOURCE_API}/{source_id}/history")
-    assert history.status_code == 200
-    assert history.json()[0]["action"] == "access_revoked"
+    async with database_sessions() as session:
+        action = await session.scalar(
+            select(SourceHistory.action)
+            .where(SourceHistory.source_id == UUID(source_id))
+            .order_by(SourceHistory.version.desc())
+            .limit(1)
+        )
+    assert action == "access_revoked"
+    assert len(await _source_revisions(database_sessions, source_id)) == 2
 
 
 @pytest.mark.postgres
-async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
-    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, migrated_schema: Settings
+async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     calls: list[str] = []
     head = "a" * 40
@@ -327,39 +315,37 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
-    anonymous = await source_client.post(f"{SOURCE_API}/github/discover", json={"account": "AELEV"})
-    assert anonymous.status_code == 401 and not calls
     headers = await _editor(source_client)
-    discovery = await source_client.post(
-        f"{SOURCE_API}/github/discover", headers=headers, json={"account": "AELEV"}
-    )
-    assert discovery.status_code == 200, discovery.text
-    candidates = discovery.json()["candidates"]
-    assert len(candidates) == 1
-    candidate = candidates[0]
-    assert candidate["status"] == "candidate" and candidate["external_id"] == "106"
-    source_id = candidate["id"]
-    sync = f"{SOURCE_API}/{source_id}/sync"
-    assert (await source_client.post(sync, headers=headers)).status_code == 403
-    await _confirm(source_client, source_id, headers)
-    first = await source_client.post(sync, headers=headers)
-    assert first.status_code == 200, first.text
-    assert first.json()["cursor"] == head
-    assert first.json()["initial_completed_at"]
-    assert first.json()["records"][0]["created"] is True
+    candidates, next_page = await source_sync.discover_github_sources(database_sessions, "AELEV")
+    (candidate,) = candidates
+    assert candidate.status == "candidate" and candidate.external_id == "106" and next_page is None
+    source_id = str(candidate.id)
+    source_url = f"{INTERNAL_API}/{source_id}"
+    assert (await source_client.get(source_url)).json()["status"] == "candidate"
+    waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert waiting.json()["claimed"] == 0
+    await _confirm(source_client, source_id, headers, base=INTERNAL_API)
+    first = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert first.status_code == 200 and first.json()["succeeded"] == 2
+    stored = (await source_client.get(source_url)).json()
+    assert stored["cursor"] == head and stored["initial_completed_at"]
+    (first_revision,) = await _source_revisions(database_sessions, source_id)
 
     head = "b" * 40
     changelog += "\n## 2026-11-01 · Дополнение\n\nЕщё запись\n"
-    second = await source_client.post(sync, headers=headers)
-    assert second.status_code == 200, second.text
-    result = second.json()
-    assert result["cursor"] == head
-    assert [record["created"] for record in result["records"]] == [False, True]
-    assert UUID(result["records"][0]["revision_id"]) == UUID(
-        first.json()["records"][0]["revision_id"]
+    payload = json.dumps(
+        {"repository": repository, "ref": "refs/heads/main", "forced": True}
+    ).encode()
+    pushed = await source_client.post(
+        "/webhooks/github", content=payload, headers=_github_headers(payload)
     )
+    assert pushed.status_code == 202
+    second = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert second.json()["succeeded"] == 2
+    assert (await source_client.get(source_url)).json()["cursor"] == head
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert len(revisions) == 2 and first_revision.id in {revision.id for revision in revisions}
 
-    await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     head = "c" * 40
     changelog += "\n## 2026-12-01 · Из webhook\n\nНовая запись\n"
 
@@ -401,28 +387,26 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
     limited = False
     waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert waiting.json()["claimed"] == 0
-    engine = create_engine(migrated_schema)
-    try:
-        async with create_sessions(engine).begin() as session:
-            job = await session.scalar(
-                select(Job).where(Job.kind == source_sync.SOURCE_REFRESH_KIND)
+    async with database_sessions.begin() as session:
+        job = await session.scalar(
+            select(Job).where(
+                Job.kind == source_sync.SOURCE_REFRESH_KIND, Job.state == JobState.QUEUED
             )
-            assert job is not None and job.state is JobState.QUEUED
-            assert job.available_at >= limited_at + timedelta(seconds=60)
-            job.available_at = datetime.now(UTC)
-    finally:
-        await engine.dispose()
+        )
+        assert job is not None
+        assert job.available_at >= limited_at + timedelta(seconds=60)
+        job.available_at = datetime.now(UTC)
 
     recovered = await source_client.post(
         "/internal/tick", headers=tick_headers(uuid4(), int(time()))
     )
     assert recovered.json()["claimed"] == recovered.json()["succeeded"] == 2
     assert calls[-1].endswith(f"/contents/CHANGELOG.md?ref={head}")
-    active = await source_client.get(f"{SOURCE_API}/{source_id}")
+    active = await source_client.get(source_url)
     assert active.json()["cursor"] == head
-    revisions = await source_client.get(f"{SOURCE_API}/{source_id}/revisions")
-    assert len(revisions.json()) == 3
-    assert any(f"/blob/{head}/" in revision["url"] for revision in revisions.json())
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert len(revisions) == 3
+    assert any(f"/blob/{head}/" in revision.url for revision in revisions)
 
     head = "e" * 40
     changelog += "\n## 2026-12-02 · Доступ отозван во время чтения\n\nТекст\n"
@@ -434,10 +418,10 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
     revoke_during_read = True
     ignored = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert ignored.json()["claimed"] == ignored.json()["succeeded"] == 1
-    active = await source_client.get(f"{SOURCE_API}/{source_id}")
+    active = await source_client.get(source_url)
     assert active.json()["status"] == "paused" and active.json()["access"] == "revoked"
     assert active.json()["cursor"] == "c" * 40
-    assert len((await source_client.get(f"{SOURCE_API}/{source_id}/revisions")).json()) == 3
+    assert len(await _source_revisions(database_sessions, source_id)) == 3
 
 
 @pytest.mark.postgres
@@ -462,7 +446,9 @@ async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
 
     async def transport(operation: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
         assert operation.provider == "rss" and endpoint == feed_url
-        paused = await source_client.post(f"{SOURCE_API}/{source_id}/pause", headers=headers)
+        paused = await source_client.patch(
+            f"{SOURCE_API}/{source_id}", headers=headers, json={"status": "paused"}
+        )
         assert paused.status_code == 200
         return ExternalResponse(
             status_code=200,
@@ -474,7 +460,9 @@ async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
-    interrupted = await source_client.post(f"{SOURCE_API}/{source_id}/sync", headers=headers)
-    assert interrupted.status_code == 403
+    interrupted = await source_client.post(
+        "/internal/tick", headers=tick_headers(uuid4(), int(time()))
+    )
+    assert interrupted.status_code == 200 and interrupted.json()["succeeded"] == 1
     value = (await source_client.get(f"{SOURCE_API}/{source_id}")).json()
     assert value["cursor"] is None and value["status"] == "paused"
