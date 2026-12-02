@@ -57,19 +57,30 @@ class ActorRole(Base):
     )
 
 
+class SessionKind(StrEnum):
+    BROWSER = "browser"
+    BEARER = "bearer"
+
+
 class WebSession(Base):
     __tablename__ = "web_sessions"
     __table_args__ = (
         CheckConstraint("octet_length(token_digest) = 32", name="ck_web_sessions_token_digest"),
         CheckConstraint("octet_length(csrf_digest) = 32", name="ck_web_sessions_csrf_digest"),
         CheckConstraint("expires_at > created_at", name="ck_web_sessions_expiry"),
+        CheckConstraint(
+            "(kind = 'browser' AND csrf_digest IS NOT NULL) "
+            "OR (kind = 'bearer' AND csrf_digest IS NULL)",
+            name="ck_web_sessions_kind",
+        ),
         Index("ix_web_sessions_actor", "actor_id"),
         Index("ix_web_sessions_expiry", "expires_at"),
     )
 
     token_digest: Mapped[bytes] = mapped_column(LargeBinary, primary_key=True)
     actor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
-    csrf_digest: Mapped[bytes] = mapped_column(LargeBinary)
+    kind: Mapped[str] = mapped_column(String(7), server_default=SessionKind.BROWSER.value)
+    csrf_digest: Mapped[bytes | None] = mapped_column(LargeBinary)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

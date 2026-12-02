@@ -50,14 +50,12 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
             assert ("authorization" in tags) == path.startswith("/api/v1/auth/")
 
 
-async def test_swagger_exposes_streamed_json_requests_and_session_instructions() -> None:
+async def test_swagger_exposes_streamed_json_requests_and_native_bearer_auth() -> None:
     app = create_app(Settings(database_url=SecretStr("postgresql://editor@localhost/media")))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="https://test") as client:
         page = await client.get("/docs")
         assert page.status_code == 200
-        assert 'id="swagger-login" method="post"' in page.text
-        assert 'name="password" type="password"' in page.text
-        assert 'id="swagger-logout"' in page.text
+        assert 'id="swagger-ui"' in page.text
         assert (
             "integrity=" in page.text
             and "connect-src 'self'" in page.headers["Content-Security-Policy"]
@@ -65,10 +63,27 @@ async def test_swagger_exposes_streamed_json_requests_and_session_instructions()
         schema = (await client.get("/openapi.json")).json()
 
     paths = schema["paths"]
+    bearer = schema["components"]["securitySchemes"]["Bearer"]
+    assert bearer["type"] == "http" and bearer["scheme"] == "bearer"
+    assert "security" not in paths["/api/v1/auth/token"]["post"]
+    assert "security" not in paths["/api/v1/auth/login"]["post"]
+    assert "security" not in paths["/healthz"]["get"]
+    assert "security" not in paths["/webhooks/telegram"]["post"]
+    for route, operations in paths.items():
+        if route.startswith("/api/v1/sources") or route in {
+            "/api/v1/auth/session",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/actors",
+            "/api/v1/auth/actors/{actor_id}",
+        }:
+            assert all(
+                operation["security"] == [{"Bearer": []}] for operation in operations.values()
+            )
     login = paths["/api/v1/auth/login"]["post"]["requestBody"]["content"]["application/json"]
     assert login["schema"]["required"] == ["login", "password"]
     assert login["schema"]["properties"]["password"]["format"] == "password"
     expected_json = {
+        "/api/v1/auth/token": "post",
         "/api/v1/auth/bootstrap": "post",
         "/api/v1/auth/actors": "post",
         "/api/v1/auth/actors/{actor_id}": "patch",

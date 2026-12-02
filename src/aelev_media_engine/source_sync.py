@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
-from aelev_media_engine.security.api import require_web_session
+from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalRequestError, request_external
 from aelev_media_engine.source_adapters.contracts import (
@@ -139,8 +139,8 @@ async def _read_public_source(source: SourceSnapshot) -> SourceBatch:
     raise SourceAdapterError("Для источника используется другой способ получения событий")
 
 
-async def _editor(session: AsyncSession, request: Request) -> Principal:
-    _, actor = await require_web_session(session, request, now=utc_now(), mutation=True)
+async def _editor(session: AsyncSession, request: Request, bearer: BearerCredentials) -> Principal:
+    _, actor = await require_api_session(session, request, bearer, now=utc_now(), mutation=True)
     try:
         authorize(actor, Action.MANAGE_SOURCES)
     except AuthorizationError:
@@ -255,9 +255,9 @@ def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
     router = APIRouter(prefix="/api/v1/sources", tags=["sources"])
 
     @router.post("/github/discover", openapi_extra=json_request_body(DiscoveryRequest))
-    async def discover_github(request: Request) -> DiscoveryResponse:
+    async def discover_github(request: Request, bearer: BearerCredentials) -> DiscoveryResponse:
         async with sessions() as session:
-            await _editor(session, request)
+            await _editor(session, request, bearer)
         command = await read_source_json(request, DiscoveryRequest)
         adapter = GitHubAdapter(
             _fetch_for("github", command.account, API_ORIGIN, GITHUB_CONTENT_TYPES)
@@ -292,7 +292,7 @@ def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             raise HTTPException(502, "GitHub не вернул список доступных репозиториев") from None
         try:
             async with sessions.begin() as session:
-                actor = await _editor(session, request)
+                actor = await _editor(session, request, bearer)
                 candidates = []
                 for draft in drafts:
                     entry = await register_source(session, draft, principal=actor)
@@ -302,24 +302,26 @@ def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
         return DiscoveryResponse(candidates=candidates, next_page=page.next_page)
 
     @router.post("/{source_id}/sync")
-    async def sync_source(source_id: UUID, request: Request) -> SourceImportResult:
+    async def sync_source(
+        source_id: UUID, request: Request, bearer: BearerCredentials
+    ) -> SourceImportResult:
         try:
             async with sessions() as session:
-                await _editor(session, request)
+                await _editor(session, request, bearer)
                 snapshot = _snapshot(await get_source(session, source_id))
             try:
                 async with asyncio.timeout(20):
                     batch = await _read_public_source(snapshot)
             except SourceUnavailable:
                 async with sessions.begin() as session:
-                    await _editor(session, request)
+                    await _editor(session, request, bearer)
                     await _match_source(session, snapshot)
                     await revoke_source_access(session, source_id)
                 raise HTTPException(
                     409, "Источник приостановлен до подтверждения доступа"
                 ) from None
             async with sessions.begin() as session:
-                await _editor(session, request)
+                await _editor(session, request, bearer)
                 await _match_source(session, snapshot)
                 return await _import_read(session, snapshot, batch)
         except SourceNotFound:

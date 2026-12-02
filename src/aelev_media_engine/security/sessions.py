@@ -13,12 +13,13 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.security.access import Principal, principal_for_actor
-from aelev_media_engine.security.models import Actor, AuthenticationLimit, WebSession
+from aelev_media_engine.security.models import Actor, AuthenticationLimit, SessionKind, WebSession
 
 SESSION_COOKIE = "__Host-aelev-session"
 CSRF_COOKIE = "__Host-aelev-csrf"
 CSRF_HEADER = "X-AELEV-CSRF"
 SESSION_LIFETIME = timedelta(hours=12)
+BEARER_LIFETIME = timedelta(minutes=15)
 ATTEMPT_WINDOW = timedelta(minutes=1)
 
 _HASH_PREFIX = "scrypt-1"
@@ -93,30 +94,47 @@ async def take_authentication_slots(
 async def issue_session(
     session: AsyncSession, actor_id: UUID, previous_token: str | None, *, now: datetime
 ) -> tuple[str, str]:
-    token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(32)
     previous_digest = token_digest(previous_token)
     if previous_digest is not None:
         await session.execute(
             update(WebSession)
-            .where(WebSession.token_digest == previous_digest, WebSession.revoked_at.is_(None))
+            .where(
+                WebSession.token_digest == previous_digest,
+                WebSession.kind == SessionKind.BROWSER,
+                WebSession.revoked_at.is_(None),
+            )
             .values(revoked_at=now)
         )
+    token = await _issue_session(session, actor_id, SessionKind.BROWSER, csrf=csrf, now=now)
+    return token, csrf
+
+
+async def issue_bearer_token(session: AsyncSession, actor_id: UUID, *, now: datetime) -> str:
+    return await _issue_session(session, actor_id, SessionKind.BEARER, csrf=None, now=now)
+
+
+async def _issue_session(
+    session: AsyncSession, actor_id: UUID, kind: SessionKind, *, csrf: str | None, now: datetime
+) -> str:
+    token = secrets.token_urlsafe(32)
+    lifetime = BEARER_LIFETIME if kind is SessionKind.BEARER else SESSION_LIFETIME
     await session.execute(delete(WebSession).where(WebSession.expires_at <= now))
     session.add(
         WebSession(
             token_digest=hashlib.sha256(token.encode("ascii")).digest(),
-            csrf_digest=hashlib.sha256(csrf.encode("ascii")).digest(),
+            kind=kind.value,
+            csrf_digest=token_digest(csrf),
             actor_id=actor_id,
             created_at=now,
-            expires_at=now + SESSION_LIFETIME,
+            expires_at=now + lifetime,
         )
     )
-    return token, csrf
+    return token
 
 
 async def resolve_session(
-    session: AsyncSession, token: str | None, *, now: datetime
+    session: AsyncSession, token: str | None, *, now: datetime, kind: SessionKind
 ) -> tuple[WebSession, Principal] | None:
     digest = token_digest(token)
     if digest is None:
@@ -127,6 +145,7 @@ async def resolve_session(
             .join(Actor, Actor.id == WebSession.actor_id)
             .where(
                 WebSession.token_digest == digest,
+                WebSession.kind == kind,
                 WebSession.revoked_at.is_(None),
                 WebSession.expires_at > now,
                 Actor.enabled.is_(True),
@@ -141,8 +160,10 @@ async def resolve_session(
 
 def valid_csrf(web_session: WebSession, supplied_token: str | None) -> bool:
     supplied_digest = token_digest(supplied_token)
-    return supplied_digest is not None and secrets.compare_digest(
-        web_session.csrf_digest, supplied_digest
+    return (
+        supplied_digest is not None
+        and web_session.csrf_digest is not None
+        and secrets.compare_digest(web_session.csrf_digest, supplied_digest)
     )
 
 

@@ -93,9 +93,11 @@ uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
 
 ## Учётные записи и входящие события SEC-02
 
-Для проверки из браузера откройте `/docs` и войдите через форму над списком методов. Swagger покажет логин действующей учётной записи и кнопку «Выйти». Защищённые операции используют cookie текущего браузера и действующие права учётной записи. Swagger показывает JSON для методов с телом запроса и при изменении данных передаёт CSRF-заголовок для маршрутов Media Engine на том же адресе. Для проверки с другого адреса войдите в Swagger этого окружения.
+Для проверки API откройте `/docs`, выполните `POST /api/v1/auth/token` с логином и паролем своей учётной записи и скопируйте значение `access_token` в стандартную кнопку **Authorize** в поле **Bearer**. Вставляйте только значение токена. Токен действует 15 минут, а после обновления страницы его нужно ввести снова. Проверьте вход через `GET /api/v1/auth/session` и отзовите токен через `POST /api/v1/auth/logout`. [Bearer Authentication в Swagger](https://swagger.io/docs/specification/v3_0/authentication/bearer-authentication/)
 
 Первый администратор создаётся через `POST /api/v1/auth/bootstrap` по HTTPS. Запрос передаёт JSON с `login`, `password`, `bootstrap_token` и необязательным `telegram_user_id`. Токен берётся из защищённой настройки `AELEV_MEDIA_BOOTSTRAP_TOKEN`. Удалите его из конфигурации после инициализации. `POST /api/v1/auth/login` принимает JSON с `login` и `password`, создаёт серверную сессию на 12 часов и устанавливает cookie `__Host-aelev-session` и `__Host-aelev-csrf`. `GET /api/v1/auth/session` показывает текущего актора, `POST /api/v1/auth/logout` отзывает сессию. Для изменяющих команд передайте значение `__Host-aelev-csrf` в заголовке `X-AELEV-CSRF`.
+
+Запросы с явным `Authorization: Bearer <token>` проверяются по выданному Bearer-токену. Запросы с браузерной сессией проверяют cookie и CSRF на изменениях. Смена пароля и отключение учётной записи отзывают все её сессии и токены. Миграция `0006_bearer_sessions` сохраняет существующие браузерные сессии.
 
 Администратор просматривает учётные записи через `GET /api/v1/auth/actors`, создаёт через `POST /api/v1/auth/actors` и обновляет через `PATCH /api/v1/auth/actors/{actor_id}`. В этой же учётной записи хранится числовой ID Telegram-пользователя. [Границы полномочий](security-contracts.md)
 

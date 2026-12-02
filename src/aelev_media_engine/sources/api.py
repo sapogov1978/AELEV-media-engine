@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
-from aelev_media_engine.security.api import require_web_session
+from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.sources.models import Source, SourceHistory
 from aelev_media_engine.sources.schemas import (
     DevelopmentHistory,
@@ -99,12 +99,12 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
 
     @asynccontextmanager
     async def editor(
-        request: Request, *, mutation: bool = False
+        request: Request, bearer: BearerCredentials, *, mutation: bool = False
     ) -> AsyncIterator[tuple[AsyncSession, Principal]]:
         try:
             async with sessions.begin() as session:
-                _, principal = await require_web_session(
-                    session, request, now=utc_now(), mutation=mutation
+                _, principal = await require_api_session(
+                    session, request, bearer, now=utc_now(), mutation=mutation
                 )
                 authorize(principal, Action.MANAGE_SOURCES)
                 yield session, principal
@@ -117,70 +117,72 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
 
     @router.get("")
     async def list_sources(
-        request: Request, limit: PageSize = 100, offset: PageOffset = 0
+        request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
     ) -> list[SourceView]:
-        async with editor(request) as (session, _):
+        async with editor(request, bearer) as (session, _):
             sources = await session.scalars(
                 select(Source).order_by(Source.created_at, Source.id).offset(offset).limit(limit)
             )
             return [source_view(source) for source in sources]
 
     @router.post("", status_code=201, openapi_extra=json_request_body(SourceDraft))
-    async def register(request: Request) -> SourceView:
-        async with editor(request, mutation=True) as (session, principal):
+    async def register(request: Request, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceDraft)
             return source_view(await register_source(session, data, principal=principal))
 
     @router.post("/manual-import", status_code=202, openapi_extra=json_request_body(ManualImport))
-    async def manual_import(request: Request) -> SourceImportResult:
-        async with editor(request, mutation=True) as (session, principal):
+    async def manual_import(request: Request, bearer: BearerCredentials) -> SourceImportResult:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, ManualImport)
             return await import_manual_source(session, data, principal)
 
     @router.get("/development")
     async def development(
-        request: Request, limit: PageSize = 100, offset: PageOffset = 0
+        request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
     ) -> DevelopmentHistory:
-        async with editor(request) as (session, _):
+        async with editor(request, bearer) as (session, _):
             return await development_history(session, limit=limit, offset=offset)
 
     @router.get("/{source_id}")
-    async def show(request: Request, source_id: UUID) -> SourceView:
-        async with editor(request) as (session, _):
+    async def show(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer) as (session, _):
             return source_view(await get_source(session, source_id))
 
     @router.patch("/{source_id}", openapi_extra=json_request_body(SourceUpdate))
-    async def update(request: Request, source_id: UUID) -> SourceView:
-        async with editor(request, mutation=True) as (session, principal):
+    async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceUpdate)
             return source_view(await update_source(session, source_id, data, principal))
 
     @router.post("/{source_id}/confirm", openapi_extra=json_request_body(SourceConfirmation))
-    async def confirm(request: Request, source_id: UUID) -> SourceView:
-        async with editor(request, mutation=True) as (session, principal):
+    async def confirm(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceConfirmation)
             return source_view(await confirm_source(session, source_id, data, principal))
 
     @router.post("/{source_id}/pause")
-    async def pause(request: Request, source_id: UUID) -> SourceView:
-        async with editor(request, mutation=True) as (session, principal):
+    async def pause(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             return source_view(await pause_source(session, source_id, principal))
 
     @router.post("/{source_id}/revoke")
-    async def revoke(request: Request, source_id: UUID) -> SourceView:
-        async with editor(request, mutation=True) as (session, principal):
+    async def revoke(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             return source_view(await revoke_source_access(session, source_id, principal=principal))
 
     @router.post("/{source_id}/archive")
-    async def archive(request: Request, source_id: UUID) -> SourceView:
-        async with editor(request, mutation=True) as (session, principal):
+    async def archive(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
+        async with editor(request, bearer, mutation=True) as (session, principal):
             return source_view(await archive_source(session, source_id, principal))
 
     @router.post(
         "/{source_id}/import", status_code=202, openapi_extra=json_request_body(SourceImportBatch)
     )
-    async def import_batch(request: Request, source_id: UUID) -> SourceImportResult:
-        async with editor(request, mutation=True) as (session, _):
+    async def import_batch(
+        request: Request, source_id: UUID, bearer: BearerCredentials
+    ) -> SourceImportResult:
+        async with editor(request, bearer, mutation=True) as (session, _):
             data = await read_source_json(request, SourceImportBatch)
             if data.source_id != source_id:
                 raise SourceConflict("Источник запроса не совпадает с пакетом")
@@ -188,9 +190,13 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
 
     @router.get("/{source_id}/history")
     async def history(
-        request: Request, source_id: UUID, limit: PageSize = 100, offset: PageOffset = 0
+        request: Request,
+        source_id: UUID,
+        bearer: BearerCredentials,
+        limit: PageSize = 100,
+        offset: PageOffset = 0,
     ) -> list[SourceHistoryView]:
-        async with editor(request) as (session, _):
+        async with editor(request, bearer) as (session, _):
             await get_source(session, source_id)
             changes = await session.scalars(
                 select(SourceHistory)
@@ -212,9 +218,13 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
 
     @router.get("/{source_id}/revisions")
     async def revisions(
-        request: Request, source_id: UUID, limit: PageSize = 100, offset: PageOffset = 0
+        request: Request,
+        source_id: UUID,
+        bearer: BearerCredentials,
+        limit: PageSize = 100,
+        offset: PageOffset = 0,
     ) -> list[SourceRevisionView]:
-        async with editor(request) as (session, _):
+        async with editor(request, bearer) as (session, _):
             return await read_source_revisions(session, source_id, limit=limit, offset=offset)
 
     return router
