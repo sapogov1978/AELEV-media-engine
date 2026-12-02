@@ -9,6 +9,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import require_web_session
@@ -124,13 +125,13 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
             )
             return [source_view(source) for source in sources]
 
-    @router.post("", status_code=201)
+    @router.post("", status_code=201, openapi_extra=json_request_body(SourceDraft))
     async def register(request: Request) -> SourceView:
         async with editor(request, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceDraft)
             return source_view(await register_source(session, data, principal=principal))
 
-    @router.post("/manual-import", status_code=202)
+    @router.post("/manual-import", status_code=202, openapi_extra=json_request_body(ManualImport))
     async def manual_import(request: Request) -> SourceImportResult:
         async with editor(request, mutation=True) as (session, principal):
             data = await read_source_json(request, ManualImport)
@@ -148,13 +149,13 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
         async with editor(request) as (session, _):
             return source_view(await get_source(session, source_id))
 
-    @router.patch("/{source_id}")
+    @router.patch("/{source_id}", openapi_extra=json_request_body(SourceUpdate))
     async def update(request: Request, source_id: UUID) -> SourceView:
         async with editor(request, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceUpdate)
             return source_view(await update_source(session, source_id, data, principal))
 
-    @router.post("/{source_id}/confirm")
+    @router.post("/{source_id}/confirm", openapi_extra=json_request_body(SourceConfirmation))
     async def confirm(request: Request, source_id: UUID) -> SourceView:
         async with editor(request, mutation=True) as (session, principal):
             data = await read_source_json(request, SourceConfirmation)
@@ -175,7 +176,9 @@ def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
         async with editor(request, mutation=True) as (session, principal):
             return source_view(await archive_source(session, source_id, principal))
 
-    @router.post("/{source_id}/import", status_code=202)
+    @router.post(
+        "/{source_id}/import", status_code=202, openapi_extra=json_request_body(SourceImportBatch)
+    )
     async def import_batch(request: Request, source_id: UUID) -> SourceImportResult:
         async with editor(request, mutation=True) as (session, _):
             data = await read_source_json(request, SourceImportBatch)

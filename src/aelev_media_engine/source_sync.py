@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import require_web_session
@@ -253,7 +254,7 @@ def _rate_limited(error: SourceRateLimited) -> HTTPException:
 def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
     router = APIRouter(prefix="/api/v1/sources", tags=["sources"])
 
-    @router.post("/github/discover")
+    @router.post("/github/discover", openapi_extra=json_request_body(DiscoveryRequest))
     async def discover_github(request: Request) -> DiscoveryResponse:
         async with sessions() as session:
             await _editor(session, request)

@@ -93,6 +93,8 @@ uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
 
 ## Учётные записи и входящие события SEC-02
 
+Для проверки из браузера откройте `/docs`, выполните `POST /api/v1/auth/login` с логином и паролем и затем `GET /api/v1/auth/session`. Swagger показывает JSON для методов с телом запроса и автоматически использует cookie текущего браузера. При изменении данных Swagger передаёт CSRF-заголовок для маршрутов Media Engine на том же адресе. Для защищённых маршрутов действуют обычные права учётной записи. Для проверки с другого адреса войдите в Swagger этого окружения.
+
 Первый администратор создаётся через `POST /api/v1/auth/bootstrap` по HTTPS. Запрос передаёт JSON с `login`, `password`, `bootstrap_token` и необязательным `telegram_user_id`. Токен берётся из защищённой настройки `AELEV_MEDIA_BOOTSTRAP_TOKEN`. Удалите его из конфигурации после инициализации. `POST /api/v1/auth/login` принимает JSON с `login` и `password`, создаёт серверную сессию на 12 часов и устанавливает cookie `__Host-aelev-session` и `__Host-aelev-csrf`. `GET /api/v1/auth/session` показывает текущего актора, `POST /api/v1/auth/logout` отзывает сессию. Для изменяющих команд передайте значение `__Host-aelev-csrf` в заголовке `X-AELEV-CSRF`.
 
 Администратор просматривает учётные записи через `GET /api/v1/auth/actors`, создаёт через `POST /api/v1/auth/actors` и обновляет через `PATCH /api/v1/auth/actors/{actor_id}`. В этой же учётной записи хранится числовой ID Telegram-пользователя. [Границы полномочий](security-contracts.md)
