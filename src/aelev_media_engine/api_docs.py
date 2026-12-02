@@ -1,16 +1,38 @@
+import asyncio
 from html import escape
 from importlib.resources import files
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, ValidationError
 
 _ASSETS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0"
 _SCRIPT_HASH = "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+"
 _STYLE_HASH = "sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc"
 _REQUEST_DEFINITIONS = "x-aelev-request-definitions"
 _SWAGGER_INIT = files(__package__).joinpath("swagger.js").read_text(encoding="utf-8")
+
+
+async def read_json_request[T: BaseModel](
+    request: Request, schema: type[T], *, invalid_detail: str
+) -> T:
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, "Требуется application/json")
+    buffer = bytearray()
+    try:
+        async with asyncio.timeout(10):
+            async for chunk in request.stream():
+                if len(buffer) + len(chunk) > 512 * 1024:
+                    raise HTTPException(413, "Запрос слишком большой")
+                buffer.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "Превышено время чтения запроса") from None
+    try:
+        return schema.model_validate_json(buffer, strict=True)
+    except ValidationError:
+        raise HTTPException(422, invalid_detail) from None
 
 
 def json_request_body(

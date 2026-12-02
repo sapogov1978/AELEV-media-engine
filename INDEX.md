@@ -15,5 +15,6 @@
 | [Развёртывание пилота Render Free](docs/render-pilot.md) | Роли и миграции Neon, настройки Render и Cloudflare Worker, диагностика и протокол проверки |
 | [Интеграции](docs/integrations.md) | Публичные контракты и приёмка внешних интеграций |
 | [Разработка](docs/development.md) | Git, Graphify, RMS и локальные проверки |
+| [Редакторские черновики](docs/editorial-drafts.md) | Ручной приём, происхождение и языковые версии DEV-03 |
 | [Архитектурные решения](docs/adr/README.md) | Реестр ADR |
 | [CHANGELOG.md](CHANGELOG.md) | История изменений |

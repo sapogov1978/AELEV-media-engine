@@ -6,11 +6,11 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import BaseModel, JsonValue, ValidationError
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.api_docs import json_request_body
+from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
@@ -51,30 +51,8 @@ from aelev_media_engine.sources.service import (
 
 type PageSize = Annotated[int, Query(ge=1, le=100)]
 type PageOffset = Annotated[int, Query(ge=0, le=2_147_483_647)]
-_MAX_BODY_BYTES = 512 * 1024
-_BODY_TIMEOUT = 10
+_INVALID_REQUEST = "Некорректный запрос к источнику"
 _REPOSITORY_EXAMPLE = "https://github.com/sapogov1978/AELEV-translation-provider"
-
-
-async def read_source_json[T: BaseModel](request: Request, schema: type[T]) -> T:
-    if (
-        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        != "application/json"
-    ):
-        raise HTTPException(415, "Требуется application/json")
-    buffer = bytearray()
-    try:
-        async with asyncio.timeout(_BODY_TIMEOUT):
-            async for chunk in request.stream():
-                if len(buffer) + len(chunk) > _MAX_BODY_BYTES:
-                    raise HTTPException(413, "Запрос слишком большой")
-                buffer.extend(chunk)
-    except TimeoutError:
-        raise HTTPException(408, "Превышено время чтения запроса") from None
-    try:
-        return schema.model_validate_json(buffer, strict=True)
-    except ValidationError:
-        raise HTTPException(422, "Некорректный запрос к источнику") from None
 
 
 def source_view(source: Source) -> SourceView:
@@ -190,7 +168,9 @@ def build_source_router(
     )
     async def register(request: Request, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True):
-            address = await read_source_json(request, SourceAddress)
+            address = await read_json_request(
+                request, SourceAddress, invalid_detail=_INVALID_REQUEST
+            )
         if internal:
             draft = await _resolve_repository(address.url)
         else:
@@ -219,7 +199,9 @@ def build_source_router(
             if source.status == SourceStatus.ARCHIVED:
                 raise SourceNotFound("Источник не найден")
             version = source.policy_version
-            address = await read_source_json(request, SourceAddress)
+            address = await read_json_request(
+                request, SourceAddress, invalid_detail=_INVALID_REQUEST
+            )
         if internal:
             draft = await _resolve_repository(address.url)
         else:
@@ -251,7 +233,9 @@ def build_source_router(
         request: Request, source_id: UUID, bearer: BearerCredentials
     ) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, principal):
-            data = await read_source_json(request, SourceEnabledUpdate)
+            data = await read_json_request(
+                request, SourceEnabledUpdate, invalid_detail=_INVALID_REQUEST
+            )
             source = await set_source_enabled(
                 session, source_id, data.enabled, principal, kind=kind
             )

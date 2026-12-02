@@ -1,0 +1,243 @@
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from urllib.parse import unquote, urlsplit
+from uuid import UUID
+
+from sqlalchemy import Select, case, exists, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql.selectable import Exists
+
+from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.security.models import Credential
+from aelev_media_engine.source_adapters.contracts import SourceAdapterError
+from aelev_media_engine.source_adapters.telegram import TelegramBotChannel, telegram_channel_address
+from aelev_media_engine.source_sync import github_changelog
+from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
+from aelev_media_engine.sources.schemas import (
+    SourceAccess,
+    SourceKind,
+    SourceOperation,
+    SourceStatus,
+)
+from aelev_media_engine.sources.service import (
+    SOURCE_CREDENTIAL_OPERATION,
+    SourceConflict,
+    SourceNotFound,
+    _newer_revision_exists,
+    _require_available,
+    _snapshot_allows,
+    get_source,
+)
+
+_EXTERNAL_LIFETIME = timedelta(days=14)
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_MESSAGE_ID = re.compile(r"[1-9][0-9]*")
+_AVAILABLE_ACCESS = (SourceAccess.PUBLIC, SourceAccess.AUTHORIZED, SourceAccess.EDITOR_PROVIDED)
+
+
+@dataclass(frozen=True, slots=True)
+class EditorialSource:
+    id: UUID
+    kind: SourceKind
+    url: str
+    source_name: str
+    published_at: datetime | None
+    expires_at: datetime | None
+    can_forward: bool
+
+
+type _Metadata = tuple[Source, UUID, str, str, str, datetime | None, dict[str, object]]
+
+
+def _eligible_metadata(now: datetime) -> Select[_Metadata]:
+    observed = aliased(SourceRevision)
+    # Правка сообщения сохраняет срок исходной публикации, даже если адаптер прислал новую дату.
+    original_date = (
+        select(func.min(observed.published_at))
+        .where(
+            observed.source_id == SourceRevision.source_id,
+            observed.source_external_id == SourceRevision.source_external_id,
+            observed.external_id == SourceRevision.external_id,
+        )
+        .scalar_subquery()
+    )
+    date = case(
+        (Source.kind == SourceKind.EXTERNAL, original_date), else_=SourceRevision.published_at
+    )
+    return (
+        select(
+            Source,
+            SourceRevision.id,
+            SourceRevision.external_id,
+            SourceRevision.url,
+            SourceRevision.source_name,
+            date,
+            SourceHistory.settings,
+        )
+        .join(SourceRevision, SourceRevision.source_id == Source.id)
+        .join(
+            SourceHistory,
+            (SourceHistory.source_id == SourceRevision.source_id)
+            & (SourceHistory.version == SourceRevision.source_version),
+        )
+        .where(
+            Source.status == SourceStatus.ACTIVE,
+            Source.access.in_(_AVAILABLE_ACCESS),
+            SourceHistory.settings["status"].as_string() == SourceStatus.ACTIVE,
+            SourceHistory.settings["access"].as_string().in_(_AVAILABLE_ACCESS),
+            SourceHistory.settings["url"].as_string() == Source.url,
+            SourceRevision.source_external_id == Source.external_id,
+            SourceRevision.prepared_at.is_not(None),
+            SourceRevision.deleted.is_(False),
+            ~_newer_revision_exists(),
+            (Source.kind == SourceKind.DEVELOPMENT)
+            | date.is_(None)
+            | (date > now - _EXTERNAL_LIFETIME),
+        )
+        .order_by(date.desc().nulls_last(), SourceRevision.received_at.desc(), SourceRevision.id)
+    )
+
+
+def _available_credential_exists(now: datetime) -> Exists:
+    # Список проверяет метаданные источника и область учётной записи в одном снимке БД.
+    return exists().where(
+        Credential.id == Source.credential_id,
+        Credential.provider == Source.adapter,
+        Credential.account == Source.external_id,
+        Credential.operation == SOURCE_CREDENTIAL_OPERATION,
+        Credential.revoked_at.is_(None),
+        (Credential.expires_at.is_(None)) | (Credential.expires_at > now),
+    )
+
+
+def _github_evidence_matches(source: Source, snapshot: dict[str, object], link: str) -> bool:
+    if (
+        source.adapter != "github"
+        or source.access != SourceAccess.PUBLIC
+        or snapshot.get("access") != SourceAccess.PUBLIC
+    ):
+        return False
+    try:
+        config = github_changelog(source.url, source.external_id)
+        parsed = urlsplit(link)
+    except (SourceAdapterError, ValueError):
+        return False
+    parts = parsed.path.split("/", 5)
+    return (
+        (parsed.scheme, parsed.netloc) == ("https", "github.com")
+        and not parsed.query
+        and len(parts) == 6
+        and parts[1].casefold() == config.owner.casefold()
+        and parts[2].casefold() == config.repository.casefold()
+        and parts[3] == "blob"
+        and _COMMIT.fullmatch(parts[4]) is not None
+        and unquote(parts[5]) == config.path
+    )
+
+
+def _can_forward(source: Source, snapshot: dict[str, object], external_id: str, link: str) -> bool:
+    if (
+        source.adapter != "telegram"
+        or source.access not in {SourceAccess.PUBLIC, SourceAccess.AUTHORIZED}
+        or snapshot.get("access") not in (SourceAccess.PUBLIC, SourceAccess.AUTHORIZED)
+        or SourceOperation.REUSE.value not in source.permissions
+        or not _snapshot_allows(snapshot, SourceOperation.REUSE)
+    ):
+        return False
+    channel_id, separator, message_id = external_id.partition(":")
+    if channel_id != source.external_id or not separator or not _MESSAGE_ID.fullmatch(message_id):
+        return False
+    try:
+        channel = TelegramBotChannel(int(channel_id))
+        parsed = urlsplit(link)
+        username = telegram_channel_address(source.url)
+    except (SourceAdapterError, ValueError):
+        return False
+    if (parsed.scheme, parsed.netloc) != ("https", "t.me") or parsed.query or parsed.fragment:
+        return False
+    if username is not None and parsed.path.casefold() == f"/{username}/{message_id}":
+        return True
+    return source.access == SourceAccess.AUTHORIZED and (
+        parsed.path == f"/c/{str(channel.chat_id)[4:]}/{message_id}"
+    )
+
+
+def _view(metadata: _Metadata) -> EditorialSource | None:
+    source, revision_id, external_id, link, source_name, published_at, snapshot = metadata
+    kind = SourceKind(source.kind)
+    if kind == SourceKind.DEVELOPMENT and not _github_evidence_matches(source, snapshot, link):
+        return None
+    expires_at = None
+    if kind == SourceKind.EXTERNAL and published_at is not None:
+        try:
+            expires_at = published_at + _EXTERNAL_LIFETIME
+        except OverflowError:
+            expires_at = datetime.max.replace(tzinfo=UTC)
+    return EditorialSource(
+        id=revision_id,
+        kind=kind,
+        url=link,
+        source_name=source_name,
+        published_at=published_at,
+        expires_at=expires_at,
+        can_forward=kind == SourceKind.EXTERNAL
+        and _can_forward(source, snapshot, external_id, link),
+    )
+
+
+async def list_editorial_sources(
+    session: AsyncSession, *, limit: int, offset: int = 0
+) -> list[EditorialSource]:
+    """Прочитать подходящие редакционные метаданные в одном снимке БД."""
+    if limit <= 0 or offset < 0:
+        raise SourceConflict("Некорректная страница редакционных источников")
+    now = utc_now()
+    query = _eligible_metadata(now).where(
+        (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now)
+    )
+    rows = (await session.stream(query)).tuples()
+    sources: list[EditorialSource] = []
+    try:
+        async for metadata in rows:
+            view = _view(metadata)
+            if view is None:
+                continue
+            if offset:
+                offset -= 1
+                continue
+            sources.append(view)
+            if len(sources) == limit:
+                break
+    finally:
+        await rows.close()
+    return sources
+
+
+async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> EditorialSource:
+    """Проверить пригодность ревизии для редакции в транзакции вызывающей команды."""
+    source_id = await session.scalar(
+        select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
+    )
+    if source_id is None:
+        raise SourceNotFound("Ревизия источника не найдена")
+    # Импорт и изменение политики берут строку источника первыми.
+    source = await get_source(session, source_id, lock=True)
+    if source.access == SourceAccess.AUTHORIZED and source.credential_id is not None:
+        await session.execute(
+            select(Credential.id)
+            .where(Credential.id == source.credential_id)
+            .with_for_update(read=True)
+        )
+    now = utc_now()
+    await _require_available(session, source, now)
+    metadata = (
+        (await session.execute(_eligible_metadata(now).where(SourceRevision.id == revision_id)))
+        .tuples()
+        .one_or_none()
+    )
+    view = _view(metadata) if metadata is not None else None
+    if view is None:
+        raise SourceConflict("Ревизия источника недоступна для редакционной работы")
+    return view
