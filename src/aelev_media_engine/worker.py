@@ -22,6 +22,18 @@ logger = logging.getLogger(__name__)
 
 type Handler = Callable[[AsyncSession, Lease], Awaitable[None]]
 type Clock = Callable[[], datetime]
+type ScheduleDue = Callable[[AsyncSession, datetime, int], Awaitable[None]]
+type Prepare = Callable[[async_sessionmaker[AsyncSession], Lease], Awaitable[Handler]]
+
+
+@dataclass(frozen=True)
+class PreparedHandler:
+    """Подготовить действие вне транзакции завершения задачи."""
+
+    prepare: Prepare
+
+
+type JobHandler = Handler | PreparedHandler
 
 
 class InvalidJobPayload(ValueError):
@@ -30,6 +42,12 @@ class InvalidJobPayload(ValueError):
 
 class LostLease(RuntimeError):
     """Попытка утратила право завершить задачу."""
+
+
+class RetryJob(RuntimeError):
+    def __init__(self, retry_at: datetime) -> None:
+        super().__init__("Поставщик отложил повтор задачи")
+        self.retry_at = retry_at
 
 
 class Outcome(StrEnum):
@@ -50,20 +68,24 @@ class BatchResult:
 
 async def run_batch(
     sessions: async_sessionmaker[AsyncSession],
-    handlers: Mapping[str, Handler],
+    handlers: Mapping[str, JobHandler],
     *,
     max_jobs: int = 20,
     max_seconds: float = 30,
     lease_for: timedelta = timedelta(seconds=60),
     clock: Clock = utc_now,
+    schedule_due: ScheduleDue | None = None,
 ) -> BatchResult:
-    """Обработать ограниченную порцию локальных транзакционных задач."""
+    """Обработать ограниченную порцию задач с транзакционным завершением."""
     if max_jobs < 1 or not isfinite(max_seconds) or max_seconds <= 0:
         raise ValueError("Лимиты порции должны быть положительными")
 
     result = BatchResult()
     try:
         async with asyncio.timeout(max_seconds):
+            if schedule_due is not None:
+                async with sessions.begin() as session:
+                    await schedule_due(session, clock(), max_jobs)
             for _ in range(max_jobs):
                 async with sessions.begin() as session:
                     claimed = await claim_next(
@@ -92,19 +114,28 @@ async def run_batch(
 
 async def _run_claim(
     sessions: async_sessionmaker[AsyncSession],
-    handler: Handler,
+    handler: JobHandler,
     lease: Lease,
     clock: Clock,
 ) -> Outcome:
+    retry_at = None
     try:
+        apply = (
+            await handler.prepare(sessions, lease)
+            if isinstance(handler, PreparedHandler)
+            else handler
+        )
         async with sessions.begin() as session:
-            await handler(session, lease)
+            await apply(session, lease)
             if not await succeed(session, lease, now=clock()):
                 raise LostLease
     except LostLease:
         return Outcome.LOST_LEASE
     except InvalidJobPayload:
         failure = Failure.INVALID_PAYLOAD
+    except RetryJob as error:
+        failure = Failure.HANDLER_ERROR
+        retry_at = error.retry_at
     except Exception as error:
         logger.warning("Ошибка обработки задачи %s (%s)", lease.job_id, type(error).__name__)
         failure = Failure.HANDLER_ERROR
@@ -112,6 +143,6 @@ async def _run_claim(
         return Outcome.SUCCEEDED
 
     async with sessions.begin() as session:
-        if not await fail(session, lease, now=clock(), failure=failure):
+        if not await fail(session, lease, now=clock(), failure=failure, retry_at=retry_at):
             return Outcome.LOST_LEASE
     return Outcome.FAILED

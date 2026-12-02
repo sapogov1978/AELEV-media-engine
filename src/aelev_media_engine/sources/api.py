@@ -1,0 +1,217 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
+from aelev_media_engine.security.api import require_web_session
+from aelev_media_engine.sources.models import Source, SourceHistory
+from aelev_media_engine.sources.schemas import (
+    DevelopmentHistory,
+    ManualImport,
+    SourceAccess,
+    SourceConfirmation,
+    SourceDraft,
+    SourceHistoryView,
+    SourceImportBatch,
+    SourceImportResult,
+    SourceKind,
+    SourceOperation,
+    SourceRevisionView,
+    SourceStatus,
+    SourceUpdate,
+    SourceView,
+)
+from aelev_media_engine.sources.service import (
+    SourceConflict,
+    SourceNotFound,
+    SourcePermissionDenied,
+    archive_source,
+    confirm_source,
+    development_history,
+    get_source,
+    import_manual_source,
+    import_source_batch,
+    pause_source,
+    read_source_revisions,
+    register_source,
+    revoke_source_access,
+    update_source,
+)
+
+type PageSize = Annotated[int, Query(ge=1, le=100)]
+type PageOffset = Annotated[int, Query(ge=0, le=2_147_483_647)]
+_MAX_BODY_BYTES = 512 * 1024
+_BODY_TIMEOUT = 10
+
+
+async def read_source_json[T: BaseModel](request: Request, schema: type[T]) -> T:
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+    ):
+        raise HTTPException(415, "Требуется application/json")
+    buffer = bytearray()
+    try:
+        async with asyncio.timeout(_BODY_TIMEOUT):
+            async for chunk in request.stream():
+                if len(buffer) + len(chunk) > _MAX_BODY_BYTES:
+                    raise HTTPException(413, "Запрос слишком большой")
+                buffer.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "Превышено время чтения запроса") from None
+    try:
+        return schema.model_validate_json(buffer, strict=True)
+    except ValidationError:
+        raise HTTPException(422, "Некорректный запрос к источнику") from None
+
+
+def source_view(source: Source) -> SourceView:
+    return SourceView(
+        id=source.id,
+        adapter=source.adapter,
+        external_id=source.external_id,
+        display_name=source.display_name,
+        url=source.url,
+        kind=SourceKind(source.kind),
+        access=SourceAccess(source.access),
+        status=SourceStatus(source.status),
+        permissions=[SourceOperation(item) for item in source.permissions],
+        poll_interval_seconds=source.poll_interval_seconds,
+        has_credentials=source.credential_id is not None,
+        cursor=source.cursor,
+        policy_version=source.policy_version,
+        last_read_at=source.last_read_at,
+        initial_completed_at=source.initial_completed_at,
+    )
+
+
+def build_source_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
+    router = APIRouter(prefix="/api/v1/sources", tags=["sources"])
+
+    @asynccontextmanager
+    async def editor(
+        request: Request, *, mutation: bool = False
+    ) -> AsyncIterator[tuple[AsyncSession, Principal]]:
+        try:
+            async with sessions.begin() as session:
+                _, principal = await require_web_session(
+                    session, request, now=utc_now(), mutation=mutation
+                )
+                authorize(principal, Action.MANAGE_SOURCES)
+                yield session, principal
+        except (AuthorizationError, SourcePermissionDenied) as error:
+            raise HTTPException(403, str(error)) from None
+        except SourceNotFound as error:
+            raise HTTPException(404, str(error)) from None
+        except SourceConflict as error:
+            raise HTTPException(409, str(error)) from None
+
+    @router.get("")
+    async def list_sources(
+        request: Request, limit: PageSize = 100, offset: PageOffset = 0
+    ) -> list[SourceView]:
+        async with editor(request) as (session, _):
+            sources = await session.scalars(
+                select(Source).order_by(Source.created_at, Source.id).offset(offset).limit(limit)
+            )
+            return [source_view(source) for source in sources]
+
+    @router.post("", status_code=201)
+    async def register(request: Request) -> SourceView:
+        async with editor(request, mutation=True) as (session, principal):
+            data = await read_source_json(request, SourceDraft)
+            return source_view(await register_source(session, data, principal=principal))
+
+    @router.post("/manual-import", status_code=202)
+    async def manual_import(request: Request) -> SourceImportResult:
+        async with editor(request, mutation=True) as (session, principal):
+            data = await read_source_json(request, ManualImport)
+            return await import_manual_source(session, data, principal)
+
+    @router.get("/development")
+    async def development(
+        request: Request, limit: PageSize = 100, offset: PageOffset = 0
+    ) -> DevelopmentHistory:
+        async with editor(request) as (session, _):
+            return await development_history(session, limit=limit, offset=offset)
+
+    @router.get("/{source_id}")
+    async def show(request: Request, source_id: UUID) -> SourceView:
+        async with editor(request) as (session, _):
+            return source_view(await get_source(session, source_id))
+
+    @router.patch("/{source_id}")
+    async def update(request: Request, source_id: UUID) -> SourceView:
+        async with editor(request, mutation=True) as (session, principal):
+            data = await read_source_json(request, SourceUpdate)
+            return source_view(await update_source(session, source_id, data, principal))
+
+    @router.post("/{source_id}/confirm")
+    async def confirm(request: Request, source_id: UUID) -> SourceView:
+        async with editor(request, mutation=True) as (session, principal):
+            data = await read_source_json(request, SourceConfirmation)
+            return source_view(await confirm_source(session, source_id, data, principal))
+
+    @router.post("/{source_id}/pause")
+    async def pause(request: Request, source_id: UUID) -> SourceView:
+        async with editor(request, mutation=True) as (session, principal):
+            return source_view(await pause_source(session, source_id, principal))
+
+    @router.post("/{source_id}/revoke")
+    async def revoke(request: Request, source_id: UUID) -> SourceView:
+        async with editor(request, mutation=True) as (session, principal):
+            return source_view(await revoke_source_access(session, source_id, principal=principal))
+
+    @router.post("/{source_id}/archive")
+    async def archive(request: Request, source_id: UUID) -> SourceView:
+        async with editor(request, mutation=True) as (session, principal):
+            return source_view(await archive_source(session, source_id, principal))
+
+    @router.post("/{source_id}/import", status_code=202)
+    async def import_batch(request: Request, source_id: UUID) -> SourceImportResult:
+        async with editor(request, mutation=True) as (session, _):
+            data = await read_source_json(request, SourceImportBatch)
+            if data.source_id != source_id:
+                raise SourceConflict("Источник запроса не совпадает с пакетом")
+            return await import_source_batch(session, data)
+
+    @router.get("/{source_id}/history")
+    async def history(
+        request: Request, source_id: UUID, limit: PageSize = 100, offset: PageOffset = 0
+    ) -> list[SourceHistoryView]:
+        async with editor(request) as (session, _):
+            await get_source(session, source_id)
+            changes = await session.scalars(
+                select(SourceHistory)
+                .where(SourceHistory.source_id == source_id)
+                .order_by(SourceHistory.version.desc())
+                .offset(offset)
+                .limit(limit)
+            )
+            return [
+                SourceHistoryView(
+                    version=change.version,
+                    action=change.action,
+                    actor_id=change.actor_id,
+                    occurred_at=change.occurred_at,
+                    settings=change.settings,
+                )
+                for change in changes
+            ]
+
+    @router.get("/{source_id}/revisions")
+    async def revisions(
+        request: Request, source_id: UUID, limit: PageSize = 100, offset: PageOffset = 0
+    ) -> list[SourceRevisionView]:
+        async with editor(request) as (session, _):
+            return await read_source_revisions(session, source_id, limit=limit, offset=offset)
+
+    return router

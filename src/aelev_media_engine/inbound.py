@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime
 from typing import Literal, Self
@@ -17,8 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider
-from aelev_media_engine.job_handlers import PROBE_KIND, database_probe
+from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import Clock, run_batch
 
 TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -27,6 +29,8 @@ TICK_TIMESTAMP = re.compile(r"[0-9]{1,12}")
 TICK_WINDOW_SECONDS = 300
 BODY_TIMEOUT_SECONDS = 10.0
 EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+type WebhookCallback = Callable[[AsyncSession, str, bytes, datetime], Awaitable[None]]
 
 
 class InboundSettings(BaseModel):
@@ -80,9 +84,14 @@ class TickResponse(BaseModel):
 
 
 def build_inbound_router(
-    sessions: async_sessionmaker[AsyncSession], settings: InboundSettings, *, clock: Clock = utc_now
+    sessions: async_sessionmaker[AsyncSession],
+    settings: InboundSettings,
+    *,
+    clock: Clock = utc_now,
+    webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
 ) -> APIRouter:
     router = APIRouter()
+    callbacks = dict(webhook_callbacks or {})
 
     @router.post(
         "/webhooks/github",
@@ -102,7 +111,7 @@ def build_inbound_router(
             raise HTTPException(400, "Некорректные заголовки доставки GitHub")
 
         accepted = await _store_event(
-            sessions, "github", delivery, event_name, hashlib.sha256(body).hexdigest(), clock()
+            sessions, "github", delivery, event_name, body, clock(), callbacks.get("github")
         )
         return _webhook_response(accepted, response)
 
@@ -121,7 +130,7 @@ def build_inbound_router(
         body = await _read_body(request, settings.webhook_max_bytes)
         update_id = _telegram_update_id(body)
         accepted = await _store_event(
-            sessions, "telegram", update_id, "update", hashlib.sha256(body).hexdigest(), clock()
+            sessions, "telegram", update_id, "update", body, clock(), callbacks.get("telegram")
         )
         return _webhook_response(accepted, response)
 
@@ -132,19 +141,18 @@ def build_inbound_router(
         tick_id = _verify_tick(request, secret, accepted_at)
         await _read_body(request, 0, overflow_status=400)
 
-        accepted = await _store_event(
-            sessions, "tick", tick_id, "tick", EMPTY_BODY_SHA256, accepted_at
-        )
+        accepted = await _store_event(sessions, "tick", tick_id, "tick", b"", accepted_at)
         if not accepted:
             return TickResponse(status="duplicate")
 
         try:
             result = await run_batch(
                 sessions,
-                {PROBE_KIND: database_probe},
+                JOB_HANDLERS,
                 max_jobs=settings.tick_max_jobs,
                 max_seconds=settings.tick_max_seconds,
                 clock=clock,
+                schedule_due=enqueue_due_polls,
             )
         except SQLAlchemyError:
             raise HTTPException(503, "Обработка очереди недоступна") from None
@@ -236,8 +244,9 @@ async def _store_event(
     provider: InboundProvider,
     external_id: str,
     event_name: str,
-    body_sha256: str,
+    body: bytes,
     now: datetime,
+    callback: WebhookCallback | None = None,
 ) -> bool:
     statement = (
         insert(InboundEvent)
@@ -246,7 +255,7 @@ async def _store_event(
             provider=provider,
             external_id=external_id,
             event_name=event_name,
-            body_sha256=body_sha256,
+            body_sha256=hashlib.sha256(body).hexdigest(),
             accepted_at=as_utc(now),
         )
         .on_conflict_do_nothing(constraint="uq_inbound_events_provider_id")
@@ -255,6 +264,8 @@ async def _store_event(
     try:
         async with sessions.begin() as session:
             created = await session.scalar(statement)
+            if created is not None and callback is not None:
+                await callback(session, event_name, body, as_utc(now))
     except SQLAlchemyError:
         raise HTTPException(503, "Журнал входящих событий недоступен") from None
     return created is not None

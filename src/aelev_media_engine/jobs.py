@@ -163,7 +163,14 @@ async def succeed(session: AsyncSession, lease: Lease, *, now: datetime) -> bool
     return True
 
 
-async def fail(session: AsyncSession, lease: Lease, *, now: datetime, failure: Failure) -> bool:
+async def fail(
+    session: AsyncSession,
+    lease: Lease,
+    *,
+    now: datetime,
+    failure: Failure,
+    retry_at: datetime | None = None,
+) -> bool:
     now = as_utc(now)
     job = await _find_leased_job(session, lease, now)
     if job is None:
@@ -178,6 +185,8 @@ async def fail(session: AsyncSession, lease: Lease, *, now: datetime, failure: F
         _clear_lease(job, JobState.QUEUED)
     else:
         _clear_lease(job, JobState.DEAD_LETTER)
+    if retry_at is not None:
+        job.available_at = max(job.available_at, as_utc(retry_at))
     return True
 
 

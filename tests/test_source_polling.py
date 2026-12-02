@@ -1,0 +1,222 @@
+import asyncio
+from datetime import timedelta
+from time import time
+from uuid import UUID, uuid4
+
+import pytest
+from conftest import run_cli
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import select, text
+from test_security_integration import TICK_SECRET, tick_headers
+from test_source_provider_flow import SOURCE_API, _confirm, _editor
+from test_source_provider_flow import source_client as source_client
+
+from aelev_media_engine import source_sync
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.inbound import InboundSettings
+from aelev_media_engine.job_models import Job
+from aelev_media_engine.jobs import Failure, Lease, claim_next, fail, utc_now
+from aelev_media_engine.security.credentials import CredentialScope
+from aelev_media_engine.security.egress import ExternalResponse
+from aelev_media_engine.source_adapters.contracts import SourceBatch
+from aelev_media_engine.source_polling import enqueue_due_polls
+from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND, SourceSnapshot
+from aelev_media_engine.sources.models import Source
+
+
+async def _register(
+    client: AsyncClient,
+    headers: dict[str, str],
+    *,
+    adapter: str,
+    name: str,
+    poll_seconds: int | None = None,
+) -> UUID:
+    response = await client.post(
+        SOURCE_API,
+        headers=headers,
+        json={
+            "adapter": adapter,
+            "external_id": name,
+            "display_name": name,
+            "url": f"https://sources.example.test/{name}",
+            "poll_interval_seconds": poll_seconds,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return UUID(response.json()["id"])
+
+
+@pytest.mark.postgres
+async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
+    source_client: AsyncClient, migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = await _editor(source_client)
+    feed_id = await _register(source_client, headers, adapter="rss", name="feed", poll_seconds=120)
+    page_id = await _register(source_client, headers, adapter="web", name="page")
+    pending_id = await _register(source_client, headers, adapter="rss", name="pending")
+    paused_id = await _register(source_client, headers, adapter="web", name="paused")
+    for source_id in (feed_id, page_id, paused_id):
+        await _confirm(source_client, str(source_id), headers)
+    paused = await source_client.post(f"{SOURCE_API}/{paused_id}/pause", headers=headers)
+    assert paused.status_code == 200
+
+    observed: list[tuple[UUID, str | None]] = []
+    real_read = source_sync._read_public_source
+
+    async def observe(snapshot: SourceSnapshot) -> SourceBatch:
+        observed.append((snapshot.id, snapshot.cursor))
+        return await real_read(snapshot)
+
+    entries = b"<item><guid>first</guid><link>https://sources.example.test/news</link></item>"
+
+    async def transport(scope: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
+        if scope.provider == "rss":
+            assert endpoint.endswith("/feed")
+            body = b"<rss><channel>" + entries + b"</channel></rss>"
+            content_type = "application/rss+xml"
+        else:
+            assert scope.provider == "web" and endpoint.endswith("/page")
+            body = b"<html><head><title>Editorial page</title></head></html>"
+            content_type = "text/html"
+        return ExternalResponse(
+            status_code=200,
+            headers={"content-type": content_type},
+            body=body,
+            url=endpoint,
+            content_type=content_type,
+        )
+
+    monkeypatch.setattr(source_sync, "_read_public_source", observe)
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    first_results = await asyncio.gather(
+        *(
+            source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+            for _ in range(2)
+        )
+    )
+    assert all(reply.status_code == 200 and reply.json()["failed"] == 0 for reply in first_results)
+    assert sum(reply.json()["succeeded"] for reply in first_results) == 4
+    assert sorted(observed) == sorted([(feed_id, None), (page_id, None)])
+    first = (await source_client.get(f"{SOURCE_API}/{feed_id}")).json()["cursor"]
+    assert first
+    for source_id in (pending_id, paused_id):
+        assert (await source_client.get(f"{SOURCE_API}/{source_id}")).json()["cursor"] is None
+
+    engine = create_engine(migrated_schema)
+    try:
+        async with create_sessions(engine).begin() as session:
+            for source_id in (feed_id, page_id):
+                source = await session.get(Source, source_id)
+                assert source is not None and source.poll_job_id is not None
+                job = await session.get(Job, source.poll_job_id)
+                assert job is not None
+                job.created_at = utc_now() - timedelta(minutes=5)
+                source.last_read_at = job.created_at
+    finally:
+        await engine.dispose()
+
+    entries += b"<item><guid>second</guid><link>https://sources.example.test/another</link></item>"
+    restarted = create_app(
+        migrated_schema, inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET))
+    )
+    async with (
+        restarted.router.lifespan_context(restarted),
+        AsyncClient(
+            transport=ASGITransport(app=restarted), base_url="https://editor.test"
+        ) as worker,
+    ):
+        second = await worker.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+        assert second.status_code == 200 and second.json()["succeeded"] == 2
+        early = await worker.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+        assert early.status_code == 200 and early.json()["claimed"] == 0
+
+    assert observed[-1] == (feed_id, first)
+    assert len(observed) == 3
+    refreshed = await source_client.get(f"{SOURCE_API}/{feed_id}")
+    assert refreshed.json()["cursor"] != first
+    revisions = await source_client.get(f"{SOURCE_API}/{feed_id}/revisions")
+    assert {item["external_id"] for item in revisions.json()} == {"first", "second"}
+
+
+@pytest.mark.postgres
+async def test_poll_resumes_lost_lease_and_waits_for_provider_after_terminal_error(
+    source_client: AsyncClient, migrated_schema: Settings
+) -> None:
+    headers = await _editor(source_client)
+    source_id = await _register(source_client, headers, adapter="rss", name="feed", poll_seconds=60)
+    await _confirm(source_client, str(source_id), headers)
+    engine = create_engine(migrated_schema)
+    sessions = create_sessions(engine)
+    start = utc_now()
+    kind = (SOURCE_REFRESH_KIND,)
+    try:
+        async with sessions.begin() as session:
+            await enqueue_due_polls(session, start, 1)
+            first = await claim_next(session, now=start, lease_for=timedelta(minutes=1), kinds=kind)
+            assert isinstance(first, Lease)
+        recovery = start + timedelta(minutes=2)
+        async with sessions.begin() as session:
+            await enqueue_due_polls(session, recovery, 1)
+            second = await claim_next(
+                session, now=recovery, lease_for=timedelta(minutes=1), kinds=kind
+            )
+            assert isinstance(second, Lease)
+            assert second.job_id == first.job_id and second.token != first.token
+            assert (await session.scalars(select(Job.id))).all() == [first.job_id]
+        final_attempt = start + timedelta(minutes=4)
+        retry_at = start + timedelta(hours=2)
+        async with sessions.begin() as session:
+            third = await claim_next(
+                session, now=final_attempt, lease_for=timedelta(minutes=1), kinds=kind
+            )
+            assert isinstance(third, Lease) and third.job_id == first.job_id
+            assert await fail(
+                session, third, now=final_attempt, failure=Failure.HANDLER_ERROR, retry_at=retry_at
+            )
+        async with sessions.begin() as session:
+            await enqueue_due_polls(session, retry_at - timedelta(seconds=1), 1)
+            assert (await session.scalars(select(Job.id))).all() == [first.job_id]
+            await enqueue_due_polls(session, retry_at, 1)
+            source = await session.get(Source, source_id)
+            assert source is not None and source.poll_job_id != first.job_id
+            assert len((await session.scalars(select(Job.id))).all()) == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.postgres
+async def test_polling_upgrade_keeps_existing_source_checkpoint(postgres_schema: Settings) -> None:
+    run_cli(postgres_schema, "alembic", "upgrade", "0004_source_registry")
+    engine = create_engine(postgres_schema)
+    source_id = uuid4()
+    try:
+        async with create_sessions(engine).begin() as session:
+            await session.execute(
+                text("""
+                    INSERT INTO sources (
+                        id, adapter, external_id, display_name, url, kind, status, access,
+                        permissions, poll_interval_seconds, cursor, policy_version,
+                        observation_number, created_at
+                    ) VALUES (
+                        :id, 'rss', 'existing', 'Existing feed', 'https://example.test/feed',
+                        'external', 'active', 'public', ARRAY['view'], 360, 'saved', 2, 0, now()
+                    )
+                """),
+                {"id": source_id},
+            )
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        run_cli(postgres_schema, "alembic", "check")
+        async with create_sessions(engine)() as session:
+            source = await session.get(Source, source_id)
+            assert source is not None
+            assert (source.cursor, source.poll_interval_seconds, source.poll_job_id) == (
+                "saved",
+                360,
+                None,
+            )
+    finally:
+        await engine.dispose()
