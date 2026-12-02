@@ -1,0 +1,413 @@
+import asyncio
+import ipaddress
+import logging
+import re
+import socket
+from collections.abc import Collection, Iterable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from math import isfinite
+from typing import Literal
+from urllib.parse import quote, urljoin, urlsplit
+from uuid import UUID
+
+import httpcore
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from aelev_media_engine.security.credentials import (
+    CredentialScope,
+    CredentialUnavailable,
+    CredentialVault,
+)
+
+type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+type EgressErrorCode = Literal[
+    "invalid_url",
+    "blocked_address",
+    "dns_failed",
+    "blocked_origin",
+    "peer_mismatch",
+    "connect_failed",
+    "invalid_headers",
+    "credential_unavailable",
+    "unsupported_response",
+    "unsupported_encoding",
+    "response_too_large",
+    "invalid_redirect",
+    "invalid_limits",
+    "invalid_content_types",
+    "credential_scope",
+    "credential_origin",
+    "too_many_redirects",
+    "timeout",
+    "network_failed",
+]
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NATIVE_IPV6 = ipaddress.IPv6Network("2000::/3")
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_REQUEST_HEADERS = frozenset(
+    {"accept", "if-none-match", "if-modified-since", "x-github-api-version"}
+)
+_RESPONSE_HEADERS = frozenset(
+    {
+        "content-type",
+        "etag",
+        "last-modified",
+        "link",
+        "retry-after",
+        "ratelimit",
+        "ratelimit-policy",
+        "ratelimit-limit",
+        "ratelimit-remaining",
+        "ratelimit-reset",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    }
+)
+_EXTERNAL_REQUEST = ContextVar("external_request", default=False)
+
+
+class _TransportLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _EXTERNAL_REQUEST.get()
+
+
+# В DEBUG httpcore пишет заголовки ответа и исключения до нашей нормализации.
+for _logger in ("httpcore.connection", "httpcore.http11"):
+    logging.getLogger(_logger).addFilter(_TransportLogFilter())
+
+
+class ExternalRequestError(RuntimeError):
+    def __init__(self, code: EgressErrorCode) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class CredentialReference:
+    id: UUID
+    scope: CredentialScope
+    origin: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ExternalResponse:
+    status_code: int
+    content_type: str | None = field(repr=False)
+    headers: Mapping[str, str] = field(repr=False)
+    body: bytes = field(repr=False)
+    url: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _Endpoint:
+    host: str
+    port: int
+    target: str
+
+    @property
+    def authority(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return host if self.port == 443 else f"{host}:{self.port}"
+
+    @property
+    def origin(self) -> str:
+        return f"https://{self.authority}"
+
+    @property
+    def url(self) -> str:
+        return self.origin + self.target
+
+
+def _parse_endpoint(value: str, *, origin_only: bool = False) -> _Endpoint:
+    if (
+        len(value) > 8192
+        or "\\" in value
+        or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ExternalRequestError("invalid_url")
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if (
+            url.scheme != "https"
+            or not host
+            or url.username is not None
+            or "#" in value
+            or (origin_only and (url.path not in ("", "/") or "?" in value))
+        ):
+            raise ValueError
+        port = url.port if url.port is not None else 443
+        if port == 0 or "%" in host:
+            raise ValueError
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            host = host.encode("idna").decode("ascii").lower().removesuffix(".")
+            if len(host) > 253 or any(not _DNS_LABEL.fullmatch(label) for label in host.split(".")):
+                raise ValueError from None
+        target = quote(url.path or "/", safe="/%:@!$&'()*+,;=")
+        if url.query:
+            target += "?" + quote(url.query, safe="/%?:@!$&'()*+,;=")
+    except (ValueError, UnicodeError):
+        raise ExternalRequestError("invalid_url") from None
+    return _Endpoint(host, port, target)
+
+
+def _public_address(value: str) -> IPAddress:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise ExternalRequestError("blocked_address") from None
+    if (
+        not address.is_global
+        or address.is_multicast
+        or address.is_reserved
+        or (
+            isinstance(address, ipaddress.IPv6Address)
+            and (
+                address not in _NATIVE_IPV6
+                or address.scope_id is not None
+                or address.sixtofour is not None
+                or address.teredo is not None
+            )
+        )
+    ):
+        raise ExternalRequestError("blocked_address")
+    return address
+
+
+async def _resolve_hostname(host: str, port: int) -> tuple[str, ...]:
+    results = await asyncio.get_running_loop().getaddrinfo(
+        host + ".", port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+    )
+    return tuple(result[4][0] for result in results)
+
+
+async def _addresses(endpoint: _Endpoint) -> tuple[IPAddress, ...]:
+    try:
+        ipaddress.ip_address(endpoint.host)
+    except ValueError:
+        pass
+    else:
+        return (_public_address(endpoint.host),)
+    try:
+        candidates = await _resolve_hostname(endpoint.host, endpoint.port)
+    except OSError:
+        raise ExternalRequestError("dns_failed") from None
+    if not candidates:
+        raise ExternalRequestError("dns_failed")
+    # Запрещённый адрес делает недопустимым весь результат DNS.
+    return tuple(dict.fromkeys(_public_address(value) for value in candidates))
+
+
+class _PinnedBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, endpoint: _Endpoint, addresses: tuple[IPAddress, ...]) -> None:
+        self._endpoint = endpoint
+        self._addresses = addresses
+        self._backend = httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        if host != self._endpoint.host or port != self._endpoint.port:
+            raise ExternalRequestError("blocked_origin")
+        for address in self._addresses:
+            try:
+                stream = await self._backend.connect_tcp(
+                    str(address), port, timeout=timeout, socket_options=socket_options
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                continue
+            try:
+                peer = stream.get_extra_info("server_addr")
+                if not isinstance(peer, tuple) or len(peer) < 2 or peer[1] != port:
+                    raise ExternalRequestError("peer_mismatch")
+                if not isinstance(peer[0], str) or _public_address(peer[0]) != address:
+                    raise ExternalRequestError("peer_mismatch")
+            except ExternalRequestError:
+                await stream.aclose()
+                raise ExternalRequestError("peer_mismatch") from None
+            return stream
+        raise ExternalRequestError("connect_failed")
+
+
+def _request_headers(
+    supplied: Mapping[str, str] | None, content_types: frozenset[str]
+) -> dict[str, str]:
+    headers = {
+        "accept": ", ".join(sorted(content_types)),
+        "accept-encoding": "identity",
+        "user-agent": "AELEVMediaEngine",
+    }
+    for name, value in (supplied or {}).items():
+        name = name.lower()
+        if name not in _REQUEST_HEADERS or not _valid_header(value):
+            raise ExternalRequestError("invalid_headers")
+        headers[name] = value
+    return headers
+
+
+def _valid_header(value: str) -> bool:
+    return bool(value and len(value) <= 4096 and all(32 <= ord(char) < 127 for char in value))
+
+
+async def _authorization(
+    operation: CredentialScope,
+    credential_ref: CredentialReference,
+    vault: CredentialVault | None,
+    session: AsyncSession | None,
+) -> str:
+    if vault is None or session is None:
+        raise ExternalRequestError("credential_unavailable")
+    try:
+        token = (await vault.resolve(session, credential_ref.id, operation)).get_secret_value()
+    except (CredentialUnavailable, SQLAlchemyError):
+        raise ExternalRequestError("credential_unavailable") from None
+    if not _valid_header(token) or any(char.isspace() for char in token):
+        raise ExternalRequestError("credential_unavailable")
+    return f"Bearer {token}"
+
+
+def _header_values(response: httpcore.Response, name: bytes) -> list[bytes]:
+    return [value for key, value in response.headers if key.lower() == name]
+
+
+def _response_headers(response: httpcore.Response) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for name, value in response.headers:
+        key = name.decode("ascii").lower()
+        if key in _RESPONSE_HEADERS:
+            text = value.decode("latin-1")
+            previous = headers.get(key)
+            combined = f"{previous}, {text}" if previous is not None else text
+            if _valid_header(combined):
+                headers[key] = combined
+    return headers
+
+
+async def _read_response(
+    response: httpcore.Response, endpoint: _Endpoint, types: frozenset[str], limit: int
+) -> ExternalResponse:
+    headers = _response_headers(response)
+    media = _header_values(response, b"content-type")
+    content_type = media[0].decode("latin-1").split(";", 1)[0].strip().lower() if media else None
+    if response.status in (204, 304) or response.status >= 400:
+        return ExternalResponse(response.status, content_type, headers, b"", endpoint.url)
+    if not 200 <= response.status < 300 or len(media) != 1 or content_type not in types:
+        raise ExternalRequestError("unsupported_response")
+    encodings = _header_values(response, b"content-encoding")
+    if encodings and [value.strip().lower() for value in encodings] != [b"identity"]:
+        raise ExternalRequestError("unsupported_encoding")
+    body = bytearray()
+    async for chunk in response.aiter_stream():
+        if len(body) + len(chunk) > limit:
+            raise ExternalRequestError("response_too_large")
+        body.extend(chunk)
+    return ExternalResponse(response.status, content_type, headers, bytes(body), endpoint.url)
+
+
+def _redirect(endpoint: _Endpoint, response: httpcore.Response) -> _Endpoint:
+    locations = _header_values(response, b"location")
+    if len(locations) != 1 or not locations[0]:
+        raise ExternalRequestError("invalid_redirect")
+    try:
+        location = locations[0].decode("ascii")
+        if not _valid_header(location) or "\\" in location or any(c.isspace() for c in location):
+            raise ValueError
+        return _parse_endpoint(urljoin(endpoint.url, location))
+    except (ExternalRequestError, ValueError, UnicodeError):
+        raise ExternalRequestError("invalid_redirect") from None
+
+
+async def request_external(
+    operation: CredentialScope,
+    endpoint: str,
+    credential_ref: CredentialReference | None = None,
+    *,
+    vault: CredentialVault | None = None,
+    session: AsyncSession | None = None,
+    allowed_origins: Collection[str] | None = None,
+    allowed_content_types: Collection[str],
+    headers: Mapping[str, str] | None = None,
+    max_body_bytes: int = 1_048_576,
+    timeout_seconds: float = 10.0,
+    max_redirects: int = 3,
+) -> ExternalResponse:
+    """Выполнить GET через проверяемое HTTPS-соединение.
+
+    Адаптер задаёт допустимые типы тела и при необходимости список разрешённых origin.
+    Ссылка на секрет должна поступать из проверенной конфигурации подключения.
+    Ответы 204, 304 и ошибки HTTP передают метаданные с пустым телом.
+    """
+    if (
+        max_body_bytes <= 0
+        or max_redirects < 0
+        or not isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        raise ExternalRequestError("invalid_limits")
+    types = frozenset(value.lower().strip() for value in allowed_content_types)
+    if not types or any(not _valid_header(value) or "/" not in value for value in types):
+        raise ExternalRequestError("invalid_content_types")
+    origins = (
+        {_parse_endpoint(value, origin_only=True).origin for value in allowed_origins}
+        if allowed_origins is not None
+        else None
+    )
+    credential_origin: str | None = None
+    if credential_ref is not None:
+        if credential_ref.scope != operation:
+            raise ExternalRequestError("credential_scope")
+        credential_origin = _parse_endpoint(credential_ref.origin, origin_only=True).origin
+    current = _parse_endpoint(endpoint)
+    request_headers = _request_headers(headers, types)
+    ssl_context = httpcore.default_ssl_context()
+    log_context = _EXTERNAL_REQUEST.set(True)
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            for hop in range(max_redirects + 1):
+                if origins is not None and current.origin not in origins:
+                    raise ExternalRequestError("blocked_origin")
+                if credential_origin is not None and current.origin != credential_origin:
+                    raise ExternalRequestError("credential_origin")
+                addresses = await _addresses(current)
+                wire_headers = {**request_headers, "host": current.authority}
+                if credential_ref is not None:
+                    wire_headers["authorization"] = await _authorization(
+                        operation, credential_ref, vault, session
+                    )
+                async with (
+                    httpcore.AsyncConnectionPool(
+                        network_backend=_PinnedBackend(current, addresses),
+                        ssl_context=ssl_context,
+                        max_connections=1,
+                        max_keepalive_connections=0,
+                    ) as client,
+                    client.stream(
+                        "GET",
+                        current.url,
+                        headers=list(wire_headers.items()),
+                        extensions={"timeout": {"connect": min(3.0, timeout_seconds)}},
+                    ) as response,
+                ):
+                    if response.status not in _REDIRECTS:
+                        return await _read_response(response, current, types, max_body_bytes)
+                    if hop == max_redirects:
+                        raise ExternalRequestError("too_many_redirects")
+                    current = _redirect(current, response)
+    except (TimeoutError, httpcore.TimeoutException):
+        raise ExternalRequestError("timeout") from None
+    except (httpcore.NetworkError, httpcore.ProtocolError, OSError):
+        raise ExternalRequestError("network_failed") from None
+    finally:
+        _EXTERNAL_REQUEST.reset(log_context)
+    raise ExternalRequestError("too_many_redirects")
