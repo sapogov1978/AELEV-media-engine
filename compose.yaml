@@ -5,7 +5,7 @@ x-app: &app
 
 services:
   db:
-    image: postgres:16
+    image: postgres:18
     environment:
       POSTGRES_DB: media_engine
       POSTGRES_USER: media_engine
@@ -13,9 +13,9 @@ services:
     ports:
       - "127.0.0.1:${AELEV_MEDIA_POSTGRES_PORT:-55432}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 2s
       timeout: 3s
       retries: 15
@@ -40,6 +40,19 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:${AELEV_MEDIA_HTTP_PORT:-8080}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from urllib.request import urlopen
+
+          with urlopen('http://127.0.0.1:8000/readyz', timeout=3) as response:
+              response.read()
+      interval: 2s
+      timeout: 4s
+      retries: 15
 
   worker:
     <<: *app
