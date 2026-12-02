@@ -141,6 +141,11 @@ async def test_source_sections_mount_crud_and_enable_switch() -> None:
         assert not {"kind", "enabled"}.intersection(body["properties"])
         patch = paths[root + "/{source_id}"]["patch"]["requestBody"]["content"]["application/json"]
         assert not {"status", "enabled"}.intersection(patch["schema"]["properties"])
+        if section == "internal":
+            assert set(body["properties"]) == set(patch["schema"]["properties"]) == {"url"}
+            assert body["required"] == patch["schema"]["required"] == ["url"]
+            response = app.openapi()["components"]["schemas"]["InternalSourceView"]
+            assert set(response["properties"]) == {"id", "url", "enabled"}
         for endpoint in (root, root + "/{source_id}", toggle):
             assert all(op["tags"] == [f"{section}-sources"] for op in paths[endpoint].values())
 

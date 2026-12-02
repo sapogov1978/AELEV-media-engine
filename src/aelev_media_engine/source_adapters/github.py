@@ -43,6 +43,21 @@ _LEADING_DATE = re.compile(r"^\[?\d{4}-\d{2}-\d{2}(?:\]|\s|$)")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
+def github_repository_address(url: str) -> tuple[str, str]:
+    if url.lower().startswith("github.com/"):
+        url = f"https://{url}"
+    parsed = urlsplit(https_url(url))
+    parts = parsed.path.removesuffix("/").split("/")
+    if parsed.netloc.lower() != "github.com" or len(parts) != 3:
+        raise SourceAdapterError(
+            "Введите адрес репозитория вида https://github.com/владелец/репозиторий"
+        )
+    _, owner, repository = parts
+    repository = repository.removesuffix(".git")
+    _repository_endpoint(owner, repository)
+    return owner, repository
+
+
 @dataclass(frozen=True, slots=True)
 class GitHubSource:
     owner: str
@@ -100,6 +115,19 @@ class GitHubAdapter:
             _next_page(response.header("link"), endpoint=endpoint, current=page),
         )
 
+    async def public_repository(self, owner: str, name: str) -> GitHubCandidate:
+        repository = _repository_endpoint(owner, name)
+        info = object_value(json_value((await self._get(repository)).body))
+        if not _is_public(info):
+            raise SourceUnavailable("Репозиторий GitHub недоступен публично")
+        return _candidate(info)
+
+    async def verify_changelog(self, source: GitHubSource) -> None:
+        try:
+            await self._read_changelog_file(source, source.branch)
+        except SourceUnavailable:
+            raise SourceUnavailable("В основной ветке репозитория не найден CHANGELOG.md") from None
+
     async def read_changelog(
         self,
         source: GitHubSource,
@@ -108,10 +136,7 @@ class GitHubAdapter:
         include_content: bool = False,
     ) -> SourceBatch:
         repository = _repository_endpoint(source.owner, source.repository)
-        info = object_value(json_value((await self._get(repository)).body))
-        if not _is_public(info):
-            raise SourceUnavailable("Репозиторий GitHub больше не публичный")
-        current = _candidate(info)
+        current = await self.public_repository(source.owner, source.repository)
         if (
             current.owner.casefold() != source.owner.casefold()
             or current.repository.casefold() != source.repository.casefold()
@@ -129,14 +154,22 @@ class GitHubAdapter:
         if sha == cursor:
             return SourceBatch((), sha)
 
-        path = _encoded_path(source.path)
-        file = await self._get(
-            f"{repository}/contents/{path}?ref={sha}", max_bytes=_MAX_ENCODED_FILE_BYTES
+        document = await self._read_changelog_file(source, sha)
+        base = (
+            f"https://github.com/{current.owner}/{current.repository}/blob/{sha}/"
+            f"{_encoded_path(source.path)}"
         )
-        document = _decode_file(file.body, source.path)
-        base = f"https://github.com/{current.owner}/{current.repository}/blob/{sha}/{path}"
         records = _changelog_records(document, base, include_content=include_content)
         return SourceBatch(records, sha, advance_cursor=True, initial_complete=True)
+
+    async def _read_changelog_file(self, source: GitHubSource, ref: str) -> str:
+        repository = _repository_endpoint(source.owner, source.repository)
+        path = _encoded_path(source.path)
+        query = urlencode({"ref": ref})
+        file = await self._get(
+            f"{repository}/contents/{path}?{query}", max_bytes=_MAX_ENCODED_FILE_BYTES
+        )
+        return _decode_file(file.body, source.path)
 
     async def _get(self, endpoint: str, *, max_bytes: int = _MAX_FILE_BYTES) -> AdapterResponse:
         response = await self._fetch(

@@ -19,7 +19,12 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceUnavailable,
 )
 from aelev_media_engine.source_adapters.feeds import read_feed
-from aelev_media_engine.source_adapters.github import API_ORIGIN, GitHubAdapter, GitHubSource
+from aelev_media_engine.source_adapters.github import (
+    API_ORIGIN,
+    GitHubAdapter,
+    GitHubCandidate,
+    GitHubSource,
+)
 from aelev_media_engine.source_adapters.pages import read_web_page
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
@@ -44,6 +49,7 @@ from aelev_media_engine.worker import Handler, InvalidJobPayload, RetryJob
 
 SOURCE_REFRESH_KIND = "sources.refresh"
 GITHUB_CONTENT_TYPES = ("application/json", "application/vnd.github+json")
+DEFAULT_CHANGELOG = "CHANGELOG.md"
 FEED_CONTENT_TYPES = ("application/atom+xml", "application/rss+xml", "application/xml", "text/xml")
 WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 
@@ -207,7 +213,7 @@ async def discover_github_sources(
     sessions: async_sessionmaker[AsyncSession],
     account: str,
     *,
-    path: str = "CHANGELOG.md",
+    path: str = DEFAULT_CHANGELOG,
     page: int = 1,
     principal: Principal | None = None,
 ) -> tuple[list[Source], int | None]:
@@ -215,28 +221,32 @@ async def discover_github_sources(
         authorize(principal, Action.MANAGE_SOURCES)
     adapter = GitHubAdapter(_fetch_for("github", account, API_ORIGIN, GITHUB_CONTENT_TYPES))
     found = await adapter.discover(account, page=page)
-    drafts = []
-    for candidate in found.candidates:
-        config = GitHubSource(
-            candidate.owner,
-            candidate.repository,
-            candidate.default_branch,
-            path,
-            candidate.repository_id,
-        )
-        url = (
-            f"https://github.com/{config.owner}/{config.repository}/blob/"
-            f"{quote(config.branch, safe='')}/{quote(config.path, safe='/')}"
-        )
-        drafts.append(
-            SourceDraft(
-                adapter="github",
-                external_id=str(config.repository_id),
-                display_name=f"{config.owner}/{config.repository}",
-                url=url,
-                kind=SourceKind.DEVELOPMENT,
-            )
-        )
+    drafts = [_development_draft(candidate, path) for candidate in found.candidates]
     async with sessions.begin() as session:
         sources = [await register_source(session, draft, principal=principal) for draft in drafts]
     return sources, found.next_page
+
+
+async def resolve_github_source(owner: str, repository: str) -> SourceDraft:
+    adapter = GitHubAdapter(_fetch_for("github", owner, API_ORIGIN, GITHUB_CONTENT_TYPES))
+    candidate = await adapter.public_repository(owner, repository)
+    draft = _development_draft(candidate, DEFAULT_CHANGELOG)
+    await adapter.verify_changelog(github_changelog(draft.url, draft.external_id))
+    return draft
+
+
+def _development_draft(candidate: GitHubCandidate, path: str) -> SourceDraft:
+    config = GitHubSource(
+        candidate.owner,
+        candidate.repository,
+        candidate.default_branch,
+        path,
+        candidate.repository_id,
+    )
+    return SourceDraft(
+        adapter="github",
+        external_id=str(candidate.repository_id),
+        display_name=f"{config.owner}/{config.repository}",
+        url=f"{candidate.url}/blob/{quote(config.branch, safe='')}/{quote(config.path, safe='/')}",
+        kind=SourceKind.DEVELOPMENT,
+    )

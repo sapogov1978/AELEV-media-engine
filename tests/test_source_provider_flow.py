@@ -26,7 +26,7 @@ from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.sources.models import SourceHistory
 from aelev_media_engine.sources.schemas import SourceRevisionView
-from aelev_media_engine.sources.service import read_source_revisions
+from aelev_media_engine.sources.service import get_source, read_source_revisions
 
 GITHUB_KEY = "github-fixture-secret"
 TELEGRAM_KEY = "telegram_fixture_secret"
@@ -60,11 +60,9 @@ async def _editor(client: AsyncClient) -> dict[str, str]:
     return csrf(client)
 
 
-async def _confirm(
-    client: AsyncClient, source_id: str, headers: dict[str, str], *, base: str = SOURCE_API
-) -> None:
+async def _confirm(client: AsyncClient, source_id: str, headers: dict[str, str]) -> None:
     response = await client.patch(
-        f"{base}/{source_id}",
+        f"{SOURCE_API}/{source_id}",
         headers=headers,
         json={"access": "public", "permissions": ["view"]},
     )
@@ -72,7 +70,7 @@ async def _confirm(
 
     assert not response.json()["enabled"]
     response = await client.put(
-        f"{base}/{source_id}/enabled", headers=headers, json={"enabled": True}
+        f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": True}
     )
     assert response.status_code == 200 and response.json()["enabled"]
 
@@ -94,97 +92,151 @@ def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
 
 
 @pytest.mark.postgres
-async def test_source_crud_is_scoped_in_api(source_client: AsyncClient) -> None:
+async def test_source_crud_is_scoped_in_api(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     headers = await _editor(source_client)
     internal, external = INTERNAL_API, SOURCE_API
     for path in (internal, external):
         empty = await source_client.get(path)
         assert empty.status_code == 200 and empty.json() == []
+    calls: list[str] = []
 
-    repository = {
-        "adapter": "github",
-        "external_id": "106",
-        "display_name": "AELEV",
-        "url": "https://github.com/AELEV/example/blob/main/CHANGELOG.md",
-    }
+    async def transport(
+        scope: CredentialScope, endpoint: str, **options: object
+    ) -> ExternalResponse:
+        assert scope.provider == "github"
+        assert options["allowed_origins"] == ("https://api.github.com",)
+        address = urlsplit(endpoint)
+        owner, name, *file = address.path.removeprefix("/repos/").split("/")
+        assert owner.casefold() == "aelev"
+        calls.append(endpoint)
+        changelog = b"# Changelog"
+        status = 200
+        if file:
+            assert file == ["contents", "CHANGELOG.md"] and address.query == "ref=stable"
+            if name == "absent":
+                status = 404
+            data = {
+                "type": "file",
+                "path": "CHANGELOG.md",
+                "encoding": "base64",
+                "size": len(changelog),
+                "content": base64.b64encode(changelog).decode(),
+            }
+        else:
+            data = {
+                "id": 106 if name.casefold() == "example" else 107,
+                "name": "Example" if name.casefold() == "example" else name,
+                "owner": {"login": "AELEV"},
+                "private": name == "private",
+                "default_branch": "stable",
+            }
+        return ExternalResponse(status, "application/json", {}, json.dumps(data).encode(), endpoint)
+
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    repository = {"url": "github.com/aelev/example.git/?tab=readme-ov-file"}
     feed = {
         "adapter": "rss",
         "external_id": "external-feed",
         "display_name": "Внешний источник",
         "url": "https://news.example.test/feed.xml",
     }
-    assert (await source_client.post(internal, headers=headers, json=feed)).status_code == 409
+    assert (await source_client.post(internal, headers=headers, json=feed)).status_code == 422
+    for url in ("https://example.test/a/b", "https://github.com@127.0.0.1/aelev/example"):
+        invalid = await source_client.post(internal, headers=headers, json={"url": url})
+        assert invalid.status_code == 422
+    assert not calls
+    for name in ("private", "absent"):
+        unavailable = await source_client.post(
+            internal, headers=headers, json={"url": f"https://github.com/AELEV/{name}"}
+        )
+        assert unavailable.status_code == 404
+    assert (await source_client.get(internal)).json() == []
+    created = await source_client.post(internal, headers=headers, json=repository)
+    assert created.status_code == 201, created.text
+    internal_id = created.json()["id"]
+    canonical = {"id": internal_id, "url": "https://github.com/AELEV/Example", "enabled": False}
+    assert created.json() == canonical
+    assert (await source_client.get(internal)).json() == [canonical]
+    async with database_sessions() as session:
+        record = await get_source(session, UUID(internal_id))
+        assert record.adapter == "github" and record.external_id == "106"
+        assert record.access == "public"
+        assert record.url == "https://github.com/AELEV/Example/blob/stable/CHANGELOG.md"
+
     invalid = await source_client.post(
         external, headers=headers, json={**feed, "kind": "development"}
     )
     assert invalid.status_code == 422
-
-    ids = {}
-    for path, draft in ((internal, repository), (external, feed)):
-        created = await source_client.post(path, headers=headers, json=draft)
-        assert created.status_code == 201, created.text
-        source = created.json()
-        assert source["kind"] == ("development" if path == internal else "external")
-        assert source["status"] == "candidate" and not source["enabled"]
-        ids[path] = source["id"]
-
-    for path, other, draft in ((internal, external, repository), (external, internal, feed)):
-        source_url = f"{path}/{ids[path]}"
-        assert (await source_client.get(source_url)).json()["id"] == ids[path]
-        assert [row["id"] for row in (await source_client.get(path)).json()] == [ids[path]]
-        wrong = f"{path}/{ids[other]}"
+    created = await source_client.post(external, headers=headers, json=feed)
+    assert created.status_code == 201 and not created.json()["enabled"]
+    external_id = created.json()["id"]
+    for root, key, other in (
+        (internal, internal_id, external_id),
+        (external, external_id, internal_id),
+    ):
+        path = f"{root}/{key}"
+        wrong = f"{root}/{other}"
+        assert (await source_client.get(path)).json()["id"] == key
+        assert [row["id"] for row in (await source_client.get(root)).json()] == [key]
         assert (await source_client.get(wrong)).status_code == 404
+        change = repository if root == internal else {"display_name": "Проверка"}
+        assert (await source_client.patch(wrong, headers=headers, json=change)).status_code == 404
         assert (
-            await source_client.patch(wrong, headers=headers, json={"access": "public"})
+            await source_client.put(wrong + "/enabled", headers=headers, json={"enabled": True})
         ).status_code == 404
         assert (await source_client.delete(wrong, headers=headers)).status_code == 404
-        toggle = source_url + "/enabled"
-        enabled = {"enabled": True}
-        disabled = {"enabled": False}
-        assert (
-            await source_client.put(wrong + "/enabled", headers=headers, json=enabled)
-        ).status_code == 404
-        assert (await source_client.put(toggle, headers=headers, json=enabled)).status_code == 409
-        assert (
-            await source_client.put(toggle, headers=headers, json={"enabled": "true"})
-        ).status_code == 422
-        assert (
-            await source_client.patch(source_url, headers=headers, json=enabled)
-        ).status_code == 422
-        assert (
-            await source_client.patch(source_url, headers=headers, json={"status": "paused"})
-        ).status_code == 422
+        for payload in ({"enabled": True}, {"status": "paused"}):
+            assert (
+                await source_client.patch(path, headers=headers, json=payload)
+            ).status_code == 422
 
-        updated = await source_client.patch(
-            source_url, headers=headers, json={"access": "public", "display_name": "Обновлено"}
-        )
-        assert updated.status_code == 200 and not updated.json()["enabled"]
-        assert updated.json()["display_name"] == "Обновлено"
-        active = await source_client.put(toggle, headers=headers, json=enabled)
-        assert active.status_code == 200 and active.json()["enabled"]
-        again = await source_client.put(toggle, headers=headers, json=enabled)
-        assert again.status_code == 200 and again.json() == active.json()
-        stopped = await source_client.put(toggle, headers=headers, json=disabled)
-        assert stopped.status_code == 200 and not stopped.json()["enabled"]
-        assert stopped.json()["access"] == "public"
-        still_stopped = await source_client.put(toggle, headers=headers, json=disabled)
-        assert still_stopped.status_code == 200 and still_stopped.json() == stopped.json()
-        resumed = await source_client.put(toggle, headers=headers, json=enabled)
-        assert resumed.status_code == 200 and resumed.json()["enabled"]
+    source_url = f"{internal}/{internal_id}"
+    patched = await source_client.patch(source_url, headers=headers, json=repository)
+    assert patched.status_code == 200 and patched.json() == canonical
+    different = await source_client.patch(
+        source_url, headers=headers, json={"url": "https://github.com/AELEV/another"}
+    )
+    assert different.status_code == 409
+    assert (await source_client.get(source_url)).json() == canonical
+
+    external_url = f"{external}/{external_id}"
+    assert (
+        await source_client.put(external_url + "/enabled", headers=headers, json={"enabled": True})
+    ).status_code == 409
+    access = await source_client.patch(
+        external_url, headers=headers, json={"access": "public", "display_name": "Обновлено"}
+    )
+    assert access.status_code == 200 and not access.json()["enabled"]
+
+    for root, path, draft in ((internal, source_url, repository), (external, external_url, feed)):
+        toggle = path + "/enabled"
+        invalid = await source_client.put(toggle, headers=headers, json={"enabled": "true"})
+        assert invalid.status_code == 422
+        for state in (True, False, True):
+            response = await source_client.put(toggle, headers=headers, json={"enabled": state})
+            assert response.status_code == 200 and response.json()["enabled"] is state
+            repeated = await source_client.put(toggle, headers=headers, json={"enabled": state})
+            assert repeated.json() == response.json()
+        listed = await source_client.get(path)
+        if root == internal:
+            assert listed.json() == {**canonical, "enabled": True}
         for _ in range(2):
-            removed = await source_client.delete(source_url, headers=headers)
+            removed = await source_client.delete(path, headers=headers)
             assert removed.status_code == 204 and not removed.content
-        assert (await source_client.get(source_url)).status_code == 404
-        assert (await source_client.get(path)).json() == []
-        archived = await source_client.patch(source_url, headers=headers, json={"access": "public"})
-        assert archived.status_code == 404
-        assert (await source_client.put(toggle, headers=headers, json=enabled)).status_code == 404
-
-        restored = await source_client.post(path, headers=headers, json=draft)
-        assert restored.status_code == 201 and restored.json()["id"] == ids[path]
-        assert restored.json()["status"] == "candidate" and not restored.json()["enabled"]
-        assert restored.json()["access"] == "unverified"
-        assert restored.json()["cursor"] is None
+        assert (await source_client.get(path)).status_code == 404
+        assert (await source_client.get(root)).json() == []
+        change = repository if root == internal else {"display_name": "Проверка"}
+        assert (await source_client.patch(path, headers=headers, json=change)).status_code == 404
+        assert (
+            await source_client.put(toggle, headers=headers, json={"enabled": True})
+        ).status_code == 404
+        restored = await source_client.post(root, headers=headers, json=draft)
+        assert restored.status_code == 201 and not restored.json()["enabled"]
+        assert restored.json()["id"] == path.rsplit("/", 1)[1]
 
 
 @pytest.mark.postgres
@@ -329,7 +381,7 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
             value = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": head}}
         else:
             assert address.path == "/repos/AELEV/Example/contents/CHANGELOG.md"
-            assert address.query == f"ref={head}"
+            assert address.query in {"ref=main", f"ref={head}"}
             encoded = changelog.encode()
             value = {
                 "type": "file",
@@ -355,14 +407,22 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
     assert candidate.status == "candidate" and candidate.external_id == "106" and next_page is None
     source_id = str(candidate.id)
     source_url = f"{INTERNAL_API}/{source_id}"
-    assert (await source_client.get(source_url)).json()["status"] == "candidate"
+    assert (await source_client.get(source_url)).json()["enabled"] is False
     waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert waiting.json()["claimed"] == 0
-    await _confirm(source_client, source_id, headers, base=INTERNAL_API)
+    registered = await source_client.post(
+        INTERNAL_API, headers=headers, json={"url": "https://github.com/AELEV/Example"}
+    )
+    assert registered.status_code == 201 and registered.json()["id"] == source_id
+    enabled = await source_client.put(
+        source_url + "/enabled", headers=headers, json={"enabled": True}
+    )
+    assert enabled.status_code == 200 and enabled.json()["enabled"]
     first = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert first.status_code == 200 and first.json()["succeeded"] == 2
-    stored = (await source_client.get(source_url)).json()
-    assert stored["cursor"] == head and stored["initial_completed_at"]
+    async with database_sessions() as session:
+        source = await get_source(session, UUID(source_id))
+        assert source.cursor == head and source.initial_completed_at
     (first_revision,) = await _source_revisions(database_sessions, source_id)
 
     head = "b" * 40
@@ -376,7 +436,8 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
     assert pushed.status_code == 202
     second = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert second.json()["succeeded"] == 2
-    assert (await source_client.get(source_url)).json()["cursor"] == head
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(source_id))).cursor == head
     revisions = await _source_revisions(database_sessions, source_id)
     assert len(revisions) == 2 and first_revision.id in {revision.id for revision in revisions}
 
@@ -436,8 +497,8 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
     )
     assert recovered.json()["claimed"] == recovered.json()["succeeded"] == 2
     assert calls[-1].endswith(f"/contents/CHANGELOG.md?ref={head}")
-    active = await source_client.get(source_url)
-    assert active.json()["cursor"] == head
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(source_id))).cursor == head
     revisions = await _source_revisions(database_sessions, source_id)
     assert len(revisions) == 3
     assert any(f"/blob/{head}/" in revision.url for revision in revisions)
@@ -452,9 +513,10 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
     revoke_during_read = True
     ignored = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert ignored.json()["claimed"] == ignored.json()["succeeded"] == 1
-    active = await source_client.get(source_url)
-    assert active.json()["status"] == "paused" and active.json()["access"] == "revoked"
-    assert active.json()["cursor"] == "c" * 40
+    assert (await source_client.get(source_url)).json()["enabled"] is False
+    async with database_sessions() as session:
+        source = await get_source(session, UUID(source_id))
+        assert source.access == "revoked" and source.cursor == "c" * 40
     assert len(await _source_revisions(database_sessions, source_id)) == 3
 
 

@@ -306,6 +306,32 @@ async def set_source_enabled(
     return source
 
 
+async def reconfigure_internal_source(
+    session: AsyncSession,
+    source_id: UUID,
+    draft: SourceDraft,
+    principal: Principal,
+    *,
+    expected_version: int | None = None,
+) -> Source:
+    authorize(principal, Action.MANAGE_SOURCES)
+    kind = SourceKind.DEVELOPMENT
+    source = await get_source(session, source_id, kind=kind, lock=True)
+    if source.status == SourceStatus.ARCHIVED:
+        raise SourceNotFound("Источник не найден")
+    if expected_version is not None and source.policy_version != expected_version:
+        raise SourceConflict("Источник изменился во время проверки. Повторите запрос.")
+    if source.external_id != draft.external_id:
+        raise SourceConflict("Это другой репозиторий. Добавьте его отдельным источником.")
+    return await update_source(
+        session,
+        source_id,
+        SourceUpdate(url=draft.url, display_name=draft.display_name, access=SourceAccess.PUBLIC),
+        principal,
+        kind=kind,
+    )
+
+
 def _revoke_source_policy(source: Source) -> None:
     source.access = SourceAccess.REVOKED.value
     if source.status == SourceStatus.ACTIVE:

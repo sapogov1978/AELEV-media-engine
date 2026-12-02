@@ -23,6 +23,7 @@ from aelev_media_engine.sources.models import SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
     ManualImport,
     SourceAccess,
+    SourceDraft,
     SourceImportBatch,
     SourceImportEvent,
     SourceImportResult,
@@ -42,7 +43,10 @@ from aelev_media_engine.sources.service import (
     import_source_batch,
     prepare_source_revision,
     read_source_revisions,
+    reconfigure_internal_source,
+    register_source,
     require_source_permission,
+    revoke_source_access,
 )
 from aelev_media_engine.worker import run_batch
 
@@ -75,18 +79,15 @@ async def editor_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]
         yield client
 
 
-async def _register(
-    client: AsyncClient, name: str, *, kind: SourceKind = SourceKind.EXTERNAL
-) -> SourceView:
-    development = kind is SourceKind.DEVELOPMENT
+async def _register(client: AsyncClient, name: str) -> SourceView:
     response = await client.post(
-        _INTERNAL if development else _BASE,
+        _BASE,
         headers=_csrf(client),
         json={
-            "adapter": "github" if development else "web",
+            "adapter": "web",
             "external_id": name,
             "display_name": name,
-            "url": f"https://github.com/aelev/{name}" if development else f"https://{name}.test/",
+            "url": f"https://{name}.test/",
         },
     )
     assert response.status_code == 201, response.text
@@ -96,17 +97,16 @@ async def _register(
 
 
 async def _confirm(
-    client: AsyncClient, source_id: UUID, *permissions: SourceOperation, internal: bool = False
+    client: AsyncClient, source_id: UUID, *permissions: SourceOperation
 ) -> SourceView:
-    base = _INTERNAL if internal else _BASE
     response = await client.patch(
-        f"{base}/{source_id}",
+        f"{_BASE}/{source_id}",
         headers=_csrf(client),
         json={"access": "public", "permissions": [permission.value for permission in permissions]},
     )
     assert response.status_code == 200, response.text
     response = await client.put(
-        f"{base}/{source_id}/enabled", headers=_csrf(client), json={"enabled": True}
+        f"{_BASE}/{source_id}/enabled", headers=_csrf(client), json={"enabled": True}
     )
     assert response.status_code == 200, response.text
     assert response.json()["enabled"]
@@ -305,14 +305,29 @@ async def test_manual_import_metadata_and_idempotent_preparation(
 async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
     editor_client: AsyncClient, database_sessions: async_sessionmaker[AsyncSession]
 ) -> None:
-    repositories = [
-        await _confirm(
-            editor_client,
-            (await _register(editor_client, name, kind=SourceKind.DEVELOPMENT)).id,
-            internal=True,
+    actor_id = UUID((await editor_client.get("/api/v1/auth/session")).json()["actor"]["actor_id"])
+    async with database_sessions.begin() as session:
+        actor = await session.get(Actor, actor_id)
+        assert actor is not None
+        principal = await principal_for_actor(session, actor)
+        repositories = []
+        for name in ("repo-b", "repo-a", "repo-c", "repo-d", "repo-e", "repo-z"):
+            draft = SourceDraft(
+                adapter="github",
+                external_id=str(1000 + ord(name[-1])),
+                display_name=name,
+                url=f"https://github.com/aelev/{name}/blob/main/CHANGELOG.md",
+                kind=SourceKind.DEVELOPMENT,
+            )
+            source = await register_source(session, draft, principal=principal)
+            repositories.append(
+                await reconfigure_internal_source(session, source.id, draft, principal)
+            )
+    for source in repositories[:5]:
+        enabled = await editor_client.put(
+            f"{_INTERNAL}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
         )
-        for name in ("repo-b", "repo-a", "repo-c", "repo-d", "repo-e")
-    ]
+        assert enabled.status_code == 200
     earlier = datetime(2026, 11, 1, tzinfo=UTC)
     shared = datetime(2026, 11, 2, tzinfo=UTC)
     for index, source in enumerate(repositories[:4]):
@@ -347,33 +362,21 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
     async with database_sessions.begin() as session:
         ready = await development_history(session, limit=100)
     assert ready.available
-    assert [item.source_external_id for item in ready.events] == [
-        "repo-c",
-        "repo-a",
-        "repo-b",
-        "repo-d",
-    ]
+    assert [item.source_name for item in ready.events] == ["repo-c", "repo-a", "repo-b", "repo-d"]
     assert [item.external_id for item in ready.undated] == ["unverified-date"]
 
-    sixth = await _register(editor_client, "repo-extra", kind=SourceKind.DEVELOPMENT)
-    access = await editor_client.patch(
-        f"{_INTERNAL}/{sixth.id}", headers=_csrf(editor_client), json={"access": "public"}
-    )
-    assert access.status_code == 200 and not access.json()["enabled"]
+    sixth = repositories[5]
     conflict = await editor_client.put(
         f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
     assert conflict.status_code == 409
 
-    response = await editor_client.patch(
-        f"{_INTERNAL}/{fifth.id}", headers=_csrf(editor_client), json={"access": "revoked"}
-    )
-    paused = SourceView.model_validate(response.json())
-    assert paused.status is SourceStatus.PAUSED
-    assert paused.access is SourceAccess.REVOKED
-    assert paused.cursor == "cursor-final"
-    assert paused.initial_completed_at is not None
     async with database_sessions.begin() as session:
+        paused = await revoke_source_access(session, fifth.id)
+        assert paused.status == SourceStatus.PAUSED
+        assert paused.access == SourceAccess.REVOKED
+        assert paused.cursor == "cursor-final"
+        assert paused.initial_completed_at is not None
         public = await development_history(session, limit=100)
     assert not public.available and not public.events and not public.undated
     assert (await _revisions(database_sessions, fifth.id))[0].external_id == "unverified-date"
@@ -382,7 +385,6 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
         f"{_INTERNAL}/{fifth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
     assert denied.status_code == 409
-    assert not paused.enabled
     replacement = await editor_client.put(
         f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
