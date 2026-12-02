@@ -75,6 +75,105 @@ def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
 
 
 @pytest.mark.postgres
+async def test_source_workflows_are_scoped_in_api(
+    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = await _editor(source_client)
+    internal = f"{SOURCE_API}/internal"
+    external = f"{SOURCE_API}/external"
+    for path in (internal, external):
+        empty = await source_client.get(path)
+        assert empty.status_code == 200 and empty.json() == []
+    calls: list[str] = []
+
+    async def github(scope: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
+        assert scope.provider == "github"
+        assert urlsplit(endpoint).path == "/users/AELEV/repos"
+        calls.append(endpoint)
+        return ExternalResponse(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            body=json.dumps(
+                [
+                    {
+                        "id": 106,
+                        "private": False,
+                        "visibility": "public",
+                        "name": "Example",
+                        "owner": {"login": "AELEV"},
+                        "default_branch": "main",
+                    }
+                ]
+            ).encode(),
+            url=endpoint,
+            content_type="application/json",
+        )
+
+    monkeypatch.setattr(source_sync, "request_external", github)
+    found = await source_client.post(
+        f"{internal}/github/discover", headers=headers, json={"account": "AELEV"}
+    )
+    assert found.status_code == 200, found.text
+    (candidate,) = found.json()["candidates"]
+    internal_id = candidate["id"]
+    assert candidate["kind"] == "development" and candidate["status"] == "candidate"
+
+    rss = {
+        "adapter": "rss",
+        "external_id": "external-feed",
+        "display_name": "Внешний источник",
+        "url": "https://news.example.test/feed.xml",
+    }
+    assert (await source_client.post(internal, headers=headers, json=rss)).status_code == 409
+    invalid = await source_client.post(
+        external, headers=headers, json={**rss, "kind": "development"}
+    )
+    assert invalid.status_code == 422
+    created = await source_client.post(external, headers=headers, json=rss)
+    assert created.status_code == 201
+    external_id = created.json()["id"]
+    confirmed = await source_client.post(
+        f"{external}/{external_id}/confirm",
+        headers=headers,
+        json={"access": "public", "permissions": ["view"]},
+    )
+    assert confirmed.status_code == 200
+    manual = await source_client.post(
+        f"{external}/manual-import",
+        headers=headers,
+        json={"source_name": "Материал редактора", "url": "https://example.test/posts/1"},
+    )
+    assert manual.status_code == 202
+    manual_id = manual.json()["source_id"]
+
+    assert {row["id"] for row in (await source_client.get(internal)).json()} == {internal_id}
+    assert {row["id"] for row in (await source_client.get(external)).json()} == {
+        external_id,
+        manual_id,
+    }
+    assert (await source_client.get(f"{internal}/timeline")).status_code == 200
+
+    for path, wrong_id in ((internal, external_id), (external, internal_id)):
+        wrong_source = f"{path}/{wrong_id}"
+        assert (await source_client.get(wrong_source)).status_code == 404
+        assert (await source_client.get(wrong_source + "/revisions")).status_code == 404
+        assert (
+            await source_client.patch(
+                wrong_source, headers=headers, json={"display_name": "Другой"}
+            )
+        ).status_code == 404
+        assert (
+            await source_client.post(wrong_source + "/revoke", headers=headers)
+        ).status_code == 404
+        assert (
+            await source_client.post(wrong_source + "/sync", headers=headers)
+        ).status_code == 404
+    assert len(calls) == 1
+    combined = await source_client.get(SOURCE_API)
+    assert {row["id"] for row in combined.json()} == {internal_id, external_id, manual_id}
+
+
+@pytest.mark.postgres
 async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     migrated_schema: Settings, source_client: AsyncClient
 ) -> None:

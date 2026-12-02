@@ -92,13 +92,16 @@ class InputModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
-class SourceDraft(InputModel):
+class SourceRegistration(InputModel):
     adapter: AdapterName
     external_id: ExternalID
     display_name: Label
     url: WebURL
-    kind: SourceKind = SourceKind.EXTERNAL
     poll_interval_seconds: PollInterval | None = None
+
+
+class SourceDraft(SourceRegistration):
+    kind: SourceKind = SourceKind.EXTERNAL
 
 
 class SourceConfirmation(InputModel):

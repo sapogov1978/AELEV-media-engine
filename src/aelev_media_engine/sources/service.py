@@ -103,10 +103,18 @@ async def get_source_by_external_id(
     return results.one_or_none()
 
 
-async def get_source(session: AsyncSession, source_id: UUID, *, lock: bool = False) -> Source:
+async def get_source(
+    session: AsyncSession,
+    source_id: UUID,
+    *,
+    lock: bool = False,
+    kind: SourceKind | None = None,
+) -> Source:
     statement = (
         select(Source).where(Source.id == source_id).execution_options(populate_existing=True)
     )
+    if kind is not None:
+        statement = statement.where(Source.kind == kind)
     if lock:
         statement = statement.with_for_update()
     source = await session.scalar(statement)

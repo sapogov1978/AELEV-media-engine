@@ -15,6 +15,7 @@ from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
 from aelev_media_engine.source_sync import build_source_sync_router
 from aelev_media_engine.sources.api import build_source_router
+from aelev_media_engine.sources.schemas import SourceKind
 
 
 def create_app(
@@ -41,11 +42,14 @@ def create_app(
             {"name": "default", "description": "Проверки состояния сервиса."},
             {"name": "authorization", "description": "Учётные записи, роли и сессии сервиса."},
             {"name": "webhooks", "description": "Входящие события внешних интеграций."},
+            {"name": "internal-sources", "description": "Репозитории и новости разработки AELEV."},
+            {"name": "external-sources", "description": "Сторонние каналы, ленты, сайты и ссылки."},
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
-    app.include_router(build_source_router(sessions))
-    app.include_router(build_source_sync_router(sessions))
+    for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL, None):
+        app.include_router(build_source_router(sessions, kind=kind))
+        app.include_router(build_source_sync_router(sessions, kind=kind))
     app.include_router(
         build_inbound_router(
             sessions,

@@ -89,18 +89,19 @@ async def test_swagger_exposes_streamed_json_requests_and_native_bearer_auth() -
         "/api/v1/auth/bootstrap": "post",
         "/api/v1/auth/actors": "post",
         "/api/v1/auth/actors/{actor_id}": "patch",
-        "/api/v1/sources": "post",
-        "/api/v1/sources/manual-import": "post",
-        "/api/v1/sources/github/discover": "post",
-        "/api/v1/sources/{source_id}": "patch",
-        "/api/v1/sources/{source_id}/confirm": "post",
-        "/api/v1/sources/{source_id}/import": "post",
+        "/api/v1/sources/internal": "post",
+        "/api/v1/sources/external": "post",
+        "/api/v1/sources/external/manual-import": "post",
+        "/api/v1/sources/internal/github/discover": "post",
+        "/api/v1/sources/internal/{source_id}": "patch",
+        "/api/v1/sources/external/{source_id}/confirm": "post",
+        "/api/v1/sources/external/{source_id}/import": "post",
     }
     for path, method in expected_json.items():
         assert paths[path][method]["requestBody"]["required"]
     models = schema["components"]["schemas"]
     assert "Request_SourceImportEvent" in models and "Request_SourceOperation" in models
-    assert "requestBody" not in paths["/api/v1/sources/{source_id}/sync"]["post"]
+    assert "requestBody" not in paths["/api/v1/sources/external/{source_id}/sync"]["post"]
     assert "x-aelev-request-definitions" not in json.dumps(schema)
 
 
@@ -118,6 +119,32 @@ async def test_live_process_can_report_unready_database() -> None:
         readiness = await client.get("/readyz")
         assert readiness.status_code == 503
         assert readiness.json() == {"status": "not_ready"}
+
+
+def test_openapi_exposes_separate_source_workflows() -> None:
+    schema = create_app(
+        Settings(database_url=SecretStr("postgresql://editor@localhost/media"))
+    ).openapi()
+    paths = schema["paths"]
+    base = "/api/v1/sources"
+    internal = base + "/internal"
+    external = base + "/external"
+    assert base not in paths
+    assert internal + "/github/discover" in paths
+    assert internal + "/timeline" in paths
+    assert external + "/manual-import" in paths
+    assert internal + "/manual-import" not in paths
+    assert internal + "/{source_id}/import" not in paths
+    assert external + "/github/discover" not in paths
+    assert external + "/timeline" not in paths
+    for path, methods in paths.items():
+        if path.startswith(internal):
+            assert all(method["tags"] == ["internal-sources"] for method in methods.values())
+        elif path.startswith(external):
+            assert all(method["tags"] == ["external-sources"] for method in methods.values())
+    for root in (internal, external):
+        body = paths[root]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        assert "kind" not in body["properties"]
 
 
 def test_openapi_documents_actor_roles_and_update_examples() -> None:

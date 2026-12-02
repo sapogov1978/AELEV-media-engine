@@ -26,7 +26,7 @@ from aelev_media_engine.source_adapters.contracts import (
 from aelev_media_engine.source_adapters.feeds import read_feed
 from aelev_media_engine.source_adapters.github import API_ORIGIN, GitHubAdapter, GitHubSource
 from aelev_media_engine.source_adapters.pages import read_web_page
-from aelev_media_engine.sources.api import read_source_json, source_view
+from aelev_media_engine.sources.api import read_source_json, source_router, source_view
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
     InputModel,
@@ -251,10 +251,11 @@ def _rate_limited(error: SourceRateLimited) -> HTTPException:
     return HTTPException(429, "Провайдер временно ограничил чтение", headers=headers)
 
 
-def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
-    router = APIRouter(prefix="/api/v1/sources", tags=["sources"])
+def build_source_sync_router(
+    sessions: async_sessionmaker[AsyncSession], *, kind: SourceKind | None
+) -> APIRouter:
+    router = source_router(kind)
 
-    @router.post("/github/discover", openapi_extra=json_request_body(DiscoveryRequest))
     async def discover_github(request: Request, bearer: BearerCredentials) -> DiscoveryResponse:
         async with sessions() as session:
             await _editor(session, request, bearer)
@@ -301,6 +302,19 @@ def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             raise HTTPException(409, "Найденное подключение уже используется") from None
         return DiscoveryResponse(candidates=candidates, next_page=page.next_page)
 
+    if kind is not SourceKind.EXTERNAL:
+        router.add_api_route(
+            "/github/discover",
+            discover_github,
+            methods=["POST"],
+            summary="Найти репозитории AELEV в аккаунте GitHub",
+            description=(
+                "Укажите имя аккаунта в поле account. Найденные публичные репозитории "
+                "появятся в списке внутренних источников со статусом candidate."
+            ),
+            openapi_extra=json_request_body(DiscoveryRequest),
+        )
+
     @router.post("/{source_id}/sync")
     async def sync_source(
         source_id: UUID, request: Request, bearer: BearerCredentials
@@ -308,7 +322,7 @@ def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
         try:
             async with sessions() as session:
                 await _editor(session, request, bearer)
-                snapshot = _snapshot(await get_source(session, source_id))
+                snapshot = _snapshot(await get_source(session, source_id, kind=kind))
             try:
                 async with asyncio.timeout(20):
                     batch = await _read_public_source(snapshot)
