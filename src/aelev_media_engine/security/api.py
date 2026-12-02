@@ -76,7 +76,7 @@ BearerCredentials = Annotated[
     Security(
         HTTPBearer(
             scheme_name="Bearer",
-            description="Значение access_token из POST /api/v1/auth/token",
+            description="Вход в Swagger по логину и паролю Media Engine.",
             auto_error=False,
         )
     ),
@@ -360,8 +360,8 @@ def build_security_router(
         "/token",
         summary="Получить Bearer-токен",
         description=(
-            "Введите логин и пароль. Скопируйте access_token в Authorize → Bearer. "
-            "Токен действует 15 минут."
+            "Клиенты API обменивают логин и пароль на токен сроком на 15 минут. "
+            "В Swagger используется кнопка Authorize."
         ),
         openapi_extra=json_request_body(LoginRequest),
     )

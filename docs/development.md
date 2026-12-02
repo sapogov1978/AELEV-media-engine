@@ -93,7 +93,7 @@ uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
 
 ## Учётные записи и входящие события SEC-02
 
-Для проверки API откройте `/docs`, выполните `POST /api/v1/auth/token` с логином и паролем своей учётной записи и скопируйте значение `access_token` в стандартную кнопку **Authorize** в поле **Bearer**. Вставляйте только значение токена. Токен действует 15 минут, а после обновления страницы его нужно ввести снова. Проверьте вход через `GET /api/v1/auth/session` и отзовите токен через `POST /api/v1/auth/logout`. [Bearer Authentication в Swagger](https://swagger.io/docs/specification/v3_0/authentication/bearer-authentication/)
+Для проверки API откройте `/docs`, нажмите **Authorize**, введите имя пользователя и пароль Media Engine и нажмите **Войти**. Swagger сам получает Bearer-токен и передаёт его с защищёнными запросами. Проверить вход можно через `GET /api/v1/auth/session`. Для выхода откройте **Authorize** и нажмите **Выйти**. Swagger держит токен в памяти страницы. Повторный вход нужен через 15 минут или после обновления страницы.
 
 Первый администратор создаётся через `POST /api/v1/auth/bootstrap` по HTTPS. Запрос передаёт JSON с `login`, `password`, `bootstrap_token` и необязательным `telegram_user_id`. Токен берётся из защищённой настройки `AELEV_MEDIA_BOOTSTRAP_TOKEN`. Удалите его из конфигурации после инициализации. `POST /api/v1/auth/login` принимает JSON с `login` и `password`, создаёт серверную сессию на 12 часов и устанавливает cookie `__Host-aelev-session` и `__Host-aelev-csrf`. `GET /api/v1/auth/session` показывает текущего актора, `POST /api/v1/auth/logout` отзывает сессию. Для изменяющих команд передайте значение `__Host-aelev-csrf` в заголовке `X-AELEV-CSRF`.
 

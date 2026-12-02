@@ -1,4 +1,5 @@
 from html import escape
+from importlib.resources import files
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -9,17 +10,7 @@ _ASSETS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0"
 _SCRIPT_HASH = "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+"
 _STYLE_HASH = "sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc"
 _REQUEST_DEFINITIONS = "x-aelev-request-definitions"
-_SWAGGER_INIT = """
-const root = document.getElementById("swagger-ui")
-SwaggerUIBundle({
-  url: root.dataset.openapi,
-  dom_id: "#swagger-ui",
-  presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],
-  deepLinking: true,
-  validatorUrl: null,
-  persistAuthorization: false
-})
-"""
+_SWAGGER_INIT = files(__package__).joinpath("swagger.js").read_text(encoding="utf-8")
 
 
 def json_request_body(
@@ -60,6 +51,7 @@ def install_api_docs(app: FastAPI) -> None:
         prefix = str(request.scope.get("root_path", "")).rstrip("/")
         openapi_url = escape(prefix + (app.openapi_url or "/openapi.json"), quote=True)
         init_url = escape(prefix + "/docs/init.js", quote=True)
+        auth_url = escape(prefix + "/api/v1/auth", quote=True)
         return HTMLResponse(
             f"""<!DOCTYPE html>
 <html lang="ru">
@@ -74,7 +66,7 @@ def install_api_docs(app: FastAPI) -> None:
   <script defer src="{init_url}"></script>
 </head>
 <body>
-  <div id="swagger-ui" data-openapi="{openapi_url}"></div>
+  <div id="swagger-ui" data-openapi="{openapi_url}" data-auth="{auth_url}"></div>
 </body>
 </html>""",
             headers={
@@ -84,11 +76,16 @@ def install_api_docs(app: FastAPI) -> None:
                     "default-src 'none'; connect-src 'self'; "
                     "script-src 'self' https://cdn.jsdelivr.net; "
                     "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; "
-                    "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+                    "img-src 'self' data:; form-action 'none'; base-uri 'none'; "
+                    "frame-ancestors 'none'"
                 ),
             },
         )
 
     @app.get("/docs/init.js", include_in_schema=False)
     async def swagger_init() -> Response:
-        return Response(_SWAGGER_INIT, media_type="text/javascript")
+        return Response(
+            _SWAGGER_INIT,
+            media_type="text/javascript",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
