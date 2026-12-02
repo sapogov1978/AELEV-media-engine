@@ -5,23 +5,25 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import run_cli
+from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
-from pydantic import SecretStr, TypeAdapter
+from pydantic import SecretStr
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import Lease, utc_now
+from aelev_media_engine.security.access import principal_for_actor
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
+from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
-from aelev_media_engine.sources.models import SourceHistory, SourceRevision
+from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
-    DevelopmentHistory,
+    ManualImport,
     SourceAccess,
-    SourceHistoryView,
+    SourceDraft,
     SourceImportBatch,
     SourceImportEvent,
     SourceImportResult,
@@ -29,20 +31,29 @@ from aelev_media_engine.sources.schemas import (
     SourceOperation,
     SourceRevisionView,
     SourceStatus,
-    SourceView,
+    SourceUpdate,
 )
 from aelev_media_engine.sources.service import (
     SOURCE_CREDENTIAL_OPERATION,
     SOURCE_REVISION_KIND,
     SourceConflict,
     SourcePermissionDenied,
+    development_history,
+    get_source,
+    import_manual_source,
     import_source_batch,
     prepare_source_revision,
+    read_source_revisions,
+    reconfigure_internal_source,
+    register_source,
     require_source_permission,
+    revoke_source_access,
+    update_source,
 )
 from aelev_media_engine.worker import run_batch
 
-_BASE = "/api/v1/sources"
+_BASE = "/api/v1/sources/external"
+_INTERNAL = "/api/v1/sources/internal"
 _BOOTSTRAP = "test-only-bootstrap-for-source-registry"
 _PASSWORD = "only-a-test-password-for-sources"
 
@@ -71,46 +82,48 @@ async def editor_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]
 
 
 async def _register(
-    client: AsyncClient, name: str, *, kind: SourceKind = SourceKind.EXTERNAL
-) -> SourceView:
-    development = kind is SourceKind.DEVELOPMENT
-    response = await client.post(
-        _BASE,
-        headers=_csrf(client),
-        json={
-            "adapter": "github" if development else "web",
-            "external_id": name,
-            "display_name": name,
-            "kind": kind.value,
-            "url": f"https://github.com/aelev/{name}" if development else f"https://{name}.test/",
-        },
-    )
-    assert response.status_code == 201, response.text
-    registered = SourceView.model_validate(response.json())
-    assert registered.status is SourceStatus.CANDIDATE
-    return registered
+    client: AsyncClient, sessions: async_sessionmaker[AsyncSession], name: str
+) -> Source:
+    principal = await editor_principal(client, sessions)
+    async with sessions.begin() as session:
+        source = await register_source(
+            session,
+            SourceDraft(
+                adapter="web", external_id=name, display_name=name, url=f"https://{name}.test/"
+            ),
+            principal=principal,
+        )
+        assert source.status == SourceStatus.CANDIDATE
+        return source
 
 
 async def _confirm(
-    client: AsyncClient, source_id: UUID, *permissions: SourceOperation
-) -> SourceView:
-    response = await client.post(
-        f"{_BASE}/{source_id}/confirm",
-        headers=_csrf(client),
-        json={"access": "public", "permissions": [permission.value for permission in permissions]},
+    client: AsyncClient,
+    sessions: async_sessionmaker[AsyncSession],
+    source_id: UUID,
+    *permissions: SourceOperation,
+) -> Source:
+    principal = await editor_principal(client, sessions)
+    async with sessions.begin() as session:
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(access=SourceAccess.PUBLIC, permissions=frozenset(permissions)),
+            principal,
+        )
+    response = await client.put(
+        f"{_BASE}/{source_id}/enabled", headers=_csrf(client), json={"enabled": True}
     )
-    assert response.status_code == 200, response.text
-    return SourceView.model_validate(response.json())
+    assert response.status_code == 200 and response.json()["enabled"], response.text
+    async with sessions() as session:
+        return await get_source(session, source_id)
 
 
-async def _import(client: AsyncClient, batch: SourceImportBatch) -> SourceImportResult:
-    response = await client.post(
-        f"{_BASE}/{batch.source_id}/import",
-        headers=_csrf(client),
-        json=batch.model_dump(mode="json"),
-    )
-    assert response.status_code == 202, response.text
-    return SourceImportResult.model_validate(response.json())
+async def _import(
+    sessions: async_sessionmaker[AsyncSession], batch: SourceImportBatch
+) -> SourceImportResult:
+    async with sessions.begin() as session:
+        return await import_source_batch(session, batch)
 
 
 def _event(
@@ -132,104 +145,108 @@ def _event(
     )
 
 
-async def _revisions(client: AsyncClient, source_id: UUID) -> list[SourceRevisionView]:
-    response = await client.get(f"{_BASE}/{source_id}/revisions")
-    assert response.status_code == 200, response.text
-    return TypeAdapter(list[SourceRevisionView]).validate_python(response.json())
+async def _revisions(
+    sessions: async_sessionmaker[AsyncSession], source_id: UUID
+) -> list[SourceRevisionView]:
+    async with sessions.begin() as session:
+        return await read_source_revisions(session, source_id, limit=100)
 
 
 @pytest.mark.postgres
 async def test_source_registry_authorization_and_history(
-    editor_client: AsyncClient, migrated_schema: Settings
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     assert (await editor_client.post(_BASE, json={})).status_code == 403
-    source = await _register(editor_client, "site")
+    source = await _register(editor_client, database_sessions, "site")
 
-    # До подтверждения нормализованный пакет редактора не принимается.
     batch = SourceImportBatch(source_id=source.id, records=(_event("first", text="hidden"),))
-    response = await editor_client.post(
-        f"{_BASE}/{source.id}/import",
-        headers=_csrf(editor_client),
-        json=batch.model_dump(mode="json"),
-    )
-    assert response.status_code == 403
-    await _confirm(editor_client, source.id)
-    await _import(editor_client, batch)
-    assert (await _revisions(editor_client, source.id))[0].text is None
+    with pytest.raises(SourcePermissionDenied):
+        await _import(database_sessions, batch)
+    await _confirm(editor_client, database_sessions, source.id)
+    await _import(database_sessions, batch)
+    assert (await _revisions(database_sessions, source.id))[0].text is None
 
-    update = await editor_client.patch(
-        f"{_BASE}/{source.id}",
-        headers=_csrf(editor_client),
-        json={"permissions": ["view", "store", "model"]},
-    )
-    assert update.status_code == 200, update.text
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source.id,
+            SourceUpdate(
+                permissions=frozenset(
+                    {SourceOperation.VIEW, SourceOperation.STORE, SourceOperation.MODEL}
+                )
+            ),
+            principal,
+        )
     imported = await _import(
-        editor_client,
+        database_sessions,
         SourceImportBatch(source_id=source.id, records=(_event("second", text="visible"),)),
     )
-    assert [record.text for record in await _revisions(editor_client, source.id)] == [
+    assert [record.text for record in await _revisions(database_sessions, source.id)] == [
         "visible",
         None,
     ]
 
-    engine = create_engine(migrated_schema)
-    try:
-        sessions = create_sessions(engine)
-        async with sessions() as session:
-            stored = await session.scalars(
-                select(SourceRevision.text).order_by(SourceRevision.observation_number)
-            )
-            assert list(stored) == [None, "visible"]
+    async with database_sessions() as session:
+        stored = await session.scalars(
+            select(SourceRevision.text).order_by(SourceRevision.observation_number)
+        )
+        assert list(stored) == [None, "visible"]
+        await require_source_permission(
+            session,
+            source.id,
+            SourceOperation.MODEL,
+            source_revision_id=imported.records[0].revision_id,
+        )
+        with pytest.raises(SourcePermissionDenied):
+            await require_source_permission(session, source.id, SourceOperation.REUSE)
+
+    delete = await _import(
+        database_sessions,
+        SourceImportBatch(
+            source_id=source.id, records=(_event("second", revision="v2", deleted=True),)
+        ),
+    )
+    assert delete.records[0].created
+    assert all(record.text is None for record in await _revisions(database_sessions, source.id))
+    async with database_sessions() as session:
+        with pytest.raises(SourcePermissionDenied):
             await require_source_permission(
                 session,
                 source.id,
                 SourceOperation.MODEL,
                 source_revision_id=imported.records[0].revision_id,
             )
-            with pytest.raises(SourcePermissionDenied):
-                await require_source_permission(session, source.id, SourceOperation.REUSE)
 
-        delete = await _import(
-            editor_client,
-            SourceImportBatch(
-                source_id=source.id, records=(_event("second", revision="v2", deleted=True),)
-            ),
+    disabled = await editor_client.put(
+        f"{_BASE}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": False}
+    )
+    assert disabled.status_code == 200 and not disabled.json()["enabled"]
+    async with database_sessions.begin() as session:
+        await revoke_source_access(session, source.id, principal=principal)
+    archived = await editor_client.delete(f"{_BASE}/{source.id}", headers=_csrf(editor_client))
+    assert archived.status_code == 204
+    assert (await editor_client.get(f"{_BASE}/{source.id}")).status_code == 404
+    async with database_sessions() as session:
+        changes = list(
+            await session.scalars(
+                select(SourceHistory)
+                .where(SourceHistory.source_id == source.id)
+                .order_by(SourceHistory.version.desc())
+            )
         )
-        assert delete.records[0].created
-        assert all(record.text is None for record in await _revisions(editor_client, source.id))
-        async with sessions() as session:
-            with pytest.raises(SourcePermissionDenied):
-                await require_source_permission(
-                    session,
-                    source.id,
-                    SourceOperation.MODEL,
-                    source_revision_id=imported.records[0].revision_id,
-                )
-    finally:
-        await engine.dispose()
-
-    for action, expected in (
-        ("pause", SourceStatus.PAUSED),
-        ("revoke", SourceStatus.PAUSED),
-        ("archive", SourceStatus.ARCHIVED),
-    ):
-        response = await editor_client.post(
-            f"{_BASE}/{source.id}/{action}", headers=_csrf(editor_client)
-        )
-        assert response.status_code == 200, response.text
-        assert SourceView.model_validate(response.json()).status is expected
-    history = await editor_client.get(f"{_BASE}/{source.id}/history")
-    changes = TypeAdapter(list[SourceHistoryView]).validate_python(history.json())
     assert [change.action for change in changes] == [
         "archived",
         "access_revoked",
-        "paused",
+        "disabled",
         "updated",
+        "enabled",
         "confirmed",
         "registered",
     ]
     assert all(change.actor_id for change in changes)
-    assert all(record.text is None for record in await _revisions(editor_client, source.id))
+    assert all(record.text is None for record in await _revisions(database_sessions, source.id))
     assert changes[1].settings["access"] == "revoked"
 
     create_author = await editor_client.post(
@@ -247,70 +264,84 @@ async def test_source_registry_authorization_and_history(
 
 @pytest.mark.postgres
 async def test_manual_import_metadata_and_idempotent_preparation(
-    editor_client: AsyncClient, migrated_schema: Settings
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     link = {"source_name": "Издание", "url": "https://example.test/news/1"}
+    actor_id = UUID((await editor_client.get("/api/v1/auth/session")).json()["actor"]["actor_id"])
     results = []
     for _ in range(2):
-        response = await editor_client.post(
-            f"{_BASE}/manual-import", headers=_csrf(editor_client), json=link
-        )
-        assert response.status_code == 202, response.text
-        results.append(SourceImportResult.model_validate(response.json()))
+        async with database_sessions.begin() as session:
+            actor = await session.get(Actor, actor_id)
+            assert actor is not None
+            principal = await principal_for_actor(session, actor)
+            results.append(
+                await import_manual_source(session, ManualImport.model_validate(link), principal)
+            )
     first, second = results
     assert first.source_id == second.source_id
     assert first.records[0].revision_id == second.records[0].revision_id
     assert first.records[0].job_id == second.records[0].job_id
     assert (first.records[0].created, second.records[0].created) == (True, False)
-    source = SourceView.model_validate(
-        (await editor_client.get(f"{_BASE}/{first.source_id}")).json()
-    )
-    assert source.access is SourceAccess.EDITOR_PROVIDED
-    revision = (await _revisions(editor_client, source.id))[0]
+    async with database_sessions() as session:
+        source = await get_source(session, first.source_id)
+        assert source.access == SourceAccess.EDITOR_PROVIDED
+    revision = (await _revisions(database_sessions, source.id))[0]
     assert revision.source_name == link["source_name"]
     assert revision.url == link["url"]
     assert revision.published_at is None
     assert revision.prepared_at is None
 
-    engine = create_engine(migrated_schema)
-    try:
-        sessions = create_sessions(engine)
-        result = await run_batch(sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
-        assert result.claimed == result.succeeded == 1
-        prepared_at = (await _revisions(editor_client, source.id))[0].prepared_at
-        assert prepared_at is not None
-        async with sessions.begin() as session:
-            await prepare_source_revision(
-                session,
-                Lease(
-                    first.records[0].job_id,
-                    SOURCE_REVISION_KIND,
-                    {"revision_id": str(first.records[0].revision_id)},
-                    uuid4(),
-                    utc_now() + timedelta(minutes=1),
-                ),
-            )
-        assert (await _revisions(editor_client, source.id))[0].prepared_at == prepared_at
-    finally:
-        await engine.dispose()
+    result = await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    assert result.claimed == result.succeeded == 1
+    prepared_at = (await _revisions(database_sessions, source.id))[0].prepared_at
+    assert prepared_at is not None
+    async with database_sessions.begin() as session:
+        await prepare_source_revision(
+            session,
+            Lease(
+                first.records[0].job_id,
+                SOURCE_REVISION_KIND,
+                {"revision_id": str(first.records[0].revision_id)},
+                uuid4(),
+                utc_now() + timedelta(minutes=1),
+            ),
+        )
+    assert (await _revisions(database_sessions, source.id))[0].prepared_at == prepared_at
 
 
 @pytest.mark.postgres
 async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
-    editor_client: AsyncClient,
+    editor_client: AsyncClient, database_sessions: async_sessionmaker[AsyncSession]
 ) -> None:
-    repositories = [
-        await _confirm(
-            editor_client,
-            (await _register(editor_client, name, kind=SourceKind.DEVELOPMENT)).id,
+    actor_id = UUID((await editor_client.get("/api/v1/auth/session")).json()["actor"]["actor_id"])
+    async with database_sessions.begin() as session:
+        actor = await session.get(Actor, actor_id)
+        assert actor is not None
+        principal = await principal_for_actor(session, actor)
+        repositories = []
+        for name in ("repo-b", "repo-a", "repo-c", "repo-d", "repo-e", "repo-z"):
+            draft = SourceDraft(
+                adapter="github",
+                external_id=str(1000 + ord(name[-1])),
+                display_name=name,
+                url=f"https://github.com/aelev/{name}/blob/main/CHANGELOG.md",
+                kind=SourceKind.DEVELOPMENT,
+            )
+            source = await register_source(session, draft, principal=principal)
+            repositories.append(
+                await reconfigure_internal_source(session, source.id, draft, principal)
+            )
+    for source in repositories[:5]:
+        enabled = await editor_client.put(
+            f"{_INTERNAL}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
         )
-        for name in ("repo-b", "repo-a", "repo-c", "repo-d", "repo-e")
-    ]
+        assert enabled.status_code == 200
     earlier = datetime(2026, 11, 1, tzinfo=UTC)
     shared = datetime(2026, 11, 2, tzinfo=UTC)
     for index, source in enumerate(repositories[:4]):
         await _import(
-            editor_client,
+            database_sessions,
             SourceImportBatch(
                 source_id=source.id,
                 records=(_event("entry", published_at=earlier if index == 2 else shared),),
@@ -319,8 +350,8 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
                 initial_complete=True,
             ),
         )
-    response = await editor_client.get(f"{_BASE}/development")
-    state = DevelopmentHistory.model_validate(response.json())
+    async with database_sessions.begin() as session:
+        state = await development_history(session, limit=100)
     assert not state.available
     assert (state.confirmed, state.completed, state.required) == (5, 4, 5)
     assert not state.events
@@ -328,7 +359,7 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
 
     fifth = repositories[4]
     await _import(
-        editor_client,
+        database_sessions,
         SourceImportBatch(
             source_id=fifth.id,
             records=(_event("unverified-date"),),
@@ -337,41 +368,48 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
             initial_complete=True,
         ),
     )
-    response = await editor_client.get(f"{_BASE}/development")
-    ready = DevelopmentHistory.model_validate(response.json())
+    async with database_sessions.begin() as session:
+        ready = await development_history(session, limit=100)
     assert ready.available
-    assert [item.source_external_id for item in ready.events] == [
-        "repo-c",
-        "repo-a",
-        "repo-b",
-        "repo-d",
-    ]
+    assert [item.source_name for item in ready.events] == ["repo-c", "repo-a", "repo-b", "repo-d"]
     assert [item.external_id for item in ready.undated] == ["unverified-date"]
 
-    sixth = await _register(editor_client, "repo-extra", kind=SourceKind.DEVELOPMENT)
-    conflict = await editor_client.post(
-        f"{_BASE}/{sixth.id}/confirm", headers=_csrf(editor_client), json={"access": "public"}
+    sixth = repositories[5]
+    conflict = await editor_client.put(
+        f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
     assert conflict.status_code == 409
 
-    response = await editor_client.post(f"{_BASE}/{fifth.id}/revoke", headers=_csrf(editor_client))
-    paused = SourceView.model_validate(response.json())
-    assert paused.status is SourceStatus.PAUSED
-    assert paused.access is SourceAccess.REVOKED
-    assert paused.cursor == "cursor-final"
-    assert paused.initial_completed_at is not None
-    public = DevelopmentHistory.model_validate(
-        (await editor_client.get(f"{_BASE}/development")).json()
-    )
+    async with database_sessions.begin() as session:
+        paused = await revoke_source_access(session, fifth.id)
+        assert paused.status == SourceStatus.PAUSED
+        assert paused.access == SourceAccess.REVOKED
+        assert paused.cursor == "cursor-final"
+        assert paused.initial_completed_at is not None
+        public = await development_history(session, limit=100)
     assert not public.available and not public.events and not public.undated
-    assert (await _revisions(editor_client, fifth.id))[0].external_id == "unverified-date"
+    assert (await _revisions(database_sessions, fifth.id))[0].external_id == "unverified-date"
+
+    denied = await editor_client.put(
+        f"{_INTERNAL}/{fifth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+    )
+    assert denied.status_code == 409
+    replacement = await editor_client.put(
+        f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+    )
+    assert replacement.status_code == 200 and replacement.json()["enabled"]
+    async with database_sessions.begin() as session:
+        state = await development_history(session, limit=100)
+        assert not state.available and (state.confirmed, state.completed) == (5, 4)
 
 
 @pytest.mark.postgres
 async def test_source_import_deduplication_and_atomic_rollback(
-    editor_client: AsyncClient, migrated_schema: Settings
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    source = await _confirm(editor_client, (await _register(editor_client, "versions")).id)
+    registered = await _register(editor_client, database_sessions, "versions")
+    source = await _confirm(editor_client, database_sessions, registered.id)
     original_date = datetime(2026, 11, 1, tzinfo=UTC)
     first_event = _event("article", published_at=original_date)
     batch = SourceImportBatch(
@@ -382,7 +420,7 @@ async def test_source_import_deduplication_and_atomic_rollback(
         expected_version=source.policy_version,
     )
     simultaneous = await asyncio.gather(
-        _import(editor_client, batch), _import(editor_client, batch)
+        _import(database_sessions, batch), _import(database_sessions, batch)
     )
     first, second = sorted(simultaneous, key=lambda item: not item.records[0].created)
     assert first.records[0].created and not second.records[0].created
@@ -391,7 +429,7 @@ async def test_source_import_deduplication_and_atomic_rollback(
 
     # Перемещение неизменной записи в другой commit сохраняет первое доказательство.
     replay = await _import(
-        editor_client,
+        database_sessions,
         SourceImportBatch(
             source_id=source.id,
             records=(
@@ -402,7 +440,7 @@ async def test_source_import_deduplication_and_atomic_rollback(
         ),
     )
     assert replay.records[0].revision_id == first.records[0].revision_id
-    assert (await _revisions(editor_client, source.id))[0].url == first_event.url
+    assert (await _revisions(database_sessions, source.id))[0].url == first_event.url
 
     wrong = SourceImportBatch(
         source_id=source.id,
@@ -415,62 +453,67 @@ async def test_source_import_deduplication_and_atomic_rollback(
         next_cursor="page-three",
         initial_complete=True,
     )
-    conflict = await editor_client.post(
-        f"{_BASE}/{source.id}/import",
-        headers=_csrf(editor_client),
-        json=wrong.model_dump(mode="json"),
-    )
-    assert conflict.status_code == 409
-    current = SourceView.model_validate((await editor_client.get(f"{_BASE}/{source.id}")).json())
-    assert current.cursor == "page-two"
-    assert current.initial_completed_at is None
-    assert len(await _revisions(editor_client, source.id)) == 1
-    engine = create_engine(migrated_schema)
-    try:
-        sessions = create_sessions(engine)
-        async with sessions.begin() as session:
-            # Callback может признать транспортную доставку, обработав конфликт импорта отдельно.
-            with pytest.raises(SourceConflict):
-                await import_source_batch(session, wrong)
-            assert await session.scalar(select(func.count()).select_from(Job)) == 1
-            assert await session.scalar(select(func.count()).select_from(SourceRevision)) == 1
-            assert await session.scalar(select(func.count()).select_from(SourceHistory)) == 2
-    finally:
-        await engine.dispose()
+    with pytest.raises(SourceConflict):
+        await _import(database_sessions, wrong)
+    async with database_sessions() as session:
+        current = await get_source(session, source.id)
+        assert current.cursor == "page-two"
+        assert current.initial_completed_at is None
+    assert len(await _revisions(database_sessions, source.id)) == 1
+    async with database_sessions.begin() as session:
+        # Callback может признать транспортную доставку, обработав конфликт импорта отдельно.
+        with pytest.raises(SourceConflict):
+            await import_source_batch(session, wrong)
+        assert await session.scalar(select(func.count()).select_from(Job)) == 1
+        assert await session.scalar(select(func.count()).select_from(SourceRevision)) == 1
+        assert await session.scalar(select(func.count()).select_from(SourceHistory)) == 3
 
 
 @pytest.mark.postgres
 async def test_source_authorized_access_checks_credential_scope_and_revocation(
-    editor_client: AsyncClient, migrated_schema: Settings
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    source = await _register(editor_client, "private-source")
+    source = await _register(editor_client, database_sessions, "private-source")
     vault = CredentialVault({"v1": b"\x15" * 32}, active_version="v1")
-    engine = create_engine(migrated_schema)
-    try:
-        sessions = create_sessions(engine)
-        wrong_scope = CredentialScope("web", "different", SOURCE_CREDENTIAL_OPERATION)
-        scope = CredentialScope("web", source.external_id, SOURCE_CREDENTIAL_OPERATION)
-        async with sessions.begin() as session:
-            wrong_id = await vault.store(session, wrong_scope, SecretStr("different-account"))
-            credential_id = await vault.store(session, scope, SecretStr("test-token-source-only"))
-        for item, expected in ((wrong_id, 403), (credential_id, 200)):
-            response = await editor_client.post(
-                f"{_BASE}/{source.id}/confirm",
-                headers=_csrf(editor_client),
-                json={"access": "authorized", "credential_id": str(item), "permissions": ["view"]},
+    wrong_scope = CredentialScope("web", "different", SOURCE_CREDENTIAL_OPERATION)
+    scope = CredentialScope("web", source.external_id, SOURCE_CREDENTIAL_OPERATION)
+    async with database_sessions.begin() as session:
+        wrong_id = await vault.store(session, wrong_scope, SecretStr("different-account"))
+        credential_id = await vault.store(session, scope, SecretStr("test-token-source-only"))
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        with pytest.raises(SourcePermissionDenied):
+            await update_source(
+                session,
+                source.id,
+                SourceUpdate(access=SourceAccess.AUTHORIZED, credential_id=wrong_id),
+                principal,
             )
-            assert response.status_code == expected, response.text
-            assert "test-token-source-only" not in response.text
-            assert str(item) not in response.text
-        async with sessions() as session:
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source.id,
+            SourceUpdate(
+                access=SourceAccess.AUTHORIZED,
+                credential_id=credential_id,
+                permissions=frozenset({SourceOperation.VIEW}),
+            ),
+            principal,
+        )
+    activated = await editor_client.put(
+        f"{_BASE}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+    )
+    assert activated.status_code == 200 and activated.json()["enabled"]
+    assert "test-token-source-only" not in activated.text
+    assert str(credential_id) not in activated.text
+    async with database_sessions() as session:
+        await require_source_permission(session, source.id, SourceOperation.VIEW)
+    async with database_sessions.begin() as session:
+        await vault.revoke(session, credential_id, scope)
+    async with database_sessions() as session:
+        with pytest.raises(SourcePermissionDenied):
             await require_source_permission(session, source.id, SourceOperation.VIEW)
-        async with sessions.begin() as session:
-            await vault.revoke(session, credential_id, scope)
-        async with sessions() as session:
-            with pytest.raises(SourcePermissionDenied):
-                await require_source_permission(session, source.id, SourceOperation.VIEW)
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.postgres
@@ -485,13 +528,14 @@ async def test_source_migration_preserves_existing_queue(postgres_schema: Settin
 
 @pytest.mark.postgres
 async def test_changing_source_url_restarts_import_and_revokes_old_content_access(
-    editor_client: AsyncClient, migrated_schema: Settings
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    source = await _register(editor_client, "initial-origin")
+    source = await _register(editor_client, database_sessions, "initial-origin")
     permissions = (SourceOperation.VIEW, SourceOperation.STORE, SourceOperation.MODEL)
-    await _confirm(editor_client, source.id, *permissions)
+    await _confirm(editor_client, database_sessions, source.id, *permissions)
     imported = await _import(
-        editor_client,
+        database_sessions,
         SourceImportBatch(
             source_id=source.id,
             records=(_event("item", text="previous origin"),),
@@ -500,28 +544,22 @@ async def test_changing_source_url_restarts_import_and_revokes_old_content_acces
             initial_complete=True,
         ),
     )
-    response = await editor_client.patch(
-        f"{_BASE}/{source.id}",
-        headers=_csrf(editor_client),
-        json={"url": "https://replacement.test/"},
-    )
-    assert response.status_code == 200, response.text
-    changed = SourceView.model_validate(response.json())
-    assert changed.status is SourceStatus.PAUSED
-    assert changed.cursor is None
-    assert changed.initial_completed_at is None
-    await _confirm(editor_client, source.id, *permissions)
-    historical = (await _revisions(editor_client, source.id))[0]
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        changed = await update_source(
+            session, source.id, SourceUpdate(url="https://replacement.test/"), principal
+        )
+        assert changed.status == SourceStatus.PAUSED
+        assert changed.cursor is None
+        assert changed.initial_completed_at is None
+    await _confirm(editor_client, database_sessions, source.id, *permissions)
+    historical = (await _revisions(database_sessions, source.id))[0]
     assert historical.id == imported.records[0].revision_id and historical.text is None
-    engine = create_engine(migrated_schema)
-    try:
-        async with create_sessions(engine)() as session:
-            with pytest.raises(SourcePermissionDenied):
-                await require_source_permission(
-                    session,
-                    source.id,
-                    SourceOperation.MODEL,
-                    source_revision_id=historical.id,
-                )
-    finally:
-        await engine.dispose()
+    async with database_sessions() as session:
+        with pytest.raises(SourcePermissionDenied):
+            await require_source_permission(
+                session,
+                source.id,
+                SourceOperation.MODEL,
+                source_revision_id=historical.id,
+            )

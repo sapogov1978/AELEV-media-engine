@@ -1,6 +1,7 @@
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
@@ -27,7 +28,19 @@ class TelegramBotChannel:
             raise SourceAdapterError("Некорректное публичное имя Telegram-канала")
 
 
-def telegram_channel_id(payload: bytes) -> int | None:
+def telegram_channel_address(url: str) -> str | None:
+    address = urlsplit(url)
+    if address.hostname not in {"t.me", "telegram.me"}:
+        return None
+    username, *rest = address.path.strip("/").removeprefix("s/").split("/")
+    if not _USERNAME.fullmatch(username) or (
+        rest and (len(rest) != 1 or not rest[0].isascii() or not rest[0].isdecimal())
+    ):
+        raise SourceAdapterError("Укажите публичную ссылку на Telegram-канал вида https://t.me/имя")
+    return username.lower()
+
+
+def telegram_channel(payload: bytes) -> TelegramBotChannel | None:
     update = object_value(json_value(payload))
     message = _channel_message(update)
     if message is None:
@@ -36,7 +49,16 @@ def telegram_channel_id(payload: bytes) -> int | None:
     if chat.get("type") != "channel":
         return None
     chat_id = chat.get("id")
-    return chat_id if isinstance(chat_id, int) and not isinstance(chat_id, bool) else None
+    if type(chat_id) is not int:
+        return None
+    name = chat.get("username")
+    username = name if isinstance(name, str) and _USERNAME.fullmatch(name) else None
+    return TelegramBotChannel(chat_id, username)
+
+
+def telegram_channel_id(payload: bytes) -> int | None:
+    channel = telegram_channel(payload)
+    return channel.chat_id if channel is not None else None
 
 
 def normalize_telegram_update(

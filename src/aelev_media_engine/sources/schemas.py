@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -92,19 +92,28 @@ class InputModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
-class SourceDraft(InputModel):
+class SourceRegistration(InputModel):
     adapter: AdapterName
     external_id: ExternalID
     display_name: Label
     url: WebURL
-    kind: SourceKind = SourceKind.EXTERNAL
     poll_interval_seconds: PollInterval | None = None
 
 
-class SourceConfirmation(InputModel):
-    access: SourceAccess
-    permissions: frozenset[SourceOperation] = frozenset()
-    credential_id: UUID | None = None
+class SourceDraft(SourceRegistration):
+    kind: SourceKind = SourceKind.EXTERNAL
+
+
+class SourceAddress(InputModel):
+    url: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=2048),
+        Field(title="Адрес источника"),
+    ]
+
+
+class SourceEnabledUpdate(InputModel):
+    enabled: bool
 
 
 class SourceUpdate(InputModel):
@@ -112,14 +121,26 @@ class SourceUpdate(InputModel):
     url: WebURL | None = None
     permissions: frozenset[SourceOperation] | None = None
     poll_interval_seconds: PollInterval | None = None
+    access: (
+        Literal[
+            SourceAccess.PUBLIC,
+            SourceAccess.AUTHORIZED,
+            SourceAccess.REVOKED,
+            SourceAccess.EDITOR_PROVIDED,
+        ]
+        | None
+    ) = None
+    credential_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_patch(self) -> Self:
         if not self.model_fields_set or any(
             field in self.model_fields_set and getattr(self, field) is None
-            for field in ("display_name", "url", "permissions")
+            for field in ("display_name", "url", "permissions", "access")
         ):
             raise ValueError("Укажите изменяемые поля")
+        if "credential_id" in self.model_fields_set and self.access is not SourceAccess.AUTHORIZED:
+            raise ValueError("Учётная запись доступна при авторизованном доступе")
         return self
 
 
@@ -168,28 +189,8 @@ class ManualImport(InputModel):
 
 class SourceView(BaseModel):
     id: UUID
-    adapter: str
-    external_id: str
-    display_name: str
     url: str
-    kind: SourceKind
-    access: SourceAccess
-    status: SourceStatus
-    permissions: list[SourceOperation]
-    poll_interval_seconds: int | None
-    has_credentials: bool
-    cursor: str | None
-    policy_version: int
-    last_read_at: datetime | None
-    initial_completed_at: datetime | None
-
-
-class SourceHistoryView(BaseModel):
-    version: int
-    action: str
-    actor_id: UUID | None
-    occurred_at: datetime
-    settings: dict[str, object]
+    enabled: bool
 
 
 class ImportedSourceRevision(BaseModel):

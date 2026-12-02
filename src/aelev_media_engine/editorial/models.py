@@ -1,0 +1,125 @@
+from datetime import datetime
+from enum import StrEnum
+from uuid import UUID
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    LargeBinary,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from aelev_media_engine.db import Base
+
+
+class MaterialKind(StrEnum):
+    OWN = "own"
+    EXTERNAL = "external"
+    DEVELOPMENT = "development"
+
+
+class Language(StrEnum):
+    RU = "ru"
+    SR_LATN = "sr-Latn"
+    EN = "en"
+
+
+_LANGUAGE_TYPE = Enum(
+    Language,
+    values_callable=lambda enum: [item.value for item in enum],
+    native_enum=False,
+    length=8,
+)
+_KIND_TYPE = Enum(
+    MaterialKind,
+    values_callable=lambda enum: [item.value for item in enum],
+    native_enum=False,
+    length=16,
+)
+
+
+class Draft(Base):
+    __tablename__ = "editorial_drafts"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "request_id", name="uq_editorial_drafts_request"),
+        CheckConstraint("version > 0", name="ck_editorial_drafts_version"),
+        CheckConstraint(
+            "octet_length(request_fingerprint) = 32", name="ck_editorial_drafts_fingerprint"
+        ),
+        CheckConstraint("language IN ('ru', 'sr-Latn', 'en')", name="ck_editorial_drafts_language"),
+        CheckConstraint(
+            "attribution IS NULL OR attribution IN ('link', 'forward')",
+            name="ck_editorial_drafts_attribution",
+        ),
+        CheckConstraint(
+            "(kind = 'own' AND source_revision_id IS NULL AND source_url IS NULL "
+            "AND source_name IS NULL AND published_at IS NULL "
+            "AND reader_impact IS NULL AND attribution IS NULL) OR "
+            "(kind = 'external' AND source_url IS NOT NULL AND reader_impact IS NULL "
+            "AND (attribution IS DISTINCT FROM 'forward' OR source_revision_id IS NOT NULL)) OR "
+            "(kind = 'development' AND source_revision_id IS NOT NULL AND source_url IS NOT NULL "
+            "AND reader_impact IS NOT NULL AND length(reader_impact) BETWEEN 1 AND 2000 "
+            "AND attribution IS NULL)",
+            name="ck_editorial_drafts_origin",
+        ),
+        Index("ix_editorial_drafts_created", "created_at", "id"),
+        Index("ix_editorial_drafts_owner_created", "owner_id", "created_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    owner_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    kind: Mapped[MaterialKind] = mapped_column(_KIND_TYPE)
+    language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
+    version: Mapped[int]
+    source_revision_id: Mapped[UUID | None] = mapped_column(ForeignKey("source_revisions.id"))
+    source_url: Mapped[str | None] = mapped_column(String(2048))
+    source_name: Mapped[str | None] = mapped_column(String(300))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reader_impact: Mapped[str | None] = mapped_column(Text)
+    attribution: Mapped[str | None] = mapped_column(String(8))
+    request_id: Mapped[UUID]
+    request_fingerprint: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DraftRevision(Base):
+    __tablename__ = "editorial_draft_revisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "draft_id", "language", "number", name="uq_editorial_draft_revisions_language_number"
+        ),
+        UniqueConstraint("draft_id", "id", name="uq_editorial_draft_revisions_draft_id"),
+        ForeignKeyConstraint(
+            ["draft_id", "original_revision_id"],
+            ["editorial_draft_revisions.draft_id", "editorial_draft_revisions.id"],
+            name="fk_editorial_draft_revisions_original",
+        ),
+        CheckConstraint(
+            "original_revision_id IS NULL OR original_revision_id <> id",
+            name="ck_editorial_draft_revisions_original",
+        ),
+        CheckConstraint("number > 0", name="ck_editorial_draft_revisions_number"),
+        CheckConstraint(
+            "language IN ('ru', 'sr-Latn', 'en')", name="ck_editorial_draft_revisions_language"
+        ),
+        CheckConstraint(
+            "length(text) BETWEEN 1 AND 100000", name="ck_editorial_draft_revisions_text"
+        ),
+        Index("ix_editorial_draft_revisions_created", "draft_id", "created_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"))
+    language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
+    number: Mapped[int]
+    text: Mapped[str] = mapped_column(Text)
+    original_revision_id: Mapped[UUID | None]
+    author_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

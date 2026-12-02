@@ -1,0 +1,437 @@
+import json
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from hashlib import sha256
+from typing import cast
+from uuid import UUID, uuid4
+
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy import Select, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.security.access import (
+    Action,
+    AuthorizationError,
+    Principal,
+    Resource,
+    authorize,
+)
+from aelev_media_engine.sources.schemas import WebURL
+
+MAX_DRAFT_TEXT = 100_000
+MAX_READER_IMPACT = 2_000
+_EXTERNAL_LIFETIME = timedelta(days=14)
+_SOURCE_URL = TypeAdapter(cast(type[str], WebURL))
+
+
+@dataclass(frozen=True)
+class DraftOrigin:
+    kind: MaterialKind
+    source_revision_id: UUID | None = None
+    source_url: str | None = None
+    source_name: str | None = None
+    published_at: datetime | None = None
+    reader_impact: str | None = None
+    attribution: str | None = None
+
+
+class DraftConflict(ValueError):
+    pass
+
+
+class DraftNotFound(LookupError):
+    pass
+
+
+def _checked_text(value: str, limit: int, error: str) -> str:
+    if not value.strip() or len(value) > limit or "\x00" in value:
+        raise DraftConflict(error)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DraftConflict(error) from None
+    return value
+
+
+def _language(value: Language) -> Language:
+    try:
+        return Language(value)
+    except ValueError:
+        raise DraftConflict("Укажите поддерживаемый язык черновика") from None
+
+
+def _normal_origin(origin: DraftOrigin) -> DraftOrigin:
+    try:
+        kind = MaterialKind(origin.kind)
+        url = (
+            _SOURCE_URL.validate_python(origin.source_url, strict=True)
+            if origin.source_url
+            else None
+        )
+        published = as_utc(origin.published_at) if origin.published_at is not None else None
+    except ValidationError:
+        raise DraftConflict("Укажите корректную ссылку на источник") from None
+    except (ValueError, OverflowError):
+        raise DraftConflict("Укажите вид материала и дату источника с часовым поясом") from None
+    if origin.source_url is not None:
+        url = _checked_text(url or "", 2048, "Укажите корректную ссылку на источник")
+    source_name = (
+        _checked_text(origin.source_name.strip(), 300, "Некорректное название источника")
+        if origin.source_name is not None
+        else None
+    )
+    impact = (
+        _checked_text(
+            origin.reader_impact.strip(), MAX_READER_IMPACT, "Укажите результат для читателя"
+        )
+        if origin.reader_impact is not None
+        else None
+    )
+    if origin.attribution not in {None, "link", "forward"}:
+        raise DraftConflict("Неизвестный способ атрибуции источника")
+    if kind is MaterialKind.OWN and any(
+        item is not None
+        for item in (
+            origin.source_revision_id,
+            url,
+            source_name,
+            published,
+            impact,
+            origin.attribution,
+        )
+    ):
+        raise DraftConflict("У собственного поста указывается только авторский текст")
+    if kind is MaterialKind.DEVELOPMENT:
+        if (
+            origin.source_revision_id is None
+            or impact is None
+            or not any(character.isalnum() for character in impact)
+        ):
+            raise DraftConflict("Для новости разработки нужны ревизия и результат для читателя")
+        if origin.attribution is not None:
+            raise DraftConflict("Атрибуция выбирается для внешнего материала")
+    if kind is MaterialKind.EXTERNAL:
+        if impact is not None:
+            raise DraftConflict("Результат для читателя указывается в новости разработки")
+        if origin.source_revision_id is None:
+            if url is None:
+                raise DraftConflict("Укажите ссылку на внешний источник")
+            if origin.attribution == "forward":
+                raise DraftConflict("Для пересылки нужна подтверждённая ревизия источника")
+    return replace(
+        origin,
+        kind=kind,
+        source_url=url,
+        source_name=source_name,
+        published_at=published,
+        reader_impact=impact,
+    )
+
+
+async def _resolve_origin(
+    session: AsyncSession, origin: DraftOrigin, *, now: datetime
+) -> DraftOrigin:
+    if origin.source_revision_id is None:
+        if origin.published_at is not None and origin.published_at <= now - _EXTERNAL_LIFETIME:
+            raise DraftConflict("Срок актуальности внешнего материала истёк")
+        return origin
+
+    from aelev_media_engine.sources.editorial import get_editorial_source
+
+    source = await get_editorial_source(session, origin.source_revision_id)
+    if source.kind != origin.kind.value:
+        raise DraftConflict("Вид материала отличается от вида источника")
+    published = as_utc(source.published_at) if source.published_at is not None else None
+    if any(
+        supplied is not None and supplied != verified
+        for supplied, verified in (
+            (origin.source_url, source.url),
+            (origin.source_name, source.source_name),
+            (origin.published_at, published),
+        )
+    ):
+        raise DraftConflict("Происхождение отличается от проверенной ревизии источника")
+    if origin.attribution == "forward" and not source.can_forward:
+        raise DraftConflict("Пересылка этой ревизии источника недоступна")
+    return replace(
+        origin, source_url=source.url, source_name=source.source_name, published_at=published
+    )
+
+
+def _fingerprint(language: Language, text: str, origin: DraftOrigin) -> bytes:
+    if origin.source_revision_id is not None:
+        return _source_fingerprint(
+            language, text, origin.source_revision_id, origin.reader_impact, origin.attribution
+        )
+    request = [
+        language.value,
+        text,
+        origin.kind.value,
+        origin.source_url,
+        origin.source_name,
+        origin.published_at.isoformat() if origin.published_at is not None else None,
+        origin.reader_impact,
+        origin.attribution,
+    ]
+    return _hash_request(request)
+
+
+def _source_fingerprint(
+    language: Language,
+    text: str,
+    revision_id: UUID,
+    reader_impact: str | None,
+    attribution: str | None,
+) -> bytes:
+    return _hash_request(
+        ["source", language.value, text, str(revision_id), reader_impact, attribution or "link"]
+    )
+
+
+def _hash_request(request: list[str | None]) -> bytes:
+    return sha256(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()).digest()
+
+
+def _draft_text(text: str, impact: str | None = None) -> str:
+    error = "Некорректный текст черновика"
+    text = _checked_text(text, MAX_DRAFT_TEXT, error)
+    if impact is not None and impact not in text:
+        return _checked_text(f"{text.rstrip()}\n\n{impact}", MAX_DRAFT_TEXT, error)
+    return text
+
+
+async def _existing_draft(
+    session: AsyncSession, owner_id: UUID, request_id: UUID, fingerprint: bytes
+) -> Draft | None:
+    results = await session.scalars(
+        select(Draft)
+        .where(Draft.owner_id == owner_id, Draft.request_id == request_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    draft = results.one_or_none()
+    if draft is not None and draft.request_fingerprint != fingerprint:
+        raise DraftConflict("Идентификатор операции уже использован для другого черновика")
+    return draft
+
+
+async def replay_sourced_draft(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    request_id: UUID,
+    language: Language,
+    text: str,
+    revision_id: UUID,
+    reader_impact: str | None,
+    attribution: str,
+) -> Draft | None:
+    authorize(principal, Action.CREATE_CONTENT)
+    authorize(principal, Action.MANAGE_SOURCES)
+    text = _draft_text(text)
+    impact = (
+        _checked_text(reader_impact.strip(), MAX_READER_IMPACT, "Укажите результат для читателя")
+        if reader_impact is not None
+        else None
+    )
+    return await _existing_draft(
+        session,
+        principal.actor_id,
+        request_id,
+        _source_fingerprint(language, text, revision_id, impact, attribution),
+    )
+
+
+async def create_draft(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    language: Language,
+    text: str,
+    origin: DraftOrigin,
+    request_id: UUID,
+) -> Draft:
+    authorize(principal, Action.CREATE_CONTENT)
+    if origin.kind != MaterialKind.OWN:
+        authorize(principal, Action.MANAGE_SOURCES)
+    language = _language(language)
+    origin = _normal_origin(origin)
+    text = _draft_text(text)
+    fingerprint = _fingerprint(language, text, origin)
+    existing = await _existing_draft(session, principal.actor_id, request_id, fingerprint)
+    if existing is not None:
+        return existing
+
+    now = utc_now()
+    origin = await _resolve_origin(session, origin, now=now)
+    original = _draft_text(text, origin.reader_impact)
+    records = await session.scalars(
+        insert(Draft)
+        .values(
+            id=uuid4(),
+            owner_id=principal.actor_id,
+            kind=origin.kind,
+            language=language,
+            version=1,
+            source_revision_id=origin.source_revision_id,
+            source_url=origin.source_url,
+            source_name=origin.source_name,
+            published_at=origin.published_at,
+            reader_impact=origin.reader_impact,
+            attribution=origin.attribution,
+            request_id=request_id,
+            request_fingerprint=fingerprint,
+            created_at=now,
+        )
+        .on_conflict_do_nothing(constraint="uq_editorial_drafts_request")
+        .returning(Draft)
+    )
+    draft = records.one_or_none()
+    if draft is None:
+        existing = await _existing_draft(session, principal.actor_id, request_id, fingerprint)
+        if existing is None:
+            raise DraftConflict("Состояние черновика изменилось. Повторите запрос.")
+        return existing
+
+    session.add(
+        DraftRevision(
+            id=uuid4(),
+            draft_id=draft.id,
+            number=1,
+            language=language,
+            text=original,
+            author_id=principal.actor_id,
+            created_at=now,
+        )
+    )
+    await session.flush()
+    return draft
+
+
+async def _authorized_draft(
+    session: AsyncSession, principal: Principal, draft_id: UUID, action: Action
+) -> Draft:
+    results = await session.scalars(
+        select(Draft)
+        .where(Draft.id == draft_id)
+        .with_for_update(read=action is Action.READ_CONTENT)
+        .execution_options(populate_existing=True)
+    )
+    draft = results.one_or_none()
+    if draft is None:
+        raise DraftNotFound("Черновик не найден")
+    authorize(principal, action, Resource(draft.owner_id))
+    return draft
+
+
+async def get_draft(session: AsyncSession, principal: Principal, draft_id: UUID) -> Draft:
+    return await _authorized_draft(session, principal, draft_id, Action.READ_CONTENT)
+
+
+def _page(limit: int, offset: int) -> None:
+    if not 1 <= limit <= 100 or not 0 <= offset <= 2_147_483_647:
+        raise DraftConflict("Некорректные параметры страницы")
+
+
+async def list_drafts(
+    session: AsyncSession, principal: Principal, *, limit: int, offset: int = 0
+) -> list[Draft]:
+    _page(limit, offset)
+    statement = select(Draft)
+    try:
+        authorize(principal, Action.READ_CONTENT)
+    except AuthorizationError:
+        authorize(principal, Action.READ_CONTENT, Resource(principal.actor_id))
+        statement = statement.where(Draft.owner_id == principal.actor_id)
+    results = await session.scalars(
+        statement.order_by(Draft.created_at.desc(), Draft.id.desc())
+        .limit(limit)
+        .offset(offset)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    return list(results)
+
+
+async def _current_revision(
+    session: AsyncSession, draft_id: UUID, language: Language
+) -> DraftRevision | None:
+    records = await session.scalars(
+        select(DraftRevision)
+        .where(DraftRevision.draft_id == draft_id, DraftRevision.language == language)
+        .order_by(DraftRevision.number.desc())
+        .limit(1)
+    )
+    return records.one_or_none()
+
+
+async def edit_draft(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    *,
+    expected_version: int,
+    language: Language,
+    text: str,
+) -> Draft:
+    draft = await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
+    if type(expected_version) is not int or draft.version != expected_version:
+        raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
+    language = _language(language)
+    original = await _current_revision(session, draft_id, draft.language)
+    if original is None:
+        raise DraftConflict("Отсутствует исходная ревизия черновика")
+    is_original = language is draft.language
+    previous = original if is_original else await _current_revision(session, draft_id, language)
+    updated_text = _draft_text(text, draft.reader_impact if is_original else None)
+    session.add(
+        DraftRevision(
+            id=uuid4(),
+            draft_id=draft_id,
+            language=language,
+            number=1 if previous is None else previous.number + 1,
+            text=updated_text,
+            original_revision_id=None if is_original else original.id,
+            author_id=principal.actor_id,
+            created_at=utc_now(),
+        )
+    )
+    draft.version += 1
+    await session.flush()
+    return draft
+
+
+def _revision_query(draft_id: UUID) -> Select[tuple[DraftRevision]]:
+    return select(DraftRevision).where(DraftRevision.draft_id == draft_id)
+
+
+async def list_revisions(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[DraftRevision]:
+    _page(limit, offset)
+    await get_draft(session, principal, draft_id)
+    records = await session.scalars(
+        _revision_query(draft_id)
+        .order_by(DraftRevision.created_at.desc(), DraftRevision.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return list(records)
+
+
+async def current_revisions(session: AsyncSession, draft_id: UUID) -> list[DraftRevision]:
+    """Прочитать последние ревизии в транзакции уже проверенного черновика."""
+    records = await session.scalars(
+        _revision_query(draft_id)
+        .distinct(DraftRevision.language)
+        .order_by(DraftRevision.language, DraftRevision.number.desc())
+    )
+    return list(records)

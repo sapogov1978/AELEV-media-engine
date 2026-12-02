@@ -16,7 +16,7 @@ from aelev_media_engine.source_adapters.github import github_changelog_push
 from aelev_media_engine.source_adapters.telegram import (
     TelegramBotChannel,
     normalize_telegram_update,
-    telegram_channel_id,
+    telegram_channel,
 )
 from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND, github_changelog
 from aelev_media_engine.sources.models import SourceRevision
@@ -33,6 +33,7 @@ from aelev_media_engine.sources.service import (
     get_source,
     get_source_by_external_id,
     import_source_batch,
+    resolve_telegram_channel,
     revoke_source_access,
 )
 
@@ -54,12 +55,12 @@ async def import_telegram_webhook(
 ) -> None:
     """Принять обновление разрешённого канала в транзакции защищённого webhook."""
     try:
-        chat_id = telegram_channel_id(body)
+        channel = telegram_channel(body)
     except SourceAdapterError:
         raise HTTPException(400, "Некорректное событие канала Telegram") from None
-    if chat_id is None:
+    if channel is None:
         return
-    source = await get_source_by_external_id(session, "telegram", str(chat_id))
+    source = await resolve_telegram_channel(session, channel.chat_id, channel.username, now)
     if source is None:
         return
     source = await get_source(session, source.id, lock=True)
@@ -72,7 +73,7 @@ async def import_telegram_webhook(
     try:
         record = normalize_telegram_update(
             body,
-            TelegramBotChannel(chat_id),
+            TelegramBotChannel(channel.chat_id),
             include_content=SourceOperation.STORE in source.permissions,
         )
         if record is None:

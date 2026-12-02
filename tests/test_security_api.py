@@ -1,20 +1,22 @@
 import asyncio
 import hashlib
 import json
+import secrets
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from conftest import run_cli
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -23,7 +25,7 @@ from aelev_media_engine.security.access import (
     authorize,
     resolve_telegram_actor,
 )
-from aelev_media_engine.security.models import Actor, Role, SecurityAudit, WebSession
+from aelev_media_engine.security.models import Actor, Role, SecurityAudit, SessionKind, WebSession
 from aelev_media_engine.security.sessions import (
     CSRF_COOKIE,
     CSRF_HEADER,
@@ -236,6 +238,92 @@ async def test_expired_session_is_rejected(client: AsyncClient, migrated_schema:
 
 
 @pytest.mark.postgres
+async def test_bearer_api_and_cookie_sessions_are_separate(client: AsyncClient) -> None:
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    browser_token = client.cookies[SESSION_COOKIE]
+    token = await client.post(
+        _BASE + "/token", json={"login": "owner", "password": _OWNER_PASSWORD}
+    )
+    assert token.status_code == 200
+    assert token.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in token.headers
+    assert token.json()["token_type"] == "Bearer" and token.json()["expires_in"] == 900
+    bearer = token.json()["access_token"]
+    headers = {"Authorization": f"Bearer {bearer}"}
+    assert (await client.get("/api/v1/sources/external", headers=headers)).status_code == 200
+    assert (await client.get(_BASE + "/actors", headers=headers)).status_code == 200
+    response = await client.post(
+        "/api/v1/sources/external",
+        headers=headers,
+        json={"url": "https://t.me/bearer_test_channel"},
+    )
+    assert response.status_code == 201
+
+    response = await client.get(
+        _BASE + "/session", headers={"Authorization": f"Bearer {browser_token}"}
+    )
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+    duplicate = await client.get(_BASE + "/session", headers=list(headers.items()) * 2)
+    assert duplicate.status_code == 401
+    response = await client.get(
+        _BASE + "/session", headers={"Cookie": f"{SESSION_COOKIE}={bearer}"}
+    )
+    assert response.status_code == 401
+    revoked = await client.post(_BASE + "/logout", headers=headers)
+    assert revoked.status_code == 204 and "set-cookie" not in revoked.headers
+    assert (await client.get(_BASE + "/session", headers=headers)).status_code == 401
+    assert (await client.get(_BASE + "/session")).status_code == 200
+
+
+@pytest.mark.postgres
+async def test_bearer_respects_roles_expiry_and_password_change(
+    client: AsyncClient, migrated_schema: Settings
+) -> None:
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    actor = await client.post(
+        _BASE + "/actors",
+        headers=csrf(client),
+        json={"login": "writer", "password": _AUTHOR_PASSWORD, "roles": ["author"]},
+    )
+    assert actor.status_code == 201
+    actor_path = _BASE + "/actors/" + actor.json()["actor_id"]
+    credentials = {"login": "writer", "password": _AUTHOR_PASSWORD}
+    issued = await client.post(_BASE + "/token", json=credentials)
+    assert issued.status_code == 200
+    bearer = issued.json()["access_token"]
+    headers = {"Authorization": f"Bearer {bearer}"}
+    assert (await client.get(_BASE + "/session", headers=headers)).json()["actor"][
+        "login"
+    ] == "writer"
+    assert (await client.get(_BASE + "/actors", headers=headers)).status_code == 403
+    assert (await client.get("/api/v1/sources/external", headers=headers)).status_code == 403
+
+    engine = create_engine(migrated_schema)
+    try:
+        async with create_sessions(engine).begin() as session:
+            digest = hashlib.sha256(bearer.encode()).digest()
+            record = await session.get(WebSession, digest)
+            assert record is not None and record.kind == SessionKind.BEARER
+            assert record.csrf_digest is None
+            record.created_at -= timedelta(hours=1)
+            record.expires_at -= timedelta(hours=1)
+        assert (await client.get(_BASE + "/session", headers=headers)).status_code == 401
+        issued = await client.post(_BASE + "/token", json=credentials)
+        assert issued.status_code == 200
+        headers = {"Authorization": "Bearer " + issued.json()["access_token"]}
+        changed = await client.patch(
+            actor_path, headers=csrf(client), json={"password": "only-test-replacement-password"}
+        )
+        assert changed.status_code == 200
+        assert (await client.get(_BASE + "/session", headers=headers)).status_code == 401
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.postgres
 async def test_login_limits_across_clients_and_hides_input(
     client: AsyncClient, web_app: FastAPI
 ) -> None:
@@ -259,7 +347,8 @@ async def test_login_limits_across_clients_and_hides_input(
             base_url="https://editor.test",
         ) as other_client:
             response = await other_client.post(
-                _BASE + "/login", json={"login": "unknown", "password": invalid}
+                _BASE + ("/login" if attempt % 2 == 0 else "/token"),
+                json={"login": "unknown", "password": invalid},
             )
             assert response.status_code == (401 if attempt < 5 else 429)
             assert invalid not in response.text
@@ -272,3 +361,51 @@ def test_access_migration_preserves_queue(postgres_schema: Settings) -> None:
     first = json.loads(run_cli(postgres_schema, *probe))
     run_cli(postgres_schema, "alembic", "upgrade", "head")
     assert json.loads(run_cli(postgres_schema, *probe)) == {"id": first["id"], "created": False}
+
+
+@pytest.mark.postgres
+async def test_bearer_migration_preserves_browser_sessions(postgres_schema: Settings) -> None:
+    run_cli(postgres_schema, "alembic", "upgrade", "0005_source_polling")
+    configured = postgres_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    app = create_app(configured)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editor.test") as browser,
+    ):
+        actor_id = UUID(await create_owner(browser))
+        previous = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(previous.encode()).digest()
+        now = utc_now()
+        engine = create_engine(postgres_schema)
+        try:
+            async with create_sessions(engine).begin() as session:
+                await session.execute(
+                    text("""
+                        INSERT INTO web_sessions
+                            (token_digest, actor_id, csrf_digest, created_at, expires_at)
+                        VALUES (:token, :actor, :csrf, :created_at, :expires_at)
+                    """),
+                    {
+                        "token": digest,
+                        "actor": actor_id,
+                        "csrf": secrets.token_bytes(32),
+                        "created_at": now,
+                        "expires_at": now + timedelta(hours=1),
+                    },
+                )
+            run_cli(postgres_schema, "alembic", "upgrade", "head")
+            run_cli(postgres_schema, "alembic", "check")
+            active = await browser.get(
+                _BASE + "/session", headers={"Cookie": f"{SESSION_COOKIE}={previous}"}
+            )
+            assert active.status_code == 200 and active.json()["actor"]["actor_id"] == str(actor_id)
+            issued = await browser.post(
+                _BASE + "/token", json={"login": "owner", "password": _OWNER_PASSWORD}
+            )
+            assert issued.status_code == 200
+            run_cli(postgres_schema, "alembic", "downgrade", "0005_source_polling")
+            async with create_sessions(engine)() as session:
+                tokens = await session.scalars(text("SELECT token_digest FROM web_sessions"))
+                assert tokens.all() == [digest]
+        finally:
+            await engine.dispose()

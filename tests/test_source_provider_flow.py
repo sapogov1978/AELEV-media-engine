@@ -13,21 +13,29 @@ from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 from test_security_integration import TICK_SECRET, tick_headers
 
 from aelev_media_engine import source_sync
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
+from aelev_media_engine.sources.models import SourceHistory
+from aelev_media_engine.sources.schemas import SourceRevisionView
+from aelev_media_engine.sources.service import (
+    get_source,
+    read_source_revisions,
+    revoke_source_access,
+)
 
 GITHUB_KEY = "github-fixture-secret"
 TELEGRAM_KEY = "telegram_fixture_secret"
-SOURCE_API = "/api/v1/sources"
+SOURCE_API = "/api/v1/sources/external"
+INTERNAL_API = "/api/v1/sources/internal"
 
 
 @pytest.fixture
@@ -56,13 +64,18 @@ async def _editor(client: AsyncClient) -> dict[str, str]:
     return csrf(client)
 
 
-async def _confirm(client: AsyncClient, source_id: str, headers: dict[str, str]) -> None:
-    response = await client.post(
-        f"{SOURCE_API}/{source_id}/confirm",
-        headers=headers,
-        json={"access": "public", "permissions": ["view"]},
+async def _enable(client: AsyncClient, source_id: str, headers: dict[str, str]) -> None:
+    response = await client.put(
+        f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": True}
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 200 and response.json()["enabled"], response.text
+
+
+async def _source_revisions(
+    sessions: async_sessionmaker[AsyncSession], source_id: str
+) -> list[SourceRevisionView]:
+    async with sessions.begin() as session:
+        return await read_source_revisions(session, UUID(source_id), limit=100)
 
 
 def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
@@ -75,24 +88,189 @@ def _github_headers(payload: bytes, event: str = "push") -> dict[str, str]:
 
 
 @pytest.mark.postgres
+async def test_source_crud_is_scoped_in_api(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = await _editor(source_client)
+    internal, external = INTERNAL_API, SOURCE_API
+    for path in (internal, external):
+        empty = await source_client.get(path)
+        assert empty.status_code == 200 and empty.json() == []
+    calls: list[str] = []
+
+    async def transport(
+        scope: CredentialScope, endpoint: str, **options: object
+    ) -> ExternalResponse:
+        if scope.provider == "web":
+            calls.append(endpoint)
+            feed = urlsplit(endpoint).path.endswith(".xml")
+            media = "application/rss+xml" if feed else "text/html"
+            content = b"<rss><channel/></rss>" if feed else b"<html><title>Source</title></html>"
+            return ExternalResponse(200, media, {"content-type": media}, content, endpoint)
+        assert scope.provider == "github"
+        assert options["allowed_origins"] == ("https://api.github.com",)
+        address = urlsplit(endpoint)
+        owner, name, *file = address.path.removeprefix("/repos/").split("/")
+        assert owner.casefold() == "aelev"
+        calls.append(endpoint)
+        changelog = b"# Changelog"
+        status = 200
+        if file:
+            assert file == ["contents", "CHANGELOG.md"] and address.query == "ref=stable"
+            if name == "absent":
+                status = 404
+            data = {
+                "type": "file",
+                "path": "CHANGELOG.md",
+                "encoding": "base64",
+                "size": len(changelog),
+                "content": base64.b64encode(changelog).decode(),
+            }
+        else:
+            data = {
+                "id": 106 if name.casefold() == "example" else 107,
+                "name": "Example" if name.casefold() == "example" else name,
+                "owner": {"login": "AELEV"},
+                "private": name == "private",
+                "default_branch": "stable",
+            }
+        return ExternalResponse(status, "application/json", {}, json.dumps(data).encode(), endpoint)
+
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    repository = {"url": "github.com/aelev/example.git/?tab=readme-ov-file"}
+    feed = {
+        "adapter": "rss",
+        "external_id": "external-feed",
+        "display_name": "Внешний источник",
+        "url": "https://news.example.test/feed.xml",
+    }
+    assert (await source_client.post(internal, headers=headers, json=feed)).status_code == 422
+    for url in ("https://example.test/a/b", "https://github.com@127.0.0.1/aelev/example"):
+        invalid = await source_client.post(internal, headers=headers, json={"url": url})
+        assert invalid.status_code == 422
+    assert not calls
+    for name in ("private", "absent"):
+        unavailable = await source_client.post(
+            internal, headers=headers, json={"url": f"https://github.com/AELEV/{name}"}
+        )
+        assert unavailable.status_code == 404
+    assert (await source_client.get(internal)).json() == []
+    created = await source_client.post(internal, headers=headers, json=repository)
+    assert created.status_code == 201, created.text
+    internal_id = created.json()["id"]
+    canonical = {"id": internal_id, "url": "https://github.com/AELEV/Example", "enabled": False}
+    assert created.json() == canonical
+    assert (await source_client.get(internal)).json() == [canonical]
+    async with database_sessions() as session:
+        record = await get_source(session, UUID(internal_id))
+        assert record.adapter == "github" and record.external_id == "106"
+        assert record.access == "public"
+        assert record.url == "https://github.com/AELEV/Example/blob/stable/CHANGELOG.md"
+
+    invalid = await source_client.post(
+        external, headers=headers, json={**feed, "kind": "development"}
+    )
+    assert invalid.status_code == 422
+    assert (await source_client.post(external, headers=headers, json=feed)).status_code == 422
+    feed = {"url": feed["url"]}
+    created = await source_client.post(external, headers=headers, json=feed)
+    assert created.status_code == 201 and not created.json()["enabled"]
+    assert set(created.json()) == {"id", "url", "enabled"}
+    page = await source_client.post(
+        external, headers=headers, json={"url": "news.example.test/analysis"}
+    )
+    assert page.status_code == 201 and not page.json()["enabled"]
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(page.json()["id"]))).adapter == "web"
+        item = await get_source(session, UUID(created.json()["id"]))
+        assert item.adapter == "rss" and item.access == "public" and not item.permissions
+    removed_page = await source_client.delete(f"{external}/{page.json()['id']}", headers=headers)
+    assert removed_page.status_code == 204
+    external_id = created.json()["id"]
+    for root, key, other in (
+        (internal, internal_id, external_id),
+        (external, external_id, internal_id),
+    ):
+        path = f"{root}/{key}"
+        wrong = f"{root}/{other}"
+        assert (await source_client.get(path)).json()["id"] == key
+        assert [row["id"] for row in (await source_client.get(root)).json()] == [key]
+        assert (await source_client.get(wrong)).status_code == 404
+        change = repository if root == internal else feed
+        assert (await source_client.patch(wrong, headers=headers, json=change)).status_code == 404
+        assert (
+            await source_client.put(wrong + "/enabled", headers=headers, json={"enabled": True})
+        ).status_code == 404
+        assert (await source_client.delete(wrong, headers=headers)).status_code == 404
+        for payload in ({"enabled": True}, {"status": "paused"}):
+            assert (
+                await source_client.patch(path, headers=headers, json=payload)
+            ).status_code == 422
+
+    source_url = f"{internal}/{internal_id}"
+    patched = await source_client.patch(source_url, headers=headers, json=repository)
+    assert patched.status_code == 200 and patched.json() == canonical
+    different = await source_client.patch(
+        source_url, headers=headers, json={"url": "https://github.com/AELEV/another"}
+    )
+    assert different.status_code == 409
+    assert (await source_client.get(source_url)).json() == canonical
+
+    external_url = f"{external}/{external_id}"
+    access = await source_client.patch(external_url, headers=headers, json=feed)
+    assert access.status_code == 200 and not access.json()["enabled"]
+    other = await source_client.patch(
+        external_url, headers=headers, json={"url": "https://news.example.test/different.xml"}
+    )
+    assert other.status_code == 409
+    for root, path, draft in ((internal, source_url, repository), (external, external_url, feed)):
+        toggle = path + "/enabled"
+        invalid = await source_client.put(toggle, headers=headers, json={"enabled": "true"})
+        assert invalid.status_code == 422
+        for state in (True, False, True):
+            response = await source_client.put(toggle, headers=headers, json={"enabled": state})
+            assert response.status_code == 200 and response.json()["enabled"] is state
+            repeated = await source_client.put(toggle, headers=headers, json={"enabled": state})
+            assert repeated.json() == response.json()
+        listed = await source_client.get(path)
+        if root == internal:
+            assert listed.json() == {**canonical, "enabled": True}
+        for _ in range(2):
+            removed = await source_client.delete(path, headers=headers)
+            assert removed.status_code == 204 and not removed.content
+        assert (await source_client.get(path)).status_code == 404
+        assert (await source_client.get(root)).json() == []
+        change = repository if root == internal else feed
+        assert (await source_client.patch(path, headers=headers, json=change)).status_code == 404
+        assert (
+            await source_client.put(toggle, headers=headers, json={"enabled": True})
+        ).status_code == 404
+        restored = await source_client.post(root, headers=headers, json=draft)
+        assert restored.status_code == 201 and not restored.json()["enabled"]
+        assert restored.json()["id"] == path.rsplit("/", 1)[1]
+
+
+@pytest.mark.postgres
 async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
-    migrated_schema: Settings, source_client: AsyncClient
+    migrated_schema: Settings,
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     candidate = await source_client.post(
         SOURCE_API,
         headers=headers,
-        json={
-            "adapter": "telegram",
-            "external_id": "-1001234567890",
-            "display_name": "Канал",
-            "url": "https://t.me/testchan",
-            "kind": "external",
-        },
+        json={"url": "https://t.me/s/TestChan/25"},
     )
     assert candidate.status_code == 201, candidate.text
     source_id = candidate.json()["id"]
-    await _confirm(source_client, source_id, headers)
+    assert candidate.json() == {"id": source_id, "url": "https://t.me/testchan", "enabled": False}
+    waiting = await source_client.put(
+        f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": True}
+    )
+    assert waiting.status_code == 409
     post = {
         "message_id": 25,
         "date": 1_796_128_000,
@@ -102,6 +280,17 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     payload = {"update_id": 201, "channel_post": post}
     path = "/webhooks/telegram"
     webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
+    failed = await source_client.post(path, headers={}, json=payload)
+    assert failed.status_code == 401
+    proof = await source_client.post(path, headers=webhook, json={**payload, "update_id": 200})
+    assert proof.status_code == 202
+    assert (await source_client.get(f"{SOURCE_API}/{source_id}")).json()["enabled"] is False
+    assert not await _source_revisions(database_sessions, source_id)
+    await _enable(source_client, source_id, headers)
+    repeated = await source_client.post(
+        SOURCE_API, headers=headers, json={"url": "https://t.me/testchan"}
+    )
+    assert repeated.status_code == 201 and repeated.json()["id"] == source_id
     first = await source_client.post(path, headers=webhook, json=payload)
     replay = await source_client.post(path, headers=webhook, json=payload)
     assert (first.status_code, replay.status_code) == (202, 200)
@@ -109,16 +298,13 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     result = json.loads(run_cli(migrated_schema, "aelev_media_engine", "worker", "--once"))
     assert result["claimed"] == result["succeeded"] == 1
 
-    revisions_path = f"{SOURCE_API}/{source_id}/revisions"
-    revisions = (await source_client.get(revisions_path)).json()
+    revisions = await _source_revisions(database_sessions, source_id)
     assert len(revisions) == 1
     current = revisions[0]
-    assert current["url"] == "https://t.me/testchan/25"
-    assert datetime.fromisoformat(current["published_at"]) == datetime.fromtimestamp(
-        1_796_128_000, UTC
-    )
-    assert current["prepared_at"] is not None
-    assert current["text"] is None
+    assert current.url == "https://t.me/testchan/25"
+    assert current.published_at == datetime.fromtimestamp(1_796_128_000, UTC)
+    assert current.prepared_at is not None
+    assert current.text is None
 
     edited_post = {**post, "edit_date": 1_796_128_005}
     edit = await source_client.post(
@@ -129,23 +315,40 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
         path, headers=webhook, json={"update_id": 202, "channel_post": post}
     )
     assert out_of_order.status_code == 202
-    revisions = (await source_client.get(revisions_path)).json()
-    assert {item["revision"] for item in revisions} == {"1796128000:201", "1796128005:203"}
-    assert all(item["published_at"] == current["published_at"] for item in revisions)
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert {item.revision for item in revisions} == {"1796128000:201", "1796128005:203"}
+    assert all(item.published_at == current.published_at for item in revisions)
 
-    withdrawn = await source_client.post(f"{SOURCE_API}/{source_id}/revoke", headers=headers)
-    assert withdrawn.status_code == 200
+    async with database_sessions.begin() as session:
+        await revoke_source_access(session, UUID(source_id))
     edited = {"update_id": 204, "edited_channel_post": {**post, "edit_date": 1_796_128_006}}
     ignored = await source_client.post(path, headers=webhook, json=edited)
     assert ignored.status_code == 202
-    history = await source_client.get(f"{SOURCE_API}/{source_id}/history")
-    assert history.status_code == 200
-    assert history.json()[0]["action"] == "access_revoked"
+    async with database_sessions() as session:
+        action = await session.scalar(
+            select(SourceHistory.action)
+            .where(SourceHistory.source_id == UUID(source_id))
+            .order_by(SourceHistory.version.desc())
+            .limit(1)
+        )
+    assert action == "access_revoked"
+    assert len(await _source_revisions(database_sessions, source_id)) == 2
+
+    recheck = await source_client.patch(
+        f"{SOURCE_API}/{source_id}", headers=headers, json={"url": "https://t.me/testchan"}
+    )
+    assert recheck.status_code == 200 and not recheck.json()["enabled"]
+    proof = await source_client.post(path, headers=webhook, json={**edited, "update_id": 205})
+    assert proof.status_code == 202
+    await _enable(source_client, source_id, headers)
+    assert len(await _source_revisions(database_sessions, source_id)) == 2
 
 
 @pytest.mark.postgres
-async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
-    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, migrated_schema: Settings
+async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     calls: list[str] = []
     head = "a" * 40
@@ -208,7 +411,7 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
             value = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": head}}
         else:
             assert address.path == "/repos/AELEV/Example/contents/CHANGELOG.md"
-            assert address.query == f"ref={head}"
+            assert address.query in {"ref=main", f"ref={head}"}
             encoded = changelog.encode()
             value = {
                 "type": "file",
@@ -228,39 +431,46 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
-    anonymous = await source_client.post(f"{SOURCE_API}/github/discover", json={"account": "AELEV"})
-    assert anonymous.status_code == 401 and not calls
     headers = await _editor(source_client)
-    discovery = await source_client.post(
-        f"{SOURCE_API}/github/discover", headers=headers, json={"account": "AELEV"}
+    candidates, next_page = await source_sync.discover_github_sources(database_sessions, "AELEV")
+    (candidate,) = candidates
+    assert candidate.status == "candidate" and candidate.external_id == "106" and next_page is None
+    source_id = str(candidate.id)
+    source_url = f"{INTERNAL_API}/{source_id}"
+    assert (await source_client.get(source_url)).json()["enabled"] is False
+    waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert waiting.json()["claimed"] == 0
+    registered = await source_client.post(
+        INTERNAL_API, headers=headers, json={"url": "https://github.com/AELEV/Example"}
     )
-    assert discovery.status_code == 200, discovery.text
-    candidates = discovery.json()["candidates"]
-    assert len(candidates) == 1
-    candidate = candidates[0]
-    assert candidate["status"] == "candidate" and candidate["external_id"] == "106"
-    source_id = candidate["id"]
-    sync = f"{SOURCE_API}/{source_id}/sync"
-    assert (await source_client.post(sync, headers=headers)).status_code == 403
-    await _confirm(source_client, source_id, headers)
-    first = await source_client.post(sync, headers=headers)
-    assert first.status_code == 200, first.text
-    assert first.json()["cursor"] == head
-    assert first.json()["initial_completed_at"]
-    assert first.json()["records"][0]["created"] is True
+    assert registered.status_code == 201 and registered.json()["id"] == source_id
+    enabled = await source_client.put(
+        source_url + "/enabled", headers=headers, json={"enabled": True}
+    )
+    assert enabled.status_code == 200 and enabled.json()["enabled"]
+    first = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert first.status_code == 200 and first.json()["succeeded"] == 2
+    async with database_sessions() as session:
+        source = await get_source(session, UUID(source_id))
+        assert source.cursor == head and source.initial_completed_at
+    (first_revision,) = await _source_revisions(database_sessions, source_id)
 
     head = "b" * 40
     changelog += "\n## 2026-11-01 · Дополнение\n\nЕщё запись\n"
-    second = await source_client.post(sync, headers=headers)
-    assert second.status_code == 200, second.text
-    result = second.json()
-    assert result["cursor"] == head
-    assert [record["created"] for record in result["records"]] == [False, True]
-    assert UUID(result["records"][0]["revision_id"]) == UUID(
-        first.json()["records"][0]["revision_id"]
+    payload = json.dumps(
+        {"repository": repository, "ref": "refs/heads/main", "forced": True}
+    ).encode()
+    pushed = await source_client.post(
+        "/webhooks/github", content=payload, headers=_github_headers(payload)
     )
+    assert pushed.status_code == 202
+    second = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert second.json()["succeeded"] == 2
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(source_id))).cursor == head
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert len(revisions) == 2 and first_revision.id in {revision.id for revision in revisions}
 
-    await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     head = "c" * 40
     changelog += "\n## 2026-12-01 · Из webhook\n\nНовая запись\n"
 
@@ -302,28 +512,26 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
     limited = False
     waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert waiting.json()["claimed"] == 0
-    engine = create_engine(migrated_schema)
-    try:
-        async with create_sessions(engine).begin() as session:
-            job = await session.scalar(
-                select(Job).where(Job.kind == source_sync.SOURCE_REFRESH_KIND)
+    async with database_sessions.begin() as session:
+        job = await session.scalar(
+            select(Job).where(
+                Job.kind == source_sync.SOURCE_REFRESH_KIND, Job.state == JobState.QUEUED
             )
-            assert job is not None and job.state is JobState.QUEUED
-            assert job.available_at >= limited_at + timedelta(seconds=60)
-            job.available_at = datetime.now(UTC)
-    finally:
-        await engine.dispose()
+        )
+        assert job is not None
+        assert job.available_at >= limited_at + timedelta(seconds=60)
+        job.available_at = datetime.now(UTC)
 
     recovered = await source_client.post(
         "/internal/tick", headers=tick_headers(uuid4(), int(time()))
     )
     assert recovered.json()["claimed"] == recovered.json()["succeeded"] == 2
     assert calls[-1].endswith(f"/contents/CHANGELOG.md?ref={head}")
-    active = await source_client.get(f"{SOURCE_API}/{source_id}")
-    assert active.json()["cursor"] == head
-    revisions = await source_client.get(f"{SOURCE_API}/{source_id}/revisions")
-    assert len(revisions.json()) == 3
-    assert any(f"/blob/{head}/" in revision["url"] for revision in revisions.json())
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(source_id))).cursor == head
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert len(revisions) == 3
+    assert any(f"/blob/{head}/" in revision.url for revision in revisions)
 
     head = "e" * 40
     changelog += "\n## 2026-12-02 · Доступ отозван во время чтения\n\nТекст\n"
@@ -335,36 +543,30 @@ async def test_discover_and_sync_github_public_changelog_by_immutable_sha(
     revoke_during_read = True
     ignored = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert ignored.json()["claimed"] == ignored.json()["succeeded"] == 1
-    active = await source_client.get(f"{SOURCE_API}/{source_id}")
-    assert active.json()["status"] == "paused" and active.json()["access"] == "revoked"
-    assert active.json()["cursor"] == "c" * 40
-    assert len((await source_client.get(f"{SOURCE_API}/{source_id}/revisions")).json()) == 3
+    assert (await source_client.get(source_url)).json()["enabled"] is False
+    async with database_sessions() as session:
+        source = await get_source(session, UUID(source_id))
+        assert source.access == "revoked" and source.cursor == "c" * 40
+    assert len(await _source_revisions(database_sessions, source_id)) == 3
 
 
 @pytest.mark.postgres
-async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
-    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+async def test_feed_batch_is_discarded_if_editor_disables_source_during_fetch(
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     feed_url = "https://feed.example.test/news.xml"
-    candidate = await source_client.post(
-        SOURCE_API,
-        headers=headers,
-        json={
-            "adapter": "rss",
-            "external_id": "editorial-feed",
-            "display_name": "Лента",
-            "url": feed_url,
-        },
-    )
-    assert candidate.status_code == 201
-    source_id = candidate.json()["id"]
-    await _confirm(source_client, source_id, headers)
 
     async def transport(operation: CredentialScope, endpoint: str, **_: object) -> ExternalResponse:
-        assert operation.provider == "rss" and endpoint == feed_url
-        paused = await source_client.post(f"{SOURCE_API}/{source_id}/pause", headers=headers)
-        assert paused.status_code == 200
+        assert endpoint == feed_url
+        if operation.provider != "web":
+            assert operation.provider == "rss"
+            stopped = await source_client.put(
+                f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": False}
+            )
+            assert stopped.status_code == 200 and not stopped.json()["enabled"]
         return ExternalResponse(
             status_code=200,
             headers={"content-type": "application/rss+xml"},
@@ -375,7 +577,17 @@ async def test_feed_batch_is_discarded_if_editor_pauses_source_during_fetch(
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
-    interrupted = await source_client.post(f"{SOURCE_API}/{source_id}/sync", headers=headers)
-    assert interrupted.status_code == 403
+    candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": feed_url})
+    assert candidate.status_code == 201, candidate.text
+    source_id = candidate.json()["id"]
+    await _enable(source_client, source_id, headers)
+    interrupted = await source_client.post(
+        "/internal/tick", headers=tick_headers(uuid4(), int(time()))
+    )
+    assert interrupted.status_code == 200 and interrupted.json()["succeeded"] == 1
     value = (await source_client.get(f"{SOURCE_API}/{source_id}")).json()
-    assert value["cursor"] is None and value["status"] == "paused"
+    assert not value["enabled"]
+    async with database_sessions() as session:
+        assert (await get_source(session, UUID(source_id))).cursor is None
+    skipped = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert skipped.json()["claimed"] == 0

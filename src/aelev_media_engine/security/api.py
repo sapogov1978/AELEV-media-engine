@@ -1,9 +1,12 @@
 import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -13,6 +16,7 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,13 +32,15 @@ from aelev_media_engine.security.access import (
     principal_for_actor,
     record_audit,
 )
-from aelev_media_engine.security.models import Actor, ActorRole, Role, WebSession
+from aelev_media_engine.security.models import Actor, ActorRole, Role, SessionKind, WebSession
 from aelev_media_engine.security.sessions import (
+    BEARER_LIFETIME,
     CSRF_COOKIE,
     CSRF_HEADER,
     SESSION_COOKIE,
     SESSION_LIFETIME,
     hash_password,
+    issue_bearer_token,
     issue_session,
     resolve_session,
     revoke_actor_sessions,
@@ -48,10 +54,33 @@ _MAX_JSON_BYTES = 16 * 1024
 # Один замок для инициализации и проверок, сохраняющих действующего администратора.
 _ACTOR_ADMIN_LOCK = 0x4145_4C45_564D_4544
 
+_ROLE_DESCRIPTIONS = {
+    Role.AUTHOR: "создаёт материалы и редактирует собственные",
+    Role.EDITOR: "ведёт редакцию, управляет источниками и площадками, согласует публикации",
+    Role.ADMINISTRATOR: "управляет пользователями и настройками, просматривает отчёты",
+}
+_ROLE_CHOICES = "**Роли Media Engine**\n\n" + "\n".join(
+    f"- `{role.value}` — {_ROLE_DESCRIPTIONS[role]}." for role in Role
+)
+_ROLE_REPLACEMENT = (
+    "Переданный массив `roles` заменяет весь набор ролей пользователя. "
+    "Чтобы сохранить роли, опустите поле."
+)
+
 type LoginName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")]
 type Password = Annotated[SecretStr, Field(min_length=12, max_length=256)]
 type TelegramID = Annotated[int, Field(gt=0, le=MAX_TELEGRAM_USER_ID)]
-type Roles = Annotated[frozenset[Role], Field(min_length=1)]
+type Roles = Annotated[frozenset[Role], Field(min_length=1, description=_ROLE_CHOICES)]
+BearerCredentials = Annotated[
+    HTTPAuthorizationCredentials | None,
+    Security(
+        HTTPBearer(
+            scheme_name="Bearer",
+            description="Вход в Swagger по логину и паролю Media Engine.",
+            auto_error=False,
+        )
+    ),
+]
 
 
 class LoginRequest(BaseModel):
@@ -76,9 +105,9 @@ class ActorCreateRequest(LoginRequest):
 class ActorUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    password: Password | None = None
-    roles: Roles | None = None
-    enabled: bool | None = None
+    password: Password | SkipJsonSchema[None] = None
+    roles: Roles | SkipJsonSchema[None] = Field(default=None, description=_ROLE_REPLACEMENT)
+    enabled: bool | SkipJsonSchema[None] = None
     telegram_user_id: TelegramID | None = None
 
     @model_validator(mode="after")
@@ -104,6 +133,12 @@ class SessionResponse(BaseModel):
     expires_at: datetime
 
 
+class BearerResponse(BaseModel):
+    access_token: str
+    token_type: Literal["Bearer"] = "Bearer"
+    expires_in: int
+
+
 async def _read_json[T: BaseModel](request: Request, model: type[T]) -> T:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
@@ -119,12 +154,36 @@ async def _read_json[T: BaseModel](request: Request, model: type[T]) -> T:
         raise HTTPException(422, "Некорректный запрос") from None
 
 
-async def require_web_session(
-    session: AsyncSession, request: Request, *, now: datetime, mutation: bool
+async def require_api_session(
+    session: AsyncSession,
+    request: Request,
+    bearer: HTTPAuthorizationCredentials | None,
+    *,
+    now: datetime,
+    mutation: bool,
 ) -> tuple[WebSession, Principal]:
-    active = await resolve_session(session, request.cookies.get(SESSION_COOKIE), now=now)
+    authorization = request.headers.getlist("authorization")
+    if authorization:
+        active = None
+        if len(authorization) == 1 and bearer is not None:
+            active = await resolve_session(
+                session, bearer.credentials, now=now, kind=SessionKind.BEARER
+            )
+        if active is None:
+            raise HTTPException(
+                401,
+                "Недействительный или истёкший токен",
+                headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            )
+        return active
+
+    active = await resolve_session(
+        session, request.cookies.get(SESSION_COOKIE), now=now, kind=SessionKind.BROWSER
+    )
     if active is None:
-        raise HTTPException(401, "Требуется действующая сессия")
+        raise HTTPException(
+            401, "Требуется действующая сессия", headers={"WWW-Authenticate": "Bearer"}
+        )
     browser_session, principal = active
     if mutation and not valid_csrf(browser_session, request.headers.get(CSRF_HEADER)):
         raise HTTPException(403, "Запрос не подтверждён")
@@ -132,9 +191,14 @@ async def require_web_session(
 
 
 async def _require_administrator(
-    session: AsyncSession, request: Request, *, now: datetime, mutation: bool
+    session: AsyncSession,
+    request: Request,
+    bearer: HTTPAuthorizationCredentials | None,
+    *,
+    now: datetime,
+    mutation: bool,
 ) -> Principal:
-    _, principal = await require_web_session(session, request, now=now, mutation=mutation)
+    _, principal = await require_api_session(session, request, bearer, now=now, mutation=mutation)
     try:
         authorize(principal, Action.MANAGE_ACTORS)
     except AuthorizationError:
@@ -202,6 +266,40 @@ def _rate_limit() -> HTTPException:
     return HTTPException(429, "Слишком много попыток", headers={"Retry-After": "60"})
 
 
+@asynccontextmanager
+async def _authenticated_actor(
+    sessions: async_sessionmaker[AsyncSession], request: Request
+) -> AsyncIterator[tuple[AsyncSession, Actor, datetime]]:
+    now = utc_now()
+    if not await take_authentication_slots(
+        sessions, [("login/client/" + _request_peer(request), 30)], now=now
+    ):
+        raise _rate_limit()
+    data = await _read_json(request, LoginRequest)
+    name = data.login.lower()
+    if not await take_authentication_slots(sessions, [("login/account/" + name, 5)], now=now):
+        raise _rate_limit()
+    async with sessions() as probe:
+        stored_hash = await probe.scalar(
+            select(Actor.password_hash).where(Actor.login == name, Actor.enabled.is_(True))
+        )
+    if not await verify_password(data.password, stored_hash):
+        raise HTTPException(401, "Недействительные данные входа")
+    async with sessions.begin() as session:
+        actor = await session.scalar(
+            select(Actor)
+            .where(
+                Actor.login == name,
+                Actor.password_hash == stored_hash,
+                Actor.enabled.is_(True),
+            )
+            .with_for_update(key_share=True)
+        )
+        if actor is None:
+            raise HTTPException(401, "Недействительные данные входа")
+        yield session, actor, utc_now()
+
+
 def build_security_router(
     sessions: async_sessionmaker[AsyncSession], *, bootstrap_token: SecretStr | None = None
 ) -> APIRouter:
@@ -245,34 +343,7 @@ def build_security_router(
 
     @router.post("/login", openapi_extra=json_request_body(LoginRequest))
     async def login(request: Request, response: Response) -> SessionResponse:
-        now = utc_now()
-        if not await take_authentication_slots(
-            sessions, [("login/client/" + _request_peer(request), 30)], now=now
-        ):
-            raise _rate_limit()
-        data = await _read_json(request, LoginRequest)
-        name = data.login.lower()
-        if not await take_authentication_slots(sessions, [("login/account/" + name, 5)], now=now):
-            raise _rate_limit()
-        async with sessions() as probe:
-            stored_hash = await probe.scalar(
-                select(Actor.password_hash).where(Actor.login == name, Actor.enabled.is_(True))
-            )
-        if not await verify_password(data.password, stored_hash):
-            raise HTTPException(401, "Недействительные данные входа")
-        async with sessions.begin() as session:
-            actor = await session.scalar(
-                select(Actor)
-                .where(
-                    Actor.login == name,
-                    Actor.password_hash == stored_hash,
-                    Actor.enabled.is_(True),
-                )
-                .with_for_update(key_share=True)
-            )
-            if actor is None:
-                raise HTTPException(401, "Недействительные данные входа")
-            now = utc_now()
+        async with _authenticated_actor(sessions, request) as (session, actor, now):
             token, csrf = await issue_session(
                 session, actor.id, request.cookies.get(SESSION_COOKIE), now=now
             )
@@ -285,41 +356,66 @@ def build_security_router(
             actor=_actor_response(principal, enabled=True), expires_at=now + SESSION_LIFETIME
         )
 
+    @router.post(
+        "/token",
+        summary="Получить Bearer-токен",
+        description=(
+            "Клиенты API обменивают логин и пароль на токен сроком на 15 минут. "
+            "В Swagger используется кнопка Authorize."
+        ),
+        openapi_extra=json_request_body(LoginRequest),
+    )
+    async def issue_token(request: Request, response: Response) -> BearerResponse:
+        async with _authenticated_actor(sessions, request) as (session, actor, now):
+            token = await issue_bearer_token(session, actor.id, now=now)
+            record_audit(
+                session, actor_id=actor.id, subject_id=actor.id, action="token.issued", now=now
+            )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return BearerResponse(access_token=token, expires_in=int(BEARER_LIFETIME.total_seconds()))
+
     @router.get("/session")
-    async def current_session(request: Request, response: Response) -> SessionResponse:
+    async def current_session(
+        request: Request, response: Response, bearer: BearerCredentials
+    ) -> SessionResponse:
         async with sessions() as session:
-            browser_session, principal = await require_web_session(
-                session, request, now=utc_now(), mutation=False
+            active_session, principal = await require_api_session(
+                session, request, bearer, now=utc_now(), mutation=False
             )
         response.headers["Cache-Control"] = "no-store"
         return SessionResponse(
-            actor=_actor_response(principal, enabled=True), expires_at=browser_session.expires_at
+            actor=_actor_response(principal, enabled=True), expires_at=active_session.expires_at
         )
 
     @router.post("/logout", status_code=204)
-    async def logout(request: Request) -> Response:
+    async def logout(request: Request, bearer: BearerCredentials) -> Response:
         now = utc_now()
         async with sessions.begin() as session:
-            browser_session, principal = await require_web_session(
-                session, request, now=now, mutation=True
+            active_session, principal = await require_api_session(
+                session, request, bearer, now=now, mutation=True
             )
-            if await revoke_session(session, browser_session.token_digest, now=now):
+            browser = active_session.kind == SessionKind.BROWSER
+            if await revoke_session(session, active_session.token_digest, now=now):
                 record_audit(
                     session,
                     actor_id=principal.actor_id,
                     subject_id=principal.actor_id,
-                    action="session.revoked",
+                    action="session.revoked" if browser else "token.revoked",
                     now=now,
                 )
         response = Response(status_code=204, headers={"Cache-Control": "no-store"})
-        response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="strict")
-        response.delete_cookie(CSRF_COOKIE, secure=True, samesite="strict")
+        if browser:
+            response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="strict")
+            response.delete_cookie(CSRF_COOKIE, secure=True, samesite="strict")
         return response
 
     @router.get("/actors")
-    async def list_actors(request: Request, response: Response) -> list[ActorResponse]:
+    async def list_actors(
+        request: Request, response: Response, bearer: BearerCredentials
+    ) -> list[ActorResponse]:
         async with sessions() as session:
-            await _require_administrator(session, request, now=utc_now(), mutation=False)
+            await _require_administrator(session, request, bearer, now=utc_now(), mutation=False)
             actors = await session.scalars(select(Actor).order_by(Actor.login))
             result = [
                 _actor_response(await principal_for_actor(session, actor), enabled=actor.enabled)
@@ -328,17 +424,34 @@ def build_security_router(
         response.headers["Cache-Control"] = "no-store"
         return result
 
-    @router.post("/actors", status_code=201, openapi_extra=json_request_body(ActorCreateRequest))
-    async def add_actor(request: Request) -> ActorResponse:
+    @router.post(
+        "/actors",
+        status_code=201,
+        summary="Создать учётную запись",
+        description=_ROLE_CHOICES,
+        openapi_extra=json_request_body(
+            ActorCreateRequest,
+            examples={
+                "editor": {
+                    "summary": "Создать редактора",
+                    "description": "Введите пароль длиной не менее 12 символов.",
+                    "value": {"login": "new-editor", "password": "", "roles": [Role.EDITOR.value]},
+                }
+            },
+        ),
+    )
+    async def add_actor(request: Request, bearer: BearerCredentials) -> ActorResponse:
         async with sessions() as probe:
-            await _require_administrator(probe, request, now=utc_now(), mutation=True)
+            await _require_administrator(probe, request, bearer, now=utc_now(), mutation=True)
         data = await _read_json(request, ActorCreateRequest)
         password = await hash_password(data.password)
         try:
             async with sessions.begin() as session:
                 await session.execute(select(func.pg_advisory_xact_lock(_ACTOR_ADMIN_LOCK)))
                 now = utc_now()
-                principal = await _require_administrator(session, request, now=now, mutation=True)
+                principal = await _require_administrator(
+                    session, request, bearer, now=now, mutation=True
+                )
                 return await _create_actor(
                     session,
                     login=data.login.lower(),
@@ -351,21 +464,46 @@ def build_security_router(
         except IntegrityError:
             raise HTTPException(409, "Логин или идентификатор Telegram уже используется") from None
 
-    @router.patch("/actors/{actor_id}", openapi_extra=json_request_body(ActorUpdateRequest))
-    async def update_actor(actor_id: str, request: Request) -> ActorResponse:
+    @router.patch(
+        "/actors/{actor_id}",
+        summary="Изменить учётную запись",
+        description=_ROLE_REPLACEMENT + "\n\n" + _ROLE_CHOICES,
+        openapi_extra=json_request_body(
+            ActorUpdateRequest,
+            examples={
+                "editor": {
+                    "summary": "Назначить редактора",
+                    "value": {"roles": [Role.EDITOR.value]},
+                },
+                "administrator-editor": {
+                    "summary": "Совместить роли администратора и редактора",
+                    "value": {"roles": [Role.ADMINISTRATOR.value, Role.EDITOR.value]},
+                },
+                "author": {
+                    "summary": "Назначить автора",
+                    "value": {"roles": [Role.AUTHOR.value]},
+                },
+            },
+        ),
+    )
+    async def update_actor(
+        actor_id: str, request: Request, bearer: BearerCredentials
+    ) -> ActorResponse:
         try:
             subject_id = UUID(actor_id)
         except ValueError:
             raise HTTPException(422, "Некорректный идентификатор актора") from None
         async with sessions() as probe:
-            await _require_administrator(probe, request, now=utc_now(), mutation=True)
+            await _require_administrator(probe, request, bearer, now=utc_now(), mutation=True)
         data = await _read_json(request, ActorUpdateRequest)
         password = await hash_password(data.password) if data.password is not None else None
         try:
             async with sessions.begin() as session:
                 await session.execute(select(func.pg_advisory_xact_lock(_ACTOR_ADMIN_LOCK)))
                 now = utc_now()
-                principal = await _require_administrator(session, request, now=now, mutation=True)
+                principal = await _require_administrator(
+                    session, request, bearer, now=now, mutation=True
+                )
                 subject = await session.scalar(
                     select(Actor).where(Actor.id == subject_id).with_for_update(key_share=True)
                 )

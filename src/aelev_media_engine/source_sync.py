@@ -1,20 +1,15 @@
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
-from math import ceil
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.api_docs import json_request_body
-from aelev_media_engine.jobs import Lease, utc_now
-from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
-from aelev_media_engine.security.api import require_web_session
+from aelev_media_engine.jobs import Lease
+from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.credentials import CredentialScope
-from aelev_media_engine.security.egress import ExternalRequestError, request_external
+from aelev_media_engine.security.egress import request_external
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     Fetch,
@@ -22,23 +17,27 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceBatch,
     SourceRateLimited,
     SourceUnavailable,
+    https_url,
+    revision_digest,
 )
 from aelev_media_engine.source_adapters.feeds import read_feed
-from aelev_media_engine.source_adapters.github import API_ORIGIN, GitHubAdapter, GitHubSource
+from aelev_media_engine.source_adapters.github import (
+    API_ORIGIN,
+    GitHubAdapter,
+    GitHubCandidate,
+    GitHubSource,
+)
 from aelev_media_engine.source_adapters.pages import read_web_page
-from aelev_media_engine.sources.api import read_source_json, source_view
+from aelev_media_engine.source_adapters.telegram import telegram_channel_address
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
-    InputModel,
     SourceAccess,
     SourceDraft,
     SourceImportBatch,
     SourceImportEvent,
-    SourceImportResult,
     SourceKind,
     SourceOperation,
     SourceStatus,
-    SourceView,
 )
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -53,19 +52,58 @@ from aelev_media_engine.worker import Handler, InvalidJobPayload, RetryJob
 
 SOURCE_REFRESH_KIND = "sources.refresh"
 GITHUB_CONTENT_TYPES = ("application/json", "application/vnd.github+json")
+DEFAULT_CHANGELOG = "CHANGELOG.md"
 FEED_CONTENT_TYPES = ("application/atom+xml", "application/rss+xml", "application/xml", "text/xml")
 WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
+_PUBLIC_SOURCE_TYPES = (*FEED_CONTENT_TYPES, *WEB_CONTENT_TYPES)
 
 
-class DiscoveryRequest(InputModel):
-    account: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
-    path: str = Field(default="CHANGELOG.md", min_length=1, max_length=1800)
-    page: int = Field(default=1, ge=1, le=10_000)
+def normalize_external_address(value: str) -> str:
+    url = https_url(value if "://" in value else f"https://{value}")
+    parsed = urlsplit(url)
+    if "\\" in url or any(character.isspace() for character in url):
+        raise SourceAdapterError("Некорректный адрес источника")
+    return urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, ""))
 
 
-class DiscoveryResponse(InputModel):
-    candidates: list[SourceView]
-    next_page: int | None
+async def resolve_external_source(address: str) -> SourceDraft:
+    username = telegram_channel_address(address)
+    if username is not None:
+        return SourceDraft(
+            adapter="telegram",
+            external_id=f"@{username}",
+            display_name=f"@{username}",
+            url=f"https://t.me/{username}",
+        )
+
+    response = await request_external(
+        CredentialScope("web", "source-registration", "read"),
+        address,
+        allowed_content_types=_PUBLIC_SOURCE_TYPES,
+    )
+    if response.status_code == 429:
+        raise SourceRateLimited()
+    if response.status_code in {401, 403, 404, 410, 451}:
+        raise SourceUnavailable("Страница или лента недоступна публично")
+    if response.status_code != 200 or response.content_type not in _PUBLIC_SOURCE_TYPES:
+        raise SourceAdapterError("По адресу должна быть доступна веб-страница или лента RSS/Atom")
+    resolved = normalize_external_address(response.url)
+
+    async def fetched(url: str, *, headers: Mapping[str, str], max_bytes: int) -> AdapterResponse:
+        return AdapterResponse(response.status_code, response.headers, response.body, resolved)
+
+    if response.content_type in FEED_CONTENT_TYPES:
+        await read_feed(fetched, resolved)
+        adapter = "rss"
+    else:
+        await read_web_page(fetched, resolved)
+        adapter = "web"
+    return SourceDraft(
+        adapter=adapter,
+        external_id="sha256:" + revision_digest(resolved),
+        display_name=urlsplit(resolved).netloc,
+        url=resolved,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,15 +177,6 @@ async def _read_public_source(source: SourceSnapshot) -> SourceBatch:
     raise SourceAdapterError("Для источника используется другой способ получения событий")
 
 
-async def _editor(session: AsyncSession, request: Request) -> Principal:
-    _, actor = await require_web_session(session, request, now=utc_now(), mutation=True)
-    try:
-        authorize(actor, Action.MANAGE_SOURCES)
-    except AuthorizationError:
-        raise HTTPException(403, "Недостаточно полномочий") from None
-    return actor
-
-
 def _snapshot(source: Source) -> SourceSnapshot:
     if source.status != SourceStatus.ACTIVE or source.access != SourceAccess.PUBLIC:
         raise SourcePermissionDenied("Нужен активный источник с подтверждённым публичным доступом")
@@ -162,20 +191,11 @@ def _snapshot(source: Source) -> SourceSnapshot:
     )
 
 
-async def _match_source(session: AsyncSession, snapshot: SourceSnapshot) -> None:
-    current = _snapshot(await get_source(session, snapshot.id, lock=True))
-    if current != snapshot:
-        raise SourceConflict("Источник или курсор изменился во время синхронизации")
-
-
-async def _import_read(
-    session: AsyncSession, snapshot: SourceSnapshot, batch: SourceBatch
-) -> SourceImportResult:
+async def _import_read(session: AsyncSession, snapshot: SourceSnapshot, batch: SourceBatch) -> None:
     records = tuple(SourceImportEvent.model_validate(record.as_event()) for record in batch.records)
-    results = []
     for offset in range(0, max(len(records), 1), 100):
         advance = (batch.advance_cursor or not records) and offset + 100 >= len(records)
-        result = await import_source_batch(
+        await import_source_batch(
             session,
             SourceImportBatch(
                 source_id=snapshot.id,
@@ -189,8 +209,6 @@ async def _import_read(
                 expected_version=snapshot.policy_version,
             ),
         )
-        results.extend(result.records)
-    return result.model_copy(update={"records": results})
 
 
 async def _skip_refresh(_session: AsyncSession, _lease: Lease) -> None:
@@ -243,96 +261,44 @@ async def prepare_source_refresh(
     return apply
 
 
-def _rate_limited(error: SourceRateLimited) -> HTTPException:
-    headers = None
-    if error.retry_at is not None:
-        wait = max(1, ceil((error.retry_at - utc_now()).total_seconds()))
-        headers = {"Retry-After": str(wait)}
-    return HTTPException(429, "Провайдер временно ограничил чтение", headers=headers)
+async def discover_github_sources(
+    sessions: async_sessionmaker[AsyncSession],
+    account: str,
+    *,
+    path: str = DEFAULT_CHANGELOG,
+    page: int = 1,
+    principal: Principal | None = None,
+) -> tuple[list[Source], int | None]:
+    if principal is not None:
+        authorize(principal, Action.MANAGE_SOURCES)
+    adapter = GitHubAdapter(_fetch_for("github", account, API_ORIGIN, GITHUB_CONTENT_TYPES))
+    found = await adapter.discover(account, page=page)
+    drafts = [_development_draft(candidate, path) for candidate in found.candidates]
+    async with sessions.begin() as session:
+        sources = [await register_source(session, draft, principal=principal) for draft in drafts]
+    return sources, found.next_page
 
 
-def build_source_sync_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
-    router = APIRouter(prefix="/api/v1/sources", tags=["sources"])
+async def resolve_github_source(owner: str, repository: str) -> SourceDraft:
+    adapter = GitHubAdapter(_fetch_for("github", owner, API_ORIGIN, GITHUB_CONTENT_TYPES))
+    candidate = await adapter.public_repository(owner, repository)
+    draft = _development_draft(candidate, DEFAULT_CHANGELOG)
+    await adapter.verify_changelog(github_changelog(draft.url, draft.external_id))
+    return draft
 
-    @router.post("/github/discover", openapi_extra=json_request_body(DiscoveryRequest))
-    async def discover_github(request: Request) -> DiscoveryResponse:
-        async with sessions() as session:
-            await _editor(session, request)
-        command = await read_source_json(request, DiscoveryRequest)
-        adapter = GitHubAdapter(
-            _fetch_for("github", command.account, API_ORIGIN, GITHUB_CONTENT_TYPES)
-        )
-        try:
-            page = await adapter.discover(command.account, page=command.page)
-            drafts = []
-            for candidate in page.candidates:
-                config = GitHubSource(
-                    candidate.owner,
-                    candidate.repository,
-                    candidate.default_branch,
-                    command.path,
-                    candidate.repository_id,
-                )
-                url = (
-                    f"https://github.com/{config.owner}/{config.repository}/blob/"
-                    f"{quote(config.branch, safe='')}/{quote(config.path, safe='/')}"
-                )
-                drafts.append(
-                    SourceDraft(
-                        adapter="github",
-                        external_id=str(config.repository_id),
-                        display_name=f"{config.owner}/{config.repository}",
-                        url=url,
-                        kind=SourceKind.DEVELOPMENT,
-                    )
-                )
-        except SourceRateLimited as error:
-            raise _rate_limited(error) from None
-        except (SourceAdapterError, ExternalRequestError, ValidationError):
-            raise HTTPException(502, "GitHub не вернул список доступных репозиториев") from None
-        try:
-            async with sessions.begin() as session:
-                actor = await _editor(session, request)
-                candidates = []
-                for draft in drafts:
-                    entry = await register_source(session, draft, principal=actor)
-                    candidates.append(source_view(entry))
-        except SourceConflict:
-            raise HTTPException(409, "Найденное подключение уже используется") from None
-        return DiscoveryResponse(candidates=candidates, next_page=page.next_page)
 
-    @router.post("/{source_id}/sync")
-    async def sync_source(source_id: UUID, request: Request) -> SourceImportResult:
-        try:
-            async with sessions() as session:
-                await _editor(session, request)
-                snapshot = _snapshot(await get_source(session, source_id))
-            try:
-                async with asyncio.timeout(20):
-                    batch = await _read_public_source(snapshot)
-            except SourceUnavailable:
-                async with sessions.begin() as session:
-                    await _editor(session, request)
-                    await _match_source(session, snapshot)
-                    await revoke_source_access(session, source_id)
-                raise HTTPException(
-                    409, "Источник приостановлен до подтверждения доступа"
-                ) from None
-            async with sessions.begin() as session:
-                await _editor(session, request)
-                await _match_source(session, snapshot)
-                return await _import_read(session, snapshot, batch)
-        except SourceNotFound:
-            raise HTTPException(404, "Источник не найден") from None
-        except SourcePermissionDenied:
-            raise HTTPException(403, "Синхронизация источника не разрешена") from None
-        except SourceConflict:
-            raise HTTPException(409, "Источник, ревизия или курсор изменились") from None
-        except SourceRateLimited as error:
-            raise _rate_limited(error) from None
-        except TimeoutError:
-            raise HTTPException(504, "Источник не ответил в пределах времени обработки") from None
-        except (SourceAdapterError, ExternalRequestError, ValidationError):
-            raise HTTPException(502, "Ответ источника не прошёл проверку") from None
-
-    return router
+def _development_draft(candidate: GitHubCandidate, path: str) -> SourceDraft:
+    config = GitHubSource(
+        candidate.owner,
+        candidate.repository,
+        candidate.default_branch,
+        path,
+        candidate.repository_id,
+    )
+    return SourceDraft(
+        adapter="github",
+        external_id=str(candidate.repository_id),
+        display_name=f"{config.owner}/{config.repository}",
+        url=f"{candidate.url}/blob/{quote(config.branch, safe='')}/{quote(config.path, safe='/')}",
+        kind=SourceKind.DEVELOPMENT,
+    )
