@@ -141,7 +141,6 @@ async def admit_automatic_delivery(
         select(ManualDeliveryAttempt.id)
         .where(
             ManualDeliveryAttempt.draft_id == intent.draft_id,
-            ManualDeliveryAttempt.destination_id == target.destination_id,
             ManualDeliveryAttempt.destination_url_digest == sha256(target.url.encode()).digest(),
             ManualDeliveryAttempt.destination_url == target.url,
             ManualDeliveryAttempt.state.in_(("started", "published")),

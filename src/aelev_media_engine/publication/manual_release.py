@@ -257,13 +257,24 @@ async def start_manual_release(
             raise PublicationConflict("Для этого аккаунта уже есть попытка выпуска")
     elif attempt is None or attempt.state != "absent" or attempt.id != retry_from_id:
         raise PublicationConflict("Для повтора подтвердите отсутствие поста по последней попытке")
+    destination_digest = sha256(material.destination_url.encode()).digest()
+    manual = await session.scalar(
+        select(ManualDeliveryAttempt.id)
+        .where(
+            ManualDeliveryAttempt.draft_id == draft_id,
+            ManualDeliveryAttempt.destination_url_digest == destination_digest,
+            ManualDeliveryAttempt.destination_url == material.destination_url,
+            ManualDeliveryAttempt.state.in_(("started", "published")),
+        )
+        .limit(1)
+    )
+    if manual is not None:
+        raise PublicationConflict("По этому адресу уже начат или подтверждён ручной выпуск")
     automatic = await session.scalar(
         select(AutomaticDeliveryAttempt.id)
         .where(
             AutomaticDeliveryAttempt.draft_id == draft_id,
-            AutomaticDeliveryAttempt.destination_id == destination_id,
-            AutomaticDeliveryAttempt.destination_url_digest
-            == sha256(material.destination_url.encode()).digest(),
+            AutomaticDeliveryAttempt.destination_url_digest == destination_digest,
             AutomaticDeliveryAttempt.destination_url == material.destination_url,
             AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
         )
@@ -289,7 +300,7 @@ async def start_manual_release(
         approval_id=schedule.approval_id,
         destination_id=destination_id,
         destination_url=material.destination_url,
-        destination_url_digest=sha256(material.destination_url.encode()).digest(),
+        destination_url_digest=destination_digest,
         state="started",
         started_by=principal.actor_id,
         started_at=now,

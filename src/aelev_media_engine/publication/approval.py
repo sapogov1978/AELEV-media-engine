@@ -21,6 +21,7 @@ from aelev_media_engine.editorial.service import (
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.models import (
+    Destination,
     Platform,
     PublicationApproval,
     PublicationSelection,
@@ -114,6 +115,59 @@ async def _qualified_routes(
     }
 
 
+async def _automatic_route_options(
+    session: AsyncSession, adapter_keys: Set[str]
+) -> list[AutomaticRouteOption]:
+    if not adapter_keys:
+        return []
+    latest = (
+        select(ControlRoute.id)
+        .where(ControlRoute.destination_id == Destination.id)
+        .order_by(ControlRoute.version.desc())
+        .limit(1)
+        .correlate(Destination)
+        .scalar_subquery()
+    )
+    rows = await session.execute(
+        select(Platform.name, ControlRoute)
+        .select_from(Platform)
+        .join(Destination, Destination.platform_id == Platform.id)
+        .join(ControlRoute, ControlRoute.id == latest)
+        .where(
+            Platform.enabled,
+            Destination.enabled,
+            ControlRoute.qualified_at.is_not(None),
+            ControlRoute.adapter_key.in_(adapter_keys),
+            ControlRoute.platform_version == Platform.version,
+            ControlRoute.destination_url == Destination.url,
+            ControlRoute.language == Destination.language,
+        )
+        .order_by(Platform.name, Destination.language, Destination.id)
+    )
+    return [
+        AutomaticRouteOption(
+            destination_id=route.destination_id,
+            platform_name=platform_name,
+            language=route.language,
+            destination_url=route.destination_url,
+            route_id=route.id,
+            route_version=route.version,
+        )
+        for platform_name, route in rows
+    ]
+
+
+def _duplicates_destination_url(platforms: list[Platform]) -> bool:
+    urls = [
+        target.url
+        for platform in platforms
+        if platform.enabled
+        for target in platform.destinations
+        if target.enabled
+    ]
+    return len(urls) != len(set(urls))
+
+
 def _targets(
     platform: Platform,
     review: ReviewSnapshot,
@@ -157,11 +211,14 @@ def _block(
     source: _SourcePolicy,
     *,
     stale_automatic_route: bool,
+    duplicate_destinations: bool,
 ) -> ApprovalBlock | None:
     if unavailable:
         return "unavailable_platforms"
     if not targets:
         return "choose_destinations"
+    if duplicate_destinations:
+        return "duplicate_destinations"
     if stale_automatic_route:
         return "automatic_route_unavailable"
     if (
@@ -192,11 +249,7 @@ async def _preview(
     selected_routes = selection.automatic_routes if selection is not None else {}
     selection_version = selection.version if selection is not None else 0
     platforms = await selected_platforms(session, platform_ids)
-    current_routes = (
-        await _qualified_routes(session, platforms)
-        if selected_routes or automatic_adapter_keys
-        else {}
-    )
+    current_routes = await _qualified_routes(session, platforms) if selected_routes else {}
     targets = [
         target
         for platform in platforms
@@ -218,6 +271,7 @@ async def _preview(
         unavailable_names,
         source,
         stale_automatic_route=stale_automatic_route,
+        duplicate_destinations=_duplicates_destination_url(platforms),
     )
     image = await get_draft_image(session, draft.id)
     attachment = image_view(image) if image is not None else None
@@ -269,19 +323,7 @@ async def _preview(
         blocker=blocker,
         preview_token=token,
         approval=approval,
-        available_automatic_routes=[
-            AutomaticRouteOption(
-                destination_id=target.destination_id,
-                platform_name=target.platform_name,
-                language=target.language,
-                destination_url=target.url,
-                route_id=route.id,
-                route_version=route.version,
-            )
-            for target in targets
-            if (route := current_routes.get(target.destination_id)) is not None
-            and route.adapter_key in automatic_adapter_keys
-        ],
+        available_automatic_routes=await _automatic_route_options(session, automatic_adapter_keys),
     )
 
 
@@ -324,6 +366,8 @@ async def set_selection(
     missing = data.platform_names - {platform.name for platform in platforms}
     if missing:
         raise PublicationConflict(f"Площадки не найдены в реестре: {', '.join(sorted(missing))}")
+    if _duplicates_destination_url(platforms):
+        raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     requested = [platform.id for platform in platforms]
     current = selection.platform_ids if selection is not None else []
     current_route_ids = selection.automatic_routes if selection is not None else {}
@@ -395,6 +439,8 @@ async def approve(
         raise PublicationConflict("Тексты или назначения изменились. Перечитайте предпросмотр.")
     if preview.blocker == "source_unavailable":
         raise PublicationConflict("Источник недоступен или Telegram ограничивает пересылку")
+    if preview.blocker == "duplicate_destinations":
+        raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     available_route_ids = {option.route_id for option in preview.available_automatic_routes}
     if preview.blocker == "automatic_route_unavailable" or any(
         target.route_id not in available_route_ids

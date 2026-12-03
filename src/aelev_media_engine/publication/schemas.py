@@ -33,6 +33,7 @@ type PreviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 type ApprovalBlock = Literal[
     "choose_destinations",
     "unavailable_platforms",
+    "duplicate_destinations",
     "review_pending",
     "expired",
     "source_unavailable",
