@@ -13,7 +13,7 @@ from uuid import UUID
 
 import httpcore
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.security.credentials import (
     CredentialScope,
@@ -37,6 +37,7 @@ type EgressErrorCode = Literal[
     "invalid_redirect",
     "invalid_limits",
     "invalid_content_types",
+    "invalid_publication_request",
     "credential_scope",
     "credential_origin",
     "too_many_redirects",
@@ -47,6 +48,7 @@ type EgressErrorCode = Literal[
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _NATIVE_IPV6 = ipaddress.IPv6Network("2000::/3")
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_MAX_PUBLICATION_BYTES = 262_144
 _REQUEST_HEADERS = frozenset(
     {"accept", "if-none-match", "if-modified-since", "x-github-api-version"}
 )
@@ -91,6 +93,7 @@ class CredentialReference:
     id: UUID
     scope: CredentialScope
     origin: str = field(repr=False)
+    revision: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -269,7 +272,14 @@ async def _authorization(
     if vault is None or session is None:
         raise ExternalRequestError("credential_unavailable")
     try:
-        token = (await vault.resolve(session, credential_ref.id, operation)).get_secret_value()
+        secret = (
+            await vault.resolve(session, credential_ref.id, operation)
+            if credential_ref.revision is None
+            else await vault.resolve(
+                session, credential_ref.id, operation, expected_revision=credential_ref.revision
+            )
+        )
+        token = secret.get_secret_value()
     except (CredentialUnavailable, SQLAlchemyError):
         raise ExternalRequestError("credential_unavailable") from None
     if not _valid_header(token) or any(char.isspace() for char in token):
@@ -335,6 +345,7 @@ async def request_external(
     *,
     vault: CredentialVault | None = None,
     session: AsyncSession | None = None,
+    credential_sessions: async_sessionmaker[AsyncSession] | None = None,
     allowed_origins: Collection[str] | None = None,
     allowed_content_types: Collection[str],
     headers: Mapping[str, str] | None = None,
@@ -342,13 +353,18 @@ async def request_external(
     timeout_seconds: float = 10.0,
     max_redirects: int = 3,
     before_request: Callable[[], Awaitable[None]] | None = None,
+    publication_json: bytes | None = None,
+    idempotency_key: UUID | None = None,
 ) -> ExternalResponse:
-    """Выполнить GET через проверяемое HTTPS-соединение.
+    """Выполнить запрос через проверяемое HTTPS-соединение.
 
     Адаптер задаёт допустимые типы тела и при необходимости список разрешённых origin.
     Ссылка на секрет должна поступать из проверенной конфигурации подключения.
     Ответы 204, 304 и ошибки HTTP передают метаданные с пустым телом.
     Допуск выполняется перед чтением секрета для каждого запроса и перенаправления.
+    Отдельная фабрика сессий закрывает транзакцию секрета до обращения к сети.
+    Для JSON-публикации нужны один разрешённый origin, учётные данные с действием publish,
+    идентификатор операции и отключённые перенаправления.
     """
     if (
         max_body_bytes <= 0
@@ -357,6 +373,8 @@ async def request_external(
         or timeout_seconds <= 0
     ):
         raise ExternalRequestError("invalid_limits")
+    if credential_sessions is not None and session is not None:
+        raise ExternalRequestError("credential_unavailable")
     types = frozenset(value.lower().strip() for value in allowed_content_types)
     if not types or any(not _valid_header(value) or "/" not in value for value in types):
         raise ExternalRequestError("invalid_content_types")
@@ -372,6 +390,28 @@ async def request_external(
         credential_origin = _parse_endpoint(credential_ref.origin, origin_only=True).origin
     current = _parse_endpoint(endpoint)
     request_headers = _request_headers(headers, types)
+    method = "GET"
+    if publication_json is not None:
+        if (
+            not isinstance(publication_json, bytes)
+            or not 0 < len(publication_json) <= _MAX_PUBLICATION_BYTES
+            or not isinstance(idempotency_key, UUID)
+            or credential_origin is None
+            or operation.operation != "publish"
+            or origins != {credential_origin}
+            or max_redirects != 0
+        ):
+            raise ExternalRequestError("invalid_publication_request")
+        method = "POST"
+        request_headers.update(
+            {
+                "content-type": "application/json",
+                "content-length": str(len(publication_json)),
+                "idempotency-key": str(idempotency_key),
+            }
+        )
+    elif idempotency_key is not None:
+        raise ExternalRequestError("invalid_publication_request")
     ssl_context = httpcore.default_ssl_context()
     log_context = _EXTERNAL_REQUEST.set(True)
     try:
@@ -386,9 +426,15 @@ async def request_external(
                     await before_request()
                 wire_headers = {**request_headers, "host": current.authority}
                 if credential_ref is not None:
-                    wire_headers["authorization"] = await _authorization(
-                        operation, credential_ref, vault, session
-                    )
+                    if credential_sessions is not None:
+                        async with credential_sessions() as credential_session:
+                            wire_headers["authorization"] = await _authorization(
+                                operation, credential_ref, vault, credential_session
+                            )
+                    else:
+                        wire_headers["authorization"] = await _authorization(
+                            operation, credential_ref, vault, session
+                        )
                 async with (
                     httpcore.AsyncConnectionPool(
                         network_backend=_PinnedBackend(current, addresses),
@@ -397,9 +443,10 @@ async def request_external(
                         max_keepalive_connections=0,
                     ) as client,
                     client.stream(
-                        "GET",
+                        method,
                         current.url,
                         headers=list(wire_headers.items()),
+                        content=publication_json,
                         extensions={"timeout": {"connect": min(3.0, timeout_seconds)}},
                     ) as response,
                 ):

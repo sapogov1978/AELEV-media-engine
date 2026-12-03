@@ -106,12 +106,29 @@ class CredentialVault:
         scope: CredentialScope,
         *,
         now: datetime | None = None,
+        expected_revision: bytes | None = None,
     ) -> SecretStr:
         at = as_utc(now) if now is not None else utc_now()
         record = await self._read(session, credential_id, scope)
-        if record.expires_at is not None and record.expires_at <= at:
+        if (
+            record.expires_at is not None
+            and record.expires_at <= at
+            or expected_revision is not None
+            and record.nonce != expected_revision
+        ):
             raise CredentialUnavailable()
         return self._open(record)
+
+    async def revision(
+        self, session: AsyncSession, credential_id: UUID, scope: CredentialScope
+    ) -> bytes:
+        """Получить версию записи, которую транспорт может повторно проверить при допуске."""
+        record = await self._read(session, credential_id, scope)
+        if record.nonce is None or (
+            record.expires_at is not None and record.expires_at <= utc_now()
+        ):
+            raise CredentialUnavailable()
+        return record.nonce
 
     async def rotate(
         self,
