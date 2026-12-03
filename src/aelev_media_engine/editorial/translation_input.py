@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review import current_translation_approval
 from aelev_media_engine.editorial.service import (
-    DraftConflict,
+    _EXTERNAL_LIFETIME,
     _current_revision,
-    check_external_freshness,
 )
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.sources.editorial import get_editorial_source_for_model
@@ -32,6 +32,18 @@ class TranslationInput:
     target_language: Language
     text: str = field(repr=False)
     author_id: UUID = field(repr=False)
+    source_policy: tuple[UUID, int] | None
+    expires_at: datetime | None
+
+    def expired_at(self, now: datetime) -> bool:
+        return self.expires_at is not None and self.expires_at <= now
+
+
+def _draft_expiry(draft: Draft) -> datetime | None:
+    if draft.kind is not MaterialKind.EXTERNAL or draft.published_at is None:
+        return None
+    maximum = datetime.max.replace(tzinfo=UTC)
+    return min(draft.published_at, maximum - _EXTERNAL_LIFETIME) + _EXTERNAL_LIFETIME
 
 
 async def translation_input(
@@ -49,13 +61,11 @@ async def translation_input(
         return None
 
     source_revision_id = reference[0]
-    source = credential_expires_at = None
+    access = None
     if source_revision_id is not None:
         # Связанные операции блокируют источник и учётную запись перед черновиком.
         try:
-            source, credential_expires_at = await get_editorial_source_for_model(
-                session, source_revision_id
-            )
+            access = await get_editorial_source_for_model(session, source_revision_id)
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
 
@@ -81,16 +91,19 @@ async def translation_input(
     ):
         return None
 
-    now = utc_now()
-    try:
-        check_external_freshness(draft.kind, draft.published_at, now)
-    except DraftConflict:
+    if access is not None and access.source.kind.value != draft.kind.value:
         return None
-    if source is not None and (
-        source.kind.value != draft.kind.value
-        or (source.expires_at is not None and source.expires_at <= now)
-        or (credential_expires_at is not None and credential_expires_at <= now)
-    ):
-        return None
-
-    return TranslationInput(draft.language, job.target_language, original.text, original.author_id)
+    deadlines = [_draft_expiry(draft)]
+    source_policy = None
+    if access is not None:
+        source_policy = (access.source.id, access.policy_version)
+        deadlines.extend((access.source.expires_at, access.credential_expires_at))
+    source = TranslationInput(
+        draft.language,
+        job.target_language,
+        original.text,
+        original.author_id,
+        source_policy,
+        min((deadline for deadline in deadlines if deadline is not None), default=None),
+    )
+    return None if source.expired_at(utc_now()) else source

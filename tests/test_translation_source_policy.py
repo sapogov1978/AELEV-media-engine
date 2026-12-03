@@ -1,5 +1,7 @@
+import asyncio
 from collections.abc import Awaitable, Callable
-from uuid import UUID
+from datetime import timedelta
+from uuid import NAMESPACE_OID, UUID, uuid5
 
 import pytest
 from conftest import editor_principal
@@ -10,10 +12,17 @@ from test_editorial_api import editorial_client as editorial_client
 from test_editorial_translation import _accept_original
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
-from aelev_media_engine.editorial.translation import TranslationRequest, TranslationResult
+from aelev_media_engine.editorial.translation import (
+    TranslationRequest,
+    TranslationResult,
+    build_translation_handler,
+)
+from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.job_handlers import build_job_handlers
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.job_models import Job, JobAttempt, JobState
+from aelev_media_engine.jobs import Lease, claim_next, utc_now
 from aelev_media_engine.security.access import Principal
+from aelev_media_engine.security.models import SecurityAudit
 from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -30,7 +39,7 @@ from aelev_media_engine.sources.service import (
     set_source_enabled,
     update_source,
 )
-from aelev_media_engine.worker import run_batch
+from aelev_media_engine.worker import LostLease, run_batch
 
 pytestmark = pytest.mark.postgres
 _CONTENT = "/api/v1/content"
@@ -38,6 +47,7 @@ _COMMENT = "Для AELEV полезна связь между показател
 _SOURCE_URL = "https://news.example.test/posts/original"
 _SOURCE_BODY = "Полный текст публикации автора источника."
 _SOURCE_TITLE = "Заголовок публикации источника"
+_MODEL_ADMISSION_ACTION = "translation.model_admitted"
 
 
 class _Provider:
@@ -72,6 +82,21 @@ async def _set_permissions(
         await update_source(
             session, source_id, SourceUpdate(permissions=_permissions(model)), editor
         )
+
+
+async def _admissions(sessions: async_sessionmaker[AsyncSession]) -> set[UUID]:
+    async with sessions() as session:
+        statement = select(SecurityAudit.subject_id).where(
+            SecurityAudit.action == _MODEL_ADMISSION_ACTION
+        )
+        rows = (await session.scalars(statement)).all()
+        subjects = set(rows)
+        assert len(subjects) == len(rows)
+        attempts = await session.scalars(select(JobAttempt.lease_token))
+        assert subjects <= {
+            uuid5(NAMESPACE_OID, f"{_MODEL_ADMISSION_ACTION}:{token}") for token in attempts
+        }
+        return subjects
 
 
 async def _sourced_draft(
@@ -158,27 +183,33 @@ async def test_translation_requires_observed_and_current_source_model_permission
     result = await run_batch(database_sessions, build_job_handlers(provider))
     assert result.succeeded == 2
     assert provider.requests == []
+    assert await _admissions(database_sessions) == set()
     draft = (await editorial_client.get(draft_url)).json()
     assert [revision["language"] for revision in draft["revisions"]] == ["ru"]
 
 
-@pytest.mark.parametrize("revoke_during_request", [False, True])
+@pytest.mark.parametrize("during_request", ["unchanged", "revoke", "regrant"])
 async def test_translation_payload_and_revocation_before_saving(
     editorial_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
-    revoke_during_request: bool,
+    during_request: str,
 ) -> None:
     draft_url, source_id, editor = await _sourced_draft(
         editorial_client, database_sessions, observed_model=True, current_model=True
     )
 
-    async def revoke_model() -> None:
-        await _set_permissions(database_sessions, source_id, editor, model=False)
+    async def check_admission() -> None:
+        assert len(await _admissions(database_sessions)) == len(provider.requests)
+        if len(provider.requests) == 1 and during_request in {"revoke", "regrant"}:
+            await _set_permissions(database_sessions, source_id, editor, model=False)
+            if during_request == "regrant":
+                await _set_permissions(database_sessions, source_id, editor, model=True)
 
-    provider = _Provider(revoke_model if revoke_during_request else None)
+    provider = _Provider(check_admission)
     result = await run_batch(database_sessions, build_job_handlers(provider))
-    assert result.succeeded == 2
-    assert len(provider.requests) == (1 if revoke_during_request else 2)
+    assert result.succeeded == (1 if during_request == "regrant" else 2)
+    assert result.failed == (1 if during_request == "regrant" else 0)
+    assert len(provider.requests) == (1 if during_request == "revoke" else 2)
     for request in provider.requests:
         assert request.model_dump(mode="json") == {
             "source_language": "ru",
@@ -189,7 +220,84 @@ async def test_translation_payload_and_revocation_before_saving(
         }
     draft = (await editorial_client.get(draft_url)).json()
     languages = {revision["language"] for revision in draft["revisions"]}
-    assert languages == ({"ru"} if revoke_during_request else {"ru", "en", "sr-Latn"})
+    expected = {"ru", "en", "sr-Latn"}
+    if during_request == "regrant":
+        expected = {"ru", provider.requests[1].target_language.value}
+    elif during_request == "revoke":
+        expected = {"ru"}
+    assert languages == expected
+
+    if during_request == "regrant":
+        next_batch_at = utc_now() + timedelta(seconds=5)
+        continued = await run_batch(
+            database_sessions, build_job_handlers(provider), clock=lambda: next_batch_at
+        )
+        assert continued.succeeded == 1
+        assert provider.requests[2] == provider.requests[0]
+        assert len(await _admissions(database_sessions)) == 3
+        draft = (await editorial_client.get(draft_url)).json()
+        assert {revision["language"] for revision in draft["revisions"]} == {"ru", "en", "sr-Latn"}
+
+
+async def test_translation_waits_for_revocation_started_before_admission(
+    editorial_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    _, source_id, editor = await _sourced_draft(
+        editorial_client, database_sessions, observed_model=True, current_model=True
+    )
+    provider = _Provider()
+    async with database_sessions.begin() as writer:
+        await update_source(
+            writer, source_id, SourceUpdate(permissions=_permissions(False)), editor
+        )
+        work = asyncio.create_task(run_batch(database_sessions, build_job_handlers(provider)))
+        async with asyncio.timeout(5), database_sessions() as observer:
+            claimed = (
+                select(Job.id)
+                .where(Job.kind == TRANSLATION_KIND, Job.state == JobState.RUNNING)
+                .limit(1)
+            )
+            while await observer.scalar(claimed) is None:
+                await asyncio.sleep(0.01)
+        assert not work.done()
+    result = await asyncio.wait_for(work, 5)
+    assert result.succeeded == 2
+    assert provider.requests == []
+    assert await _admissions(database_sessions) == set()
+
+
+async def test_current_lease_admits_one_model_request_and_expired_lease_admits_none(
+    editorial_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await _sourced_draft(
+        editorial_client, database_sessions, observed_model=True, current_model=True
+    )
+    provider = _Provider()
+    handler = build_translation_handler(provider)
+    async with database_sessions.begin() as session:
+        expired = await claim_next(
+            session, now=utc_now(), lease_for=timedelta(microseconds=1), kinds=(TRANSLATION_KIND,)
+        )
+    assert isinstance(expired, Lease)
+    with pytest.raises(LostLease):
+        await handler.prepare(database_sessions, expired)
+    assert provider.requests == []
+    assert await _admissions(database_sessions) == set()
+
+    async with database_sessions.begin() as session:
+        live = await claim_next(
+            session, now=utc_now(), lease_for=timedelta(minutes=1), kinds=(TRANSLATION_KIND,)
+        )
+    assert isinstance(live, Lease)
+    await handler.prepare(database_sessions, live)
+    with pytest.raises(LostLease):
+        await handler.prepare(database_sessions, live)
+    assert len(provider.requests) == 1
+    assert await _admissions(database_sessions) == {
+        uuid5(NAMESPACE_OID, f"{_MODEL_ADMISSION_ACTION}:{live.token}")
+    }
 
 
 async def test_translation_of_manual_link_contains_only_editorial_comment(
