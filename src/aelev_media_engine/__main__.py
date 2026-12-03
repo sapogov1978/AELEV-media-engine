@@ -1,10 +1,15 @@
 import argparse
 import asyncio
 import json
-from dataclasses import asdict
+import warnings
+from dataclasses import asdict, replace
 from datetime import timedelta
+from getpass import GetPassWarning, getpass
 from math import isfinite
+from urllib.parse import urlsplit
+from uuid import uuid4
 
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -13,13 +18,20 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
+from aelev_media_engine.publication.control_routes import propose_control_route
+from aelev_media_engine.publication.mastodon import MASTODON_ADAPTER_KEY, MastodonAccount
+from aelev_media_engine.publication.models import Destination
+from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
+from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
+    Principal,
     authorize,
     principal_for_actor,
 )
+from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_adapters.github import github_repository_address
@@ -42,12 +54,14 @@ from aelev_media_engine.worker import run_batch
 
 
 async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]) -> None:
-    handlers = build_configured_job_handlers(sessions)
-    schedule_due = schedule_for(handlers)
+    publication = configure_publication_runtime(sessions, build_configured_job_handlers(sessions))
+    schedule_due = schedule_for(
+        publication.handlers, automatic_adapter_keys=publication.automatic_adapter_keys
+    )
     while True:
         result = await run_batch(
             sessions,
-            handlers,
+            publication.handlers,
             max_jobs=args.max_jobs,
             max_seconds=args.max_seconds,
             lease_for=timedelta(seconds=args.lease_seconds),
@@ -60,17 +74,22 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
         await asyncio.sleep(1)
 
 
+async def _command_editor(session: AsyncSession, login: str, action: Action) -> Principal:
+    actor = await session.scalar(
+        select(Actor).where(Actor.login == login.lower(), Actor.enabled.is_(True))
+    )
+    if actor is None:
+        raise AuthorizationError("Укажите логин действующего редактора")
+    principal = await principal_for_actor(session, actor)
+    authorize(principal, action)
+    return principal
+
+
 async def _source_analysis(
     args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
     async with sessions.begin() as session:
-        actor = await session.scalar(
-            select(Actor).where(Actor.login == args.editor.lower(), Actor.enabled.is_(True))
-        )
-        if actor is None:
-            raise AuthorizationError("Укажите логин действующего редактора")
-        principal = await principal_for_actor(session, actor)
-        authorize(principal, Action.MANAGE_SOURCES)
+        principal = await _command_editor(session, args.editor, Action.MANAGE_SOURCES)
         if args.section == "internal":
             owner, name = github_repository_address(args.url)
             url = f"https://github.com/{owner}/{name}"
@@ -109,6 +128,57 @@ async def _source_analysis(
     print(json.dumps({"url": url, "analysis_allowed": args.allow}))
 
 
+async def _connect_mastodon(
+    args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    parsed = urlsplit(args.account_url)
+    account = MastodonAccount(
+        credential_id=uuid4(),
+        origin=f"{parsed.scheme}://{parsed.netloc}",
+        account_url=args.account_url,
+        account_id=args.account_id,
+        max_characters=args.max_characters,
+    )
+    vault = CredentialVault.from_environment()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        token = getpass("Введите OAuth-токен Mastodon: ")
+    if not token or token != token.strip() or any(char.isspace() for char in token):
+        raise ValueError("Укажите действующий OAuth-токен Mastodon")
+    async with sessions.begin() as session:
+        editor = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS)
+        matches = (
+            await session.scalars(
+                select(Destination.id).where(Destination.url == account.account_url).limit(2)
+            )
+        ).all()
+        if len(matches) != 1:
+            raise PlatformNotFound("В реестре нужен один языковой аккаунт с этим адресом")
+        credential_id = await vault.store(
+            session,
+            account.scope,
+            SecretStr(token),
+            actor_id=editor.actor_id,
+        )
+        route = await propose_control_route(
+            session,
+            matches[0],
+            adapter_key=MASTODON_ADAPTER_KEY,
+            credential_ref=str(credential_id),
+            expected_destination_url=account.account_url,
+            now=utc_now(),
+        )
+    print(
+        json.dumps(
+            {
+                "route_id": str(route.id),
+                "account": asdict(replace(account, credential_id=credential_id)),
+            },
+            default=str,
+        )
+    )
+
+
 async def _run(args: argparse.Namespace) -> None:
     engine = create_engine(Settings.from_environment())
     try:
@@ -117,6 +187,8 @@ async def _run(args: argparse.Namespace) -> None:
             await _worker(args, sessions)
         elif args.command == "source-analysis":
             await _source_analysis(args, sessions)
+        elif args.command == "connect-mastodon":
+            await _connect_mastodon(args, sessions)
         else:
             async with sessions.begin() as session:
                 enqueued = await enqueue(
@@ -150,6 +222,11 @@ def main() -> None:
     permission = policy.add_mutually_exclusive_group(required=True)
     permission.add_argument("--allow", action="store_true", help="Разрешить хранение и анализ")
     permission.add_argument("--deny", action="store_true", help="Прекратить передачу модели")
+    mastodon = commands.add_parser("connect-mastodon", help="Подготовить маршрут аккаунта Mastodon")
+    mastodon.add_argument("account_url", help="HTTPS-адрес языкового аккаунта из реестра")
+    mastodon.add_argument("--account-id", required=True, help="ID владельца из Mastodon")
+    mastodon.add_argument("--editor", required=True, help="Логин редактора для журнала")
+    mastodon.add_argument("--max-characters", type=int, default=500)
     args = parser.parse_args()
     if args.command == "worker" and (
         args.max_jobs < 1
@@ -162,8 +239,17 @@ def main() -> None:
         parser.error("Длина ключа должна составлять от 1 до 200 символов")
     try:
         asyncio.run(_run(args))
-    except (AuthorizationError, SourceNotFound, SourceAdapterError) as error:
+    except (
+        AuthorizationError,
+        SourceNotFound,
+        SourceAdapterError,
+        PlatformNotFound,
+        PublicationConflict,
+        ValueError,
+    ) as error:
         parser.exit(1, f"{error}\n")
+    except GetPassWarning:
+        parser.exit(1, "Откройте команду в терминале с защищённым вводом.\n")
 
 
 if __name__ == "__main__":

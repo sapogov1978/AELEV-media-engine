@@ -1,7 +1,6 @@
 from collections.abc import Set
 from datetime import datetime, timedelta
 from hashlib import sha256
-from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -11,15 +10,12 @@ from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import external_expires_at
 from aelev_media_engine.jobs import as_utc
 from aelev_media_engine.publication.approval import get_preview
+from aelev_media_engine.publication.automatic_content import automatic_delivery_request
 from aelev_media_engine.publication.automatic_models import AutomaticDeliveryIntent
-from aelev_media_engine.publication.automatic_transport import (
-    AutomaticDeliveryAdmission,
-    AutomaticDeliveryRequest,
-)
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdmission
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.delivery import require_delivery_active
 from aelev_media_engine.publication.development_queue import (
-    DEFAULT_DEVELOPMENT_TAG,
     lock_development_queue,
     reserve_development_release,
 )
@@ -154,10 +150,8 @@ async def admit_automatic_delivery(
         raise PublicationConflict("Согласованный текст для этого аккаунта недоступен")
     draft = await session.get_one(Draft, intent.draft_id)
 
-    source_attribution: Literal["link", "forward"] | None = None
     try:
         if origin.kind is MaterialKind.EXTERNAL:
-            source_attribution = "forward" if draft.attribution == "forward" else "link"
             expires_at = external_expires_at(draft.kind, draft.published_at)
             if expires_at is None or draft.published_at is None:
                 raise PublicationConflict("Укажите дату исходного материала перед выпуском")
@@ -171,20 +165,12 @@ async def admit_automatic_delivery(
 
     return AutomaticDeliveryAdmission(
         adapter_key=route.adapter_key,
-        request=AutomaticDeliveryRequest(
+        request=automatic_delivery_request(
+            draft,
+            route,
             attempt_id=attempt_id,
-            route_id=route.id,
-            destination_id=target.destination_id,
-            destination_url=target.url,
-            language=target.language,
-            credential_ref=route.credential_ref,
             title=localized.title,
             text=localized.text,
             image=preview.image,
-            source_url=draft.source_url,
-            source_attribution=source_attribution,
-            editorial_tag=DEFAULT_DEVELOPMENT_TAG
-            if origin.kind is MaterialKind.DEVELOPMENT
-            else None,
         ),
     )

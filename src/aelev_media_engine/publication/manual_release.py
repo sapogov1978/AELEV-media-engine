@@ -14,6 +14,7 @@ from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_models import (
     OCCUPIED_AUTOMATIC_STATES,
     AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.delivery import manual_material, require_delivery_active
 from aelev_media_engine.publication.development_queue import (
@@ -73,12 +74,12 @@ async def _approval_targets(
     if approval is None or approval.draft_id != draft_id:
         raise PublicationConflict("Согласование этого поста недоступно")
     targets = [Target.model_validate(item) for item in approval.targets]
-    return {target.destination_id: target for target in targets if target.mode == "manual"}
+    return {target.destination_id: target for target in targets}
 
 
 def _target(targets: dict[UUID, Target], destination_id: UUID) -> Target:
     target = targets.get(destination_id)
-    if target is None:
+    if target is None or target.mode != "manual":
         raise PublicationConflict("Этот аккаунт отсутствует в согласованном выпуске")
     return target
 
@@ -142,7 +143,9 @@ async def _schedule_view(
         destinations=[
             _destination(target, attempts.get((target.destination_id, target.url)))
             for target in targets.values()
+            if target.mode == "manual"
         ],
+        automatic_targets=[target for target in targets.values() if target.mode == "automatic"],
     )
 
 
@@ -184,10 +187,37 @@ async def set_schedule(
         session.add(schedule)
     else:
         attempts = await _attempts(session, schedule)
+        automatic = await session.execute(
+            select(AutomaticDeliveryAttempt.state, AutomaticDeliveryIntent.approval_id)
+            .join(
+                AutomaticDeliveryIntent,
+                AutomaticDeliveryIntent.id == AutomaticDeliveryAttempt.intent_id,
+            )
+            .where(
+                AutomaticDeliveryAttempt.draft_id == draft_id,
+                AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+            )
+            .distinct()
+        )
+        automatic_attempts = automatic.all()
+        current_states = {
+            state
+            for state, approval_id in automatic_attempts
+            if approval_id == schedule.approval_id
+        }
+        same_approval = schedule.approval_id == data.approval_id
         if any(attempt.state == "started" for attempt in attempts.values()):
             raise PublicationConflict("Сначала укажите результат начатой отправки")
-        if schedule.approval_id == data.approval_id and any(
-            attempt.state == "published" for attempt in attempts.values()
+        if any(state == "reserved" for state, _ in automatic_attempts) or (
+            same_approval and current_states.intersection({"accepted", "unknown"})
+        ):
+            raise PublicationConflict("Сначала дождитесь сверки начатой автоматической отправки")
+        if same_approval and (
+            "published" in current_states
+            or any(
+                attempt.state == "published" and attempt.approval_id == schedule.approval_id
+                for attempt in attempts.values()
+            )
         ):
             raise PublicationConflict("Выпуск по этому расписанию уже начался")
         schedule.approval_id = data.approval_id

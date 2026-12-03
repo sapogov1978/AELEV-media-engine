@@ -25,11 +25,9 @@ from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
 from aelev_media_engine.publication.api import build_publication_router
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_transport import ControlDeliveryAdapter
-from aelev_media_engine.publication.control_worker import (
-    CONTROL_DELIVERY_KIND,
-    build_control_delivery_handler,
-)
+from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
 from aelev_media_engine.sources.api import build_source_router
@@ -45,22 +43,24 @@ def create_app(
     development_news_provider: DevelopmentNewsProvider | None = None,
     image_storage: ImageStorage | None = None,
     control_adapters: Mapping[str, ControlDeliveryAdapter] | None = None,
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> FastAPI:
     configured = settings or Settings.from_environment()
     storage_settings = ImageStorageSettings.from_environment() if image_storage is None else None
     configured_storage = S3ImageStorage(storage_settings) if storage_settings is not None else None
     engine = create_engine(configured)
     sessions = create_sessions(engine)
-    job_handlers = dict(
+    publication = configure_publication_runtime(
+        sessions,
         build_configured_job_handlers(
             sessions,
             translation_provider=translation_provider,
             fact_check_provider=fact_check_provider,
             development_news_provider=development_news_provider,
-        )
+        ),
+        control_adapters=control_adapters,
+        automatic_adapters=automatic_adapters,
     )
-    if control_adapters:
-        job_handlers[CONTROL_DELIVERY_KIND] = build_control_delivery_handler(control_adapters)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -100,7 +100,12 @@ def create_app(
     app.include_router(build_editorial_router(sessions))
     app.include_router(build_review_router(sessions))
     app.include_router(
-        build_publication_router(sessions, control_adapter_keys=frozenset(control_adapters or {}))
+        build_publication_router(
+            sessions,
+            control_adapter_keys=publication.control_adapter_keys,
+            automatic_adapter_keys=publication.automatic_adapter_keys,
+            automatic_adapters=publication.automatic_adapters,
+        )
     )
     app.include_router(build_image_router(sessions, image_storage or configured_storage))
     app.include_router(
@@ -111,7 +116,8 @@ def create_app(
                 "github": observe_github_webhook,
                 "telegram": import_telegram_webhook,
             },
-            job_handlers=job_handlers,
+            job_handlers=publication.handlers,
+            automatic_adapter_keys=publication.automatic_adapter_keys,
         )
     )
 

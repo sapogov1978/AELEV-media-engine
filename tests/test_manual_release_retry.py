@@ -94,7 +94,7 @@ async def test_retry_requires_current_confirmed_absence_and_preserves_attempts(
     ).status_code == 409
     await client.put(_PAUSE, headers=csrf(client), json={"paused": False})
 
-    run_cli(migrated_schema, "alembic", "downgrade", "-1")
+    run_cli(migrated_schema, "alembic", "downgrade", "0025_control_routes")
     async with database_sessions() as session:
         old_rows = (
             await session.execute(
@@ -233,4 +233,4 @@ async def test_retry_requires_current_confirmed_absence_and_preserves_attempts(
         )
         assert {str(attempt_id) for attempt_id in retried} == {second["attempt_id"], third_id}
     with pytest.raises(AssertionError, match="Нельзя удалить сохранённые связи"):
-        run_cli(migrated_schema, "alembic", "downgrade", "-1")
+        run_cli(migrated_schema, "alembic", "downgrade", "0025_control_routes")

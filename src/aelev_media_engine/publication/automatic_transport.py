@@ -30,6 +30,11 @@ class AutomaticDeliveryAdmission:
 
 
 class AutomaticDeliveryAdapter(Protocol):
+    """Локальные проверки доступны при предпросмотре до создания попытки.
+
+    Они используют конфигурацию и содержимое запроса. В предпросмотре attempt_id нулевой.
+    """
+
     def permits_target(self, request: AutomaticDeliveryRequest) -> bool:
         """Проверить локальную привязку аккаунта и ссылки на учётные данные."""
 

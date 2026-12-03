@@ -205,6 +205,7 @@ class ScheduleView(BaseModel):
     scheduled_at: datetime | None
     expires_at: datetime | None
     destinations: list[ScheduledDestination]
+    automatic_targets: list[Target] = Field(default_factory=list)
 
 
 class ManualRelease(BaseModel):

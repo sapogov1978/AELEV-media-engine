@@ -73,11 +73,20 @@ class Destination(Base):
 
 class PublicationSelection(Base):
     __tablename__ = "publication_selections"
-    __table_args__ = (CheckConstraint("version > 0", name="ck_publication_selection_version"),)
+    __table_args__ = (
+        CheckConstraint("version > 0", name="ck_publication_selection_version"),
+        CheckConstraint(
+            "jsonb_typeof(automatic_routes) = 'object'",
+            name="ck_publication_selection_automatic_routes",
+        ),
+    )
 
     draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
     version: Mapped[int]
     platform_ids: Mapped[list[UUID]] = mapped_column(ARRAY(Uuid()))
+    automatic_routes: Mapped[dict[str, str]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
 
 
 class PublicationApproval(Base):

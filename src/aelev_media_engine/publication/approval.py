@@ -1,5 +1,5 @@
 import json
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.image_api import image_view
+from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
@@ -19,6 +19,8 @@ from aelev_media_engine.editorial.service import (
     check_external_freshness,
 )
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.automatic_content import automatic_delivery_request
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.models import (
     Destination,
@@ -49,6 +51,8 @@ from aelev_media_engine.sources.service import (
     SourceNotFound,
     SourcePermissionDenied,
 )
+
+_PREVIEW_ATTEMPT_ID = UUID(int=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +119,36 @@ async def _qualified_routes(
     }
 
 
+def _supports_automatic_route(
+    route: ControlRoute,
+    review: ReviewSnapshot,
+    image: DraftImageView | None,
+    adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+) -> bool:
+    if adapters is None:
+        return True
+    adapter = adapters.get(route.adapter_key)
+    localized = review.languages[route.language]
+    revision = localized.revision
+    if adapter is None or revision is None or localized.state is LanguageReviewState.STALE:
+        return False
+    request = automatic_delivery_request(
+        review.draft,
+        route,
+        attempt_id=_PREVIEW_ATTEMPT_ID,
+        title=revision.title,
+        text=revision.text,
+        image=image,
+    )
+    return adapter.permits_target(request) and adapter.supports_content(request)
+
+
 async def _automatic_route_options(
-    session: AsyncSession, adapter_keys: Set[str]
+    session: AsyncSession,
+    adapter_keys: Set[str],
+    review: ReviewSnapshot,
+    image: DraftImageView | None,
+    adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
 ) -> list[AutomaticRouteOption]:
     if not adapter_keys:
         return []
@@ -154,6 +186,7 @@ async def _automatic_route_options(
             route_version=route.version,
         )
         for platform_name, route in rows
+        if _supports_automatic_route(route, review, image, adapters)
     ]
 
 
@@ -242,6 +275,7 @@ async def _preview(
     source: _SourcePolicy,
     *,
     automatic_adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
     draft = review.draft
     selection = await session.get(PublicationSelection, draft.id)
@@ -258,6 +292,15 @@ async def _preview(
     stale_automatic_route = selected_routes.keys() != {
         str(target.destination_id) for target in targets if target.route_version is not None
     }
+    image = await get_draft_image(session, draft.id)
+    attachment = image_view(image) if image is not None else None
+    available_automatic_routes = await _automatic_route_options(
+        session, automatic_adapter_keys, review, attachment, automatic_adapters
+    )
+    if automatic_adapters is not None:
+        stale_automatic_route |= not set(selected_routes.values()).issubset(
+            {str(option.route_id) for option in available_automatic_routes}
+        )
     unavailable = {
         str(platform_id) for platform_id in set(platform_ids) - {p.id for p in platforms}
     }
@@ -273,8 +316,6 @@ async def _preview(
         stale_automatic_route=stale_automatic_route,
         duplicate_destinations=_duplicates_destination_url(platforms),
     )
-    image = await get_draft_image(session, draft.id)
-    attachment = image_view(image) if image is not None else None
     snapshot: tuple[object, ...] = (
         str(draft.id),
         draft.version,
@@ -323,7 +364,7 @@ async def _preview(
         blocker=blocker,
         preview_token=token,
         approval=approval,
-        available_automatic_routes=await _automatic_route_options(session, automatic_adapter_keys),
+        available_automatic_routes=available_automatic_routes,
     )
 
 
@@ -334,6 +375,7 @@ async def get_preview(
     *,
     lock_for_release: bool = False,
     automatic_adapter_keys: Set[str] = frozenset(),
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
     authorize(principal, Action.APPROVE_PUBLICATION)
     source = await _publication_source_policy(session, draft_id)
@@ -344,6 +386,7 @@ async def get_preview(
         await get_review(session, principal, draft_id),
         source,
         automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
     )
 
 
@@ -354,6 +397,7 @@ async def set_selection(
     data: SelectionInput,
     *,
     automatic_adapter_keys: Set[str] = frozenset(),
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     source = await _publication_source_policy(session, draft_id)
@@ -376,14 +420,18 @@ async def set_selection(
         for platform in platforms
     ):
         raise PublicationConflict("У новой выбранной площадки нет активных языковых назначений")
+    review = await get_review(session, principal, draft_id)
     if data.automatic_routes:
         available = await _qualified_routes(session, platforms)
+        image = await get_draft_image(session, draft_id) if automatic_adapters is not None else None
+        attachment = image_view(image) if image is not None else None
         for destination_id, route_id in data.automatic_routes.items():
             route = available.get(destination_id)
             if (
                 route is None
                 or route.id != route_id
                 or route.adapter_key not in automatic_adapter_keys
+                or not _supports_automatic_route(route, review, attachment, automatic_adapters)
             ):
                 raise PublicationConflict(
                     "Выберите проверенный автоматический маршрут из предпросмотра назначения"
@@ -416,9 +464,10 @@ async def set_selection(
         await session.flush()
     return await _preview(
         session,
-        await get_review(session, principal, draft_id),
+        review,
         source,
         automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
     )
 
 
@@ -429,12 +478,19 @@ async def approve(
     *,
     expected_preview_token: str,
     automatic_adapter_keys: Set[str] = frozenset(),
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> ApprovalView:
     authorize(principal, Action.APPROVE_PUBLICATION)
     source = await _publication_source_policy(session, draft_id)
     await _authorized_draft(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     review = await get_review(session, principal, draft_id)
-    preview = await _preview(session, review, source, automatic_adapter_keys=automatic_adapter_keys)
+    preview = await _preview(
+        session,
+        review,
+        source,
+        automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
+    )
     if preview.preview_token != expected_preview_token:
         raise PublicationConflict("Тексты или назначения изменились. Перечитайте предпросмотр.")
     if preview.blocker == "source_unavailable":
