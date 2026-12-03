@@ -125,14 +125,23 @@ class ExternalRelease(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
-type ManualDeliveryState = Literal["started", "published", "cancelled"]
+type ManualDeliveryState = Literal["started", "published", "cancelled", "absent"]
 
 
 class ManualDeliveryAttempt(Base):
     __tablename__ = "publication_manual_attempts"
     __table_args__ = (
-        UniqueConstraint(
-            "approval_id", "destination_id", name="uq_manual_attempt_approval_destination"
+        Index(
+            "uq_manual_attempt_current_approval_destination",
+            "approval_id",
+            "destination_id",
+            unique=True,
+            postgresql_where=text("state <> 'absent'"),
+        ),
+        UniqueConstraint("retry_from_id", name="uq_manual_attempt_retry_from"),
+        CheckConstraint(
+            "retry_from_id IS NULL OR (retry_from_id <> id AND started_at IS NOT NULL)",
+            name="ck_manual_attempt_retry_from",
         ),
         Index(
             "uq_manual_attempt_active_destination",
@@ -143,7 +152,8 @@ class ManualDeliveryAttempt(Base):
             postgresql_where=text("state IN ('started', 'published')"),
         ),
         CheckConstraint(
-            "state IN ('started', 'published', 'cancelled')", name="ck_manual_attempt_state"
+            "state IN ('started', 'published', 'cancelled', 'absent')",
+            name="ck_manual_attempt_state",
         ),
         CheckConstraint(
             "(state = 'published') = (publication_url IS NOT NULL)", name="ck_manual_attempt_url"
@@ -165,3 +175,6 @@ class ManualDeliveryAttempt(Base):
     started_by: Mapped[UUID | None] = mapped_column(ForeignKey("actors.id"))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     publication_url: Mapped[str | None] = mapped_column(String(2048))
+    retry_from_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("publication_manual_attempts.id", name="fk_manual_attempt_retry_from")
+    )

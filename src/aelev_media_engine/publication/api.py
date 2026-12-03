@@ -40,6 +40,7 @@ from aelev_media_engine.publication.schemas import (
     ManualPublication,
     ManualRelease,
     ManualResult,
+    ManualRetry,
     PlatformInput,
     PlatformUpdate,
     PlatformView,
@@ -341,6 +342,33 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             principal,
         ):
             release = await start_manual_release(session, principal, draft_id, destination_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return release
+
+    @router.post(
+        _MANUAL_PATH + "/retry",
+        tags=["distribution"],
+        summary="Повторить выпуск после подтверждения отсутствия поста",
+        description="Укажите ID последней попытки. Сервис проверит действующее согласование.",
+        openapi_extra=json_request_body(ManualRetry),
+    )
+    async def retry_release(
+        request: Request,
+        response: Response,
+        bearer: BearerCredentials,
+        draft_id: UUID,
+        destination_id: UUID,
+    ) -> ManualRelease:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, ManualRetry, invalid_detail="Укажите ID последней попытки выпуска"
+            )
+            release = await start_manual_release(
+                session, principal, draft_id, destination_id, retry_from_id=data.attempt_id
+            )
         response.headers["Cache-Control"] = "private, no-store"
         return release
 

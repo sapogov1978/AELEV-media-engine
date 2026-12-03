@@ -205,6 +205,12 @@ class ExternalQuotaView(ExternalQuotaInput):
     resets_at: datetime
 
 
+class ManualRetry(Input):
+    attempt_id: Annotated[
+        UUID, Field(description="ID последней попытки с подтверждённым отсутствием поста")
+    ]
+
+
 class ManualResult(Input):
     attempt_id: Annotated[
         UUID, Field(description="ID попытки из расписания или ответа о начале выпуска")
