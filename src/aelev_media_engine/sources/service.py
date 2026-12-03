@@ -181,8 +181,10 @@ async def _require_credential(
 ) -> None:
     if credential_id is None:
         raise SourcePermissionDenied("Для авторизации нужна учётная запись источника")
+    # Сохраняем допуск до завершения операции и ждём начатый отзыв или ротацию.
     credential = await session.scalar(
-        select(Credential.id).where(
+        select(Credential.id)
+        .where(
             Credential.id == credential_id,
             Credential.provider == source.adapter,
             Credential.account == source.external_id,
@@ -190,6 +192,7 @@ async def _require_credential(
             Credential.revoked_at.is_(None),
             (Credential.expires_at.is_(None)) | (Credential.expires_at > now),
         )
+        .with_for_update(read=True)
     )
     if credential is None:
         raise SourcePermissionDenied("Учётная запись источника недоступна")
@@ -510,7 +513,7 @@ async def require_source_permission(
     expected_version: int | None = None,
     now: datetime | None = None,
 ) -> Source:
-    source = await get_source(session, source_id)
+    source = await get_source(session, source_id, lock=True)
     _check_version(source, expected_version)
     await _require_available(session, source, _now(now))
     if operation.value not in source.permissions:

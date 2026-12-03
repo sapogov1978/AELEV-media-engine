@@ -497,7 +497,7 @@ async def test_source_authorized_access_checks_credential_scope_and_revocation(
             SourceUpdate(
                 access=SourceAccess.AUTHORIZED,
                 credential_id=credential_id,
-                permissions=frozenset({SourceOperation.VIEW}),
+                permissions=frozenset({SourceOperation.VIEW, SourceOperation.STORE}),
             ),
             principal,
         )
@@ -509,11 +509,32 @@ async def test_source_authorized_access_checks_credential_scope_and_revocation(
     assert str(credential_id) not in activated.text
     async with database_sessions() as session:
         await require_source_permission(session, source.id, SourceOperation.VIEW)
+
+    batch = SourceImportBatch(
+        source_id=source.id,
+        records=(_event("fetched-before-revocation", text="Полученный материал"),),
+        advance_cursor=True,
+        next_cursor="after-first-page",
+        initial_complete=True,
+    )
     async with database_sessions.begin() as session:
         await vault.revoke(session, credential_id, scope)
+        # Пока отзыв удерживает строку учётной записи, импорт ждёт его фиксации.
+        pending_import = asyncio.create_task(_import(database_sessions, batch))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(pending_import), 0.2)
+    with pytest.raises(SourcePermissionDenied):
+        await asyncio.wait_for(pending_import, 5)
+
     async with database_sessions() as session:
         with pytest.raises(SourcePermissionDenied):
             await require_source_permission(session, source.id, SourceOperation.VIEW)
+        current = await get_source(session, source.id)
+        assert current.cursor is None
+        assert current.initial_completed_at is None
+        assert current.last_read_at is None
+        assert await session.scalar(select(func.count()).select_from(SourceRevision)) == 0
+        assert await session.scalar(select(func.count()).select_from(Job)) == 0
 
 
 @pytest.mark.postgres
