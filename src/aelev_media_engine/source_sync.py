@@ -1,12 +1,14 @@
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.jobs import Lease
+from aelev_media_engine.github_budget import GitHubRequestBudget
+from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import request_external
@@ -26,6 +28,9 @@ from aelev_media_engine.source_adapters.github import (
     GitHubAdapter,
     GitHubCandidate,
     GitHubSource,
+    github_rate_limited,
+    github_reset_at,
+    github_retry_at,
 )
 from aelev_media_engine.source_adapters.pages import read_web_page
 from aelev_media_engine.source_adapters.telegram import telegram_channel_address
@@ -56,6 +61,7 @@ DEFAULT_CHANGELOG = "CHANGELOG.md"
 FEED_CONTENT_TYPES = ("application/atom+xml", "application/rss+xml", "application/xml", "text/xml")
 WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 _PUBLIC_SOURCE_TYPES = (*FEED_CONTENT_TYPES, *WEB_CONTENT_TYPES)
+_GITHUB_RATE_LIMIT_FALLBACK = timedelta(minutes=1)
 
 
 def normalize_external_address(value: str) -> str:
@@ -117,7 +123,14 @@ class SourceSnapshot:
     may_store: bool
 
 
-def _fetch_for(provider: str, account: str, origin: str, content_types: tuple[str, ...]) -> Fetch:
+def _fetch_for(
+    provider: str,
+    account: str,
+    origin: str,
+    content_types: tuple[str, ...],
+    *,
+    budget: GitHubRequestBudget | None = None,
+) -> Fetch:
     scope = CredentialScope(provider, account, "read")
 
     async def fetch(url: str, *, headers: Mapping[str, str], max_bytes: int) -> AdapterResponse:
@@ -128,10 +141,38 @@ def _fetch_for(provider: str, account: str, origin: str, content_types: tuple[st
             allowed_content_types=content_types,
             headers=headers,
             max_body_bytes=max_bytes,
+            before_request=budget.reserve if budget is not None else None,
         )
-        return AdapterResponse(response.status_code, response.headers, response.body, response.url)
+        result = AdapterResponse(
+            response.status_code, response.headers, response.body, response.url
+        )
+        if budget is not None:
+            now = utc_now()
+            if github_rate_limited(result):
+                retry_at = github_retry_at(result, now=now)
+                if retry_at is None or retry_at <= now:
+                    retry_at = now + _GITHUB_RATE_LIMIT_FALLBACK
+                await budget.defer_until(retry_at)
+                raise SourceRateLimited(retry_at)
+            if 200 <= result.status_code < 300 and result.header("x-ratelimit-remaining") == "0":
+                reset_at = github_reset_at(result)
+                if reset_at is not None and reset_at > now:
+                    await budget.defer_until(reset_at)
+        return result
 
     return fetch
+
+
+def _github_adapter(sessions: async_sessionmaker[AsyncSession], account: str) -> GitHubAdapter:
+    return GitHubAdapter(
+        _fetch_for(
+            "github",
+            account,
+            API_ORIGIN,
+            GITHUB_CONTENT_TYPES,
+            budget=GitHubRequestBudget(sessions),
+        )
+    )
 
 
 def github_changelog(url: str, external_id: str) -> GitHubSource:
@@ -149,12 +190,12 @@ def github_changelog(url: str, external_id: str) -> GitHubSource:
     return GitHubSource(parts[1], parts[2], unquote(parts[4]), unquote(parts[5]), int(external_id))
 
 
-async def _read_public_source(source: SourceSnapshot) -> SourceBatch:
+async def _read_public_source(
+    source: SourceSnapshot, *, sessions: async_sessionmaker[AsyncSession]
+) -> SourceBatch:
     if source.adapter == "github":
         changelog = github_changelog(source.url, source.external_id)
-        adapter = GitHubAdapter(
-            _fetch_for("github", str(source.id), API_ORIGIN, GITHUB_CONTENT_TYPES)
-        )
+        adapter = _github_adapter(sessions, str(source.id))
         return await adapter.read_changelog(
             changelog, cursor=source.cursor, include_content=source.may_store
         )
@@ -236,7 +277,7 @@ async def prepare_source_refresh(
 
     try:
         async with asyncio.timeout(20):
-            batch = await _read_public_source(snapshot)
+            batch = await _read_public_source(snapshot, sessions=sessions)
     except SourceUnavailable:
         batch = None
     except SourceRateLimited as error:
@@ -271,7 +312,7 @@ async def discover_github_sources(
 ) -> tuple[list[Source], int | None]:
     if principal is not None:
         authorize(principal, Action.MANAGE_SOURCES)
-    adapter = GitHubAdapter(_fetch_for("github", account, API_ORIGIN, GITHUB_CONTENT_TYPES))
+    adapter = _github_adapter(sessions, account)
     found = await adapter.discover(account, page=page)
     drafts = [_development_draft(candidate, path) for candidate in found.candidates]
     async with sessions.begin() as session:
@@ -279,8 +320,10 @@ async def discover_github_sources(
     return sources, found.next_page
 
 
-async def resolve_github_source(owner: str, repository: str) -> SourceDraft:
-    adapter = GitHubAdapter(_fetch_for("github", owner, API_ORIGIN, GITHUB_CONTENT_TYPES))
+async def resolve_github_source(
+    owner: str, repository: str, *, sessions: async_sessionmaker[AsyncSession]
+) -> SourceDraft:
+    adapter = _github_adapter(sessions, owner)
     candidate = await adapter.public_repository(owner, repository)
     draft = _development_draft(candidate, DEFAULT_CHANGELOG)
     await adapter.verify_changelog(github_changelog(draft.url, draft.external_id))

@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, func, literal_column, or_, select
+from sqlalchemy import and_, case, func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -11,6 +11,7 @@ from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceStatus
 
 DEFAULT_POLL_SECONDS = 3600
+DEFAULT_GITHUB_POLL_SECONDS = 86_400
 _TERMINAL_STATES = (JobState.SUCCEEDED, JobState.DEAD_LETTER)
 
 
@@ -18,7 +19,10 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
     """Поставить просроченные опросы, сохранив связь с задачей в одной транзакции."""
     now = as_utc(now)
     previous = aliased(Job)
-    interval = func.coalesce(Source.poll_interval_seconds, DEFAULT_POLL_SECONDS)
+    default_interval = case(
+        (Source.adapter == "github", DEFAULT_GITHUB_POLL_SECONDS), else_=DEFAULT_POLL_SECONDS
+    )
+    interval = func.coalesce(Source.poll_interval_seconds, default_interval)
     last_activity = func.greatest(Source.last_read_at, previous.created_at)
     due_at = last_activity + interval * literal_column("INTERVAL '1 second'")
     sources = await session.scalars(
@@ -46,7 +50,10 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
             continue
         timestamps = [source.last_read_at, last_poll.created_at if last_poll else None]
         observed_at = max((value for value in timestamps if value is not None), default=None)
-        seconds = source.poll_interval_seconds or DEFAULT_POLL_SECONDS
+        default_seconds = (
+            DEFAULT_GITHUB_POLL_SECONDS if source.adapter == "github" else DEFAULT_POLL_SECONDS
+        )
+        seconds = source.poll_interval_seconds or default_seconds
         if observed_at is not None and observed_at + timedelta(seconds=seconds) > now:
             continue
 

@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from aelev_media_engine.source_adapters.contracts import (
@@ -53,7 +53,8 @@ def github_repository_address(url: str) -> tuple[str, str]:
             "Введите адрес репозитория вида https://github.com/владелец/репозиторий"
         )
     _, owner, repository = parts
-    repository = repository.removesuffix(".git")
+    if repository.lower().endswith(".git"):
+        repository = repository[:-4]
     _repository_endpoint(owner, repository)
     return owner, repository
 
@@ -175,12 +176,8 @@ class GitHubAdapter:
         response = await self._fetch(
             f"{API_ORIGIN}{endpoint}", headers=API_HEADERS, max_bytes=max_bytes
         )
-        remaining = response.header("x-ratelimit-remaining")
-        retry_after = response.header("retry-after")
-        if response.status_code == 429 or (
-            response.status_code == 403 and (remaining == "0" or retry_after is not None)
-        ):
-            raise SourceRateLimited(_github_retry_at(response))
+        if github_rate_limited(response):
+            raise SourceRateLimited(github_retry_at(response))
         if response.status_code in (401, 404, 410, 451):
             raise SourceUnavailable("Публичный ресурс GitHub недоступен")
         if response.status_code != 200 or len(response.body) > max_bytes:
@@ -309,14 +306,32 @@ def _next_page(value: str | None, *, endpoint: str, current: int) -> int | None:
     return int(pages[0])
 
 
-def _github_retry_at(response: AdapterResponse) -> datetime | None:
-    seconds = response.header("retry-after")
-    if seconds is not None and seconds.isascii() and seconds.isdecimal() and len(seconds) <= 8:
-        return datetime.fromtimestamp(datetime.now(UTC).timestamp() + int(seconds), UTC)
+def github_rate_limited(response: AdapterResponse) -> bool:
+    return response.status_code == 429 or (
+        response.status_code == 403
+        and (
+            response.header("x-ratelimit-remaining") == "0"
+            or response.header("retry-after") is not None
+        )
+    )
+
+
+def github_reset_at(response: AdapterResponse) -> datetime | None:
     reset = response.header("x-ratelimit-reset")
     if reset is not None and reset.isascii() and reset.isdecimal() and len(reset) <= 11:
         return datetime.fromtimestamp(int(reset), UTC)
     return None
+
+
+def github_retry_at(response: AdapterResponse, *, now: datetime | None = None) -> datetime | None:
+    reset_at = github_reset_at(response)
+    seconds = response.header("retry-after")
+    if seconds is not None and seconds.isascii() and seconds.isdecimal() and len(seconds) <= 8:
+        retry_at = (now if now is not None else datetime.now(UTC)) + timedelta(seconds=int(seconds))
+        if reset_at is not None and response.header("x-ratelimit-remaining") == "0":
+            return max(reset_at, retry_at)
+        return retry_at
+    return reset_at
 
 
 def _decode_file(body: bytes, path: str) -> str:

@@ -1,4 +1,6 @@
 import asyncio
+import json
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from time import time
 from uuid import UUID, uuid4
@@ -19,15 +21,25 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
-from aelev_media_engine.jobs import Failure, Lease, claim_next, fail, utc_now
+from aelev_media_engine.jobs import Failure, Lease, claim_next, fail, succeed, utc_now
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
-from aelev_media_engine.source_adapters.contracts import SourceBatch
+from aelev_media_engine.source_adapters.contracts import SourceBatch, SourceRateLimited
 from aelev_media_engine.source_polling import enqueue_due_polls
-from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND, SourceSnapshot
+from aelev_media_engine.source_sync import (
+    SOURCE_REFRESH_KIND,
+    SourceSnapshot,
+    prepare_source_refresh,
+)
 from aelev_media_engine.sources.models import Source
-from aelev_media_engine.sources.schemas import SourceAccess, SourceDraft, SourceUpdate
-from aelev_media_engine.sources.service import get_source, register_source, update_source
+from aelev_media_engine.sources.schemas import SourceAccess, SourceDraft, SourceKind, SourceUpdate
+from aelev_media_engine.sources.service import (
+    get_source,
+    register_source,
+    set_source_enabled,
+    update_source,
+)
+from aelev_media_engine.worker import PreparedHandler, run_batch
 
 
 async def _register(
@@ -76,9 +88,11 @@ async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     observed: list[tuple[UUID, str | None]] = []
     real_read = source_sync._read_public_source
 
-    async def observe(snapshot: SourceSnapshot) -> SourceBatch:
+    async def observe(
+        snapshot: SourceSnapshot, *, sessions: async_sessionmaker[AsyncSession]
+    ) -> SourceBatch:
         observed.append((snapshot.id, snapshot.cursor))
-        return await real_read(snapshot)
+        return await real_read(snapshot, sessions=sessions)
 
     entries = b"<item><guid>first</guid><link>https://sources.example.test/news</link></item>"
 
@@ -234,3 +248,157 @@ async def test_polling_upgrade_keeps_existing_source_checkpoint(postgres_schema:
             )
     finally:
         await engine.dispose()
+
+
+@pytest.mark.postgres
+async def test_github_default_scheduled_poll_runs_once_a_day(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await _editor(source_client)
+    principal = await editor_principal(source_client, database_sessions)
+    now = utc_now()
+    kind = (SOURCE_REFRESH_KIND,)
+    async with database_sessions.begin() as session:
+        source = await register_source(
+            session,
+            SourceDraft(
+                kind=SourceKind.DEVELOPMENT,
+                adapter="github",
+                external_id="106",
+                display_name="Repository",
+                url="https://github.com/AELEV/Repository/blob/main/CHANGELOG.md",
+            ),
+            principal=principal,
+        )
+        await update_source(session, source.id, SourceUpdate(access=SourceAccess.PUBLIC), principal)
+        await set_source_enabled(session, source.id, True, principal, kind=SourceKind.DEVELOPMENT)
+        await enqueue_due_polls(session, now, 1)
+        first = await claim_next(session, now=now, lease_for=timedelta(minutes=1), kinds=kind)
+        assert isinstance(first, Lease)
+        assert await succeed(session, first, now=now)
+
+    next_poll = now + timedelta(days=1)
+    async with database_sessions.begin() as session:
+        await enqueue_due_polls(session, next_poll - timedelta(seconds=1), 1)
+        assert (await session.scalars(select(Job.id))).all() == [first.job_id]
+        await enqueue_due_polls(session, next_poll, 1)
+        second = await claim_next(
+            session, now=next_poll, lease_for=timedelta(minutes=1), kinds=kind
+        )
+        assert isinstance(second, Lease) and second.job_id != first.job_id
+
+
+@pytest.mark.postgres
+async def test_final_successful_github_request_pauses_discovery_registration_and_worker(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _editor(source_client)
+    principal = await editor_principal(source_client, database_sessions)
+    reset_at = (utc_now() + timedelta(minutes=10)).replace(microsecond=0)
+    wire_calls = []
+    repositories = [
+        {
+            "id": 106,
+            "name": "Example",
+            "owner": {"login": "AELEV"},
+            "private": False,
+            "default_branch": "main",
+        }
+    ]
+
+    async def transport(
+        operation: CredentialScope,
+        endpoint: str,
+        *,
+        before_request: Callable[[], Awaitable[None]],
+        **_: object,
+    ) -> ExternalResponse:
+        assert operation.provider == "github"
+        await before_request()
+        wire_calls.append(endpoint)
+        return ExternalResponse(
+            status_code=200,
+            content_type="application/json",
+            headers={
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(int(reset_at.timestamp())),
+            },
+            body=json.dumps(repositories).encode(),
+            url=endpoint,
+        )
+
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    candidates, _ = await source_sync.discover_github_sources(
+        database_sessions, "AELEV", principal=principal
+    )
+    assert len(candidates) == 1
+    source_id = candidates[0].id
+
+    with pytest.raises(SourceRateLimited) as queued:
+        await source_sync.resolve_github_source("AELEV", "Example", sessions=database_sessions)
+    assert queued.value.retry_at == reset_at
+
+    async with database_sessions.begin() as session:
+        await update_source(session, source_id, SourceUpdate(access=SourceAccess.PUBLIC), principal)
+        await set_source_enabled(session, source_id, True, principal, kind=SourceKind.DEVELOPMENT)
+
+    batch = await run_batch(
+        database_sessions,
+        {SOURCE_REFRESH_KIND: PreparedHandler(prepare_source_refresh)},
+        schedule_due=enqueue_due_polls,
+    )
+    assert (batch.claimed, batch.succeeded, batch.failed) == (1, 0, 1)
+    assert wire_calls == ["https://api.github.com/users/AELEV/repos?type=owner&per_page=100&page=1"]
+    async with database_sessions() as session:
+        source = await get_source(session, source_id)
+        assert source.cursor is None
+        job = await session.get(Job, source.poll_job_id)
+        assert job is not None and job.available_at == reset_at
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("status", "headers", "delay"),
+    [
+        (429, {}, 60),
+        (429, {"Retry-After": "unknown", "X-RateLimit-Reset": "1"}, 60),
+        (403, {"X-RateLimit-Remaining": "0"}, 60),
+        (403, {"Retry-After": "75"}, 75),
+    ],
+)
+async def test_github_retry_hints_and_fallback_are_durable_for_all_callers(
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    delay: int,
+) -> None:
+    now = utc_now()
+    monkeypatch.setattr(source_sync, "utc_now", lambda: now)
+    wire_calls = []
+
+    async def transport(
+        operation: CredentialScope,
+        endpoint: str,
+        *,
+        before_request: Callable[[], Awaitable[None]],
+        **_: object,
+    ) -> ExternalResponse:
+        assert operation.provider == "github"
+        await before_request()
+        wire_calls.append(endpoint)
+        return ExternalResponse(status, None, headers, b"", endpoint)
+
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    with pytest.raises(SourceRateLimited) as first:
+        await source_sync.discover_github_sources(database_sessions, "AELEV")
+    retry_at = now + timedelta(seconds=delay)
+    assert first.value.retry_at == retry_at
+
+    with pytest.raises(SourceRateLimited) as second:
+        await source_sync.resolve_github_source("AELEV", "Example", sessions=database_sessions)
+    assert second.value.retry_at == retry_at
+    assert len(wire_calls) == 1

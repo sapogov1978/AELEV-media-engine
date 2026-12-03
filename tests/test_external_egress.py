@@ -178,10 +178,14 @@ async def test_actual_peer_must_match_before_tls_or_request_bytes(wire: Wire) ->
 async def test_redirect_resolves_the_destination_again(wire: Wire) -> None:
     wire.responses.append(response(302, b"", b"Location: /next"))
     wire.answers.extend([(PUBLIC,), ("192.168.1.1",)])
+    before_request = AsyncMock()
     with pytest.raises(ExternalRequestError, match="^blocked_address$"):
-        await egress.request_external(SCOPE, URL, allowed_content_types=TYPES)
+        await egress.request_external(
+            SCOPE, URL, allowed_content_types=TYPES, before_request=before_request
+        )
     assert wire.resolutions == [("api.example.net", 443)] * 2 and wire.dials == [(PUBLIC, 443)]
     assert wire.streams[0].closed
+    before_request.assert_awaited_once_with()
 
 
 async def test_redirect_returns_the_final_verified_url(wire: Wire) -> None:
@@ -200,11 +204,49 @@ async def test_redirect_returns_the_final_verified_url(wire: Wire) -> None:
 
 async def test_redirect_cannot_leave_configured_origins(wire: Wire) -> None:
     wire.responses.append(response(302, b"", b"Location: https://other.example.net/next"))
+    before_request = AsyncMock()
     with pytest.raises(ExternalRequestError, match="^blocked_origin$"):
         await egress.request_external(
-            SCOPE, URL, allowed_origins=(ORIGIN,), allowed_content_types=TYPES
+            SCOPE,
+            URL,
+            allowed_origins=(ORIGIN,),
+            allowed_content_types=TYPES,
+            before_request=before_request,
         )
     assert wire.resolutions == [("api.example.net", 443)] and len(wire.dials) == 1
+    before_request.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("allow_redirect", [True, False])
+async def test_before_request_runs_after_dns_and_before_each_dial(
+    wire: Wire, allow_redirect: bool
+) -> None:
+    wire.responses.extend(
+        [
+            response(302, b"", b"Location: /next"),
+            response(200, b"{}", b"Content-Type: application/json"),
+        ]
+    )
+    attempts = []
+
+    async def before_request() -> None:
+        attempts.append((len(wire.resolutions), len(wire.dials)))
+        if len(attempts) == 2 and not allow_redirect:
+            raise ValueError("Отложенный запрос")
+
+    if allow_redirect:
+        result = await egress.request_external(
+            SCOPE, URL, allowed_content_types=TYPES, before_request=before_request
+        )
+        assert result.status_code == 200
+        assert wire.dials == [(PUBLIC, 443)] * 2
+    else:
+        with pytest.raises(ValueError, match="^Отложенный запрос$"):
+            await egress.request_external(
+                SCOPE, URL, allowed_content_types=TYPES, before_request=before_request
+            )
+        assert wire.dials == [(PUBLIC, 443)]
+    assert attempts == [(1, 0), (2, 1)]
 
 
 async def test_redirect_limit(wire: Wire) -> None:
