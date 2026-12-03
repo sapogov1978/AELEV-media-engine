@@ -10,10 +10,22 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from aelev_media_engine import source_sync
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.security.access import Principal, principal_for_actor
 from aelev_media_engine.security.models import Actor
+from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
+
+
+@pytest.fixture
+def unavailable_telegram_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def unavailable(
+        _fetch: Fetch, _username: str, *, cursor: str | None = None
+    ) -> SourceBatch:
+        raise SourceUnavailable("Публичный предпросмотр недоступен")
+
+    monkeypatch.setattr(source_sync, "read_telegram_preview", unavailable)
 
 
 def run_cli(settings: Settings, *args: str) -> str:

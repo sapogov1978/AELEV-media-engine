@@ -238,6 +238,7 @@ async def test_expired_session_is_rejected(client: AsyncClient, migrated_schema:
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("unavailable_telegram_preview")
 async def test_bearer_api_and_cookie_sessions_are_separate(client: AsyncClient) -> None:
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)

@@ -52,7 +52,9 @@ INTERNAL_API = "/api/v1/sources/internal"
 
 
 @pytest.fixture
-async def source_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]:
+async def source_client(
+    migrated_schema: Settings, unavailable_telegram_preview: None
+) -> AsyncIterator[AsyncClient]:
     configured = migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
     app = create_app(
         configured,
@@ -791,3 +793,48 @@ async def test_feed_batch_is_discarded_if_editor_disables_source_during_fetch(
         assert (await get_source(session, UUID(source_id))).cursor is None
     skipped = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert skipped.json()["claimed"] == 0
+
+
+@pytest.mark.postgres
+async def test_legacy_rss_media_type_is_registered_and_polled(
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    headers = await _editor(source_client)
+    feed_url = "https://feed.example.test/news.rss"
+    media_type = "application/x-rss+xml"
+    calls: list[str] = []
+
+    async def transport(
+        operation: CredentialScope, endpoint: str, **options: object
+    ) -> ExternalResponse:
+        assert endpoint == feed_url
+        allowed_types = options["allowed_content_types"]
+        assert isinstance(allowed_types, tuple) and media_type in allowed_types
+        calls.append(operation.provider)
+        return ExternalResponse(
+            status_code=200,
+            headers={"content-type": media_type},
+            body=b'<rss version="2.0"><channel><item><guid>news-01</guid><title>News</title>'
+            b"<link>https://feed.example.test/entry</link>"
+            b"<description>Article text</description></item></channel></rss>",
+            url=feed_url,
+            content_type=media_type,
+        )
+
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": feed_url})
+    assert candidate.status_code == 201, candidate.text
+    source_id = candidate.json()["id"]
+    assert candidate.json()["enabled"] is False
+    await _enable(source_client, source_id, headers)
+
+    result = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert result.status_code == 200 and result.json()["succeeded"] == 2, result.text
+    assert calls == ["web", "rss"]
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert len(revisions) == 1
+    assert revisions[0].external_id == "news-01"
+    assert revisions[0].prepared_at is not None
+    assert revisions[0].text is None

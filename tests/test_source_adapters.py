@@ -345,6 +345,31 @@ async def test_rss_keeps_guid_uses_publication_date_and_masks_text_by_default() 
     assert authorized.records[0].external_id == first.external_id
 
 
+async def test_rdf_rss_preserves_item_identity_and_publication_date() -> None:
+    feed = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+        xml:base="/news/">
+        <channel rdf:about="https://publisher.example/feed.rss">
+            <title>News</title>
+        </channel>
+        <item rdf:about="stable" xml:base="2026/">
+            <title>Release</title><link>article</link>
+            <dc:date>2026-12-02T10:00:00+01:00</dc:date>
+            <description>Release details</description>
+        </item>
+    </rdf:RDF>"""
+    response = AdapterResponse(200, {"content-type": "application/rss+xml"}, feed, FEED_URL)
+    fetch = Responses(response, response)
+    result = await read_feed(fetch, FEED_URL)
+    record = result.records[0]
+    assert record.external_id == "https://publisher.example/news/2026/stable"
+    assert record.url == "https://publisher.example/news/2026/article"
+    assert record.published_at == datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
+    assert record.text is None
+    same = await read_feed(fetch, FEED_URL, cursor=result.next_cursor)
+    assert not same.records and not same.advance_cursor
+
+
 async def test_atom_uses_xml_base_and_preserves_missing_original_date() -> None:
     feed = b"""<feed xmlns="http://www.w3.org/2005/Atom" xml:base="../archive/">
         <entry xml:base="2026/">

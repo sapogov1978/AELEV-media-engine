@@ -29,7 +29,10 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
         select(Source)
         .outerjoin(previous, previous.id == Source.poll_job_id)
         .where(
-            Source.adapter.in_(("github", "rss", "web")),
+            or_(
+                Source.adapter.in_(("github", "rss", "web")),
+                and_(Source.adapter == "telegram", Source.external_id.startswith("@")),
+            ),
             Source.status == SourceStatus.ACTIVE,
             Source.access == SourceAccess.PUBLIC,
             or_(due_at.is_(None), due_at <= now),

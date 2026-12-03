@@ -199,7 +199,7 @@ async def _require_credential(
 
 
 async def register_external_source(
-    session: AsyncSession, draft: SourceDraft, principal: Principal
+    session: AsyncSession, draft: SourceDraft, principal: Principal, *, publicly_readable: bool
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
@@ -218,7 +218,9 @@ async def register_external_source(
         # Сохраняем ID канала или ранее настроенного источника при повторном добавлении.
         draft = draft.model_copy(update={"external_id": known.external_id})
     source = await register_source(session, draft, principal=principal, restore_archived=True)
-    return await _record_external_access(session, source, draft, principal)
+    return await _record_external_access(
+        session, source, draft, principal, publicly_readable=publicly_readable
+    )
 
 
 async def reconfigure_external_source(
@@ -229,6 +231,7 @@ async def reconfigure_external_source(
     principal: Principal,
     *,
     expected_version: int,
+    publicly_readable: bool,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
@@ -259,20 +262,35 @@ async def reconfigure_external_source(
         if known is not None:
             raise SourceConflict("Этот адрес уже подключён")
     if recheck_telegram:
-        # Новый адрес подтверждает событие с сохранённым числовым ID канала.
+        # Источник с числовым ID заново подтверждает подписанное событие бота.
         source.url = draft.url
         source.status = SourceStatus.CANDIDATE.value
-        source.access = SourceAccess.UNVERIFIED.value
+        source.access = (
+            SourceAccess.PUBLIC.value
+            if publicly_readable and not readdress_telegram
+            else SourceAccess.UNVERIFIED.value
+        )
         source.credential_id = None
         _record_policy_change(session, source, "updated", principal, utc_now())
         return source
-    return await _record_external_access(session, source, draft, principal)
+    return await _record_external_access(
+        session, source, draft, principal, publicly_readable=publicly_readable
+    )
 
 
 async def _record_external_access(
-    session: AsyncSession, source: Source, draft: SourceDraft, principal: Principal
+    session: AsyncSession,
+    source: Source,
+    draft: SourceDraft,
+    principal: Principal,
+    *,
+    publicly_readable: bool,
 ) -> Source:
-    if draft.adapter not in {"web", "rss"} or source.access == SourceAccess.AUTHORIZED:
+    if not publicly_readable or source.access == SourceAccess.AUTHORIZED:
+        return source
+    if source.adapter == "telegram" and (
+        not source.external_id.startswith("@") or source.access != SourceAccess.UNVERIFIED
+    ):
         return source
     return await update_source(
         session,
@@ -299,10 +317,11 @@ async def resolve_telegram_channel(
     source = await get_source(session, pending.id, lock=True)
     if (
         source.status != SourceStatus.CANDIDATE
-        or source.access != SourceAccess.UNVERIFIED
+        or source.access not in {SourceAccess.UNVERIFIED, SourceAccess.PUBLIC}
+        or (source.access == SourceAccess.PUBLIC and source.observation_number != 0)
         or source.url != f"https://t.me/{name}"
     ):
-        return source
+        return source if source.external_id == str(chat_id) else None
     source.external_id = str(chat_id)
     source.access = SourceAccess.PUBLIC.value
     _record_policy_change(session, source, "confirmed", None, now)
@@ -404,7 +423,9 @@ async def set_source_enabled(
     now = _now(now)
     if enabled:
         if source.adapter == "telegram" and source.access == SourceAccess.UNVERIFIED:
-            raise SourceConflict("Для подключения бот должен получить пост из этого канала")
+            raise SourceConflict(
+                "Проверьте адрес канала или дождитесь события от подключённого бота"
+            )
         if source.access in {SourceAccess.UNVERIFIED, SourceAccess.REVOKED}:
             raise SourceConflict("Подтвердите доступ к источнику перед включением")
         await _validate_source_access(
