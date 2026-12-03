@@ -90,6 +90,7 @@ class OpenAIResponses:
         max_output_tokens: int,
         web_search: bool = False,
         allowed_domains: tuple[str, ...] = (),
+        reasoning_effort: Literal["none", "low"] | None = None,
     ) -> ResponsesResult:
         """Отправить один запрос и вернуть проверенный конверт со счётчиками OpenAI."""
         domains = tuple(dict.fromkeys(domain.lower() for domain in allowed_domains))
@@ -98,6 +99,7 @@ class OpenAIResponses:
             or not _SCHEMA_NAME.fullmatch(schema_name)
             or type(max_output_tokens) is not int
             or max_output_tokens <= 0
+            or reasoning_effort not in (None, "none", "low")
             or (domains and not web_search)
             or len(domains) > 100
             or any(not _valid_domain(domain) for domain in domains)
@@ -118,8 +120,10 @@ class OpenAIResponses:
                 },
             },
         }
+        if reasoning_effort is not None:
+            payload["reasoning"] = {"effort": reasoning_effort}
         if web_search:
-            tool: dict[str, object] = {"type": "web_search"}
+            tool: dict[str, object] = {"type": "web_search", "search_context_size": "low"}
             if domains:
                 tool["filters"] = {"allowed_domains": list(domains)}
             payload["tools"] = [tool]
@@ -288,6 +292,20 @@ def _tokens(value: object) -> int | None:
     return None
 
 
+def _billable_searches(tool_usage: object, output_count: int | None) -> int | None:
+    if tool_usage is None:
+        return output_count
+    if not isinstance(tool_usage, dict):
+        return None
+    if "web_search" not in tool_usage:
+        return output_count
+    search = tool_usage["web_search"]
+    if not isinstance(search, dict):
+        return None
+    count = search.get("num_requests")
+    return count if type(count) is int and count >= 0 else None
+
+
 def _source(value: object, domains: tuple[str, ...]) -> str | None:
     if not isinstance(value, str) or "\\" in value:
         return None
@@ -315,12 +333,14 @@ def _parse_response(body: bytes, *, web_search: bool, domains: tuple[str, ...]) 
         else None
     )
 
+    billable_searches = _billable_searches(document.get("tool_usage"), tool_count)
+
     def failure(code: ErrorCode) -> ResponsesError:
         return ResponsesError(
             code,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            web_search_calls=tool_count,
+            web_search_calls=billable_searches,
         )
 
     status = document.get("status")
@@ -374,10 +394,10 @@ def _parse_response(body: bytes, *, web_search: bool, domains: tuple[str, ...]) 
         data = _json_object(texts[0])
     except ResponsesError:
         raise failure("invalid_response") from None
-    if input_tokens is None or output_tokens is None:
+    if input_tokens is None or output_tokens is None or billable_searches is None:
         raise failure("invalid_usage")
     sources = tuple(citations | consulted) if web_search else ()
-    return ResponsesResult(model, data, input_tokens, output_tokens, sources, tool_count)
+    return ResponsesResult(model, data, input_tokens, output_tokens, sources, billable_searches)
 
 
 def _add_sources(

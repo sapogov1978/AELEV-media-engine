@@ -3,6 +3,7 @@ import logging
 import ssl
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from typing import Literal
 
 import httpcore
 import pytest
@@ -104,6 +105,7 @@ async def _call(
     domains: tuple[str, ...] = (),
     output_limit: int = 160,
     model: str = _MODEL,
+    reasoning_effort: Literal["none", "low"] | None = None,
 ) -> ResponsesResult:
     async with httpcore.AsyncConnectionPool(network_backend=wire, retries=0) as pool:
         return await OpenAIResponses(SecretStr(_KEY), transport=pool).request_structured(
@@ -115,6 +117,7 @@ async def _call(
             max_output_tokens=output_limit,
             web_search=web_search,
             allowed_domains=domains,
+            reasoning_effort=reasoning_effort,
         )
 
 
@@ -211,16 +214,47 @@ async def test_web_search_bounds_calls_and_keeps_attributed_https_sources() -> N
         ),
     )
     wire = _Wire(_http(200, json.dumps(response).encode()))
-    result = await _call(wire, web_search=True, domains=("EXAMPLE.ORG",))
+    result = await _call(wire, web_search=True, domains=("EXAMPLE.ORG",), reasoning_effort="low")
     assert result.sources == (cited, consulted) and result.web_search_calls == 1
     assert cited not in repr(result)
     _, _, body = bytes(wire.streams[0].sent).partition(b"\r\n\r\n")
     request = json.loads(body)
     assert request["max_tool_calls"] == 1
+    assert request["reasoning"] == {"effort": "low"}
     assert request["tools"] == [
-        {"type": "web_search", "filters": {"allowed_domains": ["example.org"]}}
+        {
+            "type": "web_search",
+            "search_context_size": "low",
+            "filters": {"allowed_domains": ["example.org"]},
+        }
     ]
     assert request["include"] == ["web_search_call.action.sources"]
+
+
+@pytest.mark.parametrize("billable", [0, 2])
+async def test_reported_billable_operations_override_output_count(billable: int) -> None:
+    tool: dict[str, object] = {"type": "web_search_call", "status": "completed"}
+    message = _message(_content('{"text":"draft"}'))
+    stats = {"tool_usage": {"web_search": {"num_requests": billable}}}
+    wire = _Wire(_http(200, json.dumps(_completed(tool, message) | stats).encode()))
+    result = await _call(wire, web_search=True)
+    assert result.web_search_calls == billable
+
+    excessive = _Wire(_http(200, json.dumps(_completed(tool, tool, message) | stats).encode()))
+    with pytest.raises(ResponsesError, match="^invalid_response$") as error:
+        await _call(excessive, web_search=True)
+    assert error.value.web_search_calls == billable
+    assert error.value.input_tokens == 71 and error.value.output_tokens == 23
+
+
+@pytest.mark.parametrize("billable", [True, -1, 1.0, "1", None])
+async def test_malformed_billable_operations_preserve_known_tokens(billable: object) -> None:
+    document = _completed() | {"tool_usage": {"web_search": {"num_requests": billable}}}
+    wire = _Wire(_http(200, json.dumps(document).encode()))
+    with pytest.raises(ResponsesError, match="^invalid_usage$") as error:
+        await _call(wire, web_search=True)
+    assert error.value.may_be_billed and error.value.web_search_calls is None
+    assert error.value.input_tokens == 71 and error.value.output_tokens == 23
 
 
 @pytest.mark.parametrize(
