@@ -35,7 +35,7 @@ from aelev_media_engine.sources.service import (
 
 type PageSize = Annotated[int, Query(ge=1, le=100)]
 type PageOffset = Annotated[int, Query(ge=0, le=2_147_483_647)]
-type RequestKey = Annotated[UUID | None, Header(alias="Idempotency-Key")]
+type RequestKey = Annotated[UUID | None, Header(alias="Idempotency-Key", include_in_schema=False)]
 type DraftTitle = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_DRAFT_TITLE)
 ]

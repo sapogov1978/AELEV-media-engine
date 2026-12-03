@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.review import ReviewSnapshot, get_review
+from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
     DraftConflict,
@@ -58,6 +58,7 @@ def _targets(platform: Platform, review: ReviewSnapshot) -> list[Target]:
         if not destination.enabled:
             continue
         language = review.languages[destination.language]
+        revision = language.revision if language.state is not LanguageReviewState.STALE else None
         targets.append(
             Target(
                 platform_id=platform.id,
@@ -66,7 +67,7 @@ def _targets(platform: Platform, review: ReviewSnapshot) -> list[Target]:
                 destination_id=destination.id,
                 language=destination.language,
                 url=destination.url,
-                revision_id=language.revision.id if language.revision is not None else None,
+                revision_id=revision.id if revision is not None else None,
                 report_id=language.report.id if language.report is not None else None,
             )
         )
@@ -129,6 +130,16 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
         if latest is not None
         else None
     )
+    languages = {}
+    for language, item in review.languages.items():
+        revision = item.revision if item.state is not LanguageReviewState.STALE else None
+        languages[language] = PublicationText(
+            title=revision.title if revision is not None else None,
+            text=revision.text if revision is not None else None,
+            review_state=item.state,
+            revision_id=revision.id if revision is not None else None,
+            report_id=item.report.id if item.report is not None else None,
+        )
     return PublicationPreview(
         draft_id=draft.id,
         draft_version=draft.version,
@@ -136,15 +147,7 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
         available_platform_names=await available_platform_names(session),
         selected_platform_names=sorted(platform.name for platform in platforms),
         unavailable_platform_names=unavailable_names,
-        languages={
-            language: PublicationText(
-                text=item.revision.text if item.revision is not None else None,
-                review_state=item.state,
-                revision_id=item.revision.id if item.revision is not None else None,
-                report_id=item.report.id if item.report is not None else None,
-            )
-            for language, item in review.languages.items()
-        },
+        languages=languages,
         targets=targets,
         blocker=blocker,
         preview_token=token,

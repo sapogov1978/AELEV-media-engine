@@ -45,7 +45,7 @@ async def _register(client: AsyncClient, data: dict[str, Any]) -> dict[str, Any]
 
 async def _new_draft(client: AsyncClient, text: str) -> str:
     response = await client.post(
-        _CONTENT, headers=csrf(client), json={"language": "ru", "text": text}
+        _CONTENT, headers=csrf(client), json={"language": "ru", "title": "Заголовок", "text": text}
     )
     assert response.status_code == 201, response.text
     return str(response.json()["id"])
@@ -62,6 +62,7 @@ async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str)
             json={
                 "version": current["version"],
                 "language": language,
+                "title": f"Headline {language}",
                 "text": f"Editorial text {language}",
             },
         )
@@ -177,7 +178,9 @@ async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
             assert target["revision_id"] == version["revision_id"]
             assert target["report_id"] == version["report"]["id"]
             assert target["mode"] == "manual"
-            assert preview["languages"][target["language"]]["text"] == version["text"]
+            language = target["language"]
+            assert preview["languages"][language]["text"] == version["text"]
+            assert preview["languages"][language]["title"] == version["title"]
         async with database_sessions() as session:
             jobs = list(await session.scalars(select(Job.id).order_by(Job.id)))
         attempt, repeat = await asyncio.gather(

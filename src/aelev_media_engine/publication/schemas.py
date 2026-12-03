@@ -113,6 +113,7 @@ class ApprovalView(BaseModel):
 
 
 class PublicationText(BaseModel):
+    title: str | None
     text: str | None
     review_state: LanguageReviewState
     revision_id: UUID | None
