@@ -9,10 +9,10 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import run_cli
+from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 from test_security_integration import TICK_SECRET, tick_headers
@@ -23,16 +23,26 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.github_budget import GitHubBudgetState
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
-from aelev_media_engine.security.credentials import CredentialScope
+from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
 from aelev_media_engine.sources import api as source_api
 from aelev_media_engine.sources.models import SourceHistory
-from aelev_media_engine.sources.schemas import SourceDraft, SourceKind, SourceRevisionView
+from aelev_media_engine.sources.schemas import (
+    SourceAccess,
+    SourceDraft,
+    SourceKind,
+    SourceOperation,
+    SourceRevisionView,
+    SourceStatus,
+    SourceUpdate,
+)
 from aelev_media_engine.sources.service import (
+    SOURCE_CREDENTIAL_OPERATION,
     get_source,
     read_source_revisions,
     revoke_source_access,
+    update_source,
 )
 
 GITHUB_KEY = "github-fixture-secret"
@@ -413,6 +423,81 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     assert proof.status_code == 202
     await _enable(source_client, source_id, headers)
     assert len(await _source_revisions(database_sessions, source_id)) == 2
+
+
+@pytest.mark.postgres
+async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_private_access(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    headers = await _editor(source_client)
+    candidate = await source_client.post(
+        SOURCE_API, headers=headers, json={"url": "https://t.me/testchan"}
+    )
+    assert candidate.status_code == 201, candidate.text
+    source_id = UUID(candidate.json()["id"])
+    principal = await editor_principal(source_client, database_sessions)
+    chat = {"id": -1001234567890, "type": "channel"}
+    permissions = frozenset({SourceOperation.VIEW, SourceOperation.STORE})
+    webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
+
+    async def channel_post(update_id: int, *, username: str | None = None) -> int:
+        post = {
+            "message_id": update_id,
+            "date": 1_796_128_000,
+            "text": "Содержимое канала",
+            "chat": {**chat, **({"username": username} if username else {})},
+        }
+        result = await source_client.post(
+            "/webhooks/telegram",
+            headers=webhook,
+            json={"update_id": update_id, "channel_post": post},
+        )
+        return result.status_code
+
+    assert await channel_post(300, username="testchan") == 202
+    async with database_sessions.begin() as session:
+        await update_source(session, source_id, SourceUpdate(permissions=permissions), principal)
+    await _enable(source_client, str(source_id), headers)
+    assert await channel_post(301, username="newchan") == 202
+    (public,) = await _source_revisions(database_sessions, str(source_id))
+    assert public.url == "https://t.me/newchan/301"
+    assert public.text == "Содержимое канала"
+
+    assert await channel_post(302) == 202
+    assert await channel_post(303, username="newchan") == 202
+    async with database_sessions() as session:
+        source = await get_source(session, source_id)
+        assert source.status == SourceStatus.PAUSED
+        assert source.access == SourceAccess.REVOKED
+        assert await session.scalar(select(func.count()).select_from(Job)) == 1
+    (stored,) = await _source_revisions(database_sessions, str(source_id))
+    assert stored.id == public.id and stored.text is None
+
+    scope = CredentialScope("telegram", "-1001234567890", SOURCE_CREDENTIAL_OPERATION)
+    vault = CredentialVault({"fixture": b"x" * 32}, "fixture")
+    async with database_sessions.begin() as session:
+        credential_id = await vault.store(session, scope, SecretStr("fixture-token"))
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(access=SourceAccess.AUTHORIZED, credential_id=credential_id),
+            principal,
+        )
+    await _enable(source_client, str(source_id), headers)
+    assert await channel_post(304) == 202
+    private, _ = await _source_revisions(database_sessions, str(source_id))
+    assert private.url == "https://t.me/c/1234567890/304"
+    assert private.text == "Содержимое канала"
+
+    async with database_sessions.begin() as session:
+        await vault.revoke(session, credential_id, scope)
+    assert await channel_post(305) == 503
+    async with database_sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Job)) == 2
+    after_revoke = await _source_revisions(database_sessions, str(source_id))
+    assert {item.id for item in after_revoke} == {public.id, private.id}
+    assert all(item.text is None for item in after_revoke)
 
 
 @pytest.mark.postgres

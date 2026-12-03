@@ -64,6 +64,9 @@ async def import_telegram_webhook(
     if source is None:
         return
     source = await get_source(session, source.id, lock=True)
+    if source.access == SourceAccess.PUBLIC and channel.username is None:
+        await revoke_source_access(session, source.id, now=now)
+        return
     if source.status != SourceStatus.ACTIVE or source.access not in {
         SourceAccess.PUBLIC,
         SourceAccess.AUTHORIZED,
