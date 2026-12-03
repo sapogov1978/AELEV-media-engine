@@ -309,6 +309,37 @@ async def test_vault_denial_causes_no_connection(wire: Wire) -> None:
     assert not wire.dials
 
 
+@pytest.mark.parametrize("revoke_after_dials", [0, 1])
+async def test_credential_revoked_during_admission_blocks_the_next_connection(
+    wire: Wire, revoke_after_dials: int
+) -> None:
+    wire.responses.extend(
+        [
+            response(302, b"", b"Location: /next"),
+            response(200, b"{}", b"Content-Type: application/json"),
+        ]
+    )
+    vault = AsyncMock(spec=CredentialVault)
+    vault.resolve.return_value = SecretStr(TOKEN)
+    ref = CredentialReference(uuid4(), SCOPE, ORIGIN)
+
+    async def before_request() -> None:
+        if len(wire.dials) == revoke_after_dials:
+            vault.resolve.side_effect = CredentialUnavailable()
+
+    with pytest.raises(ExternalRequestError, match="^credential_unavailable$"):
+        await egress.request_external(
+            SCOPE,
+            URL,
+            ref,
+            vault=vault,
+            session=AsyncSession(),
+            allowed_content_types=TYPES,
+            before_request=before_request,
+        )
+    assert wire.dials == [(PUBLIC, 443)] * revoke_after_dials
+
+
 @pytest.mark.postgres
 async def test_transport_rechecks_stored_scope_and_revocation(
     migrated_schema: Settings, wire: Wire

@@ -348,7 +348,7 @@ async def request_external(
     Адаптер задаёт допустимые типы тела и при необходимости список разрешённых origin.
     Ссылка на секрет должна поступать из проверенной конфигурации подключения.
     Ответы 204, 304 и ошибки HTTP передают метаданные с пустым телом.
-    Перед каждым запросом, включая перенаправления, можно выполнить асинхронный допуск.
+    Допуск выполняется перед чтением секрета для каждого запроса и перенаправления.
     """
     if (
         max_body_bytes <= 0
@@ -382,13 +382,13 @@ async def request_external(
                 if credential_origin is not None and current.origin != credential_origin:
                     raise ExternalRequestError("credential_origin")
                 addresses = await _addresses(current)
+                if before_request is not None:
+                    await before_request()
                 wire_headers = {**request_headers, "host": current.authority}
                 if credential_ref is not None:
                     wire_headers["authorization"] = await _authorization(
                         operation, credential_ref, vault, session
                     )
-                if before_request is not None:
-                    await before_request()
                 async with (
                     httpcore.AsyncConnectionPool(
                         network_backend=_PinnedBackend(current, addresses),
