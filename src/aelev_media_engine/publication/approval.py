@@ -260,7 +260,7 @@ async def approve(
     if preview.preview_token != expected_preview_token:
         raise PublicationConflict("Тексты или назначения изменились. Перечитайте предпросмотр.")
     if preview.blocker == "source_unavailable":
-        raise PublicationConflict("Проверьте доступ к источнику и разрешённый способ атрибуции")
+        raise PublicationConflict("Источник недоступен или Telegram ограничивает пересылку")
     if preview.blocker is not None or review.decision is None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
     if preview.approval is not None and preview.approval.current:

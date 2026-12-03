@@ -413,8 +413,9 @@ async def test_changing_an_image_invalidates_the_exact_publication_approval(
         assert refreshed["approval"]["current"] is False
 
 
+@pytest.mark.parametrize("forward", [False, True], ids=["link", "telegram"])
 async def test_source_revocation_invalidates_approval_until_editor_renews_it(
-    editorial_client: AsyncClient, database_sessions: Sessions
+    editorial_client: AsyncClient, database_sessions: Sessions, forward: bool
 ) -> None:
     client = editorial_client
     await create_owner(client)
@@ -422,14 +423,16 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
     editor = await editor_principal(client, database_sessions)
     platform = await _register(client, _platform("Редакционная площадка", "editorial"))
     access = SourceUpdate(access=SourceAccess.PUBLIC)
+    channel = "https://t.me/testmarket"
+    channel_id = "-1001234567890"
     async with database_sessions.begin() as session:
         source = await register_source(
             session,
             SourceDraft(
-                adapter="rss",
-                external_id="source-for-release",
+                adapter="telegram" if forward else "rss",
+                external_id=channel_id if forward else "source-for-release",
                 display_name="Контрольный источник",
-                url="https://example.test/feed",
+                url=channel if forward else "https://example.test/feed",
             ),
             principal=editor,
         )
@@ -441,10 +444,13 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
                 source_id=source.id,
                 records=(
                     SourceImportEvent(
-                        external_id="publication",
+                        external_id=f"{channel_id}:8" if forward else "publication",
                         revision="one",
-                        url="https://example.test/articles/reference",
+                        url=f"{channel}/8"
+                        if forward
+                        else "https://example.test/articles/reference",
                         published_at=utc_now(),
+                        telegram_protected_content=False if forward else None,
                     ),
                 ),
             ),
@@ -458,6 +464,7 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
             "language": "ru",
             "text": "Сравниваем методы измерения ликвидности.",
             "source_revision_id": str(result.records[0].revision_id),
+            "attribution": "forward" if forward else "link",
         },
     )
     assert created.status_code == 201, created.text

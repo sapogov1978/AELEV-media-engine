@@ -196,8 +196,6 @@ def _can_forward(source: Source, snapshot: dict[str, object], external_id: str, 
         source.adapter != "telegram"
         or source.access not in {SourceAccess.PUBLIC, SourceAccess.AUTHORIZED}
         or snapshot.get("access") not in (SourceAccess.PUBLIC, SourceAccess.AUTHORIZED)
-        or SourceOperation.REUSE.value not in source.permissions
-        or not _snapshot_allows(snapshot, SourceOperation.REUSE)
     ):
         return False
     channel_id, separator, message_id = external_id.partition(":")

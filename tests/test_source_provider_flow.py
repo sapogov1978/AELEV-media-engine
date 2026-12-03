@@ -431,21 +431,12 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
 async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     source_client: AsyncClient,
     migrated_schema: Settings,
-    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     source_url = "https://t.me/testchan"
     candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": source_url})
     assert candidate.status_code == 201, candidate.text
     source_id = UUID(candidate.json()["id"])
-    principal = await editor_principal(source_client, database_sessions)
-    async with database_sessions.begin() as session:
-        await update_source(
-            session,
-            source_id,
-            SourceUpdate(permissions=frozenset({SourceOperation.REUSE})),
-            principal,
-        )
     webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
     date = int(time()) - 60
     chat = {"id": -1001234567890, "type": "channel", "username": "testchan"}
