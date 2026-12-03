@@ -274,11 +274,11 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
     @router.put(
         _SCHEDULE_PATH,
         tags=["distribution"],
-        summary="Подготовить собственный или внешний пост к выпуску",
+        summary="Подготовить пост к выпуску",
         description=(
             "Возьмите approval_id из approval.id в согласованном предпросмотре. "
             "Для собственного поста укажите дату и время с часовым поясом. "
-            "Для внешнего материала достаточно согласования и даты оригинала в черновике."
+            "Для внешнего материала и новости разработки достаточно согласования и даты источника."
         ),
         openapi_extra=json_request_body(ScheduleInput),
     )

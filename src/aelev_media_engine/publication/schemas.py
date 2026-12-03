@@ -190,6 +190,7 @@ class ManualRelease(BaseModel):
     attempt_id: UUID
     publication: ManualPublication
     source_attribution: Literal["link", "forward"] | None = None
+    editorial_tag: str | None = None
 
 
 class ExternalQuotaInput(Input):

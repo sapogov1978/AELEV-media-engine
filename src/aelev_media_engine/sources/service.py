@@ -422,6 +422,10 @@ async def update_source(
     return source
 
 
+async def lock_development_selection(session: AsyncSession) -> None:
+    await session.execute(select(func.pg_advisory_xact_lock(_DEVELOPMENT_SELECTION_LOCK)))
+
+
 async def set_source_enabled(
     session: AsyncSession,
     source_id: UUID,
@@ -434,7 +438,7 @@ async def set_source_enabled(
     authorize(principal, Action.MANAGE_SOURCES)
     if enabled and kind is SourceKind.DEVELOPMENT:
         # Два параллельных включения не могут занять последнее место одновременно.
-        await session.execute(select(func.pg_advisory_xact_lock(_DEVELOPMENT_SELECTION_LOCK)))
+        await lock_development_selection(session)
     source = await get_source(session, source_id, lock=True, kind=kind)
     if source.status == SourceStatus.ARCHIVED:
         raise SourceNotFound("Источник не найден")

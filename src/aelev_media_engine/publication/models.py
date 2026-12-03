@@ -125,6 +125,17 @@ class ExternalRelease(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class DevelopmentRelease(Base):
+    __tablename__ = "publication_development_releases"
+    __table_args__ = (UniqueConstraint("draft_id", name="uq_development_release_draft"),)
+
+    source_revision_id: Mapped[UUID] = mapped_column(
+        ForeignKey("source_revisions.id"), primary_key=True
+    )
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("publication_schedules.draft_id"))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 type ManualDeliveryState = Literal["started", "published", "cancelled", "absent"]
 
 
