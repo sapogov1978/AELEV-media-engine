@@ -204,10 +204,12 @@ async def _preview(
 
 
 async def get_preview(
-    session: AsyncSession, principal: Principal, draft_id: UUID
+    session: AsyncSession, principal: Principal, draft_id: UUID, *, lock_for_release: bool = False
 ) -> PublicationPreview:
     authorize(principal, Action.APPROVE_PUBLICATION)
     source = await _publication_source_policy(session, draft_id)
+    if lock_for_release:
+        await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     return await _preview(session, await get_review(session, principal, draft_id), source)
 
 

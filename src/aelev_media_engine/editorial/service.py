@@ -138,17 +138,14 @@ def external_expires_at(kind: MaterialKind, published_at: datetime | None) -> da
     if kind is not MaterialKind.EXTERNAL or published_at is None:
         return None
     maximum = datetime.max.replace(tzinfo=UTC)
-    return min(published_at, maximum - _EXTERNAL_LIFETIME) + _EXTERNAL_LIFETIME
+    return min(as_utc(published_at), maximum - _EXTERNAL_LIFETIME) + _EXTERNAL_LIFETIME
 
 
 def check_external_freshness(
     kind: MaterialKind, published_at: datetime | None, now: datetime
 ) -> None:
-    if (
-        kind is MaterialKind.EXTERNAL
-        and published_at is not None
-        and published_at <= now - _EXTERNAL_LIFETIME
-    ):
+    expires_at = external_expires_at(kind, published_at)
+    if expires_at is not None and expires_at <= as_utc(now):
         raise DraftConflict("Срок актуальности внешнего материала истёк")
 
 

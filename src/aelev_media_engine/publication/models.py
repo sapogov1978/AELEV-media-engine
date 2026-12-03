@@ -30,10 +30,15 @@ class PublicationDeliveryControl(Base):
         CheckConstraint(
             f"id = '{DELIVERY_CONTROL_ID}'", name="ck_publication_delivery_control_singleton"
         ),
+        CheckConstraint(
+            "external_daily_limit IN (2, 3)", name="ck_publication_external_daily_limit"
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     paused: Mapped[bool]
+    external_daily_limit: Mapped[int]
+    editorial_timezone: Mapped[str] = mapped_column(String(128))
 
 
 class Platform(Base):
@@ -110,7 +115,16 @@ class PublicationSchedule(Base):
 
     draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
     approval_id: Mapped[UUID] = mapped_column(ForeignKey("publication_approvals.id"))
-    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ExternalRelease(Base):
+    __tablename__ = "publication_external_releases"
+
+    draft_id: Mapped[UUID] = mapped_column(
+        ForeignKey("publication_schedules.draft_id"), primary_key=True
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 type ManualDeliveryState = Literal["started", "published", "cancelled"]

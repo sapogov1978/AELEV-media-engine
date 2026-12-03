@@ -1,0 +1,112 @@
+from datetime import datetime, timedelta
+from uuid import UUID
+
+from sqlalchemy import DateTime, Interval, cast, func, literal, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.models import (
+    DELIVERY_CONTROL_ID,
+    ExternalRelease,
+    PublicationDeliveryControl,
+)
+from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.schemas import ExternalQuotaInput, ExternalQuotaView
+from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+
+_EXTERNAL_QUOTA_LOCK = 205_112_155_807
+
+
+class UnknownEditorialTimezone(ValueError):
+    pass
+
+
+async def _control(session: AsyncSession, *, write: bool = False) -> PublicationDeliveryControl:
+    query = select(PublicationDeliveryControl).where(
+        PublicationDeliveryControl.id == DELIVERY_CONTROL_ID
+    )
+    if write:
+        query = query.with_for_update()
+    return (await session.scalars(query)).one()
+
+
+async def _quota(
+    session: AsyncSession, control: PublicationDeliveryControl, now: datetime
+) -> ExternalQuotaView:
+    zone = control.editorial_timezone
+    zoned_type = DateTime(timezone=True)
+    local_start = func.date_trunc("day", func.timezone(zone, cast(now, zoned_type)))
+    start = func.timezone(zone, local_start, type_=zoned_type)
+    end = func.timezone(
+        zone, local_start + literal(timedelta(days=1), Interval()), type_=zoned_type
+    )
+    count = (
+        select(func.count())
+        .select_from(ExternalRelease)
+        .where(
+            ExternalRelease.started_at >= start,
+            ExternalRelease.started_at < end,
+        )
+        .scalar_subquery()
+    )
+    resets_at, used = (await session.execute(select(end, count))).one()
+    return ExternalQuotaView(
+        daily_limit=control.external_daily_limit,
+        timezone=control.editorial_timezone,
+        used=used,
+        resets_at=as_utc(resets_at),
+    )
+
+
+async def read_external_quota(session: AsyncSession, principal: Principal) -> ExternalQuotaView:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    return await _quota(session, await _control(session), utc_now())
+
+
+async def set_external_quota(
+    session: AsyncSession, principal: Principal, data: ExternalQuotaInput
+) -> ExternalQuotaView:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    if not await session.scalar(
+        text("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = :zone)"),
+        {"zone": data.timezone},
+    ):
+        raise UnknownEditorialTimezone("Укажите часовой пояс IANA")
+    control = await _control(session, write=True)
+    now = utc_now()
+    if (control.external_daily_limit, control.editorial_timezone) != (
+        data.daily_limit,
+        data.timezone,
+    ):
+        control.external_daily_limit = data.daily_limit
+        control.editorial_timezone = data.timezone
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=control.id,
+            action="publication.external_quota_updated",
+            now=now,
+        )
+    return await _quota(session, control, now)
+
+
+async def reserve_external_release(
+    session: AsyncSession,
+    draft_id: UUID,
+    *,
+    published_at: datetime,
+    expires_at: datetime,
+) -> datetime:
+    """Вызывать с удерживаемой блокировкой строки паузы и черновика."""
+    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_QUOTA_LOCK)))
+    now = utc_now()
+    if as_utc(published_at) > now:
+        raise PublicationConflict("Время исходной публикации ещё не наступило")
+    if as_utc(expires_at) <= now:
+        raise PublicationConflict("Срок актуальности внешнего материала истёк")
+    if await session.get(ExternalRelease, draft_id) is None:
+        quota = await _quota(session, await _control(session), now)
+        if quota.used >= quota.daily_limit:
+            raise PublicationConflict("Суточный лимит внешних материалов исчерпан")
+        session.add(ExternalRelease(draft_id=draft_id, started_at=now))
+    return now

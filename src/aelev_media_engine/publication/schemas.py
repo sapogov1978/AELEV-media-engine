@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictInt,
     StringConstraints,
     model_validator,
 )
@@ -160,7 +161,10 @@ class ManualPublication(BaseModel):
 
 class ScheduleInput(Input):
     approval_id: Annotated[UUID, Field(description="ID подтверждения из поля approval.id")]
-    scheduled_at: Annotated[AwareDatetime, Field(description="Время выпуска с часовым поясом")]
+    scheduled_at: Annotated[
+        AwareDatetime | None,
+        Field(description="Время с часовым поясом для собственного поста"),
+    ] = None
 
 
 class ScheduledDestination(BaseModel):
@@ -177,13 +181,25 @@ class ScheduleView(BaseModel):
     draft_id: UUID
     approval_id: UUID
     approval_current: bool
-    scheduled_at: datetime
+    scheduled_at: datetime | None
+    expires_at: datetime | None
     destinations: list[ScheduledDestination]
 
 
 class ManualRelease(BaseModel):
     attempt_id: UUID
     publication: ManualPublication
+    source_attribution: Literal["link", "forward"] | None = None
+
+
+class ExternalQuotaInput(Input):
+    daily_limit: Annotated[StrictInt, Field(ge=2, le=3)]
+    timezone: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class ExternalQuotaView(ExternalQuotaInput):
+    used: int
+    resets_at: datetime
 
 
 class ManualResult(Input):

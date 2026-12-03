@@ -1,0 +1,161 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from conftest import run_cli
+from httpx import ASGITransport, AsyncClient
+from test_editorial_api import _author
+from test_editorial_api import editorial_client as editorial_client
+from test_publication_targets import (
+    Sessions,
+    _approve_texts,
+    _choose,
+    _confirm,
+    _new_draft,
+    _platform,
+    _register,
+)
+from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
+
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial import review, service
+from aelev_media_engine.publication import approval, external_quota, manual_release
+
+pytestmark = pytest.mark.postgres
+_QUOTA = "/api/v1/distribution/external-quota"
+_DISTRIBUTION = "/api/v1/distribution"
+
+
+async def test_external_quota_is_atomic_per_material_and_keeps_the_original_deadline(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = editorial_client
+    # Midnight in Belgrade on the first day after the switch to summer time.
+    now = datetime(2026, 3, 29, 21, 59, tzinfo=UTC)
+
+    def current_time() -> datetime:
+        return now
+
+    for module in (service, review, approval, external_quota, manual_release):
+        monkeypatch.setattr(module, "utc_now", current_time)
+    assert (await client.get(_QUOTA)).status_code == 401
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    author = await _author(client, "quota-author")
+    assert (await client.get(_QUOTA, headers=author)).status_code == 403
+    initial_quota = {"daily_limit": 2, "timezone": "Europe/Belgrade"}
+    assert (await client.put(_QUOTA, headers=author, json=initial_quota)).status_code == 403
+    assert (
+        await client.put(_QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 4})
+    ).status_code == 422
+    assert (
+        await client.put(
+            _QUOTA, headers=csrf(client), json={**initial_quota, "timezone": "Belgrade"}
+        )
+    ).status_code == 422
+    quota = (await client.get(_QUOTA)).json()
+    assert quota == {**initial_quota, "used": 0, "resets_at": "2026-03-29T22:00:00Z"}
+    platform = await _register(client, _platform("Редакционная площадка", "editorial"))
+
+    async def prepare(
+        name: str, published_at: datetime | None, *, own: bool = False
+    ) -> tuple[str, dict[str, str]]:
+        if own:
+            draft_id = await _new_draft(client, f"Собственный пост {name}.")
+        else:
+            created = await client.post(
+                "/api/v1/content/external",
+                headers=csrf(client),
+                json={
+                    "language": "ru",
+                    "text": f"Комментарий к внешней публикации {name}.",
+                    "url": f"https://original.test/{name}",
+                    "published_at": published_at.isoformat() if published_at is not None else None,
+                },
+            )
+            assert created.status_code == 201, created.text
+            draft_id = str(created.json()["id"])
+        await _approve_texts(client, database_sessions, draft_id)
+        preview = await _choose(client, draft_id, 0, [platform["name"]])
+        approved = await _confirm(client, draft_id, preview["preview_token"])
+        path = f"{_DISTRIBUTION}/{draft_id}"
+        data = {"approval_id": str(approved["id"])}
+        if own:
+            data["scheduled_at"] = now.isoformat()
+        scheduled = await client.put(f"{path}/schedule", headers=csrf(client), json=data)
+        if published_at is None and not own:
+            assert scheduled.status_code == 409
+        else:
+            assert scheduled.status_code == 200, scheduled.text
+        if published_at is not None:
+            assert datetime.fromisoformat(
+                scheduled.json()["expires_at"]
+            ) == published_at + timedelta(days=14)
+            assert scheduled.json()["scheduled_at"] is None
+        return path, {
+            item["language"]: f"{path}/destinations/{item['destination_id']}/manual"
+            for item in preview["targets"]
+        }
+
+    await prepare("undated", None)
+    origin = now - timedelta(days=1)
+    candidates = [(await prepare(name, origin))[1] for name in ("first", "second", "third")]
+    _, next_day = await prepare("next-day", origin)
+    expiring_at = now + timedelta(seconds=30)
+    _, expiring = await prepare("expiring", expiring_at - timedelta(days=14))
+    _, own_urls = await prepare("own", None, own=True)
+    assert (await client.get(_QUOTA)).json()["used"] == 0
+    results = await asyncio.gather(
+        *(client.post(candidate["en"], headers=csrf(client)) for candidate in candidates)
+    )
+    assert sorted(result.status_code for result in results) == [200, 200, 409]
+    rejected = next(i for i, result in enumerate(results) if result.status_code == 409)
+    accepted = next(i for i, result in enumerate(results) if result.status_code == 200)
+    assert (await client.get(_QUOTA)).json()["used"] == 2
+    duplicate = await client.post(candidates[accepted]["en"], headers=csrf(client))
+    assert duplicate.json() == results[accepted].json()
+    another_language = await client.post(candidates[accepted]["ru"], headers=csrf(client))
+    assert another_language.status_code == 200
+    assert another_language.json()["source_attribution"] == "link"
+    assert (await client.get(_QUOTA)).json()["used"] == 2
+    assert (await client.post(own_urls["en"], headers=csrf(client))).status_code == 200
+
+    increased = await client.put(
+        _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 3}
+    )
+    assert increased.status_code == 200 and increased.json()["used"] == 2
+    assert (await client.post(candidates[rejected]["en"], headers=csrf(client))).status_code == 200
+    assert (await client.get(_QUOTA)).json()["used"] == 3
+    assert (await client.post(next_day["en"], headers=csrf(client))).status_code == 409
+    now += timedelta(seconds=30)
+    expired = await client.post(expiring["en"], headers=csrf(client))
+    assert expired.status_code == 409 and "Срок актуальности" in expired.json()["detail"]
+    now += timedelta(minutes=1)
+
+    restarted_app = create_app(migrated_schema)
+    async with (
+        restarted_app.router.lifespan_context(restarted_app),
+        AsyncClient(
+            transport=ASGITransport(app=restarted_app), base_url=str(client.base_url)
+        ) as restarted,
+    ):
+        await login(restarted, "owner", _OWNER_PASSWORD)
+        assert (await restarted.get(_QUOTA)).json() == {
+            "daily_limit": 3,
+            "timezone": "Europe/Belgrade",
+            "used": 0,
+            "resets_at": "2026-03-30T22:00:00Z",
+        }
+        assert (
+            await restarted.post(candidates[accepted]["sr-Latn"], headers=csrf(restarted))
+        ).status_code == 200
+        assert (await restarted.get(_QUOTA)).json()["used"] == 0
+        assert (await restarted.post(next_day["en"], headers=csrf(restarted))).status_code == 200
+        assert (await restarted.get(_QUOTA)).json()["used"] == 1
+
+    with pytest.raises(AssertionError, match="Нельзя удалить действующие настройки"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0022_manual_publication")
