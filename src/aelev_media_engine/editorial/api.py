@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.service import (
+    MAX_DRAFT_TITLE,
     DraftConflict,
     DraftNotFound,
     DraftOrigin,
@@ -19,7 +20,6 @@ from aelev_media_engine.editorial.service import (
     edit_draft,
     get_draft,
     list_drafts,
-    list_revisions,
     replay_sourced_draft,
 )
 from aelev_media_engine.jobs import utc_now
@@ -36,6 +36,9 @@ from aelev_media_engine.sources.service import (
 type PageSize = Annotated[int, Query(ge=1, le=100)]
 type PageOffset = Annotated[int, Query(ge=0, le=2_147_483_647)]
 type RequestKey = Annotated[UUID | None, Header(alias="Idempotency-Key")]
+type DraftTitle = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_DRAFT_TITLE)
+]
 type DraftText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100_000)
 ]
@@ -49,7 +52,10 @@ _INVALID_REQUEST = "Некорректный запрос к редакцион�
 class TextInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    language: Language
+    language: Language = Field(description="Язык заголовка и текста, написанных редактором.")
+    title: DraftTitle | None = Field(
+        default=None, title="Заголовок", description="Заголовок будущей публикации."
+    )
     text: DraftText
 
 
@@ -68,6 +74,11 @@ class FromSourceInput(TextInput):
 
 
 class EditInput(TextInput):
+    title: DraftTitle | None = Field(
+        default=None,
+        title="Заголовок",
+        description="Если поле пропущено, текущий заголовок сохраняется. null удаляет его.",
+    )
     version: Annotated[int, Field(ge=1)]
 
 
@@ -77,6 +88,7 @@ class DraftSummary(BaseModel):
     id: UUID
     kind: MaterialKind
     language: Language
+    title: str | None = None
     version: int
     source_revision_id: UUID | None
     source_url: str | None
@@ -91,6 +103,7 @@ class RevisionView(BaseModel):
     id: UUID
     language: Language
     number: int
+    title: str | None
     text: str
     original_revision_id: UUID | None
     translation_provider: str | None
@@ -119,6 +132,7 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
         id=revision.id,
         language=Language(revision.language),
         number=revision.number,
+        title=revision.title,
         text=revision.text,
         original_revision_id=revision.original_revision_id,
         translation_provider=revision.translation_provider,
@@ -129,10 +143,16 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
 
 async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
     revisions = await current_revisions(session, draft.id)
-    original_id = next(item.id for item in revisions if item.language == draft.language)
+    original = next(item for item in revisions if item.language == draft.language)
     return DraftView(
-        **DraftSummary.model_validate(draft).model_dump(),
-        revisions=[_revision_view(item, original_id) for item in revisions],
+        **DraftSummary.model_validate(draft)
+        .model_copy(update={"title": original.title})
+        .model_dump(),
+        revisions=[
+            _revision_view(item, original.id)
+            for item in revisions
+            if item.id == original.id or item.original_revision_id == original.id
+        ],
     )
 
 
@@ -162,7 +182,10 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
     ) -> list[DraftSummary]:
         async with actor(request, bearer) as (session, principal):
             drafts = await list_drafts(session, principal, limit=limit, offset=offset)
-            return [DraftSummary.model_validate(draft) for draft in drafts]
+            return [
+                DraftSummary.model_validate(draft).model_copy(update={"title": title})
+                for draft, title in drafts
+            ]
 
     @router.post(
         "",
@@ -175,6 +198,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                     "summary": "Исходный текст",
                     "value": {
                         "language": "ru",
+                        "title": "Методы исследования рынка",
                         "text": "Готовим открытый разбор методов исследования рынка.",
                     },
                 }
@@ -190,6 +214,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 session,
                 principal,
                 language=data.language,
+                title=data.title,
                 text=data.text,
                 origin=DraftOrigin(kind=MaterialKind.OWN),
                 request_id=request_key or uuid4(),
@@ -212,6 +237,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 session,
                 principal,
                 language=data.language,
+                title=data.title,
                 text=data.text,
                 request_id=request_key or uuid4(),
                 origin=DraftOrigin(
@@ -253,6 +279,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                     principal,
                     request_id=request_key,
                     language=data.language,
+                    title=data.title,
                     text=data.text,
                     revision_id=data.source_revision_id,
                     reader_impact=data.reader_impact,
@@ -274,6 +301,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 session,
                 principal,
                 language=data.language,
+                title=data.title,
                 text=data.text,
                 request_id=request_key or uuid4(),
                 origin=DraftOrigin(
@@ -310,25 +338,10 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 draft_id,
                 expected_version=data.version,
                 language=data.language,
+                title=data.title,
                 text=data.text,
+                replace_title="title" in data.model_fields_set,
             )
             return await _draft_view(session, draft)
-
-    @router.get("/{draft_id:uuid}/revisions", summary="История версий текста")
-    async def history(
-        request: Request,
-        draft_id: UUID,
-        bearer: BearerCredentials,
-        limit: PageSize = 30,
-        offset: PageOffset = 0,
-    ) -> list[RevisionView]:
-        async with actor(request, bearer) as (session, principal):
-            draft = await get_draft(session, principal, draft_id)
-            current = await current_revisions(session, draft_id)
-            original_id = next(item.id for item in current if item.language == draft.language)
-            revisions = await list_revisions(
-                session, principal, draft_id, limit=limit, offset=offset
-            )
-            return [_revision_view(item, original_id) for item in revisions]
 
     return router

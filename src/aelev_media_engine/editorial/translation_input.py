@@ -34,6 +34,7 @@ class TranslationInput:
     author_id: UUID = field(repr=False)
     source_policy: tuple[UUID, int] | None
     expires_at: datetime | None
+    title: str | None = field(default=None, repr=False)
 
     def expired_at(self, now: datetime) -> bool:
         return self.expires_at is not None and self.expires_at <= now
@@ -98,5 +99,6 @@ async def translation_input(
         original.author_id,
         source_policy,
         min((deadline for deadline in deadlines if deadline is not None), default=None),
+        title=original.title,
     )
     return None if source.expired_at(utc_now()) else source

@@ -342,6 +342,16 @@ def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: 
     )
     if states & {LanguageReviewState.MISSING, LanguageReviewState.STALE}:
         raise DraftConflict("Подготовьте актуальные тексты на всех трёх языках")
+    if (
+        snapshot.stage is ReviewStage.LOCALIZED
+        and original.revision is not None
+        and original.revision.title is not None
+        and any(
+            item.revision is not None and item.revision.title is None
+            for item in snapshot.languages.values()
+        )
+    ):
+        raise DraftConflict("Подготовьте заголовки на всех трёх языках")
     if states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}:
         raise DraftConflict("Устраните ошибки и дождитесь завершения проверки фактов")
     if LanguageReviewState.WARNING in states and reason is None:

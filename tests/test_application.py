@@ -41,6 +41,10 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
     ]
     paths = schema["paths"]
     assert "/internal/tick" not in paths
+    assert "/api/v1/content/{draft_id}/revisions" not in paths
+    post_body = paths["/api/v1/content"]["post"]["requestBody"]["content"]["application/json"]
+    assert post_body["examples"]["post"]["value"]["title"] == "Методы исследования рынка"
+    assert post_body["schema"]["properties"]["title"]["title"] == "Заголовок"
     assert paths["/healthz"]["get"]["tags"] == ["default"]
     assert paths["/readyz"]["get"]["tags"] == ["default"]
     assert paths["/webhooks/github"]["post"]["tags"] == ["webhooks"]

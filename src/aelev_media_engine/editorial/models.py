@@ -112,6 +112,10 @@ class DraftRevision(Base):
         CheckConstraint(
             "length(text) BETWEEN 1 AND 100000", name="ck_editorial_draft_revisions_text"
         ),
+        CheckConstraint(
+            "title IS NULL OR length(title) BETWEEN 1 AND 300",
+            name="ck_editorial_draft_revisions_title",
+        ),
         UniqueConstraint("translation_job_id", name="uq_editorial_draft_revisions_translation"),
         CheckConstraint(
             "(translation_job_id IS NULL AND translation_provider IS NULL) OR "
@@ -126,6 +130,7 @@ class DraftRevision(Base):
     draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"))
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
     number: Mapped[int]
+    title: Mapped[str | None] = mapped_column(String(300))
     text: Mapped[str] = mapped_column(Text)
     original_revision_id: Mapped[UUID | None]
     translation_job_id: Mapped[UUID | None] = mapped_column(

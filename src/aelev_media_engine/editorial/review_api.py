@@ -68,6 +68,7 @@ class FactCheckReportView(BaseModel):
 
 class LanguageReviewView(BaseModel):
     revision_id: UUID | None
+    title: str | None
     text: str | None
     state: LanguageReviewState
     report: FactCheckReportView | None
@@ -99,25 +100,25 @@ class EditorialReviewView(BaseModel):
 
 
 def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
+    languages = {}
+    for language, item in snapshot.languages.items():
+        revision = item.revision if item.state is not LanguageReviewState.STALE else None
+        languages[language] = LanguageReviewView(
+            revision_id=revision.id if revision is not None else None,
+            title=revision.title if revision is not None else None,
+            text=revision.text if revision is not None else None,
+            state=item.state,
+            report=(
+                FactCheckReportView.model_validate(item.report) if item.report is not None else None
+            ),
+        )
     return EditorialReviewView(
         draft_id=snapshot.draft.id,
         version=snapshot.draft.version,
         review_token=snapshot.review_token,
         original_language=snapshot.draft.language,
         stage=snapshot.stage,
-        languages={
-            language: LanguageReviewView(
-                revision_id=item.revision.id if item.revision is not None else None,
-                text=item.revision.text if item.revision is not None else None,
-                state=item.state,
-                report=(
-                    FactCheckReportView.model_validate(item.report)
-                    if item.report is not None
-                    else None
-                ),
-            )
-            for language, item in snapshot.languages.items()
-        },
+        languages=languages,
         original_decision=(
             DecisionView.model_validate(snapshot.original_decision)
             if snapshot.original_decision is not None

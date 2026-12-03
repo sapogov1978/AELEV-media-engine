@@ -77,9 +77,10 @@ class _ProviderData(BaseModel):
 
 class FactCheckRequest(_ProviderData):
     language: Language
+    title: str | None = Field(default=None, repr=False)
     text: str = Field(repr=False)
-    schema_version: Literal[1] = 1
-    prompt_version: Literal["v1"] = "v1"
+    schema_version: Literal[2] = 2
+    prompt_version: Literal["v2"] = "v2"
 
 
 def _evidence_text(value: str) -> str:
@@ -242,7 +243,9 @@ async def _input(
     if existing:
         return None
     return _CheckInput(
-        request=FactCheckRequest(language=revision.language, text=revision.text),
+        request=FactCheckRequest(
+            language=revision.language, title=revision.title, text=revision.text
+        ),
         source_policy=policy,
         expires_at=expires_at,
     )

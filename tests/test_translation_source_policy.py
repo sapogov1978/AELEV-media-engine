@@ -214,9 +214,10 @@ async def test_translation_payload_and_revocation_before_saving(
         assert request.model_dump(mode="json") == {
             "source_language": "ru",
             "target_language": request.target_language.value,
+            "title": None,
             "text": _COMMENT,
-            "schema_version": 1,
-            "prompt_version": "v1",
+            "schema_version": 2,
+            "prompt_version": "v2",
         }
     draft = (await editorial_client.get(draft_url)).json()
     languages = {revision["language"] for revision in draft["revisions"]}

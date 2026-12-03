@@ -6,7 +6,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Select, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,7 @@ from aelev_media_engine.security.access import (
 from aelev_media_engine.sources.schemas import WebURL
 
 MAX_DRAFT_TEXT = 100_000
+MAX_DRAFT_TITLE = 300
 MAX_READER_IMPACT = 2_000
 _EXTERNAL_LIFETIME = timedelta(days=14)
 _SOURCE_URL = TypeAdapter(cast(type[str], WebURL))
@@ -180,10 +181,15 @@ async def _resolve_origin(
     )
 
 
-def _fingerprint(language: Language, text: str, origin: DraftOrigin) -> bytes:
+def _fingerprint(language: Language, text: str, origin: DraftOrigin, title: str | None) -> bytes:
     if origin.source_revision_id is not None:
         return _source_fingerprint(
-            language, text, origin.source_revision_id, origin.reader_impact, origin.attribution
+            language,
+            text,
+            origin.source_revision_id,
+            origin.reader_impact,
+            origin.attribution,
+            title,
         )
     request = [
         language.value,
@@ -195,7 +201,7 @@ def _fingerprint(language: Language, text: str, origin: DraftOrigin) -> bytes:
         origin.reader_impact,
         origin.attribution,
     ]
-    return _hash_request(request)
+    return _hash_request(request, title)
 
 
 def _source_fingerprint(
@@ -204,14 +210,25 @@ def _source_fingerprint(
     revision_id: UUID,
     reader_impact: str | None,
     attribution: str | None,
+    title: str | None,
 ) -> bytes:
     return _hash_request(
-        ["source", language.value, text, str(revision_id), reader_impact, attribution or "link"]
+        ["source", language.value, text, str(revision_id), reader_impact, attribution or "link"],
+        title,
     )
 
 
-def _hash_request(request: list[str | None]) -> bytes:
+def _hash_request(request: list[str | None], title: str | None) -> bytes:
+    # Запросы без заголовка сохраняют отпечаток прежней версии API.
+    if title is not None:
+        request.append(title)
     return sha256(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()).digest()
+
+
+def _draft_title(title: str | None) -> str | None:
+    if title is None:
+        return None
+    return _checked_text(title.strip(), MAX_DRAFT_TITLE, "Некорректный заголовок черновика")
 
 
 def _draft_text(text: str, impact: str | None = None) -> str:
@@ -247,6 +264,7 @@ async def replay_sourced_draft(
     revision_id: UUID,
     reader_impact: str | None,
     attribution: str,
+    title: str | None = None,
 ) -> Draft | None:
     authorize(principal, Action.CREATE_CONTENT)
     authorize(principal, Action.MANAGE_SOURCES)
@@ -260,7 +278,7 @@ async def replay_sourced_draft(
         session,
         principal.actor_id,
         request_id,
-        _source_fingerprint(language, text, revision_id, impact, attribution),
+        _source_fingerprint(language, text, revision_id, impact, attribution, _draft_title(title)),
     )
 
 
@@ -272,6 +290,7 @@ async def create_draft(
     text: str,
     origin: DraftOrigin,
     request_id: UUID,
+    title: str | None = None,
 ) -> Draft:
     authorize(principal, Action.CREATE_CONTENT)
     if origin.kind != MaterialKind.OWN:
@@ -279,7 +298,8 @@ async def create_draft(
     language = _language(language)
     origin = _normal_origin(origin)
     text = _draft_text(text)
-    fingerprint = _fingerprint(language, text, origin)
+    title = _draft_title(title)
+    fingerprint = _fingerprint(language, text, origin, title)
     existing = await _existing_draft(session, principal.actor_id, request_id, fingerprint)
     if existing is not None:
         return existing
@@ -320,6 +340,7 @@ async def create_draft(
         draft_id=draft.id,
         number=1,
         language=language,
+        title=title,
         text=original,
         author_id=principal.actor_id,
         created_at=now,
@@ -357,7 +378,7 @@ def _page(limit: int, offset: int) -> None:
 
 async def list_drafts(
     session: AsyncSession, principal: Principal, *, limit: int, offset: int = 0
-) -> list[Draft]:
+) -> list[tuple[Draft, str | None]]:
     _page(limit, offset)
     statement = select(Draft)
     try:
@@ -372,7 +393,23 @@ async def list_drafts(
         .with_for_update(read=True)
         .execution_options(populate_existing=True)
     )
-    return list(results)
+    drafts = list(results)
+    if not drafts:
+        return []
+
+    # Прочитать заголовки после захвата замков страницы черновиков.
+    titles = await session.execute(
+        select(DraftRevision.draft_id, DraftRevision.title)
+        .join(Draft, Draft.id == DraftRevision.draft_id)
+        .where(
+            DraftRevision.draft_id.in_(draft.id for draft in drafts),
+            DraftRevision.language == Draft.language,
+        )
+        .distinct(DraftRevision.draft_id)
+        .order_by(DraftRevision.draft_id, DraftRevision.number.desc())
+    )
+    by_draft_id = {draft_id: title for draft_id, title in titles}
+    return [(draft, by_draft_id.get(draft.id)) for draft in drafts]
 
 
 async def _current_revision(
@@ -395,6 +432,8 @@ async def edit_draft(
     expected_version: int,
     language: Language,
     text: str,
+    title: str | None = None,
+    replace_title: bool = False,
 ) -> Draft:
     draft = await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
     if type(expected_version) is not int or draft.version != expected_version:
@@ -406,11 +445,18 @@ async def edit_draft(
     is_original = language is draft.language
     previous = original if is_original else await _current_revision(session, draft_id, language)
     updated_text = _draft_text(text, draft.reader_impact if is_original else None)
+    if title is not None or replace_title:
+        title = _draft_title(title)
+    elif previous is not None and previous.original_revision_id in (None, original.id):
+        title = previous.title
+    if not is_original and original.title is not None and title is None:
+        raise DraftConflict("Добавьте заголовок перевода")
     revision = DraftRevision(
         id=uuid4(),
         draft_id=draft_id,
         language=language,
         number=1 if previous is None else previous.number + 1,
+        title=title,
         text=updated_text,
         original_revision_id=None if is_original else original.id,
         author_id=principal.actor_id,
@@ -431,6 +477,7 @@ async def save_generated_translation(
     text: str,
     job_id: UUID,
     provider: str,
+    title: str | None = None,
 ) -> None:
     """Сохранить результат после повторной проверки под блокировкой черновика."""
     draft = await session.get(Draft, job.draft_id)
@@ -442,6 +489,7 @@ async def save_generated_translation(
         draft_id=draft.id,
         language=job.target_language,
         number=1 if previous is None else previous.number + 1,
+        title=_draft_title(title),
         text=_draft_text(text),
         original_revision_id=job.original_revision_id,
         translation_job_id=job_id,
@@ -455,33 +503,11 @@ async def save_generated_translation(
     await enqueue_fact_check(session, draft, revision)
 
 
-def _revision_query(draft_id: UUID) -> Select[tuple[DraftRevision]]:
-    return select(DraftRevision).where(DraftRevision.draft_id == draft_id)
-
-
-async def list_revisions(
-    session: AsyncSession,
-    principal: Principal,
-    draft_id: UUID,
-    *,
-    limit: int = 100,
-    offset: int = 0,
-) -> list[DraftRevision]:
-    _page(limit, offset)
-    await get_draft(session, principal, draft_id)
-    records = await session.scalars(
-        _revision_query(draft_id)
-        .order_by(DraftRevision.created_at.desc(), DraftRevision.id.desc())
-        .limit(limit)
-        .offset(offset)
-    )
-    return list(records)
-
-
 async def current_revisions(session: AsyncSession, draft_id: UUID) -> list[DraftRevision]:
     """Прочитать последние ревизии в транзакции уже проверенного черновика."""
     records = await session.scalars(
-        _revision_query(draft_id)
+        select(DraftRevision)
+        .where(DraftRevision.draft_id == draft_id)
         .distinct(DraftRevision.language)
         .order_by(DraftRevision.language, DraftRevision.number.desc())
     )

@@ -25,6 +25,7 @@ from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
 
 _POST = "HTML is the Web's markup language."
+_TITLES = {"en": "HTML", "ru": "Язык HTML", "sr-Latn": "Jezik HTML"}
 _LINK = "https://www.w3.org/html/"
 _NONSOURCE = "https://not-an-official-source.example/html"
 _UNCITED = "https://www.w3.org/uncited/"
@@ -81,12 +82,14 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         assert reasoning_effort == ("low" if web_search else "none")
         payload = json.loads(input_text)
         result: dict[str, object]
-        if schema_name == "aelev_evidence_v1":
+        if schema_name == "aelev_evidence_v2":
             assert web_search and allowed_domains == ("w3.org",)
-            assert set(payload) == {"language", "text"}
+            assert set(payload) == {"language", "title", "text"}
+            assert payload["title"] == _TITLES[payload["language"]]
             result = {"urls": [_NONSOURCE, _UNCITED, _LINK]}
-        elif schema_name == "aelev_fact_check_v1":
+        elif schema_name == "aelev_fact_check_v2":
             assert not web_search and not allowed_domains
+            assert payload["title"] == _TITLES[payload["language"]]
             assert payload["evidence"] == [{"url": _LINK, "excerpt": _POST}]
             result = {
                 "language": payload["language"],
@@ -101,10 +104,14 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
                 ],
             }
         else:
-            assert schema_name == "aelev_translation_v1" and not web_search
-            assert set(payload) == {"source_language", "target_language", "text"}
+            assert schema_name == "aelev_translation_v2" and not web_search
+            assert set(payload) == {"source_language", "target_language", "title", "text"}
+            assert payload["title"] == _TITLES[payload["source_language"]]
+            assert schema["required"] == ["target_language", "title", "text"]
+            assert schema["additionalProperties"] is False
             result = {
                 "target_language": payload["target_language"],
+                "title": _TITLES[payload["target_language"]],
                 "text": _TRANSLATIONS[payload["target_language"]],
             }
         return ResponsesResult(
@@ -166,15 +173,18 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
 ) -> None:
     client = runtime_client
     created = await client.post(
-        "/api/v1/content", headers=csrf(client), json={"language": "en", "text": _POST}
+        "/api/v1/content",
+        headers=csrf(client),
+        json={"language": "en", "title": _TITLES["en"], "text": _POST},
     )
     assert created.status_code == 201, created.text
     draft_url = f"/api/v1/content/{created.json()['id']}"
     original_tick = await _tick(client)
     assert original_tick["succeeded"] == 1 and original_tick["failed"] == 0
-    assert openai_calls == ["aelev_evidence_v1", "aelev_fact_check_v1"]
+    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v2"]
     review = (await client.get(draft_url + "/review")).json()
     assert review["languages"]["en"]["report"]["verdict"] == "passed"
+    assert review["languages"]["en"]["title"] == _TITLES["en"]
 
     accepted = await client.post(
         draft_url + "/review",
@@ -194,7 +204,8 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
         assert versions[language]["translation_provider"] == "openai"
         assert versions[language]["text"] == translated
     reports = (await client.get(draft_url + "/review")).json()["languages"]
-    for item in reports.values():
+    for language, item in reports.items():
+        assert item["title"] == versions[language]["title"] == _TITLES[language]
         assert item["report"]["verdict"] == "passed"
         assert item["report"]["findings"][0]["evidence_urls"] == [_LINK]
         assert item["report"]["evidence"][0]["url"] == _LINK
@@ -210,6 +221,40 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
     assert sum(item.task == "fact_check" for item in usage) == 3
     assert all(item.input_tokens == 100 and item.output_tokens == 25 for item in usage)
     assert sum(item.actual_microusd or 0 for item in usage) == 30_200
+
+    latest = (await client.get(draft_url + "/review")).json()
+    approved = await client.post(
+        draft_url + "/review",
+        headers=csrf(client),
+        json={
+            "expected_version": latest["version"],
+            "expected_review_token": latest["review_token"],
+            "decision": "accepted",
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["decision"]["decision"] == "accepted"
+
+    edited = await client.patch(
+        draft_url,
+        headers=csrf(client),
+        json={
+            "version": draft["version"],
+            "language": "en",
+            "title": "HTML Standard",
+            "text": _POST,
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert [item["language"] for item in edited.json()["revisions"]] == ["en"]
+    revised = (await client.get(draft_url + "/review")).json()
+    assert revised["stage"] == "original"
+    assert revised["decision"] is None and revised["original_decision"] is None
+    assert revised["languages"]["en"]["title"] == "HTML Standard"
+    for language in _TRANSLATIONS:
+        item = revised["languages"][language]
+        assert item["state"] == "stale"
+        assert item["title"] is None and item["text"] is None
 
 
 @pytest.mark.postgres
