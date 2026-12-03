@@ -309,6 +309,25 @@ def test_telegram_checks_channel_before_touching_message_and_caps_title() -> Non
     assert hidden.title and len(hidden.title) == 300
 
 
+@pytest.mark.parametrize(
+    ("chat_id", "channel_id"),
+    [(-1_000_000_000_001, 1), (-1_997_852_516_352, 997_852_516_352)],
+)
+def test_telegram_converts_bot_id_to_participant_link(chat_id: int, channel_id: int) -> None:
+    update = _telegram(chat_fields={"id": chat_id, "username": None})
+    assert telegram_channel_id(update) == chat_id
+    record = normalize_telegram_update(update, TelegramBotChannel(chat_id))
+    assert record is not None
+    assert record.external_id == f"{chat_id}:7"
+    assert record.url == f"https://t.me/c/{channel_id}/7"
+
+
+@pytest.mark.parametrize("chat_id", [-1_000_000_000_000, -1_997_852_516_353])
+def test_telegram_rejects_ids_outside_the_channel_range(chat_id: int) -> None:
+    with pytest.raises(SourceAdapterError, match="Ожидается числовой ID Telegram-канала"):
+        telegram_channel_id(_telegram(chat_fields={"id": chat_id}))
+
+
 def test_telegram_two_edits_in_same_second_keep_distinct_revisions() -> None:
     first = normalize_telegram_update(_telegram(update_id=182, edited=True), CHANNEL)
     second = normalize_telegram_update(_telegram(update_id=183, edited=True), CHANNEL)
@@ -343,6 +362,31 @@ async def test_rss_keeps_guid_uses_publication_date_and_masks_text_by_default() 
     assert not same.records and not same.advance_cursor
     assert authorized.records[0].text == "Words & evidence."
     assert authorized.records[0].external_id == first.external_id
+
+
+async def test_rdf_rss_preserves_item_identity_and_publication_date() -> None:
+    feed = b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+        xml:base="/news/">
+        <channel rdf:about="https://publisher.example/feed.rss">
+            <title>News</title>
+        </channel>
+        <item rdf:about="stable" xml:base="2026/">
+            <title>Release</title><link>article</link>
+            <dc:date>2026-12-02T10:00:00+01:00</dc:date>
+            <description>Release details</description>
+        </item>
+    </rdf:RDF>"""
+    response = AdapterResponse(200, {"content-type": "application/rss+xml"}, feed, FEED_URL)
+    fetch = Responses(response, response)
+    result = await read_feed(fetch, FEED_URL)
+    record = result.records[0]
+    assert record.external_id == "https://publisher.example/news/2026/stable"
+    assert record.url == "https://publisher.example/news/2026/article"
+    assert record.published_at == datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
+    assert record.text is None
+    same = await read_feed(fetch, FEED_URL, cursor=result.next_cursor)
+    assert not same.records and not same.advance_cursor
 
 
 async def test_atom_uses_xml_base_and_preserves_missing_original_date() -> None:

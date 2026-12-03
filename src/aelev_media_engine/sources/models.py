@@ -113,6 +113,7 @@ class SourceRevision(Base):
     prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     observation_number: Mapped[int] = mapped_column(BigInteger)
     deleted: Mapped[bool]
+    telegram_protected_content: Mapped[bool | None]
     title: Mapped[str | None] = mapped_column(String(300))
     text: Mapped[str | None] = mapped_column(Text)
     job_id: Mapped[UUID] = mapped_column(ForeignKey("jobs.id"))

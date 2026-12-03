@@ -11,7 +11,7 @@ from aelev_media_engine.github_budget import GitHubRequestBudget
 from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.credentials import CredentialScope
-from aelev_media_engine.security.egress import request_external
+from aelev_media_engine.security.egress import ExternalRequestError, request_external
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     Fetch,
@@ -22,7 +22,7 @@ from aelev_media_engine.source_adapters.contracts import (
     https_url,
     revision_digest,
 )
-from aelev_media_engine.source_adapters.feeds import read_feed
+from aelev_media_engine.source_adapters.feeds import FEED_CONTENT_TYPES, read_feed
 from aelev_media_engine.source_adapters.github import (
     API_ORIGIN,
     GitHubAdapter,
@@ -34,6 +34,10 @@ from aelev_media_engine.source_adapters.github import (
 )
 from aelev_media_engine.source_adapters.pages import read_web_page
 from aelev_media_engine.source_adapters.telegram import telegram_channel_address
+from aelev_media_engine.source_adapters.telegram_preview import (
+    TELEGRAM_PREVIEW_ORIGIN,
+    read_telegram_preview,
+)
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -58,7 +62,6 @@ from aelev_media_engine.worker import Handler, InvalidJobPayload, RetryJob
 SOURCE_REFRESH_KIND = "sources.refresh"
 GITHUB_CONTENT_TYPES = ("application/json", "application/vnd.github+json")
 DEFAULT_CHANGELOG = "CHANGELOG.md"
-FEED_CONTENT_TYPES = ("application/atom+xml", "application/rss+xml", "application/xml", "text/xml")
 WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 _PUBLIC_SOURCE_TYPES = (*FEED_CONTENT_TYPES, *WEB_CONTENT_TYPES)
 _GITHUB_RATE_LIMIT_FALLBACK = timedelta(minutes=1)
@@ -72,15 +75,20 @@ def normalize_external_address(value: str) -> str:
     return urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, ""))
 
 
-async def resolve_external_source(address: str) -> SourceDraft:
+async def resolve_external_source(address: str) -> tuple[SourceDraft, bool]:
     username = telegram_channel_address(address)
     if username is not None:
-        return SourceDraft(
+        draft = SourceDraft(
             adapter="telegram",
             external_id=f"@{username}",
             display_name=f"@{username}",
             url=f"https://t.me/{username}",
         )
+        try:
+            await _read_public_telegram(username, cursor=None)
+        except (ExternalRequestError, SourceAdapterError):
+            return draft, False
+        return draft, True
 
     response = await request_external(
         CredentialScope("web", "source-registration", "read"),
@@ -104,11 +112,14 @@ async def resolve_external_source(address: str) -> SourceDraft:
     else:
         await read_web_page(fetched, resolved)
         adapter = "web"
-    return SourceDraft(
-        adapter=adapter,
-        external_id="sha256:" + revision_digest(resolved),
-        display_name=urlsplit(resolved).netloc,
-        url=resolved,
+    return (
+        SourceDraft(
+            adapter=adapter,
+            external_id="sha256:" + revision_digest(resolved),
+            display_name=urlsplit(resolved).netloc,
+            url=resolved,
+        ),
+        True,
     )
 
 
@@ -190,6 +201,14 @@ def github_changelog(url: str, external_id: str) -> GitHubSource:
     return GitHubSource(parts[1], parts[2], unquote(parts[4]), unquote(parts[5]), int(external_id))
 
 
+async def _read_public_telegram(username: str, *, cursor: str | None) -> SourceBatch:
+    return await read_telegram_preview(
+        _fetch_for("telegram", f"@{username}", TELEGRAM_PREVIEW_ORIGIN, WEB_CONTENT_TYPES),
+        username,
+        cursor=cursor,
+    )
+
+
 async def _read_public_source(
     source: SourceSnapshot, *, sessions: async_sessionmaker[AsyncSession]
 ) -> SourceBatch:
@@ -199,6 +218,11 @@ async def _read_public_source(
         return await adapter.read_changelog(
             changelog, cursor=source.cursor, include_content=source.may_store
         )
+    if source.adapter == "telegram":
+        username = telegram_channel_address(source.url)
+        if username is None or source.external_id != f"@{username}":
+            raise SourceAdapterError("Ожидается подтверждённый адрес предпросмотра Telegram")
+        return await _read_public_telegram(username, cursor=source.cursor)
     url = urlsplit(source.url)
     origin = f"{url.scheme}://{url.netloc}"
     if source.adapter == "rss":

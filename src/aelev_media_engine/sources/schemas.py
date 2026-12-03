@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -157,6 +158,7 @@ class SourceImportEvent(InputModel):
         | None
     ) = None
     deleted: bool = False
+    telegram_protected_content: StrictBool | None = None
 
 
 class SourceImportBatch(InputModel):

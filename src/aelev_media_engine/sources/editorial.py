@@ -56,7 +56,7 @@ class ModelSourceAccess:
     credential_expires_at: datetime | None
 
 
-type _Metadata = tuple[Source, UUID, str, str, str, datetime | None, dict[str, object]]
+type _Metadata = tuple[Source, UUID, str, str, str, datetime | None, bool | None, dict[str, object]]
 
 
 def _eligible_metadata(now: datetime) -> Select[_Metadata]:
@@ -82,6 +82,7 @@ def _eligible_metadata(now: datetime) -> Select[_Metadata]:
             SourceRevision.url,
             SourceRevision.source_name,
             date,
+            SourceRevision.telegram_protected_content,
             SourceHistory.settings,
         )
         .join(SourceRevision, SourceRevision.source_id == Source.id)
@@ -168,12 +169,21 @@ def _can_forward(source: Source, snapshot: dict[str, object], external_id: str, 
     if username is not None and parsed.path.casefold() == f"/{username}/{message_id}":
         return True
     return source.access == SourceAccess.AUTHORIZED and (
-        parsed.path == f"/c/{str(channel.chat_id)[4:]}/{message_id}"
+        parsed.path == f"/c/{channel.mtproto_id}/{message_id}"
     )
 
 
 def _view(metadata: _Metadata) -> EditorialSource | None:
-    source, revision_id, external_id, link, source_name, published_at, snapshot = metadata
+    (
+        source,
+        revision_id,
+        external_id,
+        link,
+        source_name,
+        published_at,
+        telegram_protected_content,
+        snapshot,
+    ) = metadata
     kind = SourceKind(source.kind)
     if kind == SourceKind.DEVELOPMENT and not _github_evidence_matches(source, snapshot, link):
         return None
@@ -191,6 +201,7 @@ def _view(metadata: _Metadata) -> EditorialSource | None:
         published_at=published_at,
         expires_at=expires_at,
         can_forward=kind == SourceKind.EXTERNAL
+        and telegram_protected_content is False
         and _can_forward(source, snapshot, external_id, link),
     )
 

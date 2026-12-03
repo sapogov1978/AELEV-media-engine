@@ -30,9 +30,13 @@ class SourceRecord:
     title: str | None = None
     text: str | None = None
     deleted: bool = False
+    telegram_protected_content: bool | None = None
 
     def as_event(self) -> dict[str, object]:
-        return asdict(self)
+        event = asdict(self)
+        if self.telegram_protected_content is None:
+            del event["telegram_protected_content"]
+        return event
 
 
 @dataclass(frozen=True, slots=True)

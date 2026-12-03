@@ -110,10 +110,11 @@ async def _resolve_repository(
         raise HTTPException(502, "Не удалось проверить репозиторий через GitHub") from None
 
 
-async def _resolve_external(url: str) -> tuple[str, SourceDraft]:
+async def _resolve_external(url: str) -> tuple[str, SourceDraft, bool]:
     try:
         address = normalize_external_address(url)
-        return address, await resolve_external_source(address)
+        draft, publicly_readable = await resolve_external_source(address)
+        return address, draft, publicly_readable
     except SourceUnavailable as error:
         raise HTTPException(404, str(error)) from None
     except SourceRateLimited:
@@ -220,7 +221,7 @@ def build_source_router(
         if internal:
             draft = await _resolve_repository(owner, name, sessions=sessions)
         else:
-            _, draft = await _resolve_external(address.url)
+            _, draft, publicly_readable = await _resolve_external(address.url)
         async with editor(request, bearer, mutation=True) as (session, principal):
             if internal:
                 source = await register_source(
@@ -229,7 +230,9 @@ def build_source_router(
                 if source.access != SourceAccess.PUBLIC:
                     source = await reconfigure_internal_source(session, source.id, draft, principal)
             else:
-                source = await register_external_source(session, draft, principal)
+                source = await register_external_source(
+                    session, draft, principal, publicly_readable=publicly_readable
+                )
             return source_view(source)
 
     @router.patch(
@@ -254,7 +257,7 @@ def build_source_router(
                 *_repository_coordinates(address.url), sessions=sessions
             )
         else:
-            resolved_address, draft = await _resolve_external(address.url)
+            resolved_address, draft, publicly_readable = await _resolve_external(address.url)
         async with editor(request, bearer, mutation=True) as (session, principal):
             if internal:
                 source = await reconfigure_internal_source(
@@ -262,7 +265,13 @@ def build_source_router(
                 )
             else:
                 source = await reconfigure_external_source(
-                    session, source_id, resolved_address, draft, principal, expected_version=version
+                    session,
+                    source_id,
+                    resolved_address,
+                    draft,
+                    principal,
+                    expected_version=version,
+                    publicly_readable=publicly_readable,
                 )
             return source_view(source)
 

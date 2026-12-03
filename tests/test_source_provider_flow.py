@@ -52,7 +52,9 @@ INTERNAL_API = "/api/v1/sources/internal"
 
 
 @pytest.fixture
-async def source_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]:
+async def source_client(
+    migrated_schema: Settings, unavailable_telegram_preview: None
+) -> AsyncIterator[AsyncClient]:
     configured = migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
     app = create_app(
         configured,
@@ -426,6 +428,102 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
 
 
 @pytest.mark.postgres
+async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
+    source_client: AsyncClient,
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    headers = await _editor(source_client)
+    source_url = "https://t.me/testchan"
+    candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": source_url})
+    assert candidate.status_code == 201, candidate.text
+    source_id = UUID(candidate.json()["id"])
+    principal = await editor_principal(source_client, database_sessions)
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(permissions=frozenset({SourceOperation.REUSE})),
+            principal,
+        )
+    webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
+    date = int(time()) - 60
+    chat = {"id": -1001234567890, "type": "channel", "username": "testchan"}
+    post = {"message_id": 25, "date": date, "text": "Текст сообщения", "chat": chat}
+
+    async def receive(
+        update_id: int, message: dict[str, object], *, kind: str = "channel_post"
+    ) -> None:
+        response = await source_client.post(
+            "/webhooks/telegram", headers=webhook, json={"update_id": update_id, kind: message}
+        )
+        assert response.status_code == 202, response.text
+
+    async def tick(expected_jobs: int) -> None:
+        response = await source_client.post(
+            "/internal/tick", headers=tick_headers(uuid4(), int(time()))
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["succeeded"] == expected_jobs
+
+    await receive(400, post)
+    await _enable(source_client, str(source_id), headers)
+    await receive(401, post)
+    await tick(1)
+    content_url = "/api/v1/content"
+    inbox_url = f"{content_url}/inbox"
+    initial = (await source_client.get(inbox_url)).json()
+    assert len(initial) == 1 and initial[0]["can_forward"] is True
+
+    run_cli(migrated_schema, "alembic", "downgrade", "0011_int05_tick_batches")
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    run_cli(migrated_schema, "alembic", "check")
+    assert (await source_client.get(inbox_url)).json() == [{**initial[0], "can_forward": False}]
+
+    await receive(402, {**post, "message_id": 26, "has_protected_content": True})
+    await receive(403, {**post, "message_id": 27})
+    protected_chat = {**chat, "has_protected_content": True}
+    await receive(404, {**post, "message_id": 28, "chat": protected_chat})
+    await tick(3)
+    inbox = {item["url"]: item for item in (await source_client.get(inbox_url)).json()}
+    assert {url: item["can_forward"] for url, item in inbox.items()} == {
+        f"{source_url}/25": False,
+        f"{source_url}/26": False,
+        f"{source_url}/27": True,
+        f"{source_url}/28": False,
+    }
+
+    protected = inbox[f"{source_url}/26"]
+    request = {
+        "source_revision_id": protected["id"],
+        "language": "ru",
+        "text": "Комментарий редактора",
+        "attribution": "forward",
+    }
+    draft_url = f"{content_url}/from-source"
+    denied = await source_client.post(draft_url, headers=headers, json=request)
+    assert denied.status_code == 422
+    assert denied.json()["detail"] == "Для этого материала выберите ссылку на оригинал"
+    accepted = await source_client.post(
+        draft_url, headers=headers, json={**request, "attribution": "link"}
+    )
+    assert accepted.status_code == 201 and accepted.json()["source_url"] == protected["url"]
+    unprotected = inbox[f"{source_url}/27"]
+    forward = await source_client.post(
+        draft_url, headers=headers, json={**request, "source_revision_id": unprotected["id"]}
+    )
+    assert forward.status_code == 201, forward.text
+
+    await receive(405, {**post, "edit_date": date + 1}, kind="edited_channel_post")
+    await tick(1)
+    new_inbox = {item["url"]: item for item in (await source_client.get(inbox_url)).json()}
+    restored = new_inbox[f"{source_url}/25"]
+    assert restored["can_forward"] is True
+    assert restored["id"] != initial[0]["id"]
+    assert restored["published_at"] == initial[0]["published_at"]
+
+
+@pytest.mark.postgres
 async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_private_access(
     source_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
@@ -437,7 +535,7 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
     assert candidate.status_code == 201, candidate.text
     source_id = UUID(candidate.json()["id"])
     principal = await editor_principal(source_client, database_sessions)
-    channel_id = -1001234567890
+    channel_id = -1_000_000_000_123
     permissions = frozenset({SourceOperation.VIEW, SourceOperation.STORE})
     webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
 
@@ -525,7 +623,8 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
         )
     assert await channel_post(307) == 202
     private, _, _ = await _source_revisions(database_sessions, str(source_id))
-    assert private.url == "https://t.me/c/1234567890/307"
+    assert private.external_id == f"{channel_id}:307"
+    assert private.url == "https://t.me/c/123/307"
     assert private.text == "Содержимое канала"
 
     async with database_sessions.begin() as session:
@@ -791,3 +890,48 @@ async def test_feed_batch_is_discarded_if_editor_disables_source_during_fetch(
         assert (await get_source(session, UUID(source_id))).cursor is None
     skipped = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert skipped.json()["claimed"] == 0
+
+
+@pytest.mark.postgres
+async def test_legacy_rss_media_type_is_registered_and_polled(
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    headers = await _editor(source_client)
+    feed_url = "https://feed.example.test/news.rss"
+    media_type = "application/x-rss+xml"
+    calls: list[str] = []
+
+    async def transport(
+        operation: CredentialScope, endpoint: str, **options: object
+    ) -> ExternalResponse:
+        assert endpoint == feed_url
+        allowed_types = options["allowed_content_types"]
+        assert isinstance(allowed_types, tuple) and media_type in allowed_types
+        calls.append(operation.provider)
+        return ExternalResponse(
+            status_code=200,
+            headers={"content-type": media_type},
+            body=b'<rss version="2.0"><channel><item><guid>news-01</guid><title>News</title>'
+            b"<link>https://feed.example.test/entry</link>"
+            b"<description>Article text</description></item></channel></rss>",
+            url=feed_url,
+            content_type=media_type,
+        )
+
+    monkeypatch.setattr(source_sync, "request_external", transport)
+    candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": feed_url})
+    assert candidate.status_code == 201, candidate.text
+    source_id = candidate.json()["id"]
+    assert candidate.json()["enabled"] is False
+    await _enable(source_client, source_id, headers)
+
+    result = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert result.status_code == 200 and result.json()["succeeded"] == 2, result.text
+    assert calls == ["web", "rss"]
+    revisions = await _source_revisions(database_sessions, source_id)
+    assert len(revisions) == 1
+    assert revisions[0].external_id == "news-01"
+    assert revisions[0].prepared_at is not None
+    assert revisions[0].text is None

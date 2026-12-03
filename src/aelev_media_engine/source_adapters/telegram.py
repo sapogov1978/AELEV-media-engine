@@ -11,7 +11,8 @@ from aelev_media_engine.source_adapters.contracts import (
     text_value,
 )
 
-_CHANNEL_ID = re.compile(r"-100(?P<internal>[1-9]\d*)\Z")
+_BOT_CHANNEL_ID_OFFSET = 10**12
+_MAX_MTPROTO_CHANNEL_ID = 997_852_516_352
 _USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}\Z")
 _UPDATE_KINDS = ("channel_post", "edited_channel_post")
 
@@ -22,10 +23,14 @@ class TelegramBotChannel:
     username: str | None = None
 
     def __post_init__(self) -> None:
-        if not _CHANNEL_ID.fullmatch(str(self.chat_id)) or abs(self.chat_id) >= 2**52:
+        if type(self.chat_id) is not int or not 1 <= self.mtproto_id <= _MAX_MTPROTO_CHANNEL_ID:
             raise SourceAdapterError("Ожидается числовой ID Telegram-канала")
         if self.username is not None and not _USERNAME.fullmatch(self.username):
             raise SourceAdapterError("Некорректное публичное имя Telegram-канала")
+
+    @property
+    def mtproto_id(self) -> int:
+        return -self.chat_id - _BOT_CHANNEL_ID_OFFSET
 
 
 def telegram_channel_address(url: str) -> str | None:
@@ -92,7 +97,7 @@ def normalize_telegram_update(
         username = None
     if username and channel.username and username.casefold() != channel.username.casefold():
         username = None
-    channel_path = username or f"c/{str(channel.chat_id)[4:]}"
+    channel_path = username or f"c/{channel.mtproto_id}"
     return SourceRecord(
         external_id=f"{channel.chat_id}:{message_id}",
         revision=f"{changed_time}:{update_id}",
@@ -105,7 +110,17 @@ def normalize_telegram_update(
         )
         if include_content
         else None,
+        telegram_protected_content=_protected_content(message, chat),
     )
+
+
+def _protected_content(message: dict[str, object], chat: dict[str, object]) -> bool | None:
+    flags = (message.get("has_protected_content", False), chat.get("has_protected_content", False))
+    if any(flag is True for flag in flags):
+        return True
+    if all(flag is False for flag in flags):
+        return False
+    return None
 
 
 def _channel_message(update: dict[str, object]) -> dict[str, object] | None:

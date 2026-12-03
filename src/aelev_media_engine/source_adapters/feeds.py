@@ -15,9 +15,18 @@ from aelev_media_engine.source_adapters.contracts import (
 )
 from aelev_media_engine.source_adapters.markup import parse_html, published_time
 
-FEED_CONTENT_TYPES = ("application/rss+xml", "application/atom+xml", "application/xml", "text/xml")
+FEED_CONTENT_TYPES = (
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/xml",
+    "text/xml",
+    "application/x-rss+xml",
+)
 MAX_FEED_BYTES = 1024 * 1024
 _ATOM = "{http://www.w3.org/2005/Atom}"
+_RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+_RSS_1 = "{http://purl.org/rss/1.0/}"
+_DC_DATE = "{http://purl.org/dc/elements/1.1/}date"
 _XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 _MAX_RECORDS = 200
 
@@ -49,8 +58,11 @@ async def read_feed(
         items = channel.findall("item")
         base = _base(base, channel)
         parsed = (_rss_record(item, base, include_content=include_content) for item in items)
+    elif feed.tag == _RDF + "RDF" and feed.find(_RSS_1 + "channel") is not None:
+        items = feed.findall(_RSS_1 + "item")
+        parsed = (_rdf_record(item, base, include_content=include_content) for item in items)
     else:
-        raise SourceAdapterError("Ожидается RSS 2.0 или Atom 1.0")
+        raise SourceAdapterError("Ожидается RSS 1.0, RSS 2.0 или Atom 1.0")
 
     records = {(record.external_id, record.revision): record for record in parsed if record}
     if (items and not records) or len(records) > _MAX_RECORDS:
@@ -104,6 +116,21 @@ def _rss_record(item: ET.Element, base: str, *, include_content: bool) -> Source
     html = _text(item, "description") if include_content else None
     text = parse_html(html, include_text=True).text if html else None
     return _record(guid or link, link, published, title, text)
+
+
+def _rdf_record(item: ET.Element, base: str, *, include_content: bool) -> SourceRecord | None:
+    record_base = _base(base, item)
+    link_field = item.find(_RSS_1 + "link")
+    link_base = _base(record_base, link_field) if link_field is not None else record_base
+    identity = _link(record_base, item.get(_RDF + "about"))
+    link = _link(link_base, _text(item, _RSS_1 + "link")) or identity
+    if link is None:
+        return None
+    title = _text(item, _RSS_1 + "title")
+    published = published_time(_text(item, _DC_DATE))
+    html = _text(item, _RSS_1 + "description") if include_content else None
+    text = parse_html(html, include_text=True).text if html else None
+    return _record(identity or link, link, published, title, text)
 
 
 def _atom_record(item: ET.Element, base: str, *, include_content: bool) -> SourceRecord | None:
