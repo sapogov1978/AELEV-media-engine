@@ -168,6 +168,18 @@ async def test_preview_malformed_page_is_distinct_from_confirmed_unavailable_sou
     assert not isinstance(caught.value, SourceUnavailable)
 
 
+async def test_preview_keeps_source_available_when_only_an_older_page_fails() -> None:
+    initial = await read_telegram_preview(_Fetch(_page(100, 101)), "mql5ru")
+    fetch = _Fetch(
+        _page(200, older=200),
+        _response("", status=404, url=f"{_URL}?before=200"),
+    )
+    with pytest.raises(SourceAdapterError, match="не вернул предыдущую страницу") as caught:
+        await read_telegram_preview(fetch, "mql5ru", cursor=initial.next_cursor)
+    assert not isinstance(caught.value, SourceUnavailable)
+    assert fetch.requests == [_URL, f"{_URL}?before=200"]
+
+
 async def test_preview_rejects_a_cursor_from_another_username_before_fetching() -> None:
     initial = await read_telegram_preview(_Fetch(_page(100)), "mql5ru")
     fetch = _Fetch()

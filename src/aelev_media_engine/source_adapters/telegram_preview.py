@@ -90,6 +90,8 @@ class _Preview(HTMLParser):
                 raise SourceAdapterError("Дата Telegram относится к другому посту")
             self._date_link = True
         if tag == "time" and self._date_link:
+            if self._time is not None:
+                raise SourceAdapterError("Повторная дата публикации Telegram")
             self._time = published_time(fields.get("datetime"))
             if self._time is None:
                 raise SourceAdapterError("Некорректная дата публикации Telegram")
@@ -162,6 +164,9 @@ async def _read_page(fetch: Fetch, username: str, before: int | None) -> _Previe
     if response.status_code == 429:
         raise SourceRateLimited(_retry_at(response))
     body = checked_body(response, max_bytes=_MAX_PAGE_BYTES)
+    content_type = (response.header("content-type") or "text/html").split(";", 1)[0]
+    if content_type.strip().lower() != "text/html":
+        raise SourceAdapterError("Ожидается HTML предпросмотра Telegram")
     page = _Preview(username)
     try:
         page.feed(body.decode("utf-8-sig"))
@@ -169,7 +174,7 @@ async def _read_page(fetch: Fetch, username: str, before: int | None) -> _Previe
         page.validate(response.url, before)
     except SourceAdapterError:
         raise
-    except (AssertionError, UnicodeError, ValueError) as error:
+    except (AssertionError, ValueError) as error:
         raise SourceAdapterError("Некорректная разметка предпросмотра Telegram") from error
     return page
 
@@ -178,8 +183,10 @@ def _cursor_anchors(username: str, cursor: str | None) -> dict[int, datetime]:
     if cursor is None:
         return {}
     try:
+        if len(cursor) > 1024:
+            raise ValueError
         channel, *items = cursor.split("|", maxsplit=_ANCHORS + 1)
-        if channel != f"v1:{username}" or not 1 <= len(items) <= _ANCHORS or len(cursor) > 1024:
+        if channel != f"v1:{username}" or not 1 <= len(items) <= _ANCHORS:
             raise ValueError
         anchors: dict[int, datetime] = {}
         for item in items:
@@ -204,7 +211,12 @@ async def read_telegram_preview(
     posts: dict[int, datetime] = {}
     before = None
     for _ in range(_MAX_PAGES):
-        page = await _read_page(fetch, username, before)
+        try:
+            page = await _read_page(fetch, username, before)
+        except SourceUnavailable as error:
+            if before is None:
+                raise
+            raise SourceAdapterError("Telegram не вернул предыдущую страницу канала") from error
         common = anchors.keys() & page.posts.keys()
         if any(anchors[number] != page.posts[number] for number in common):
             raise SourceAdapterError("Предпросмотр Telegram не совпадает с историей источника")
