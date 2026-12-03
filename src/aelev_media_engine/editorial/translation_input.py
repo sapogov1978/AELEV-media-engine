@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.editorial.review import current_translation_approval
 from aelev_media_engine.editorial.service import (
     DraftConflict,
     _current_revision,
@@ -37,6 +38,10 @@ async def translation_input(
     session: AsyncSession, job: TranslationJob, *, lock: bool = False
 ) -> TranslationInput | None:
     """Закрепить действующую пару ревизий в транзакции вызывающего кода."""
+    approval_id = job.approval_id
+    if approval_id is None:
+        return None
+
     reference = (
         await session.execute(select(Draft.source_revision_id).where(Draft.id == job.draft_id))
     ).one_or_none()
@@ -61,6 +66,7 @@ async def translation_input(
         draft is None
         or draft.source_revision_id != source_revision_id
         or draft.language == job.target_language
+        or not await current_translation_approval(session, draft, approval_id)
     ):
         return None
 

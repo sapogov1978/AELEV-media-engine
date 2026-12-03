@@ -7,6 +7,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import editorial_client as editorial_client
+from test_editorial_translation import _accept_original
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial.translation import TranslationRequest, TranslationResult
@@ -135,7 +136,9 @@ async def _sourced_draft(
         json={"language": "ru", "text": _COMMENT, "source_revision_id": str(revision_id)},
     )
     assert created.status_code == 201, created.text
-    return f"{_CONTENT}/{created.json()['id']}", source_id, editor
+    url = f"{_CONTENT}/{created.json()['id']}"
+    await _accept_original(client, sessions, url)
+    return url, source_id, editor
 
 
 @pytest.mark.parametrize(("observed_model", "current_model"), [(False, True), (True, False)])
@@ -201,6 +204,9 @@ async def test_translation_of_manual_link_contains_only_editorial_comment(
         json={"url": _SOURCE_URL, "language": "ru", "text": _COMMENT, "source_name": _SOURCE_TITLE},
     )
     assert created.status_code == 201, created.text
+    await _accept_original(
+        editorial_client, database_sessions, f"{_CONTENT}/{created.json()['id']}"
+    )
     provider = _Provider()
     result = await run_batch(database_sessions, build_job_handlers(provider))
     assert result.succeeded == 2

@@ -366,8 +366,5 @@ async def test_review_upgrade_preserves_existing_draft(postgres_schema: Settings
         review = await client.get(url + "/review")
         assert review.status_code == 200, review.text
         assert review.json()["decision"] is None
-        scheduled = await client.post(
-            url + "/translations", headers=csrf(client), json={"version": 1}
-        )
-        assert scheduled.status_code == 202, scheduled.text
-        assert len(scheduled.json()["job_ids"]) == 2
+        assert review.json()["stage"] == "original"
+        assert review.json()["original_decision"] is None

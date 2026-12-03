@@ -21,7 +21,6 @@ from aelev_media_engine.editorial.service import (
     list_drafts,
     list_revisions,
     replay_sourced_draft,
-    request_translations,
 )
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
@@ -70,16 +69,6 @@ class FromSourceInput(TextInput):
 
 class EditInput(TextInput):
     version: Annotated[int, Field(ge=1)]
-
-
-class TranslationsInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
-
-    version: Annotated[int, Field(ge=1, description="Текущая версия из ответа черновика.")]
-
-
-class TranslationTasks(BaseModel):
-    job_ids: list[UUID]
 
 
 class DraftSummary(BaseModel):
@@ -324,24 +313,6 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 text=data.text,
             )
             return await _draft_view(session, draft)
-
-    @router.post(
-        "/{draft_id:uuid}/translations",
-        status_code=202,
-        summary="Подготовить отсутствующие переводы",
-        openapi_extra=json_request_body(TranslationsInput),
-    )
-    async def prepare_translations(
-        request: Request, draft_id: UUID, bearer: BearerCredentials
-    ) -> TranslationTasks:
-        async with actor(request, bearer, mutation=True) as (session, principal):
-            data = await read_json_request(
-                request, TranslationsInput, invalid_detail=_INVALID_REQUEST
-            )
-            jobs = await request_translations(
-                session, principal, draft_id, expected_version=data.version, request_id=uuid4()
-            )
-            return TranslationTasks(job_ids=[job.id for job in jobs])
 
     @router.get("/{draft_id:uuid}/revisions", summary="История версий текста")
     async def history(

@@ -1,17 +1,24 @@
+import json
 from datetime import timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import editor_principal
+from conftest import editor_principal, run_cli
 from httpx import AsyncClient
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import _author
 from test_editorial_api import editorial_client as editorial_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
-from aelev_media_engine.editorial.review import record_fact_check
-from aelev_media_engine.editorial.review_models import CheckVerdict, FactCheckFinding
+from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.editorial.review import current_translation_approval, record_fact_check
+from aelev_media_engine.editorial.review_models import (
+    CheckVerdict,
+    FactCheckFinding,
+)
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -89,6 +96,28 @@ def _input(review: dict[str, Any], decision: str = "accepted", **fields: Any) ->
     }
 
 
+async def _accept_original(
+    client: AsyncClient, url: str, preview: dict[str, Any], **fields: Any
+) -> dict[str, Any]:
+    assert preview["stage"] == "original"
+    response = await client.post(url, headers=csrf(client), json=_input(preview, **fields))
+    assert response.status_code == 200, response.text
+    snapshot: dict[str, Any] = response.json()
+    assert snapshot["stage"] == "localized"
+    assert snapshot["original_decision"]["decision"] == "accepted"
+    assert snapshot["decision"] is None
+    return snapshot
+
+
+async def _translation_allowed(
+    sessions: async_sessionmaker[AsyncSession], draft_id: str, approval_id: str
+) -> bool:
+    async with sessions.begin() as session:
+        draft = await session.get(Draft, UUID(draft_id), with_for_update={"read": True})
+        assert draft is not None
+        return await current_translation_approval(session, draft, UUID(approval_id))
+
+
 @pytest.mark.parametrize("kind", ["own", "external"])
 async def test_required_reviews_check_each_current_language(
     editorial_client: AsyncClient,
@@ -114,7 +143,8 @@ async def test_required_reviews_check_each_current_language(
     assert response.status_code == 200, response.text
     initial = response.json()
     assert initial["draft_id"] == draft["id"] and initial["version"] == 1
-    assert initial["decision"] is None
+    assert initial["stage"] == "original"
+    assert initial["original_decision"] is None and initial["decision"] is None
     assert initial["languages"]["ru"]["text"] == material["text"]
     assert initial["languages"]["en"]["text"] is None
     assert {language: item["state"] for language, item in initial["languages"].items()} == {
@@ -124,12 +154,23 @@ async def test_required_reviews_check_each_current_language(
     }
     assert (await client.post(url, headers=csrf(client), json=_input(initial))).status_code == 409
 
+    await _record(database_sessions, initial, "ru", CheckVerdict.PASSED)
+    original = (await client.get(url)).json()
+    assert (await client.post(url, headers=csrf(client), json=_input(initial))).status_code == 409
+    approval = await _accept_original(client, url, original)
+    approval_id = approval["original_decision"]["id"]
+    assert await _translation_allowed(database_sessions, draft["id"], approval_id)
+    assert (await client.post(url, headers=csrf(client), json=_input(original))).status_code == 409
+    assert (await client.post(url, headers=csrf(client), json=_input(approval))).status_code == 409
     await _translate(client, draft)
     translations = (await client.get(url)).json()
-    assert all(item["state"] == "pending" for item in translations["languages"].values())
+    assert translations["stage"] == "localized"
+    assert translations["original_decision"]["id"] == approval_id
+    assert await _translation_allowed(database_sessions, draft["id"], approval_id)
+    assert translations["languages"]["ru"]["state"] == "passed"
     for language, text in _TRANSLATIONS.items():
+        assert translations["languages"][language]["state"] == "pending"
         assert translations["languages"][language]["text"] == text
-    await _record(database_sessions, translations, "ru", CheckVerdict.PASSED)
     await _record(database_sessions, translations, "en", CheckVerdict.PASSED)
     failed_id = await _record(database_sessions, translations, "sr-Latn", CheckVerdict.FAILED)
     failed = (await client.get(url)).json()
@@ -181,6 +222,7 @@ async def test_required_reviews_check_each_current_language(
     assert updated["version"] == accepted_view["version"]
     assert updated["review_token"] != accepted_view["review_token"]
     assert updated["decision"] is None
+    assert updated["original_decision"]["id"] == approval_id
     assert updated["languages"]["sr-Latn"]["state"] == "passed"
     assert (
         await client.post(url, headers=csrf(client), json=_input(updated, "rejected"))
@@ -190,15 +232,33 @@ async def test_required_reviews_check_each_current_language(
     )
     assert rejected.status_code == 200, rejected.text
     assert rejected.json()["decision"]["decision"] == "rejected"
+    assert not await _translation_allowed(database_sessions, draft["id"], approval_id)
+
+    await _record(database_sessions, translations, "ru", CheckVerdict.WARNING)
+    new_original = (await client.get(url)).json()
+    assert new_original["stage"] == "original"
+    assert new_original["original_decision"] is None and new_original["decision"] is None
+    assert (
+        await client.post(url, headers=csrf(client), json=_input(new_original))
+    ).status_code == 409
+    refreshed = await _accept_original(
+        client, url, new_original, reason="Сверено после новой проверки."
+    )
+    refreshed_id = refreshed["original_decision"]["id"]
+    assert refreshed_id != approval_id
+    assert not await _translation_allowed(database_sessions, draft["id"], approval_id)
+    assert await _translation_allowed(database_sessions, draft["id"], refreshed_id)
 
     changed = await client.patch(
         f"{_CONTENT}/{draft['id']}",
         headers=csrf(client),
-        json={"version": updated["version"], "language": "ru", "text": "Обновлённый текст."},
+        json={"version": refreshed["version"], "language": "ru", "text": "Обновлённый текст."},
     )
     assert changed.status_code == 200, changed.text
     after_edit = (await client.get(url)).json()
-    assert after_edit["decision"] is None
+    assert after_edit["stage"] == "original"
+    assert after_edit["original_decision"] is None and after_edit["decision"] is None
+    assert not await _translation_allowed(database_sessions, draft["id"], refreshed_id)
     assert {language: item["state"] for language, item in after_edit["languages"].items()} == {
         "ru": "pending",
         "en": "stale",
@@ -235,7 +295,7 @@ async def test_draft_review_respects_browser_and_writer_permissions(
     assert result.status_code == 200, result.text
 
 
-async def test_development_review_allows_optional_fact_check_after_translation(
+async def test_development_original_approval_allows_translation_without_fact_check(
     editorial_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -297,10 +357,70 @@ async def test_development_review_allows_optional_fact_check_after_translation(
     url = f"{_CONTENT}/{draft['id']}/review"
     initial = (await client.get(url)).json()
     assert initial["languages"]["ru"]["state"] == "optional"
-    assert (await client.post(url, headers=csrf(client), json=_input(initial))).status_code == 409
+    approval = await _accept_original(client, url, initial)
+    assert (await client.post(url, headers=csrf(client), json=_input(approval))).status_code == 409
     await _translate(client, draft)
     translated = (await client.get(url)).json()
     assert {item["state"] for item in translated["languages"].values()} == {"optional"}
     accepted = await client.post(url, headers=csrf(client), json=_input(translated))
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["decision"]["decision"] == "accepted"
+
+
+async def test_existing_exact_localized_decision_remains_current(
+    editorial_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    migrated_schema: Settings,
+) -> None:
+    client = editorial_client
+    await _login_owner(client)
+    created = await client.post(
+        _CONTENT, headers=csrf(client), json={"language": "ru", "text": "Материал."}
+    )
+    assert created.status_code == 201, created.text
+    draft = created.json()
+    await _translate(client, draft)
+
+    url = f"{_CONTENT}/{draft['id']}/review"
+    preview = (await client.get(url)).json()
+    report_ids = [
+        await _record(database_sessions, preview, language.value, CheckVerdict.PASSED)
+        for language in Language
+    ]
+    editor = await editor_principal(client, database_sessions)
+    legacy_id = uuid4()
+    run_cli(migrated_schema, "alembic", "downgrade", "0009_editorial_translation")
+    async with database_sessions.begin() as session:
+        await session.execute(
+            sql_text(
+                """
+                INSERT INTO editorial_reviews (
+                    id, draft_id, editor_id, draft_version, decision,
+                    revision_ids, report_ids, created_at
+                ) VALUES (
+                    :id, :draft_id, :editor_id, :draft_version, 'accepted',
+                    CAST(:revision_ids AS jsonb), CAST(:report_ids AS jsonb), :created_at
+                )
+                """
+            ),
+            {
+                "id": legacy_id,
+                "draft_id": UUID(draft["id"]),
+                "editor_id": editor.actor_id,
+                "draft_version": preview["version"],
+                "revision_ids": json.dumps(
+                    [preview["languages"][language.value]["revision_id"] for language in Language]
+                ),
+                "report_ids": json.dumps(report_ids),
+                "created_at": utc_now(),
+            },
+        )
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    run_cli(migrated_schema, "alembic", "check")
+
+    preserved = (await client.get(url)).json()
+    assert preserved["stage"] == "localized"
+    assert preserved["original_decision"] is None
+    assert preserved["decision"]["id"] == str(legacy_id)
+    assert preserved["decision"]["decision"] == "accepted"
+    assert not await _translation_allowed(database_sessions, draft["id"], str(legacy_id))
