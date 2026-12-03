@@ -288,10 +288,11 @@ async def _reserve(
     ):
         raise InvalidJobPayload("Согласованный материал прежней попытки изменился")
     adapter = _adapter(adapters, resolved.adapter_key, request, publish=True)
+    destination_digest = sha256(intent.destination_url.encode()).digest()
     occupied = await session.scalar(
         select(AutomaticDeliveryAttempt.id).where(
             AutomaticDeliveryAttempt.draft_id == intent.draft_id,
-            AutomaticDeliveryAttempt.destination_id == intent.destination_id,
+            AutomaticDeliveryAttempt.destination_url_digest == destination_digest,
             AutomaticDeliveryAttempt.destination_url == intent.destination_url,
             AutomaticDeliveryAttempt.intent_id != intent.id,
             AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
@@ -307,7 +308,7 @@ async def _reserve(
             draft_id=intent.draft_id,
             destination_id=intent.destination_id,
             destination_url=intent.destination_url,
-            destination_url_digest=sha256(intent.destination_url.encode()).digest(),
+            destination_url_digest=destination_digest,
             adapter_key=resolved.adapter_key,
             request_snapshot=cast(dict[str, object], _REQUEST.dump_python(request, mode="json")),
             state="reserved",

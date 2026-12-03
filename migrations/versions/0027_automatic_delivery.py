@@ -78,14 +78,14 @@ def upgrade() -> None:
     op.create_index(
         "uq_automatic_attempt_occupied_account",
         _ATTEMPTS,
-        ["draft_id", "destination_id", "destination_url_digest"],
+        ["draft_id", "destination_url_digest"],
         unique=True,
         postgresql_where=sa.text("state IN ('reserved', 'accepted', 'unknown', 'published')"),
     )
     op.create_index(
         "uq_automatic_attempt_published_reference",
         _ATTEMPTS,
-        ["destination_id", "destination_url_digest", "provider_reference"],
+        ["destination_url_digest", "provider_reference"],
         unique=True,
         postgresql_where=sa.text("state = 'published'"),
     )

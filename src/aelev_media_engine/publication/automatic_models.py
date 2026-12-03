@@ -53,14 +53,12 @@ class AutomaticDeliveryAttempt(Base):
         Index(
             "uq_automatic_attempt_occupied_account",
             "draft_id",
-            "destination_id",
             "destination_url_digest",
             unique=True,
             postgresql_where=text("state IN ('reserved', 'accepted', 'unknown', 'published')"),
         ),
         Index(
             "uq_automatic_attempt_published_reference",
-            "destination_id",
             "destination_url_digest",
             "provider_reference",
             unique=True,

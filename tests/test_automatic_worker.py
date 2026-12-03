@@ -42,6 +42,7 @@ from aelev_media_engine.publication.automatic_worker import (
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.security.models import SecurityAudit
 from aelev_media_engine.worker import BatchResult, run_batch
 
 pytestmark = pytest.mark.postgres
@@ -221,6 +222,89 @@ async def test_ordinary_delivery_requires_exact_absence_before_reusing_its_key(
             (1, "absent"),
             (2, "accepted"),
             (2, "published"),
+        ]
+
+
+async def test_automatic_delivery_rejects_same_account_under_another_destination(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+) -> None:
+    first_id = await _prepare_intent(editorial_client, database_sessions)
+    platform = await _register(editorial_client, _platform("Другая площадка", "editorial"))
+    target = next(item for item in platform["destinations"] if item["language"] == "en")
+    alias_id = uuid4()
+    adapter = _Publisher()
+    adapter.observations = deque(["published"])
+
+    async def admit(
+        _session: AsyncSession,
+        intent: AutomaticDeliveryIntent,
+        *,
+        attempt_id: UUID,
+        now: datetime,
+        automatic_adapter_keys: Set[str],
+    ) -> AutomaticDeliveryAdmission:
+        assert "fixture" in automatic_adapter_keys
+        assert intent.scheduled_at is not None and intent.scheduled_at <= now
+        return AutomaticDeliveryAdmission(
+            "fixture",
+            AutomaticDeliveryRequest(
+                attempt_id=attempt_id,
+                route_id=intent.route_id,
+                destination_id=intent.destination_id,
+                destination_url=intent.destination_url,
+                language=Language.EN,
+                credential_ref="ref:en",
+                title=None,
+                text="Одна версия текста для одного аккаунта.",
+            ),
+        )
+
+    handlers = {
+        AUTOMATIC_DELIVERY_KIND: build_automatic_delivery_handler({"fixture": adapter}, admit=admit)
+    }
+    assert (await run_batch(database_sessions, handlers, max_jobs=1)).failed == 1
+    async with database_sessions.begin() as session:
+        original = await session.get_one(AutomaticDeliveryIntent, first_id)
+        assert original.destination_id != UUID(target["id"])
+        assert original.destination_url == target["url"]
+        now = utc_now() - timedelta(seconds=1)
+        route = await propose_control_route(
+            session, UUID(target["id"]), adapter_key="fixture", credential_ref="ref:en", now=now
+        )
+        await session.flush()
+        session.add(
+            AutomaticDeliveryIntent(
+                id=alias_id,
+                draft_id=original.draft_id,
+                approval_id=original.approval_id,
+                destination_id=route.destination_id,
+                route_id=route.id,
+                destination_url=target["url"],
+                scheduled_at=now,
+            )
+        )
+        await enqueue_automatic_delivery(session, alias_id, scheduled_at=now)
+
+    # Исход первой отправки ещё неизвестен. Другое назначение того же аккаунта блокируется.
+    assert (await run_batch(database_sessions, handlers, max_jobs=1)).failed == 1
+    await _make_ready(database_sessions)
+    assert (await run_batch(database_sessions, handlers, max_jobs=1)).succeeded == 1
+    assert len(adapter.sent) == len(adapter.checked) == 1
+    async with database_sessions() as session:
+        first = await get_automatic_delivery_status(session, first_id)
+        assert first.attempt_state == "published" and first.send_number == 1
+        alias = await get_automatic_delivery_status(session, alias_id)
+        assert alias.attempt_id is None and alias.job_state is JobState.DEAD_LETTER
+        audits = await session.scalars(
+            select(SecurityAudit.action)
+            .where(SecurityAudit.action.startswith("publication.automatic_"))
+            .order_by(SecurityAudit.occurred_at)
+        )
+        assert list(audits) == [
+            "publication.automatic_reserved",
+            "publication.automatic_unknown",
+            "publication.automatic_published",
         ]
 
 
