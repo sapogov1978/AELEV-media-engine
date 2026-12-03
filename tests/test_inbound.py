@@ -21,8 +21,8 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings, WebhookCallback, build_inbound_router
 from aelev_media_engine.inbound_models import InboundEvent, InboundTickBatch
-from aelev_media_engine.job_handlers import JOB_HANDLERS, PROBE_KIND
-from aelev_media_engine.job_models import Job, JobState
+from aelev_media_engine.job_handlers import JOB_HANDLERS, PROBE_KIND, database_probe
+from aelev_media_engine.job_models import AttemptState, Job, JobAttempt, JobState
 from aelev_media_engine.jobs import ExhaustedJob, Lease, claim_next, enqueue
 from aelev_media_engine.worker import (
     BatchProgress,
@@ -495,33 +495,50 @@ async def test_tick_busy_response_and_reacquisition_after_abandonment(
     started = asyncio.Event()
     now = NOW
 
-    async def paused_batch(*args: Any, **kwargs: Any) -> BatchResult:
-        started.set()
-        await asyncio.Future[None]()
+    async def delayed_claim(*args: Any, **kwargs: Any) -> BatchResult:
+        nonlocal now
+        if not started.is_set():
+            now += timedelta(seconds=1.25)
         return await original_batch(*args, **kwargs)
 
-    monkeypatch.setattr(inbound, "run_batch", paused_batch)
+    async def paused_handler(session: AsyncSession, lease: Lease) -> None:
+        if not started.is_set():
+            started.set()
+            await asyncio.Future[None]()
+        await database_probe(session, lease)
+
+    monkeypatch.setattr(inbound, "run_batch", delayed_claim)
     monkeypatch.setattr(inbound, "_TICK_REPLAY_WAIT_SECONDS", 0.05)
     tick_id = str(uuid4())
-    async with _client(_settings(), migrated_schema, clock=lambda: now) as client:
+    async with _client(
+        _settings(), migrated_schema, clock=lambda: now, job_handlers={PROBE_KIND: paused_handler}
+    ) as client:
         active = asyncio.create_task(client.post("/internal/tick", headers=_tick_headers(tick_id)))
         try:
             await asyncio.wait_for(started.wait(), timeout=2)
+            now = NOW + timedelta(seconds=3.5)
             busy = await client.post("/internal/tick", headers=_tick_headers(tick_id))
             assert busy.status_code == 503 and "уже обрабатывается" in busy.json()["detail"]
+            assert busy.headers["Retry-After"] == "58"
         finally:
             active.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await active
         abandoned = await _progress(database_sessions)
-        assert abandoned.lease_expires_at is not None and abandoned.lease_expires_at > NOW
-        now = abandoned.lease_expires_at + timedelta(seconds=1)
-        monkeypatch.setattr(inbound, "run_batch", original_batch)
+        assert abandoned.lease_expires_at == NOW + timedelta(seconds=61.25)
+        assert abandoned.completed_at is None
+        now += timedelta(seconds=int(busy.headers["Retry-After"]))
         retry = await client.post(
             "/internal/tick", headers=_tick_headers(tick_id, drift=int((now - NOW).total_seconds()))
         )
     assert retry.status_code == 200 and retry.json()["succeeded"] == 1
     assert (await _progress(database_sessions)).completed_at == now
+    async with database_sessions() as session:
+        attempts = (await session.scalars(select(JobAttempt).order_by(JobAttempt.number))).all()
+        assert [attempt.state for attempt in attempts] == [
+            AttemptState.EXPIRED,
+            AttemptState.SUCCEEDED,
+        ]
 
 
 @pytest.mark.postgres

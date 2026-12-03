@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from math import ceil
 from typing import Literal, Self, cast
 from uuid import UUID, uuid4
 
@@ -22,7 +23,7 @@ from starlette.requests import ClientDisconnect
 
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
-from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.jobs import Lease, as_utc, utc_now
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
@@ -34,7 +35,8 @@ BODY_TIMEOUT_SECONDS = 10.0
 EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
 _TICK_REPLAY_WAIT_SECONDS = 1.0
 _TICK_REPLAY_POLL_SECONDS = 0.1
-_TICK_LEASE_MARGIN_SECONDS = 30.0
+_TICK_LEASE_MARGIN = timedelta(seconds=30)
+_TICK_JOB_LEASE = timedelta(seconds=60)
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +101,12 @@ class TickLease:
 
 
 class TickState(StrEnum):
-    BUSY = "busy"
     COMPLETED = "completed"
+
+
+@dataclass(frozen=True, slots=True)
+class TickBusy:
+    lease_expires_at: datetime
 
 
 class TickLeaseLost(RuntimeError):
@@ -173,10 +179,15 @@ def build_inbound_router(
             raise HTTPException(503, "Журнал входящих событий недоступен") from None
         if lease is TickState.COMPLETED:
             return TickResponse(status="duplicate")
-        if lease is TickState.BUSY:
-            raise HTTPException(503, "Сигнал планировщика уже обрабатывается")
+        if isinstance(lease, TickBusy):
+            remaining = (lease.lease_expires_at - as_utc(clock())).total_seconds()
+            raise HTTPException(
+                503,
+                "Сигнал планировщика уже обрабатывается",
+                headers={"Retry-After": str(max(1, ceil(remaining)))},
+            )
 
-        async def checkpoint(session: AsyncSession, progress: BatchProgress) -> None:
+        async def checkpoint(session: AsyncSession, progress: BatchProgress | Lease) -> None:
             await _checkpoint_tick(session, lease, progress, as_utc(clock()))
 
         try:
@@ -185,6 +196,7 @@ def build_inbound_router(
                 job_handlers,
                 max_jobs=lease.jobs_left,
                 max_seconds=settings.tick_max_seconds,
+                lease_for=_TICK_JOB_LEASE,
                 clock=clock,
                 schedule_due=enqueue_due_polls,
                 checkpoint=checkpoint,
@@ -341,7 +353,7 @@ async def _claim_tick(
     tick_id: str,
     accepted_at: datetime,
     clock: Clock,
-) -> TickLease | TickState:
+) -> TickLease | TickState | TickBusy:
     async with sessions.begin() as session:
         created = await _insert_event(
             session, "tick", tick_id, "tick", EMPTY_BODY_SHA256, accepted_at
@@ -362,10 +374,10 @@ async def _claim_tick(
                 return TickState.COMPLETED
         now = as_utc(clock())
         if batch.lease_expires_at is not None and batch.lease_expires_at > now:
-            return TickState.BUSY
+            return TickBusy(batch.lease_expires_at)
         token = batch.lease_token = uuid4()
-        batch.lease_expires_at = now + timedelta(
-            seconds=settings.tick_max_seconds + _TICK_LEASE_MARGIN_SECONDS
+        batch.lease_expires_at = (
+            now + timedelta(seconds=settings.tick_max_seconds) + _TICK_LEASE_MARGIN
         )
         return TickLease(batch.event_id, token, batch.jobs_left)
 
@@ -376,11 +388,11 @@ async def _wait_for_tick(
     tick_id: str,
     accepted_at: datetime,
     clock: Clock,
-) -> TickLease | TickState:
+) -> TickLease | TickState | TickBusy:
     lease = await _claim_tick(sessions, settings, tick_id, accepted_at, clock)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _TICK_REPLAY_WAIT_SECONDS
-    while lease is TickState.BUSY and loop.time() < deadline:
+    while isinstance(lease, TickBusy) and loop.time() < deadline:
         await asyncio.sleep(min(_TICK_REPLAY_POLL_SECONDS, max(0, deadline - loop.time())))
         lease = await _claim_tick(sessions, settings, tick_id, accepted_at, clock)
     return lease
@@ -389,7 +401,7 @@ async def _wait_for_tick(
 async def _checkpoint_tick(
     session: AsyncSession,
     lease: TickLease,
-    progress: BatchProgress,
+    progress: BatchProgress | Lease,
     now: datetime,
     *,
     allow_completed: bool = False,
@@ -404,7 +416,8 @@ async def _checkpoint_tick(
         or batch.lease_expires_at <= now
     ):
         raise TickLeaseLost
-    if progress is BatchProgress.CLAIM:
+    if isinstance(progress, Lease):
+        batch.lease_expires_at = max(batch.lease_expires_at, progress.expires_at)
         return
     if progress is BatchProgress.DRAINED or batch.jobs_left == 1:
         batch.completed_at = now

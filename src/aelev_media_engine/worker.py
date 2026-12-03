@@ -24,7 +24,7 @@ type Handler = Callable[[AsyncSession, Lease], Awaitable[None]]
 type Clock = Callable[[], datetime]
 type ScheduleDue = Callable[[AsyncSession, datetime, int], Awaitable[None]]
 type Prepare = Callable[[async_sessionmaker[AsyncSession], Lease], Awaitable[Handler]]
-type Checkpoint = Callable[[AsyncSession, BatchProgress], Awaitable[None]]
+type Checkpoint = Callable[[AsyncSession, BatchProgress | Lease], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,6 @@ class RetryJob(RuntimeError):
 
 
 class BatchProgress(StrEnum):
-    CLAIM = "claim"
     STEP = "step"
     DRAINED = "drained"
 
@@ -105,7 +104,7 @@ async def run_batch(
                         elif isinstance(claimed, ExhaustedJob):
                             await checkpoint(session, BatchProgress.STEP)
                         else:
-                            await checkpoint(session, BatchProgress.CLAIM)
+                            await checkpoint(session, claimed)
                 if claimed is None:
                     break
                 if isinstance(claimed, ExhaustedJob):

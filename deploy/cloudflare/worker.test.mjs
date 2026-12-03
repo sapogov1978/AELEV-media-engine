@@ -103,6 +103,61 @@ test("ограничивает число попыток при повторяю
   assert.equal(calls, 3);
 });
 
+test("после обрыва соединения дожидается аренды с тем же ID", async () => {
+  let invoked = scheduled;
+  const ids = [];
+  const delays = [];
+  const result = await runTick(scheduled, env, {
+    now: () => invoked,
+    wait: async (delay) => {
+      delays.push(delay);
+      invoked += delay;
+    },
+    fetcher: async (url, options) => {
+      ids.push(verifyRequest(url, options, invoked));
+      if (ids.length === 1) throw new Error("неопределённый результат соединения");
+      if (ids.length === 2) {
+        return new Response(null, { status: 503, headers: { "Retry-After": "58" } });
+      }
+      return Response.json({ status: "processed", ...counters, timed_out: false });
+    },
+  });
+  assert.deepEqual(delays, [2000, 58000]);
+  assert.deepEqual(ids, [result.tick_id, result.tick_id, result.tick_id]);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.succeeded, 1);
+});
+
+test("не ждёт Retry-After, который исчерпал бы общий таймаут", async () => {
+  let invoked = scheduled;
+  let calls = 0;
+  await assert.rejects(runTick(scheduled, env, {
+    now: () => invoked,
+    wait: async () => assert.fail("аренда не помещается в общий таймаут"),
+    fetcher: async () => {
+      calls++;
+      invoked += 100_000;
+      return new Response(null, { status: 503, headers: { "Retry-After": "50" } });
+    },
+  }), { message: "tick_http_503" });
+  assert.equal(calls, 1);
+});
+
+test("игнорирует неоднозначное Retry-After и сохраняет обычную задержку", async () => {
+  let calls = 0;
+  const result = await runTick(scheduled, env, {
+    wait: async (delay) => assert.equal(delay, 2000),
+    fetcher: async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(null, { status: 503, headers: { "Retry-After": "60, 30" } });
+      }
+      return Response.json({ status: "processed", ...counters, timed_out: false });
+    },
+  });
+  assert.equal(result.attempts, 2);
+});
+
 test("завершает повтор на duplicate и сохраняет нулевые счётчики сервера", async () => {
   const none = { claimed: 0, succeeded: 0, failed: 0, exhausted: 0, lost_lease: 0 };
   let calls = 0;
@@ -154,9 +209,15 @@ test("отклоняет HTML при пробуждении, ошибку HTTP �
 });
 
 test("скрывает детали сетевой ошибки и отклоняет ненастроенный адрес до запроса", async () => {
-  await assert.rejects(runTick(scheduled, env, { fetcher: async () => {
-    throw new Error("details from transport");
-  } }), { message: "tick_request_failed" });
+  let networkCalls = 0;
+  await assert.rejects(runTick(scheduled, env, {
+    wait: async () => {},
+    fetcher: async () => {
+      networkCalls++;
+      throw new Error("details from transport");
+    },
+  }), { message: "tick_request_failed" });
+  assert.equal(networkCalls, 3);
   let calls = 0;
   const fetcher = async () => { calls += 1; };
   for (const url of ["", "http://pilot.invalid/internal/tick",

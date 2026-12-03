@@ -104,15 +104,22 @@ export async function runTick(scheduledTime, env, {
         },
       });
     } catch {
-      throw new Error("tick_request_failed");
+      response = undefined;
     }
-    const delayMs = retryDelaysMs[attempts - 1];
-    if (response.status !== 503 || delayMs === undefined ||
-        now() - requestStartedAt + delayMs >= timeoutMs) break;
-    await response.body?.cancel().catch(() => {});
+    const defaultDelayMs = retryDelaysMs[attempts - 1];
+    if ((response && response.status !== 503) || defaultDelayMs === undefined || signal.aborted) {
+      break;
+    }
+    const retryAfter = response?.headers.get("Retry-After") ?? "";
+    const delayMs = /^[0-9]+$/.test(retryAfter)
+      ? Math.max(defaultDelayMs, Number(retryAfter) * 1000)
+      : defaultDelayMs;
+    if (now() - requestStartedAt + delayMs >= timeoutMs) break;
+    await response?.body?.cancel().catch(() => {});
     await wait(delayMs);
   } while (!signal.aborted && now() - requestStartedAt < timeoutMs);
 
+  if (!response) throw new Error("tick_request_failed");
   const result = await tickResult(response);
   return {
     tick_id: id,
