@@ -164,7 +164,7 @@ try:
             SELECT current_setting('server_version'), current_schema(), current_user,
                    has_schema_privilege(current_user, 'aelev_media', 'CREATE')
         ''').fetchone())
-        for table in ('jobs', 'job_attempts', 'inbound_events'):
+        for table in ('jobs', 'job_attempts', 'inbound_events', 'inbound_tick_batches'):
             conn.execute(sql.SQL('SELECT * FROM {} LIMIT 0').format(sql.Identifier(table)))
 except psycopg.Error as error:
     raise SystemExit(f'Роль приложения не прошла проверку. SQLSTATE {error.sqlstate or "не указан"}.') from None
@@ -193,6 +193,8 @@ curl -fsS "$render_url/readyz"
 3. В **Edit code** замените шаблон полным содержимым [worker.mjs](../deploy/cloudflare/worker.mjs) и нажмите **Deploy**. В **Settings → Domains & Routes** отключите `workers.dev` и **Preview URLs**, если они включены. Плановый запуск использует обработчик `scheduled`. [Редактор Worker](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/), [маршрут workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/), [Preview URLs](https://developers.cloudflare.com/workers/versions-and-deployments/preview-urls/)
 4. Откройте **Settings → Triggers → Cron Triggers** и добавьте `*/20 * * * *`. Это три запуска в час по UTC. Распространение настройки может занять до 15 минут. При поставке через Wrangler расписание и отключённые публичные маршруты уже заданы в [wrangler.toml](../deploy/cloudflare/wrangler.toml). [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 5. Проверьте **Cron Events** и **Workers Logs**. Запись `aelev_tick` со статусом `processed` подтверждает ответ приложения. Для пустой очереди ожидается `claimed=0`. Повтор сигнала с тем же идентификатором возвращает `duplicate`. [История запусков](https://developers.cloudflare.com/workers/configuration/cron-triggers/#view-past-events), [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)
+
+При ответе Render `503` Worker делает до двух повторов через 2 и 8 секунд. Для всех попыток одного момента Cron сохраняется `X-AELEV-Tick-ID`, а время и подпись создаются заново. Общий тайм-аут остаётся 150 секунд. В журнале успешного запуска поле `attempts` показывает число фактических попыток. [Лимиты Workers](https://developers.cloudflare.com/workers/platform/limits/)
 
 ## 5. Проверить контрольную задачу
 
@@ -237,6 +239,7 @@ env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.render \
 | `/healthz` возвращает `200`, `/readyz` возвращает `503` | Сначала повторите проверку входа через `.env.render`. Сверьте версию Alembic и права на таблицы. Если локальная проверка проходит, проверьте в **Events** активный деплой и применённую конфигурацию сервиса. `AELEV_MEDIA_DATABASE_URL` должен указывать на `aelev_media_app`; эффективная схема — `aelev_media`. Значение из `.env.neon` использует роль владельца, у которой схема выбирается только на время миграции. В пилоте после обновления переменной потребовалось повторное развёртывание. |
 | `tick_http_404` | Проверьте точный URL `/internal/tick`, ревизию с SEC-02 и наличие `AELEV_MEDIA_TICK_SECRET` в запущенном экземпляре Render. |
 | `missing_tick_secret` или `tick_http_401` | Проверьте привязку типа **Secret** в активной версии Worker и совпадение значения с Render. |
+| `tick_http_503` | Сверьте запись `inbound_events`, `inbound_tick_batches.completed_at`, оставшийся лимит `jobs_left` и срок аренды `lease_expires_at`. Повторите тот же идентификатор с актуальным временем и подписью. Возвращённый `duplicate` подтверждает завершённую порцию либо сигнал, принятый до миграции. |
 | `tick_request_failed` | Проверьте доступность Render, время от сигнала до ответа и журнал вызова Worker. Затем проверьте наличие идентификатора сигнала в `inbound_events` и состояние контрольной задачи. |
 | `invalid_tick_result` | Проверьте, что Render отвечает JSON приложения и что развёрнуты совместимые ревизии Worker и SEC-02. |
 | Нет события Cron | Проверьте активный триггер `*/20 * * * *` в карточке нужного Worker и дождитесь следующего интервала после распространения конфигурации. |
@@ -311,6 +314,14 @@ env -u AELEV_MEDIA_DATABASE_URL uv run --locked --env-file .env.render \
 Второй случай требует повторного запуска порции после ошибки уже принятого сигнала. Повтор должен сохранять идентификатор и пропускать уже успешно обработанный сигнал. Причина каждого исходного `503` остаётся открытой.
 
 Для проверки нужно задавать обе области доступа S3. Во время прогона `storage:write` разрешила загрузку, а перечисление с этой единственной областью вернуло `403`. [Области доступа Neon](https://neon.com/docs/storage/authentication#read-vs-write-scopes)
+
+### Восстановление принятого сигнала
+
+Миграция `0011_int05_tick_batches` добавляет состояние порции отдельно от журнала событий. Новый сигнал и его аренда сохраняются в одной транзакции. Временная ошибка обработки позволяет принять повтор того же идентификатора и продолжить в рамках оставшегося лимита; при остановке процесса действует срок аренды порции. Повтор во время обработки кратко ждёт подтверждения и при продолжающейся аренде возвращает `503`. Срок аренды порции равен лимиту времени обработки плюс 30 секунд. Аренда каждой отдельной задачи продолжает работать независимо.
+
+Завершённый исход задачи и продвижение порции фиксируются вместе. После выполнения лимита или опустошения очереди порция подтверждается в PostgreSQL, а повтор после потери HTTP-ответа получает `duplicate`. При достижении лимита времени обрабатывающий запрос возвращает `timed_out`, а задача с истёкшей арендой восстанавливается обычным обработчиком. Ответ `processed` на продолжение показывает работу текущего запроса. Сигналы, принятые до миграции, сохраняют прежнее поведение `duplicate`.
+
+Совместная локальная проверка использовала клиент Worker, HTTP-маршрут приложения и PostgreSQL 18.7. В каждом из трёх сценариев Worker получил `503`, пересоздал подпись с тем же идентификатором и получил `200`. Сбой до записи сигнала привёл к одной успешной задаче. Сбой после первой задачи оставил лимит на одну задачу, а третья осталась в очереди. При потере ответа после завершения порции повтор вернул `duplicate` и сохранил одну попытку контрольной задачи.
 
 ## Оставшиеся проверки INT-05
 

@@ -1,26 +1,38 @@
 import asyncio
 import hashlib
 import hmac
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
+from conftest import run_cli
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine import inbound
+from aelev_media_engine import inbound, worker
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.inbound import InboundSettings, WebhookCallback, build_inbound_router
-from aelev_media_engine.inbound_models import InboundEvent
-from aelev_media_engine.job_handlers import PROBE_KIND
+from aelev_media_engine.inbound_models import InboundEvent, InboundTickBatch
+from aelev_media_engine.job_handlers import JOB_HANDLERS, PROBE_KIND
 from aelev_media_engine.job_models import Job, JobState
-from aelev_media_engine.jobs import enqueue
+from aelev_media_engine.jobs import ExhaustedJob, Lease, claim_next, enqueue
+from aelev_media_engine.worker import (
+    BatchProgress,
+    BatchResult,
+    Clock,
+    Handler,
+    JobHandler,
+    PreparedHandler,
+    run_batch,
+)
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)
 GITHUB_SECRET = "fixture-github-key"
@@ -69,6 +81,8 @@ async def _client(
     database: Settings | None = None,
     *,
     github_callback: WebhookCallback | None = None,
+    clock: Clock = lambda: NOW,
+    job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
 ) -> AsyncIterator[AsyncClient]:
     configured = database or Settings(
         database_url=SecretStr("postgresql://fixture@127.0.0.1:1/unreachable")
@@ -80,7 +94,8 @@ async def _client(
             build_inbound_router(
                 create_sessions(engine),
                 inbound,
-                clock=lambda: NOW,
+                clock=clock,
+                job_handlers=job_handlers,
                 webhook_callbacks={"github": github_callback} if github_callback else None,
             )
         )
@@ -334,5 +349,234 @@ async def test_concurrent_tick_replay_runs_only_one_bounded_batch(
             saved = (await session.scalars(select(InboundEvent))).one()
             assert saved.external_id == headers["X-AELEV-Tick-ID"]
             assert saved.provider == "tick"
+    finally:
+        await engine.dispose()
+
+
+async def _prepare_probes(sessions: async_sessionmaker[AsyncSession], count: int) -> None:
+    async with sessions.begin() as session:
+        for index in range(count):
+            await enqueue(
+                session, kind=PROBE_KIND, idempotency_key=f"probe-{index}", payload={}, now=NOW
+            )
+
+
+async def _progress(sessions: async_sessionmaker[AsyncSession]) -> InboundTickBatch:
+    async with sessions() as session:
+        return (await session.scalars(select(InboundTickBatch))).one()
+
+
+@pytest.mark.postgres
+async def test_tick_resumes_unfinished_batch_without_resetting_its_limit(
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _prepare_probes(database_sessions, 3)
+    original_claim = claim_next
+    attempts = 0
+
+    async def interrupt_second_claim(*args: Any, **kwargs: Any) -> Lease | ExhaustedJob | None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise SQLAlchemyError("controlled connection failure after first step")
+        return await original_claim(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "claim_next", interrupt_second_claim)
+    headers = _tick_headers(str(uuid4()))
+    settings = _settings().model_copy(update={"tick_max_jobs": 2})
+    async with _client(settings, migrated_schema) as client:
+        interrupted = await client.post("/internal/tick", headers=headers)
+        assert interrupted.status_code == 503, interrupted.text
+        progress = await _progress(database_sessions)
+        assert progress.jobs_left == 1 and progress.lease_token is None
+        assert progress.completed_at is None
+        retried = await client.post("/internal/tick", headers=headers)
+        replay = await client.post("/internal/tick", headers=headers)
+    assert retried.status_code == replay.status_code == 200
+    assert (retried.json()["status"], retried.json()["succeeded"]) == ("processed", 1)
+    assert replay.json()["status"] == "duplicate"
+    assert (await _progress(database_sessions)).completed_at == NOW
+    async with database_sessions() as session:
+        states = (await session.scalars(select(Job.state))).all()
+        assert (states.count(JobState.SUCCEEDED), states.count(JobState.QUEUED)) == (2, 1)
+        assert (await session.scalars(select(InboundEvent.external_id))).all() == [
+            headers["X-AELEV-Tick-ID"]
+        ]
+
+
+@pytest.mark.parametrize("ready_jobs", [0, 2])
+@pytest.mark.postgres
+async def test_tick_completed_before_lost_http_acknowledgment_is_duplicate(
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    ready_jobs: int,
+) -> None:
+    await _prepare_probes(database_sessions, ready_jobs)
+    original_batch = run_batch
+    called = 0
+
+    async def lose_result_after_commit(*args: Any, **kwargs: Any) -> BatchResult:
+        nonlocal called
+        called += 1
+        result = await original_batch(*args, **kwargs)
+        assert result.succeeded == min(ready_jobs, 1)
+        raise SQLAlchemyError("controlled failure reading committed result")
+
+    monkeypatch.setattr(inbound, "run_batch", lose_result_after_commit)
+    headers = _tick_headers(str(uuid4()))
+    async with _client(_settings(), migrated_schema) as client:
+        assert (await client.post("/internal/tick", headers=headers)).status_code == 503
+        completed = await _progress(database_sessions)
+        assert (completed.completed_at, completed.jobs_left, completed.lease_token) == (
+            NOW,
+            0,
+            None,
+        )
+        if ready_jobs == 0:
+            await _prepare_probes(database_sessions, 1)
+        retried = await client.post("/internal/tick", headers=headers)
+    assert retried.status_code == 200 and retried.json()["status"] == "duplicate"
+    assert retried.json()["claimed"] == 0 and called == 1
+    async with database_sessions() as session:
+        states = (await session.scalars(select(Job.state))).all()
+        assert states.count(JobState.QUEUED) == 1
+        assert states.count(JobState.SUCCEEDED) == min(ready_jobs, 1)
+
+
+@pytest.mark.postgres
+async def test_tick_progress_failure_preserves_the_job_lease_and_recovers_after_expiry(
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _prepare_probes(database_sessions, 1)
+    original_checkpoint = inbound._checkpoint_tick
+    now = NOW
+    fail_once = True
+
+    async def fail_before_commit(*args: Any, **kwargs: Any) -> None:
+        nonlocal fail_once
+        await original_checkpoint(*args, **kwargs)
+        if args[2] is BatchProgress.STEP and fail_once:
+            fail_once = False
+            raise SQLAlchemyError("controlled rollback of outcome and tick checkpoint")
+
+    monkeypatch.setattr(inbound, "_checkpoint_tick", fail_before_commit)
+    tick_id = str(uuid4())
+    async with _client(_settings(), migrated_schema, clock=lambda: now) as client:
+        assert (
+            await client.post("/internal/tick", headers=_tick_headers(tick_id))
+        ).status_code == 503
+        progress = await _progress(database_sessions)
+        assert (progress.completed_at, progress.jobs_left, progress.lease_token) == (None, 1, None)
+        async with database_sessions() as session:
+            job = (await session.scalars(select(Job))).one()
+            assert (job.state, job.attempts) == (JobState.RUNNING, 1)
+            assert job.lease_expires_at == NOW + timedelta(seconds=60)
+        now = NOW + timedelta(seconds=61)
+        retry = await client.post("/internal/tick", headers=_tick_headers(tick_id, drift=61))
+        assert retry.status_code == 200 and retry.json()["succeeded"] == 1
+    async with database_sessions() as session:
+        job = (await session.scalars(select(Job))).one()
+        assert (job.state, job.attempts) == (JobState.SUCCEEDED, 2)
+
+
+@pytest.mark.postgres
+async def test_tick_busy_response_and_reacquisition_after_abandonment(
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _prepare_probes(database_sessions, 1)
+    original_batch = run_batch
+    started = asyncio.Event()
+    now = NOW
+
+    async def paused_batch(*args: Any, **kwargs: Any) -> BatchResult:
+        started.set()
+        await asyncio.Future[None]()
+        return await original_batch(*args, **kwargs)
+
+    monkeypatch.setattr(inbound, "run_batch", paused_batch)
+    monkeypatch.setattr(inbound, "_TICK_REPLAY_WAIT_SECONDS", 0.05)
+    tick_id = str(uuid4())
+    async with _client(_settings(), migrated_schema, clock=lambda: now) as client:
+        active = asyncio.create_task(client.post("/internal/tick", headers=_tick_headers(tick_id)))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            busy = await client.post("/internal/tick", headers=_tick_headers(tick_id))
+            assert busy.status_code == 503 and "уже обрабатывается" in busy.json()["detail"]
+        finally:
+            active.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active
+        abandoned = await _progress(database_sessions)
+        assert abandoned.lease_expires_at is not None and abandoned.lease_expires_at > NOW
+        now = abandoned.lease_expires_at + timedelta(seconds=1)
+        monkeypatch.setattr(inbound, "run_batch", original_batch)
+        retry = await client.post(
+            "/internal/tick", headers=_tick_headers(tick_id, drift=int((now - NOW).total_seconds()))
+        )
+    assert retry.status_code == 200 and retry.json()["succeeded"] == 1
+    assert (await _progress(database_sessions)).completed_at == now
+
+
+@pytest.mark.postgres
+async def test_tick_time_limit_acknowledges_partial_batch_without_changing_job_lease(
+    migrated_schema: Settings, database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    await _prepare_probes(database_sessions, 1)
+
+    async def wait_on_provider(
+        _sessions: async_sessionmaker[AsyncSession], _lease: Lease
+    ) -> Handler:
+        await asyncio.Future[None]()
+        raise AssertionError("provider fixture must time out")
+
+    headers = _tick_headers(str(uuid4()))
+    settings = _settings().model_copy(update={"tick_max_seconds": 0.2})
+    async with _client(
+        settings, migrated_schema, job_handlers={PROBE_KIND: PreparedHandler(wait_on_provider)}
+    ) as client:
+        timed_out = await client.post("/internal/tick", headers=headers)
+        replay = await client.post("/internal/tick", headers=headers)
+    assert timed_out.status_code == replay.status_code == 200
+    assert timed_out.json()["timed_out"] is True and timed_out.json()["claimed"] == 1
+    assert replay.json()["status"] == "duplicate"
+    async with database_sessions() as session:
+        job = (await session.scalars(select(Job))).one()
+        assert job.state == JobState.RUNNING and job.lease_expires_at == NOW + timedelta(seconds=60)
+
+
+@pytest.mark.postgres
+async def test_pre_upgrade_tick_stays_duplicate(postgres_schema: Settings) -> None:
+    run_cli(postgres_schema, "alembic", "upgrade", "0010_translation_approval")
+    engine = create_engine(postgres_schema)
+    sessions = create_sessions(engine)
+    tick_id = str(uuid4())
+    try:
+        await _prepare_probes(sessions, 1)
+        async with sessions.begin() as session:
+            session.add(
+                InboundEvent(
+                    id=uuid4(),
+                    provider="tick",
+                    external_id=tick_id,
+                    event_name="tick",
+                    body_sha256=inbound.EMPTY_BODY_SHA256,
+                    accepted_at=NOW,
+                )
+            )
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        run_cli(postgres_schema, "alembic", "check")
+        async with _client(_settings(), postgres_schema) as client:
+            replay = await client.post("/internal/tick", headers=_tick_headers(tick_id))
+        assert replay.status_code == 200 and replay.json()["status"] == "duplicate"
+        async with sessions() as session:
+            assert (await session.scalars(select(InboundTickBatch.event_id))).all() == []
+            assert (await session.scalars(select(Job.state))).all() == [JobState.QUEUED]
     finally:
         await engine.dispose()

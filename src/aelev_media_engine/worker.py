@@ -24,6 +24,7 @@ type Handler = Callable[[AsyncSession, Lease], Awaitable[None]]
 type Clock = Callable[[], datetime]
 type ScheduleDue = Callable[[AsyncSession, datetime, int], Awaitable[None]]
 type Prepare = Callable[[async_sessionmaker[AsyncSession], Lease], Awaitable[Handler]]
+type Checkpoint = Callable[[AsyncSession, BatchProgress], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,12 @@ class RetryJob(RuntimeError):
     def __init__(self, retry_at: datetime) -> None:
         super().__init__("Поставщик отложил повтор задачи")
         self.retry_at = retry_at
+
+
+class BatchProgress(StrEnum):
+    CLAIM = "claim"
+    STEP = "step"
+    DRAINED = "drained"
 
 
 class Outcome(StrEnum):
@@ -75,6 +82,7 @@ async def run_batch(
     lease_for: timedelta = timedelta(seconds=60),
     clock: Clock = utc_now,
     schedule_due: ScheduleDue | None = None,
+    checkpoint: Checkpoint | None = None,
 ) -> BatchResult:
     """Обработать ограниченную порцию задач с транзакционным завершением."""
     if max_jobs < 1 or not isfinite(max_seconds) or max_seconds <= 0:
@@ -91,6 +99,13 @@ async def run_batch(
                     claimed = await claim_next(
                         session, now=clock(), lease_for=lease_for, kinds=tuple(handlers)
                     )
+                    if checkpoint is not None:
+                        if claimed is None:
+                            await checkpoint(session, BatchProgress.DRAINED)
+                        elif isinstance(claimed, ExhaustedJob):
+                            await checkpoint(session, BatchProgress.STEP)
+                        else:
+                            await checkpoint(session, BatchProgress.CLAIM)
                 if claimed is None:
                     break
                 if isinstance(claimed, ExhaustedJob):
@@ -98,13 +113,18 @@ async def run_batch(
                     continue
 
                 result.claimed += 1
-                outcome = await _run_claim(sessions, handlers[claimed.kind], claimed, clock)
+                outcome = await _run_claim(
+                    sessions, handlers[claimed.kind], claimed, clock, checkpoint=checkpoint
+                )
                 match outcome:
                     case Outcome.SUCCEEDED:
                         result.succeeded += 1
                     case Outcome.FAILED:
                         result.failed += 1
                     case Outcome.LOST_LEASE:
+                        if checkpoint is not None:
+                            async with sessions.begin() as session:
+                                await checkpoint(session, BatchProgress.STEP)
                         result.lost_lease += 1
     except TimeoutError:
         result.timed_out = True
@@ -117,8 +137,11 @@ async def _run_claim(
     handler: JobHandler,
     lease: Lease,
     clock: Clock,
+    *,
+    checkpoint: Checkpoint | None,
 ) -> Outcome:
     retry_at = None
+    settling_progress = False
     try:
         apply = (
             await handler.prepare(sessions, lease)
@@ -129,6 +152,9 @@ async def _run_claim(
             await apply(session, lease)
             if not await succeed(session, lease, now=clock()):
                 raise LostLease
+            if checkpoint is not None:
+                settling_progress = True
+                await checkpoint(session, BatchProgress.STEP)
     except LostLease:
         return Outcome.LOST_LEASE
     except InvalidJobPayload:
@@ -137,6 +163,9 @@ async def _run_claim(
         failure = Failure.HANDLER_ERROR
         retry_at = error.retry_at
     except Exception as error:
+        if settling_progress:
+            # Сбой при записи исхода или подтверждении commit должен восстановить саму порцию.
+            raise
         logger.warning("Ошибка обработки задачи %s (%s)", lease.job_id, type(error).__name__)
         failure = Failure.HANDLER_ERROR
     else:
@@ -145,4 +174,6 @@ async def _run_claim(
     async with sessions.begin() as session:
         if not await fail(session, lease, now=clock(), failure=failure, retry_at=retry_at):
             return Outcome.LOST_LEASE
+        if checkpoint is not None:
+            await checkpoint(session, BatchProgress.STEP)
     return Outcome.FAILED

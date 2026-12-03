@@ -2,6 +2,7 @@ const encoder = new TextEncoder();
 const emptyBodySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const counterNames = ["claimed", "succeeded", "failed", "exhausted", "lost_lease"];
 const timeoutMs = 150_000;
+const retryDelaysMs = [2_000, 8_000];
 
 function hex(bytes) {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -33,10 +34,7 @@ async function tickId(url, scheduledTime) {
     value.slice(16, 20), value.slice(20)].join("-");
 }
 
-async function signTick(secret, timestamp, id) {
-  const key = await crypto.subtle.importKey(
-    "raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
-  );
+async function signTick(key, timestamp, id) {
   const message = encoder.encode(`v1\n${timestamp}\n${id}\n${emptyBodySha256}`);
   const signature = await crypto.subtle.sign("HMAC", key, message);
   return `sha256=${hex(new Uint8Array(signature))}`;
@@ -66,7 +64,11 @@ async function tickResult(response) {
   return { status: payload.status, ...counters, timed_out: payload.timed_out };
 }
 
-export async function runTick(scheduledTime, env, { fetcher = fetch, now = Date.now } = {}) {
+export async function runTick(scheduledTime, env, {
+  fetcher = fetch,
+  now = Date.now,
+  wait = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
+} = {}) {
   const url = tickUrl(env.AELEV_MEDIA_TICK_URL ?? "");
   const secret = env.AELEV_MEDIA_TICK_SECRET;
   if (typeof secret !== "string" || secret.length === 0) {
@@ -77,32 +79,47 @@ export async function runTick(scheduledTime, env, { fetcher = fetch, now = Date.
     throw new Error("invalid_scheduled_time");
   }
   const id = await tickId(url, scheduledAt.getTime());
+  const key = await crypto.subtle.importKey(
+    "raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
   const requestStartedAt = now();
-  const timestamp = String(Math.floor(requestStartedAt / 1000));
-  const signature = await signTick(secret, timestamp, id);
-
+  const signal = AbortSignal.timeout(timeoutMs);
+  let attempts = 0;
   let response;
-  try {
-    response = await fetcher(url, {
-      method: "POST",
-      body: "",
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        "X-AELEV-Tick-ID": id,
-        "X-AELEV-Tick-Timestamp": timestamp,
-        "X-AELEV-Tick-Signature": signature,
-      },
-    });
-  } catch {
-    throw new Error("tick_request_failed");
-  }
+  do {
+    const startedAt = attempts === 0 ? requestStartedAt : now();
+    const timestamp = String(Math.floor(startedAt / 1000));
+    const signature = await signTick(key, timestamp, id);
+    attempts++;
+    try {
+      response = await fetcher(url, {
+        method: "POST",
+        body: "",
+        redirect: "manual",
+        signal,
+        headers: {
+          "X-AELEV-Tick-ID": id,
+          "X-AELEV-Tick-Timestamp": timestamp,
+          "X-AELEV-Tick-Signature": signature,
+        },
+      });
+    } catch {
+      throw new Error("tick_request_failed");
+    }
+    const delayMs = retryDelaysMs[attempts - 1];
+    if (response.status !== 503 || delayMs === undefined ||
+        now() - requestStartedAt + delayMs >= timeoutMs) break;
+    await response.body?.cancel().catch(() => {});
+    await wait(delayMs);
+  } while (!signal.aborted && now() - requestStartedAt < timeoutMs);
+
   const result = await tickResult(response);
   return {
     tick_id: id,
     scheduled_at: scheduledAt.toISOString(),
     request_started_at: new Date(requestStartedAt).toISOString(),
     response_received_at: new Date(now()).toISOString(),
+    attempts,
     ...result,
   };
 }
