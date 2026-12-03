@@ -2,7 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from time import time
 from urllib.parse import urlsplit
@@ -20,12 +20,15 @@ from test_security_integration import TICK_SECRET, tick_headers
 from aelev_media_engine import source_sync
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.github_budget import GitHubBudgetState
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
+from aelev_media_engine.source_adapters.contracts import SourceRateLimited
+from aelev_media_engine.sources import api as source_api
 from aelev_media_engine.sources.models import SourceHistory
-from aelev_media_engine.sources.schemas import SourceRevisionView
+from aelev_media_engine.sources.schemas import SourceDraft, SourceKind, SourceRevisionView
 from aelev_media_engine.sources.service import (
     get_source,
     read_source_revisions,
@@ -163,6 +166,15 @@ async def test_source_crud_is_scoped_in_api(
     canonical = {"id": internal_id, "url": "https://github.com/AELEV/Example", "enabled": False}
     assert created.json() == canonical
     assert (await source_client.get(internal)).json() == [canonical]
+    repository_calls = len(calls)
+    for url in (
+        "https://github.com/aelev/EXAMPLE",
+        "GITHUB.COM/AELEV/example.git/?tab=readme-ov-file",
+        "https://github.com/AELEV/Example.GIT/",
+    ):
+        replay = await source_client.post(internal, headers=headers, json={"url": url})
+        assert replay.status_code == 201 and replay.json() == canonical
+    assert len(calls) == repository_calls
     async with database_sessions() as session:
         record = await get_source(session, UUID(internal_id))
         assert record.adapter == "github" and record.external_id == "106"
@@ -210,8 +222,10 @@ async def test_source_crud_is_scoped_in_api(
             ).status_code == 422
 
     source_url = f"{internal}/{internal_id}"
+    repository_calls = len(calls)
     patched = await source_client.patch(source_url, headers=headers, json=repository)
     assert patched.status_code == 200 and patched.json() == canonical
+    assert len(calls) > repository_calls
     different = await source_client.patch(
         source_url, headers=headers, json={"url": "https://github.com/AELEV/another"}
     )
@@ -237,6 +251,10 @@ async def test_source_crud_is_scoped_in_api(
         listed = await source_client.get(path)
         if root == internal:
             assert listed.json() == {**canonical, "enabled": True}
+            repository_calls = len(calls)
+            replay = await source_client.post(root, headers=headers, json=repository)
+            assert replay.status_code == 201 and replay.json() == listed.json()
+            assert len(calls) == repository_calls
         for _ in range(2):
             removed = await source_client.delete(path, headers=headers)
             assert removed.status_code == 204 and not removed.content
@@ -247,9 +265,62 @@ async def test_source_crud_is_scoped_in_api(
         assert (
             await source_client.put(toggle, headers=headers, json={"enabled": True})
         ).status_code == 404
+        repository_calls = len(calls)
         restored = await source_client.post(root, headers=headers, json=draft)
         assert restored.status_code == 201 and not restored.json()["enabled"]
         assert restored.json()["id"] == path.rsplit("/", 1)[1]
+        if root == internal:
+            assert len(calls) > repository_calls
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("method", "retry_seconds", "expected"),
+    [("POST", 17.1, "18"), ("PATCH", None, "60"), ("PATCH", -5, "1")],
+)
+async def test_repository_api_returns_retry_after(
+    source_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    retry_seconds: float | None,
+    expected: str,
+) -> None:
+    headers = await _editor(source_client)
+    now = datetime.now(UTC)
+    limited = False
+
+    async def resolve(
+        owner: str, repository: str, *, sessions: async_sessionmaker[AsyncSession]
+    ) -> SourceDraft:
+        assert (owner, repository) == ("AELEV", "Example")
+        if limited:
+            retry_at = None if retry_seconds is None else now + timedelta(seconds=retry_seconds)
+            raise SourceRateLimited(retry_at)
+        return SourceDraft(
+            adapter="github",
+            external_id="106",
+            display_name="AELEV/Example",
+            url="https://github.com/AELEV/Example/blob/main/CHANGELOG.md",
+            kind=SourceKind.DEVELOPMENT,
+        )
+
+    monkeypatch.setattr(source_api, "utc_now", lambda: now)
+    monkeypatch.setattr(source_api, "resolve_github_source", resolve)
+    target = template = INTERNAL_API
+    repository = {"url": "https://github.com/AELEV/Example"}
+    if method == "PATCH":
+        created = await source_client.post(target, headers=headers, json=repository)
+        assert created.status_code == 201
+        target += f"/{created.json()['id']}"
+        template += "/{source_id}"
+
+    limited = True
+    response = await source_client.request(method, target, headers=headers, json=repository)
+    assert response.status_code == 503, response.text
+    assert response.headers["Retry-After"] == expected
+    paths = (await source_client.get("/openapi.json")).json()["paths"]
+    retry = paths[template][method.lower()]["responses"]["503"]["headers"]["Retry-After"]
+    assert retry["schema"] == {"type": "integer", "minimum": 1}
 
 
 @pytest.mark.postgres
@@ -374,7 +445,10 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         allowed_content_types: tuple[str, ...],
         headers: Mapping[str, str],
         max_body_bytes: int,
+        before_request: Callable[[], Awaitable[None]] | None = None,
     ) -> ExternalResponse:
+        if before_request is not None:
+            await before_request()
         assert operation.provider == "github" and operation.operation == "read"
         assert allowed_origins == ("https://api.github.com",)
         assert "application/json" in allowed_content_types
@@ -521,6 +595,9 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         assert job is not None
         assert job.available_at >= limited_at + timedelta(seconds=60)
         job.available_at = datetime.now(UTC)
+        budget = await session.get(GitHubBudgetState, 1)
+        assert budget is not None and budget.blocked_until is not None
+        budget.blocked_until = None
 
     recovered = await source_client.post(
         "/internal/tick", headers=tick_headers(uuid4(), int(time()))

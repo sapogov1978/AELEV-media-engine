@@ -3,7 +3,7 @@ import ipaddress
 import logging
 import re
 import socket
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from math import isfinite
@@ -341,12 +341,14 @@ async def request_external(
     max_body_bytes: int = 1_048_576,
     timeout_seconds: float = 10.0,
     max_redirects: int = 3,
+    before_request: Callable[[], Awaitable[None]] | None = None,
 ) -> ExternalResponse:
     """Выполнить GET через проверяемое HTTPS-соединение.
 
     Адаптер задаёт допустимые типы тела и при необходимости список разрешённых origin.
     Ссылка на секрет должна поступать из проверенной конфигурации подключения.
     Ответы 204, 304 и ошибки HTTP передают метаданные с пустым телом.
+    Перед каждым запросом, включая перенаправления, можно выполнить асинхронный допуск.
     """
     if (
         max_body_bytes <= 0
@@ -385,6 +387,8 @@ async def request_external(
                     wire_headers["authorization"] = await _authorization(
                         operation, credential_ref, vault, session
                     )
+                if before_request is not None:
+                    await before_request()
                 async with (
                     httpcore.AsyncConnectionPool(
                         network_backend=_PinnedBackend(current, addresses),
