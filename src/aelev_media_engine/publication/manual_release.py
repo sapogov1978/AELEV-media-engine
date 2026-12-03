@@ -5,12 +5,18 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import _authorized_draft, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.delivery import manual_material, require_delivery_active
+from aelev_media_engine.publication.development_queue import (
+    DEFAULT_DEVELOPMENT_TAG,
+    lock_development_queue,
+    reserve_development_release,
+)
 from aelev_media_engine.publication.external_quota import reserve_external_release
 from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
@@ -35,11 +41,6 @@ class ScheduleNotFound(LookupError):
     pass
 
 
-def _release_kind(draft: Draft) -> None:
-    if draft.kind is MaterialKind.DEVELOPMENT:
-        raise PublicationConflict("Новости разработки выпускаются через хронологическую очередь")
-
-
 async def _release_preview(
     session: AsyncSession, principal: Principal, draft_id: UUID, *, mutation: bool
 ) -> tuple[Draft, PublicationPreview]:
@@ -47,13 +48,11 @@ async def _release_preview(
     preview = await get_preview(session, principal, draft_id, lock_for_release=mutation)
     draft = await session.get(Draft, draft_id)
     assert draft is not None
-    _release_kind(draft)
     return draft, preview
 
 
 async def _lock_result_draft(session: AsyncSession, principal: Principal, draft_id: UUID) -> None:
-    draft = await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
-    _release_kind(draft)
+    await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
 
 
 async def _schedule(session: AsyncSession, draft_id: UUID) -> PublicationSchedule:
@@ -83,6 +82,7 @@ def _target(targets: dict[UUID, Target], destination_id: UUID) -> Target:
 async def _attempts(
     session: AsyncSession, schedule: PublicationSchedule
 ) -> dict[tuple[UUID, str], ManualDeliveryAttempt]:
+    successor = aliased(ManualDeliveryAttempt)
     attempts = await session.scalars(
         select(ManualDeliveryAttempt).where(
             ManualDeliveryAttempt.draft_id == schedule.draft_id,
@@ -90,12 +90,15 @@ async def _attempts(
                 ManualDeliveryAttempt.approval_id == schedule.approval_id,
                 ManualDeliveryAttempt.state.in_(("started", "published")),
             ),
+            ~select(successor.id)
+            .where(successor.retry_from_id == ManualDeliveryAttempt.id)
+            .exists(),
         )
     )
     by_target = {}
     for attempt in attempts:
         key = (attempt.destination_id, attempt.destination_url)
-        if attempt.state != "cancelled" or key not in by_target:
+        if attempt.state in ("started", "published") or key not in by_target:
             by_target[key] = attempt
     return by_target
 
@@ -156,11 +159,11 @@ async def set_schedule(
     if not _matches(preview, data.approval_id):
         raise PublicationConflict("Выберите действующее согласование поста")
     at = as_utc(data.scheduled_at) if data.scheduled_at is not None else None
-    if draft.kind is MaterialKind.EXTERNAL:
+    if draft.kind is not MaterialKind.OWN:
         if draft.published_at is None:
             raise PublicationConflict("Укажите дату исходного материала перед выпуском")
         if at is not None:
-            raise PublicationConflict("Внешние материалы выпускаются из суточной очереди")
+            raise PublicationConflict("У материалов суточной очереди нет индивидуального времени")
     elif at is None:
         raise PublicationConflict("Укажите время выпуска собственного поста")
     schedule = await session.get(PublicationSchedule, draft_id)
@@ -197,10 +200,25 @@ async def set_schedule(
 
 
 async def start_manual_release(
-    session: AsyncSession, principal: Principal, draft_id: UUID, destination_id: UUID
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    destination_id: UUID,
+    *,
+    retry_from_id: UUID | None = None,
 ) -> ManualRelease:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     await require_delivery_active(session)
+    origin = (
+        await session.execute(
+            select(Draft.kind, Draft.source_revision_id).where(Draft.id == draft_id)
+        )
+    ).one_or_none()
+    development_sources = (
+        await lock_development_queue(session, origin.source_revision_id)
+        if origin is not None and origin.kind is MaterialKind.DEVELOPMENT
+        else []
+    )
     draft, preview = await _release_preview(session, principal, draft_id, mutation=True)
     schedule = await _schedule(session, draft_id)
     at = _scheduled_at(schedule)
@@ -214,18 +232,27 @@ async def start_manual_release(
     attempts = await _attempts(session, schedule)
     attempt = attempts.get((destination_id, material.destination_url))
     source_attribution: Literal["link", "forward"] | None = None
+    editorial_tag = DEFAULT_DEVELOPMENT_TAG if draft.kind is MaterialKind.DEVELOPMENT else None
     if draft.kind is MaterialKind.EXTERNAL:
         source_attribution = "forward" if draft.attribution == "forward" else "link"
-    if attempt is not None:
-        if (
-            attempt.state == "started"
-            and attempt.started_by == principal.actor_id
-            and attempt.approval_id == schedule.approval_id
-        ):
-            return ManualRelease(
-                attempt_id=attempt.id, publication=material, source_attribution=source_attribution
-            )
-        raise PublicationConflict("Для этого аккаунта выпуск уже начат, подтверждён или отменён")
+    if (
+        attempt is not None
+        and attempt.state == "started"
+        and attempt.started_by == principal.actor_id
+        and attempt.approval_id == schedule.approval_id
+        and attempt.retry_from_id == retry_from_id
+    ):
+        return ManualRelease(
+            attempt_id=attempt.id,
+            publication=material,
+            source_attribution=source_attribution,
+            editorial_tag=editorial_tag,
+        )
+    if retry_from_id is None:
+        if attempt is not None:
+            raise PublicationConflict("Для этого аккаунта уже есть попытка выпуска")
+    elif attempt is None or attempt.state != "absent" or attempt.id != retry_from_id:
+        raise PublicationConflict("Для повтора подтвердите отсутствие поста по последней попытке")
     now = utc_now()
     if draft.kind is MaterialKind.EXTERNAL:
         expires_at = external_expires_at(draft.kind, draft.published_at)
@@ -234,6 +261,8 @@ async def start_manual_release(
         now = await reserve_external_release(
             session, draft.id, published_at=draft.published_at, expires_at=expires_at
         )
+    elif draft.kind is MaterialKind.DEVELOPMENT:
+        now = await reserve_development_release(session, principal, draft, development_sources)
     attempt = ManualDeliveryAttempt(
         id=uuid4(),
         draft_id=draft_id,
@@ -244,17 +273,23 @@ async def start_manual_release(
         state="started",
         started_by=principal.actor_id,
         started_at=now,
+        retry_from_id=retry_from_id,
     )
     session.add(attempt)
     record_audit(
         session,
         actor_id=principal.actor_id,
         subject_id=attempt.id,
-        action="publication.manual_started",
+        action="publication.manual_started"
+        if retry_from_id is None
+        else "publication.manual_retried",
         now=now,
     )
     return ManualRelease(
-        attempt_id=attempt.id, publication=material, source_attribution=source_attribution
+        attempt_id=attempt.id,
+        publication=material,
+        source_attribution=source_attribution,
+        editorial_tag=editorial_tag,
     )
 
 
@@ -279,7 +314,7 @@ async def record_manual_result(
     )
     if target.url != attempt.destination_url:
         raise PublicationConflict("Адрес аккаунта в попытке не совпадает с согласованием")
-    state: ManualDeliveryState = "published" if data.outcome == "published" else "cancelled"
+    state: ManualDeliveryState = "published" if data.outcome == "published" else "absent"
     if attempt.state == "started":
         attempt.state = state
         attempt.publication_url = data.publication_url
@@ -310,7 +345,9 @@ async def cancel_manual_release(
     if existing is not None:
         if existing.state == "cancelled":
             return
-        raise PublicationConflict("Укажите результат уже начатой отправки")
+        if existing.state == "started":
+            raise PublicationConflict("Укажите результат уже начатой отправки")
+        raise PublicationConflict("Результат этой отправки уже зафиксирован")
     attempt_id = uuid4()
     session.add(
         ManualDeliveryAttempt(

@@ -190,6 +190,7 @@ class ManualRelease(BaseModel):
     attempt_id: UUID
     publication: ManualPublication
     source_attribution: Literal["link", "forward"] | None = None
+    editorial_tag: str | None = None
 
 
 class ExternalQuotaInput(Input):
@@ -203,6 +204,12 @@ class ExternalQuotaInput(Input):
 class ExternalQuotaView(ExternalQuotaInput):
     used: int
     resets_at: datetime
+
+
+class ManualRetry(Input):
+    attempt_id: Annotated[
+        UUID, Field(description="ID последней попытки с подтверждённым отсутствием поста")
+    ]
 
 
 class ManualResult(Input):

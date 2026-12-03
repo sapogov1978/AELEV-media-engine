@@ -19,6 +19,7 @@ class Failure(StrEnum):
     HANDLER_ERROR = "handler_error"
     INVALID_PAYLOAD = "invalid_payload"
     LEASE_EXPIRED = "lease_expired"
+    DEFERRED = "deferred"
 
 
 @dataclass(frozen=True)
@@ -181,7 +182,12 @@ async def fail(
     if job is None:
         return False
 
-    can_retry = failure == Failure.HANDLER_ERROR and job.attempts < job.max_attempts
+    if failure is Failure.DEFERRED and job.max_attempts < 2_147_483_647:
+        # История захватов остаётся последовательной, а отложенная работа не тратит лимит.
+        job.max_attempts += 1
+    can_retry = (
+        failure in {Failure.HANDLER_ERROR, Failure.DEFERRED} and job.attempts < job.max_attempts
+    )
     attempt_state = AttemptState.RETRY if can_retry else AttemptState.DEAD_LETTER
     await _finish_attempt(session, job, now, attempt_state, failure)
     job.updated_at = now

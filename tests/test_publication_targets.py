@@ -318,8 +318,8 @@ async def test_scheduled_manual_release_preserves_attempts_and_confirmed_result(
     russian = await client.post(urls["ru"], headers=csrf(client))
     assert russian.status_code == 200, russian.text
     absent = {"attempt_id": russian.json()["attempt_id"], "outcome": "not_published"}
-    cancelled = await client.put(urls["ru"], headers=csrf(client), json=absent)
-    assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+    absence_record = await client.put(urls["ru"], headers=csrf(client), json=absent)
+    assert absence_record.status_code == 200 and absence_record.json()["state"] == "absent"
     assert (await client.post(urls["ru"], headers=csrf(client))).status_code == 409
 
     moved = _platform(first["name"], "editorial")

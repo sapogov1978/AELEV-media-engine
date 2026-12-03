@@ -129,6 +129,20 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     assert stopped.status_code == 200 and stopped.json()["daily_limit"] == 0
     assert stopped.json()["used"] == 2
     assert (await client.post(candidates[rejected]["en"], headers=csrf(client))).status_code == 409
+    with pytest.raises(AssertionError, match="Нельзя удалить действующие настройки"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0022_manual_publication")
+    started_url = candidates[accepted]["en"]
+    started_id = results[accepted].json()["attempt_id"]
+    absence = await client.put(
+        started_url,
+        headers=csrf(client),
+        json={"attempt_id": started_id, "outcome": "not_published"},
+    )
+    assert absence.status_code == 200 and absence.json()["state"] == "absent"
+    retry = await client.post(
+        f"{started_url}/retry", headers=csrf(client), json={"attempt_id": started_id}
+    )
+    assert retry.status_code == 200 and retry.json()["attempt_id"] != started_id
     another_language = await client.post(candidates[accepted]["ru"], headers=csrf(client))
     assert another_language.status_code == 200
     assert another_language.json()["source_attribution"] == "link"
@@ -172,6 +186,3 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         assert (await restarted.get(_QUOTA)).json()["used"] == 0
         assert (await restarted.post(next_day["en"], headers=csrf(restarted))).status_code == 200
         assert (await restarted.get(_QUOTA)).json()["used"] == 1
-
-    with pytest.raises(AssertionError, match="Нельзя удалить действующие настройки"):
-        run_cli(migrated_schema, "alembic", "downgrade", "0022_manual_publication")

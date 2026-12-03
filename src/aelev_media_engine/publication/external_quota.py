@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import DateTime, Interval, cast, func, literal, select, text
+from sqlalchemy import ColumnElement, DateTime, Interval, cast, func, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -30,16 +30,22 @@ async def _control(session: AsyncSession, *, write: bool = False) -> Publication
     return (await session.scalars(query)).one()
 
 
-async def _quota(
-    session: AsyncSession, control: PublicationDeliveryControl, now: datetime
-) -> ExternalQuotaView:
-    zone = control.editorial_timezone
+def editorial_day_bounds(
+    zone: str, now: datetime
+) -> tuple[ColumnElement[datetime], ColumnElement[datetime]]:
     zoned_type = DateTime(timezone=True)
     local_start = func.date_trunc("day", func.timezone(zone, cast(now, zoned_type)))
     start = func.timezone(zone, local_start, type_=zoned_type)
     end = func.timezone(
         zone, local_start + literal(timedelta(days=1), Interval()), type_=zoned_type
     )
+    return start, end
+
+
+async def _quota(
+    session: AsyncSession, control: PublicationDeliveryControl, now: datetime
+) -> ExternalQuotaView:
+    start, end = editorial_day_bounds(control.editorial_timezone, now)
     count = (
         select(func.count())
         .select_from(ExternalRelease)
