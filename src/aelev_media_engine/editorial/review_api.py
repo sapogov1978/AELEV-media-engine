@@ -14,7 +14,7 @@ from aelev_media_engine.editorial.review import (
     decide_review,
     get_review,
 )
-from aelev_media_engine.editorial.review_models import CheckVerdict, ReviewDecision
+from aelev_media_engine.editorial.review_models import CheckVerdict, ReviewDecision, ReviewStage
 from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import AuthorizationError
@@ -76,8 +76,15 @@ class EditorialReviewView(BaseModel):
     draft_id: UUID
     version: int
     review_token: ReviewToken
+    original_language: Language
+    stage: ReviewStage = Field(
+        description="original — просмотр исходного текста, localized — просмотр всех языков."
+    )
     languages: dict[Language, LanguageReviewView]
-    decision: DecisionView | None
+    original_decision: DecisionView | None = Field(
+        description="Действующее решение по исходному тексту."
+    )
+    decision: DecisionView | None = Field(description="Действующее решение по всем трём текстам.")
 
 
 def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
@@ -85,6 +92,8 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
         draft_id=snapshot.draft.id,
         version=snapshot.draft.version,
         review_token=snapshot.review_token,
+        original_language=snapshot.draft.language,
+        stage=snapshot.stage,
         languages={
             language: LanguageReviewView(
                 revision_id=item.revision.id if item.revision is not None else None,
@@ -98,6 +107,11 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
             )
             for language, item in snapshot.languages.items()
         },
+        original_decision=(
+            DecisionView.model_validate(snapshot.original_decision)
+            if snapshot.original_decision is not None
+            else None
+        ),
         decision=(
             DecisionView.model_validate(snapshot.decision)
             if snapshot.decision is not None
@@ -109,7 +123,11 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
 def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
     router = APIRouter(prefix="/api/v1/content", tags=["content"])
 
-    @router.get("/{draft_id:uuid}/review", summary="Открыть проверку материала")
+    @router.get(
+        "/{draft_id:uuid}/review",
+        summary="Открыть тексты и согласование публикации",
+        description="Показывает текущий этап, языковые версии и результаты проверки фактов.",
+    )
     async def show_review(
         request: Request, draft_id: UUID, bearer: BearerCredentials
     ) -> EditorialReviewView:
@@ -127,8 +145,11 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
 
     @router.post(
         "/{draft_id:uuid}/review",
-        summary="Согласовать или отклонить тексты",
-        description="Фиксирует решение редактора по версиям текстов и отчётам о проверке фактов.",
+        summary="Согласовать или отклонить тексты публикации",
+        description=(
+            "Согласование оригинала автоматически ставит недостающие переводы в очередь. "
+            "После подготовки переводов редактор утверждает три языковые версии вместе."
+        ),
         openapi_extra=json_request_body(ReviewInput),
     )
     async def save_review(

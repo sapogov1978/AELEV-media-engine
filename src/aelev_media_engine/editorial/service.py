@@ -11,8 +11,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
-from aelev_media_engine.editorial.translation_jobs import TranslationJob, enqueue_translations
-from aelev_media_engine.jobs import EnqueuedJob, as_utc, utc_now
+from aelev_media_engine.editorial.translation_jobs import TranslationJob
+from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -318,7 +318,6 @@ async def create_draft(
     )
     session.add(revision)
     await session.flush()
-    await enqueue_translations(session, draft, revision, [revision])
     return draft
 
 
@@ -411,30 +410,7 @@ async def edit_draft(
     session.add(revision)
     draft.version += 1
     await session.flush()
-    if is_original:
-        await enqueue_translations(
-            session, draft, revision, await current_revisions(session, draft.id)
-        )
     return draft
-
-
-async def request_translations(
-    session: AsyncSession,
-    principal: Principal,
-    draft_id: UUID,
-    *,
-    expected_version: int,
-    request_id: UUID,
-) -> list[EnqueuedJob]:
-    draft = await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
-    if type(expected_version) is not int or draft.version != expected_version:
-        raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
-    check_external_freshness(draft.kind, draft.published_at, utc_now())
-    revisions = await current_revisions(session, draft.id)
-    original = next((item for item in revisions if item.language == draft.language), None)
-    if original is None:
-        raise DraftConflict("Отсутствует исходная ревизия черновика")
-    return await enqueue_translations(session, draft, original, revisions, request_id=request_id)
 
 
 async def save_generated_translation(

@@ -29,6 +29,11 @@ class ReviewDecision(StrEnum):
     REJECTED = "rejected"
 
 
+class ReviewStage(StrEnum):
+    ORIGINAL = "original"
+    LOCALIZED = "localized"
+
+
 class FactCheckFinding(TypedDict):
     assertion: str
     verdict: CheckVerdict
@@ -47,6 +52,12 @@ _DECISION_TYPE = Enum(
     values_callable=lambda enum: [item.value for item in enum],
     native_enum=False,
     length=8,
+)
+_STAGE_TYPE = Enum(
+    ReviewStage,
+    values_callable=lambda enum: [item.value for item in enum],
+    native_enum=False,
+    length=9,
 )
 
 
@@ -86,7 +97,12 @@ class FactCheckReport(Base):
 class EditorialReview(Base):
     __tablename__ = "editorial_reviews"
     __table_args__ = (
-        CheckConstraint("draft_version > 0", name="ck_editorial_reviews_draft_version"),
+        CheckConstraint(
+            "(stage = 'original' AND draft_version IS NULL) OR "
+            "(stage = 'localized' AND draft_version IS NOT NULL AND draft_version > 0)",
+            name="ck_editorial_reviews_draft_version",
+        ),
+        CheckConstraint("stage IN ('original', 'localized')", name="ck_editorial_reviews_stage"),
         CheckConstraint(
             "decision IN ('accepted', 'rejected')", name="ck_editorial_reviews_decision"
         ),
@@ -101,12 +117,16 @@ class EditorialReview(Base):
             "ix_editorial_reviews_version_created", "draft_id", "draft_version", "created_at", "id"
         ),
         Index("ix_editorial_reviews_created", "draft_id", "created_at", "id"),
+        Index("ix_editorial_reviews_stage_created", "draft_id", "stage", "created_at", "id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"))
-    draft_version: Mapped[int]
+    draft_version: Mapped[int | None]
     editor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    stage: Mapped[ReviewStage] = mapped_column(
+        _STAGE_TYPE, server_default=ReviewStage.LOCALIZED.value
+    )
     decision: Mapped[ReviewDecision] = mapped_column(_DECISION_TYPE)
     reason: Mapped[str | None] = mapped_column(Text)
     revision_ids: Mapped[list[str]] = mapped_column(JSONB)

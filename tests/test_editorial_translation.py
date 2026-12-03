@@ -1,22 +1,31 @@
-from collections.abc import AsyncIterator
-from uuid import uuid4
+from collections.abc import AsyncIterator, Awaitable, Callable
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_inbound import NOW, TICK_SECRET, _tick_headers
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.editorial.review import record_fact_check
+from aelev_media_engine.editorial.review_models import CheckVerdict, EditorialReview
 from aelev_media_engine.editorial.translation import TranslationRequest, TranslationResult
+from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.inbound import InboundSettings
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.job_models import Job, JobState
+from aelev_media_engine.jobs import enqueue, utc_now
 
 pytestmark = pytest.mark.postgres
+type Sessions = async_sessionmaker[AsyncSession]
 _CONTENT = "/api/v1/content"
 _TEXTS = {Language.EN: "Market research.", Language.SR_LATN: "Istraživanje tržišta."}
+_ORIGINAL_TEXT = "Исследование рынка."
+_REVISED_TEXT = "Новый обзор рынка."
 
 
 class TranslationFixture:
@@ -24,27 +33,15 @@ class TranslationFixture:
 
     def __init__(self) -> None:
         self.requests: list[TranslationRequest] = []
-        self.edit_with: tuple[AsyncClient, str] | None = None
+        self.on_translate: Callable[[TranslationRequest], Awaitable[None]] | None = None
 
     async def translate(self, request: TranslationRequest) -> TranslationResult:
         self.requests.append(request)
-        if request.target_language is Language.EN and self.edit_with is not None:
-            client, url = self.edit_with
-            self.edit_with = None
-            current = await client.get(url)
-            assert current.status_code == 200, current.text
-            edited = await client.patch(
-                url,
-                headers=csrf(client),
-                json={
-                    "version": current.json()["version"],
-                    "language": "en",
-                    "text": "Manual English.",
-                },
-            )
-            assert edited.status_code == 200, edited.text
+        if self.on_translate is not None:
+            await self.on_translate(request)
         return TranslationResult(
-            target_language=request.target_language, text=_TEXTS[request.target_language]
+            target_language=request.target_language,
+            text=_TEXTS[request.target_language],
         )
 
 
@@ -80,31 +77,85 @@ async def _process(client: AsyncClient) -> int:
     return int(response.json()["succeeded"])
 
 
-async def test_signed_tick_writes_versioned_translations(
-    translation_client: AsyncClient, translator: TranslationFixture
+async def _record_passed(sessions: Sessions, draft_id: UUID, revision_id: UUID) -> None:
+    async with sessions.begin() as session:
+        await record_fact_check(
+            session,
+            draft_id=draft_id,
+            revision_id=revision_id,
+            verdict=CheckVerdict.PASSED,
+            findings=[],
+        )
+
+
+async def _accept_original(client: AsyncClient, sessions: Sessions, url: str) -> UUID:
+    draft_response = await client.get(url)
+    assert draft_response.status_code == 200, draft_response.text
+    draft = draft_response.json()
+    original_id = next(
+        revision["id"]
+        for revision in draft["revisions"]
+        if revision["language"] == draft["language"]
+    )
+    await _record_passed(sessions, UUID(draft["id"]), UUID(original_id))
+
+    snapshot_response = await client.get(url + "/review")
+    assert snapshot_response.status_code == 200, snapshot_response.text
+    snapshot = snapshot_response.json()
+    assert snapshot["stage"] == "original"
+    accepted = await client.post(
+        url + "/review",
+        headers=csrf(client),
+        json={
+            "expected_version": snapshot["version"],
+            "expected_review_token": snapshot["review_token"],
+            "decision": "accepted",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    view = accepted.json()
+    assert view["stage"] == "localized"
+    assert view["original_decision"]["decision"] == "accepted"
+    assert view["decision"] is None
+    return UUID(view["original_decision"]["id"])
+
+
+async def _jobs_for(sessions: Sessions, draft_id: str) -> list[Job]:
+    async with sessions() as session:
+        return list(
+            await session.scalars(
+                select(Job).where(
+                    Job.kind == TRANSLATION_KIND, Job.payload["draft_id"].as_string() == draft_id
+                )
+            )
+        )
+
+
+async def test_signed_tick_writes_versioned_translations_only_after_approval(
+    translation_client: AsyncClient, translator: TranslationFixture, database_sessions: Sessions
 ) -> None:
     client = translation_client
     created = await client.post(
-        _CONTENT + "/external",
+        _CONTENT,
         headers=csrf(client),
-        json={
-            "language": "ru",
-            "text": "Исследование рынка.",
-            "url": "https://research.example.test/original",
-            "source_name": "Publisher name",
-        },
+        json={"language": "ru", "text": _ORIGINAL_TEXT},
     )
     assert created.status_code == 201, created.text
     draft = created.json()
     url = f"{_CONTENT}/{draft['id']}"
-    request = {"version": draft["version"]}
-    repeated = [
-        await client.post(url + "/translations", headers=csrf(client), json=request)
-        for _ in range(2)
-    ]
-    assert [result.status_code for result in repeated] == [202, 202]
-    assert repeated[0].json() == repeated[1].json()
-    assert len(set(repeated[0].json()["job_ids"])) == 2
+    assert await _process(client) == 0
+    assert translator.requests == []
+    assert await _jobs_for(database_sessions, draft["id"]) == []
+
+    approval = await _accept_original(client, database_sessions, url)
+    async with database_sessions() as session:
+        original_decision = await session.get(EditorialReview, approval)
+        assert original_decision is not None and original_decision.draft_version is None
+    jobs = await _jobs_for(database_sessions, draft["id"])
+    assert len(jobs) == 2 and all(job.state == JobState.QUEUED for job in jobs)
+    assert {job.payload["target_language"] for job in jobs} == {"en", "sr-Latn"}
+    assert {job.payload["schema_version"] for job in jobs} == {2}
+    assert {job.payload["approval_id"] for job in jobs} == {str(approval)}
     assert (await client.get(url)).json()["version"] == 1
     assert await _process(client) == 2
     assert len(translator.requests) == 2
@@ -112,11 +163,13 @@ async def test_signed_tick_writes_versioned_translations(
         assert received.model_dump() == {
             "source_language": Language.RU,
             "target_language": received.target_language,
-            "text": "Исследование рынка.",
+            "text": _ORIGINAL_TEXT,
             "schema_version": 1,
             "prompt_version": "v1",
         }
+
     ready = (await client.get(url)).json()
+    assert ready["id"] == draft["id"]
     versions = {item["language"]: item for item in ready["revisions"]}
     original_id = versions["ru"]["id"]
     assert ready["version"] == 3 and versions["ru"]["translation_provider"] is None
@@ -124,39 +177,151 @@ async def test_signed_tick_writes_versioned_translations(
         assert versions[language]["text"] == text
         assert versions[language]["original_revision_id"] == original_id
         assert versions[language]["translation_provider"] == translator.provider
-    follow_up = await client.post(
-        url + "/translations", headers=csrf(client), json={"version": ready["version"]}
-    )
-    assert follow_up.status_code == 202 and follow_up.json()["job_ids"] == []
 
     edited = await client.patch(
         url,
         headers=csrf(client),
-        json={"version": ready["version"], "language": "ru", "text": "Уточнённый оригинал."},
+        json={
+            "version": ready["version"],
+            "language": "ru",
+            "text": _REVISED_TEXT,
+        },
     )
     assert edited.status_code == 200, edited.text
     assert sum(item["stale"] for item in edited.json()["revisions"]) == 2
+    assert len(await _jobs_for(database_sessions, draft["id"])) == 2
+    assert await _process(client) == 0
+    assert len(translator.requests) == 2
+    next_approval = await _accept_original(client, database_sessions, url)
+    assert approval != next_approval
+    next_jobs = await _jobs_for(database_sessions, draft["id"])
+    assert len(next_jobs) == 4
+    assert {job.payload["approval_id"] for job in next_jobs if job.state == JobState.QUEUED} == {
+        str(next_approval)
+    }
     assert await _process(client) == 2
+
     final = (await client.get(url)).json()
     versions = {item["language"]: item for item in final["revisions"]}
     assert all(not item["stale"] for item in versions.values())
     assert versions["en"]["original_revision_id"] == versions["ru"]["id"] != original_id
+    assert [received.text for received in translator.requests[2:]] == [_REVISED_TEXT] * 2
+
+    for language in _TEXTS:
+        await _record_passed(database_sessions, UUID(draft["id"]), UUID(versions[language]["id"]))
+    snapshot = (await client.get(url + "/review")).json()
+    assert snapshot["stage"] == "localized" and snapshot["original_language"] == "ru"
+    assert snapshot["decision"] is None
+    accepted = await client.post(
+        url + "/review",
+        headers=csrf(client),
+        json={
+            "expected_version": snapshot["version"],
+            "expected_review_token": snapshot["review_token"],
+            "decision": "accepted",
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["draft_id"] == draft["id"]
+    assert accepted.json()["original_decision"]["id"] == str(next_approval)
+    assert accepted.json()["decision"]["decision"] == "accepted"
+    assert len(await _jobs_for(database_sessions, draft["id"])) == 4
 
 
 async def test_manual_translation_wins_during_provider_call(
-    translation_client: AsyncClient, translator: TranslationFixture
+    translation_client: AsyncClient, translator: TranslationFixture, database_sessions: Sessions
 ) -> None:
     client = translation_client
     created = await client.post(
         _CONTENT, headers=csrf(client), json={"language": "ru", "text": "Обновление."}
     )
     assert created.status_code == 201, created.text
-    draft = created.json()
-    url = f"{_CONTENT}/{draft['id']}"
-    translator.edit_with = (client, url)
+    url = f"{_CONTENT}/{created.json()['id']}"
+    await _accept_original(client, database_sessions, url)
+
+    async def manual_edit(request: TranslationRequest) -> None:
+        if request.target_language is Language.EN:
+            current = await client.get(url)
+            assert current.status_code == 200, current.text
+            edited = await client.patch(
+                url,
+                headers=csrf(client),
+                json={
+                    "version": current.json()["version"],
+                    "language": "en",
+                    "text": "Manual English.",
+                },
+            )
+            assert edited.status_code == 200, edited.text
+
+    translator.on_translate = manual_edit
     assert await _process(client) == 2
-    revisions = (await client.get(url + "/revisions")).json()
+    revisions = (await client.get(url)).json()["revisions"]
     english = [item for item in revisions if item["language"] == "en"]
     assert len(english) == 1
     assert english[0]["text"] == "Manual English."
+    assert english[0]["number"] == 1
     assert english[0]["translation_provider"] is None
+
+
+async def test_stale_approvals_and_legacy_jobs_finish_without_model_access(
+    translation_client: AsyncClient, translator: TranslationFixture, database_sessions: Sessions
+) -> None:
+    client = translation_client
+    created = await client.post(
+        _CONTENT, headers=csrf(client), json={"language": "ru", "text": _ORIGINAL_TEXT}
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    url = f"{_CONTENT}/{draft_id}"
+    await _accept_original(client, database_sessions, url)
+    edited = await client.patch(
+        url,
+        headers=csrf(client),
+        json={"version": 1, "language": "ru", "text": "Новый исходный текст."},
+    )
+    assert edited.status_code == 200, edited.text
+    current_original_id = edited.json()["revisions"][0]["id"]
+    async with database_sessions.begin() as session:
+        await enqueue(
+            session,
+            kind=TRANSLATION_KIND,
+            idempotency_key=f"{current_original_id}:en",
+            payload={
+                "schema_version": 1,
+                "draft_id": draft_id,
+                "original_revision_id": current_original_id,
+                "target_language": "en",
+            },
+            now=utc_now(),
+        )
+    assert await _process(client) == 3
+    assert translator.requests == []
+    revisions = (await client.get(url)).json()["revisions"]
+    assert [item["id"] for item in revisions] == [current_original_id]
+
+
+async def test_running_job_cannot_save_after_approved_report_changes(
+    translation_client: AsyncClient, translator: TranslationFixture, database_sessions: Sessions
+) -> None:
+    client = translation_client
+    created = await client.post(
+        _CONTENT, headers=csrf(client), json={"language": "ru", "text": _ORIGINAL_TEXT}
+    )
+    assert created.status_code == 201, created.text
+    draft = created.json()
+    url = f"{_CONTENT}/{draft['id']}"
+    await _accept_original(client, database_sessions, url)
+
+    async def replace_report(_request: TranslationRequest) -> None:
+        translator.on_translate = None
+        await _record_passed(
+            database_sessions, UUID(draft["id"]), UUID(draft["revisions"][0]["id"])
+        )
+
+    translator.on_translate = replace_report
+    assert await _process(client) == 2
+    assert len(translator.requests) == 1
+    current = (await client.get(url)).json()
+    assert current["version"] == 1
+    assert [item["id"] for item in current["revisions"]] == [draft["revisions"][0]["id"]]

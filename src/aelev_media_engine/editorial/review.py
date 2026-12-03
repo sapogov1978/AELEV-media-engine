@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -15,6 +16,7 @@ from aelev_media_engine.editorial.review_models import (
     FactCheckFinding,
     FactCheckReport,
     ReviewDecision,
+    ReviewStage,
 )
 from aelev_media_engine.editorial.service import (
     _SOURCE_URL,
@@ -26,6 +28,7 @@ from aelev_media_engine.editorial.service import (
     current_revisions,
     get_draft,
 )
+from aelev_media_engine.editorial.translation_jobs import enqueue_translations
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize
 
@@ -57,6 +60,8 @@ class LanguageReview:
 class ReviewSnapshot:
     draft: Draft
     languages: dict[Language, LanguageReview]
+    stage: ReviewStage
+    original_decision: EditorialReview | None
     decision: EditorialReview | None
     review_token: str
 
@@ -178,14 +183,23 @@ def _language_review(
     return LanguageReview(revision, state, None)
 
 
-def _pinned_ids(languages: dict[Language, LanguageReview]) -> tuple[list[str], list[str]]:
-    revision_ids = [str(item.revision.id) for item in languages.values() if item.revision]
-    report_ids = [str(item.report.id) for item in languages.values() if item.report]
+def _pinned_ids(languages: Iterable[LanguageReview]) -> tuple[list[str], list[str]]:
+    revision_ids: list[str] = []
+    report_ids: list[str] = []
+    for item in languages:
+        if item.revision is not None:
+            revision_ids.append(str(item.revision.id))
+        if item.report is not None:
+            report_ids.append(str(item.report.id))
     return revision_ids, report_ids
 
 
 def _review_token(
-    draft: Draft, languages: dict[Language, LanguageReview], decision: EditorialReview | None
+    draft: Draft,
+    stage: ReviewStage,
+    languages: dict[Language, LanguageReview],
+    original_decision: EditorialReview | None,
+    decision: EditorialReview | None,
 ) -> str:
     values = [
         (
@@ -196,23 +210,68 @@ def _review_token(
         )
         for language, item in languages.items()
     ]
-    decision_id = str(decision.id) if decision is not None else None
-    payload = json.dumps((str(draft.id), draft.version, values, decision_id), separators=(",", ":"))
+    decision_ids = [
+        str(item.id) if item is not None else None for item in (original_decision, decision)
+    ]
+    payload = json.dumps(
+        (str(draft.id), draft.version, stage.value, values, decision_ids), separators=(",", ":")
+    )
     return sha256(payload.encode()).hexdigest()
 
 
-async def _latest_decision(session: AsyncSession, draft_id: UUID) -> EditorialReview | None:
+async def _latest_decisions(
+    session: AsyncSession, draft_id: UUID
+) -> dict[ReviewStage, EditorialReview]:
     decisions = await session.scalars(
         select(EditorialReview)
         .where(EditorialReview.draft_id == draft_id)
-        .order_by(EditorialReview.created_at.desc(), EditorialReview.id.desc())
-        .limit(1)
+        .distinct(EditorialReview.stage)
+        .order_by(
+            EditorialReview.stage, EditorialReview.created_at.desc(), EditorialReview.id.desc()
+        )
     )
-    return decisions.one_or_none()
+    return {decision.stage: decision for decision in decisions}
+
+
+def _matches(
+    decision: EditorialReview | None, languages: Iterable[LanguageReview]
+) -> EditorialReview | None:
+    revision_ids, report_ids = _pinned_ids(languages)
+    if (
+        decision is not None
+        and decision.revision_ids == revision_ids
+        and decision.report_ids == report_ids
+    ):
+        return decision
+    return None
+
+
+def _review_snapshot(
+    draft: Draft,
+    languages: dict[Language, LanguageReview],
+    latest: dict[ReviewStage, EditorialReview],
+) -> ReviewSnapshot:
+    original_decision = _matches(latest.get(ReviewStage.ORIGINAL), (languages[draft.language],))
+    decision = _matches(latest.get(ReviewStage.LOCALIZED), languages.values())
+    if decision is not None and decision.draft_version != draft.version:
+        decision = None
+    stage = ReviewStage.ORIGINAL
+    if decision is not None or (
+        original_decision is not None and original_decision.decision is ReviewDecision.ACCEPTED
+    ):
+        stage = ReviewStage.LOCALIZED
+    return ReviewSnapshot(
+        draft,
+        languages,
+        stage,
+        original_decision,
+        decision,
+        _review_token(draft, stage, languages, original_decision, decision),
+    )
 
 
 async def _snapshot(
-    session: AsyncSession, draft: Draft, latest: EditorialReview | None
+    session: AsyncSession, draft: Draft, latest: dict[ReviewStage, EditorialReview]
 ) -> ReviewSnapshot:
     revisions = await current_revisions(session, draft.id)
     records = await session.scalars(
@@ -238,31 +297,46 @@ async def _snapshot(
         languages[language] = _language_review(
             revision, original, report, optional=draft.kind is MaterialKind.DEVELOPMENT
         )
-    revision_ids, report_ids = _pinned_ids(languages)
-    decision = (
-        latest
-        if latest is not None
-        and latest.draft_version == draft.version
-        and latest.revision_ids == revision_ids
-        and latest.report_ids == report_ids
-        else None
-    )
-    return ReviewSnapshot(draft, languages, decision, _review_token(draft, languages, decision))
+    return _review_snapshot(draft, languages, latest)
 
 
 async def get_review(session: AsyncSession, principal: Principal, draft_id: UUID) -> ReviewSnapshot:
     draft = await get_draft(session, principal, draft_id)
-    return await _snapshot(session, draft, await _latest_decision(session, draft.id))
+    return await _snapshot(session, draft, await _latest_decisions(session, draft.id))
 
 
-def _check_decision(
-    states: set[LanguageReviewState], decision: ReviewDecision, reason: str | None
-) -> None:
+async def current_translation_approval(
+    session: AsyncSession, draft: Draft, approval_id: UUID
+) -> bool:
+    """Проверить право задачи в транзакции, удерживающей замок черновика."""
+    latest = await _latest_decisions(session, draft.id)
+    original = latest.get(ReviewStage.ORIGINAL)
+    if (
+        original is None
+        or original.id != approval_id
+        or original.decision is not ReviewDecision.ACCEPTED
+    ):
+        return False
+    snapshot = await _snapshot(session, draft, latest)
+    return snapshot.original_decision is not None and (
+        snapshot.decision is None or snapshot.decision.decision is not ReviewDecision.REJECTED
+    )
+
+
+def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: str | None) -> None:
     if decision is ReviewDecision.REJECTED:
         if reason is None:
             raise DraftConflict("Укажите причину отклонения")
         return
 
+    original = snapshot.languages[snapshot.draft.language]
+    if snapshot.stage is ReviewStage.ORIGINAL and original.revision is None:
+        raise DraftConflict("Подготовьте исходный текст")
+    states = (
+        {original.state}
+        if snapshot.stage is ReviewStage.ORIGINAL
+        else {item.state for item in snapshot.languages.values()}
+    )
     if states & {LanguageReviewState.MISSING, LanguageReviewState.STALE}:
         raise DraftConflict("Подготовьте актуальные тексты на всех трёх языках")
     if states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}:
@@ -286,7 +360,7 @@ async def decide_review(
     draft = await _authorized_draft(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     if type(expected_version) is not int or draft.version != expected_version:
         raise DraftConflict("Черновик изменился. Повторно откройте редакторское ревью.")
-    latest = await _latest_decision(session, draft.id)
+    latest = await _latest_decisions(session, draft.id)
     snapshot = await _snapshot(session, draft, latest)
     if expected_review_token != snapshot.review_token:
         raise DraftConflict("Проверка материала изменилась. Повторно откройте редакторское ревью.")
@@ -299,23 +373,40 @@ async def decide_review(
         reason = _checked_text(reason, _MAX_NOTE, "Некорректное обоснование решения")
     else:
         reason = None
+    now = utc_now()
     if decision is ReviewDecision.ACCEPTED:
-        check_external_freshness(draft.kind, draft.published_at, utc_now())
-    _check_decision({item.state for item in snapshot.languages.values()}, decision, reason)
-    revision_ids, report_ids = _pinned_ids(snapshot.languages)
+        check_external_freshness(draft.kind, draft.published_at, now)
+    _check_decision(snapshot, decision, reason)
+    original = snapshot.languages[draft.language]
+    revision_ids, report_ids = _pinned_ids(
+        (original,) if snapshot.stage is ReviewStage.ORIGINAL else snapshot.languages.values()
+    )
     stored = EditorialReview(
         id=uuid4(),
         draft_id=draft.id,
-        draft_version=draft.version,
+        draft_version=draft.version if snapshot.stage is ReviewStage.LOCALIZED else None,
         editor_id=principal.actor_id,
+        stage=snapshot.stage,
         decision=decision,
         reason=reason,
         revision_ids=revision_ids,
         report_ids=report_ids,
-        created_at=_next_created_at(latest.created_at if latest is not None else None),
+        created_at=_next_created_at(
+            max((item.created_at for item in latest.values()), default=None)
+        ),
     )
     session.add(stored)
     await session.flush()
-    return ReviewSnapshot(
-        draft, snapshot.languages, stored, _review_token(draft, snapshot.languages, stored)
-    )
+    if (
+        stored.stage is ReviewStage.ORIGINAL
+        and decision is ReviewDecision.ACCEPTED
+        and original.revision is not None
+    ):
+        current = [
+            item.revision for item in snapshot.languages.values() if item.revision is not None
+        ]
+        await enqueue_translations(
+            session, draft, original.revision, current, approval_id=stored.id, now=now
+        )
+    latest[stored.stage] = stored
+    return _review_snapshot(draft, snapshot.languages, latest)
