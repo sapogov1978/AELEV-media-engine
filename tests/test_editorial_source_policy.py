@@ -277,15 +277,11 @@ async def test_development_evidence_must_belong_to_the_confirmed_changelog(
         assert await list_editorial_sources(session, limit=5) == []
 
 
-async def test_native_forward_needs_both_policies_and_the_same_observed_identity(
+async def test_native_forward_requires_known_unprotected_message_and_observed_identity(
     sessions: async_sessionmaker[AsyncSession], editor: Principal
 ) -> None:
     source_id = await _source(sessions, editor, adapter="telegram", external_id=TG_ID, url=TG_URL)
     (legacy,) = await _import(sessions, source_id, _event(f"{TG_ID}:7", url=f"{TG_URL}/7"))
-    async with sessions.begin() as session:
-        await update_source(
-            session, source_id, SourceUpdate(permissions=frozenset({SourceOperation.REUSE})), editor
-        )
     valid, wrong_channel, wrong_post = await _import(
         sessions,
         source_id,
@@ -304,7 +300,7 @@ async def test_native_forward_needs_both_policies_and_the_same_observed_identity
         await update_source(
             session, source_id, SourceUpdate(permissions=frozenset()), editor, now=NOW
         )
-        assert not (await get_editorial_source(session, valid)).can_forward
+        assert (await get_editorial_source(session, valid)).can_forward
     async with sessions.begin() as session:
         # Имитируем смену устойчивого идентификатора при неизменном адресе канала.
         await session.execute(
@@ -332,7 +328,6 @@ async def test_current_credential_and_locked_source_gate_final_selection(
             SourceUpdate(
                 access=SourceAccess.AUTHORIZED,
                 credential_id=credential_id,
-                permissions=frozenset({SourceOperation.REUSE}),
             ),
             editor,
             now=NOW,

@@ -40,7 +40,7 @@ class SourceOperation(StrEnum):
     VIEW = "view"
     STORE = "store"
     MODEL = "model"
-    REUSE = "reuse"
+    REUSE = "reuse"  # Значение в ранее сохранённых настройках источников.
 
 
 def _web_url(value: str) -> str:

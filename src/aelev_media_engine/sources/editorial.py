@@ -59,7 +59,7 @@ class EditorialSource:
 
 
 @dataclass(frozen=True, slots=True)
-class ModelSourceAccess:
+class EditorialSourceAccess:
     source: EditorialSource
     policy_version: int
     credential_expires_at: datetime | None
@@ -196,8 +196,6 @@ def _can_forward(source: Source, snapshot: dict[str, object], external_id: str, 
         source.adapter != "telegram"
         or source.access not in {SourceAccess.PUBLIC, SourceAccess.AUTHORIZED}
         or snapshot.get("access") not in (SourceAccess.PUBLIC, SourceAccess.AUTHORIZED)
-        or SourceOperation.REUSE.value not in source.permissions
-        or not _snapshot_allows(snapshot, SourceOperation.REUSE)
     ):
         return False
     channel_id, separator, message_id = external_id.partition(":")
@@ -327,7 +325,7 @@ async def _locked_editorial_source(
     revision_id: UUID,
     *,
     operations: tuple[SourceOperation, ...] = (),
-) -> ModelSourceAccess:
+) -> EditorialSourceAccess:
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
     )
@@ -359,7 +357,7 @@ async def _locked_editorial_source(
     view = _view(metadata)
     if view is None:
         raise SourceConflict("Ревизия источника недоступна для редакционной работы")
-    return ModelSourceAccess(view, source.policy_version, credential_expires_at)
+    return EditorialSourceAccess(view, source.policy_version, credential_expires_at)
 
 
 async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> EditorialSource:
@@ -367,9 +365,16 @@ async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> Edit
     return (await _locked_editorial_source(session, revision_id)).source
 
 
+async def get_editorial_source_for_publication(
+    session: AsyncSession, revision_id: UUID
+) -> EditorialSourceAccess:
+    """Проверить происхождение и закрепить версию политики перед согласованием выпуска."""
+    return await _locked_editorial_source(session, revision_id)
+
+
 async def get_editorial_source_for_model(
     session: AsyncSession, revision_id: UUID
-) -> ModelSourceAccess:
+) -> EditorialSourceAccess:
     """Проверить ревизию и закрепить версию политики с учётом срока учётной записи."""
     return await _locked_editorial_source(session, revision_id, operations=(SourceOperation.MODEL,))
 

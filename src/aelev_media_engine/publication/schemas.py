@@ -27,7 +27,11 @@ def _https_account(value: str) -> str:
 type AccountURL = Annotated[WebURL, AfterValidator(_https_account)]
 type PreviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 type ApprovalBlock = Literal[
-    "choose_destinations", "unavailable_platforms", "review_pending", "expired"
+    "choose_destinations",
+    "unavailable_platforms",
+    "review_pending",
+    "expired",
+    "source_unavailable",
 ]
 
 

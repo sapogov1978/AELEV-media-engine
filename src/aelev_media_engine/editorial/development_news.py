@@ -25,7 +25,7 @@ from aelev_media_engine.security.access import (
 )
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.sources.editorial import (
-    ModelSourceAccess,
+    EditorialSourceAccess,
     get_editorial_source_for_model,
 )
 from aelev_media_engine.sources.models import SourceHistory, SourceRevision
@@ -155,7 +155,7 @@ class DevelopmentNewsProvider(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _ModelInput:
-    access: ModelSourceAccess
+    access: EditorialSourceAccess
     text: str = field(repr=False)
 
 

@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -8,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.image_api import image_view
 from aelev_media_engine.editorial.images import get_draft_image
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
@@ -37,6 +39,35 @@ from aelev_media_engine.publication.schemas import (
     Target,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+from aelev_media_engine.sources.editorial import get_editorial_source_for_publication
+from aelev_media_engine.sources.service import (
+    SourceConflict,
+    SourceNotFound,
+    SourcePermissionDenied,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SourcePolicy:
+    available: bool
+    version: int | None = None
+
+
+async def _publication_source_policy(session: AsyncSession, draft_id: UUID) -> _SourcePolicy:
+    # Источник блокируется до черновика, как при проверке и переводе текста.
+    origin = (
+        await session.execute(
+            select(Draft.source_revision_id, Draft.attribution).where(Draft.id == draft_id)
+        )
+    ).one_or_none()
+    if origin is None or origin.source_revision_id is None:
+        return _SourcePolicy(available=True)
+    try:
+        access = await get_editorial_source_for_publication(session, origin.source_revision_id)
+    except (SourceConflict, SourceNotFound, SourcePermissionDenied):
+        return _SourcePolicy(available=False)
+    available = origin.attribution != "forward" or access.source.can_forward
+    return _SourcePolicy(available=available, version=access.policy_version)
 
 
 def _approval_view(approval: PublicationApproval, *, current: bool) -> ApprovalView:
@@ -78,7 +109,10 @@ def _targets(platform: Platform, review: ReviewSnapshot) -> list[Target]:
 
 
 def _block(
-    review: ReviewSnapshot, targets: list[Target], unavailable: list[str]
+    review: ReviewSnapshot,
+    targets: list[Target],
+    unavailable: list[str],
+    source: _SourcePolicy,
 ) -> ApprovalBlock | None:
     if unavailable:
         return "unavailable_platforms"
@@ -94,10 +128,14 @@ def _block(
         check_external_freshness(review.draft.kind, review.draft.published_at, utc_now())
     except DraftConflict:
         return "expired"
+    if not source.available:
+        return "source_unavailable"
     return None
 
 
-async def _preview(session: AsyncSession, review: ReviewSnapshot) -> PublicationPreview:
+async def _preview(
+    session: AsyncSession, review: ReviewSnapshot, source: _SourcePolicy
+) -> PublicationPreview:
     draft = review.draft
     selection = await session.get(PublicationSelection, draft.id)
     platform_ids = selection.platform_ids if selection is not None else []
@@ -111,7 +149,7 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
         platform.name for platform in platforms if not has_active_destination(platform)
     )
     unavailable_names = sorted(unavailable)
-    blocker = _block(review, targets, unavailable_names)
+    blocker = _block(review, targets, unavailable_names, source)
     image = await get_draft_image(session, draft.id)
     attachment = image_view(image) if image is not None else None
     snapshot: tuple[object, ...] = (
@@ -125,6 +163,8 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
     )
     if attachment is not None:
         snapshot += (str(attachment.id),)
+    if draft.source_revision_id is not None:
+        snapshot += (source.version,)
     token = sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     latest = await session.scalar(
         select(PublicationApproval)
@@ -167,13 +207,15 @@ async def get_preview(
     session: AsyncSession, principal: Principal, draft_id: UUID
 ) -> PublicationPreview:
     authorize(principal, Action.APPROVE_PUBLICATION)
-    return await _preview(session, await get_review(session, principal, draft_id))
+    source = await _publication_source_policy(session, draft_id)
+    return await _preview(session, await get_review(session, principal, draft_id), source)
 
 
 async def set_selection(
     session: AsyncSession, principal: Principal, draft_id: UUID, data: SelectionInput
 ) -> PublicationPreview:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
+    source = await _publication_source_policy(session, draft_id)
     await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     selection = await session.get(PublicationSelection, draft_id)
     version = selection.version if selection is not None else 0
@@ -204,18 +246,21 @@ async def set_selection(
             now=utc_now(),
         )
         await session.flush()
-    return await _preview(session, await get_review(session, principal, draft_id))
+    return await _preview(session, await get_review(session, principal, draft_id), source)
 
 
 async def approve(
     session: AsyncSession, principal: Principal, draft_id: UUID, *, expected_preview_token: str
 ) -> ApprovalView:
     authorize(principal, Action.APPROVE_PUBLICATION)
+    source = await _publication_source_policy(session, draft_id)
     await _authorized_draft(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     review = await get_review(session, principal, draft_id)
-    preview = await _preview(session, review)
+    preview = await _preview(session, review, source)
     if preview.preview_token != expected_preview_token:
         raise PublicationConflict("Тексты или назначения изменились. Перечитайте предпросмотр.")
+    if preview.blocker == "source_unavailable":
+        raise PublicationConflict("Источник недоступен или Telegram ограничивает пересылку")
     if preview.blocker is not None or review.decision is None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
     if preview.approval is not None and preview.approval.current:
