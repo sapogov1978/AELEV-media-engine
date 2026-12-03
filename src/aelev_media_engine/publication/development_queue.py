@@ -16,7 +16,7 @@ from aelev_media_engine.publication.models import (
     DevelopmentRelease,
     PublicationDeliveryControl,
 )
-from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
 from aelev_media_engine.security.access import Principal
 from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import SourceOperation
@@ -104,13 +104,13 @@ async def _require_earliest(
             if decision is not None and decision.decision is ReviewDecision.REJECTED:
                 continue
         if draft_id is None and (job_state is JobState.DEAD_LETTER or preparation == "unavailable"):
-            raise PublicationConflict(
+            raise PublicationDeferred(
                 "Автоматическая подготовка более ранней новости не завершилась. "
                 f"Создайте черновик по записи {source_revision_id} через "
                 "/api/v1/content/from-source. "
                 f"Ченджлог {source_url}"
             )
-        raise PublicationConflict(
+        raise PublicationDeferred(
             "Сначала завершите разбор или начните выпуск более ранней новости. "
             f"Запись {source_revision_id} в ченджлоге {source_url}"
         )
@@ -128,7 +128,7 @@ async def reserve_development_release(
             raise PublicationConflict("Эта запись ченджлога уже вошла в другой выпуск")
         return utc_now()
     if not development_history_ready(sources):
-        raise PublicationConflict("Дождитесь завершения первичного импорта всех пяти репозиториев")
+        raise PublicationDeferred("Дождитесь завершения первичного импорта всех пяти репозиториев")
 
     revision = await session.get(SourceRevision, draft.source_revision_id)
     if revision is None or revision.published_at is None:
@@ -137,7 +137,7 @@ async def reserve_development_release(
         raise PublicationConflict("Источник новости отсутствует в очереди разработки")
     now = utc_now()
     if revision.published_at > now:
-        raise PublicationConflict("Время события ченджлога ещё не наступило")
+        raise PublicationDeferred("Время события ченджлога ещё не наступило")
     await _require_earliest(session, principal, sources, revision, revision.published_at)
 
     timezone = (
@@ -155,7 +155,7 @@ async def reserve_development_release(
         .limit(1)
     )
     if used is not None:
-        raise PublicationConflict("Сегодня уже начат выпуск новости разработки")
+        raise PublicationDeferred("Сегодня уже начат выпуск новости разработки")
     session.add(
         DevelopmentRelease(source_revision_id=revision.id, draft_id=draft.id, started_at=now)
     )

@@ -36,6 +36,7 @@ type ApprovalBlock = Literal[
     "review_pending",
     "expired",
     "source_unavailable",
+    "automatic_route_unavailable",
 ]
 
 
@@ -92,6 +93,13 @@ class SelectionInput(Input):
     platform_names: Annotated[
         frozenset[Label], Field(description="Названия площадок из available_platform_names")
     ]
+    automatic_routes: dict[UUID, UUID] = Field(
+        default_factory=dict,
+        description=(
+            "ID назначения и ID маршрута из available_automatic_routes. "
+            "Остальные выбранные назначения выпускаются вручную."
+        ),
+    )
 
 
 class ApproveInput(Input):
@@ -107,7 +115,18 @@ class Target(BaseModel):
     url: str
     revision_id: UUID | None
     report_id: UUID | None
-    mode: Literal["manual"] = "manual"
+    mode: Literal["manual", "automatic"] = "manual"
+    route_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    route_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AutomaticRouteOption(BaseModel):
+    destination_id: UUID
+    platform_name: str
+    language: Language
+    destination_url: str
+    route_id: UUID
+    route_version: int
 
 
 class ApprovalView(BaseModel):
@@ -143,6 +162,7 @@ class PublicationPreview(BaseModel):
     blocker: ApprovalBlock | None
     preview_token: str
     approval: ApprovalView | None
+    available_automatic_routes: list[AutomaticRouteOption] = Field(default_factory=list)
 
 
 class DeliveryPause(Input):

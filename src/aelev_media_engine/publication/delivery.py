@@ -7,7 +7,7 @@ from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.models import DELIVERY_CONTROL_ID, PublicationDeliveryControl
-from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
 from aelev_media_engine.publication.schemas import (
     DeliveryPause,
     ManualPublication,
@@ -60,7 +60,7 @@ async def require_delivery_active(session: AsyncSession) -> None:
         )
     ).one()
     if paused:
-        raise PublicationConflict("Публикации приостановлены")
+        raise PublicationDeferred("Публикации приостановлены")
 
 
 async def get_manual_publication(

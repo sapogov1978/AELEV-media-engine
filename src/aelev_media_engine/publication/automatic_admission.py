@@ -1,0 +1,191 @@
+from collections.abc import Set
+from datetime import datetime, timedelta
+from hashlib import sha256
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from aelev_media_engine.editorial.models import Draft, MaterialKind
+from aelev_media_engine.editorial.service import external_expires_at
+from aelev_media_engine.jobs import as_utc
+from aelev_media_engine.publication.approval import get_preview
+from aelev_media_engine.publication.automatic_models import AutomaticDeliveryIntent
+from aelev_media_engine.publication.automatic_transport import (
+    AutomaticDeliveryAdmission,
+    AutomaticDeliveryRequest,
+)
+from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.delivery import require_delivery_active
+from aelev_media_engine.publication.development_queue import (
+    DEFAULT_DEVELOPMENT_TAG,
+    lock_development_queue,
+    reserve_development_release,
+)
+from aelev_media_engine.publication.external_quota import reserve_external_release
+from aelev_media_engine.publication.models import (
+    ManualDeliveryAttempt,
+    PublicationApproval,
+    PublicationSchedule,
+)
+from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
+from aelev_media_engine.security.access import (
+    Action,
+    AuthorizationError,
+    Principal,
+    authorize,
+    principal_for_actor,
+)
+from aelev_media_engine.security.models import Actor
+from aelev_media_engine.worker import DeferJob
+
+_ADMISSION_DELAY = timedelta(seconds=30)
+
+
+async def _active_editor(session: AsyncSession, actor_id: UUID) -> Principal:
+    actor = await session.scalar(
+        select(Actor)
+        .where(Actor.id == actor_id, Actor.enabled.is_(True))
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    if actor is None:
+        raise PublicationConflict("Доступ согласовавшего редактора отозван")
+    principal = await principal_for_actor(session, actor)
+    try:
+        authorize(principal, Action.APPROVE_PUBLICATION)
+        authorize(principal, Action.MANAGE_PUBLICATIONS)
+    except AuthorizationError:
+        raise PublicationConflict("Доступ согласовавшего редактора отозван") from None
+    return principal
+
+
+async def admit_automatic_delivery(
+    session: AsyncSession,
+    intent: AutomaticDeliveryIntent,
+    *,
+    attempt_id: UUID,
+    now: datetime,
+    automatic_adapter_keys: Set[str],
+) -> AutomaticDeliveryAdmission:
+    """Проверить выпуск и занять квоту в транзакции попытки с действующей арендой."""
+    try:
+        await require_delivery_active(session)
+    except PublicationDeferred:
+        raise DeferJob(now + _ADMISSION_DELAY) from None
+
+    approval = await session.get(PublicationApproval, intent.approval_id)
+    if approval is None or approval.draft_id != intent.draft_id:
+        raise PublicationConflict("Согласование запланированной публикации недействительно")
+    principal = await _active_editor(session, approval.editor_id)
+    origin = (
+        await session.execute(
+            select(Draft.kind, Draft.source_revision_id).where(Draft.id == intent.draft_id)
+        )
+    ).one_or_none()
+    if origin is None:
+        raise PublicationConflict("Черновик автоматической отправки недоступен")
+    development_sources = (
+        await lock_development_queue(session, origin.source_revision_id)
+        if origin.kind is MaterialKind.DEVELOPMENT
+        else []
+    )
+    preview = await get_preview(session, principal, intent.draft_id, lock_for_release=True)
+    if (
+        preview.approval is None
+        or not preview.approval.current
+        or preview.approval.id != approval.id
+    ):
+        raise PublicationConflict("Автоматический выпуск требует действующего согласования")
+
+    schedule = await session.get(PublicationSchedule, intent.draft_id, populate_existing=True)
+    if schedule is None or schedule.approval_id != approval.id:
+        raise PublicationConflict("Автоматический выпуск больше не входит в расписание")
+    due = as_utc(schedule.scheduled_at) if schedule.scheduled_at is not None else None
+    if (origin.kind is MaterialKind.OWN) != (due is not None):
+        raise PublicationConflict("Время автоматического выпуска недействительно")
+    if due is not None and due > now:
+        raise DeferJob(due)
+
+    target = next(
+        (
+            target
+            for target in preview.approval.targets
+            if target.destination_id == intent.destination_id
+        ),
+        None,
+    )
+    if (
+        target is None
+        or target.mode != "automatic"
+        or target.route_id != intent.route_id
+        or target.url != intent.destination_url
+    ):
+        raise PublicationConflict("Автоматический маршрут не совпадает с согласованным назначением")
+    route = await session.get(ControlRoute, intent.route_id, populate_existing=True)
+    if (
+        route is None
+        or route.qualified_at is None
+        or route.destination_id != target.destination_id
+        or route.destination_url != target.url
+        or route.language != target.language
+        or route.platform_version != target.platform_version
+        or route.version != target.route_version
+    ):
+        raise PublicationConflict("Автоматический маршрут изменился или требует проверки")
+    if route.adapter_key not in automatic_adapter_keys:
+        raise DeferJob(now + _ADMISSION_DELAY)
+
+    manual = await session.scalar(
+        select(ManualDeliveryAttempt.id)
+        .where(
+            ManualDeliveryAttempt.draft_id == intent.draft_id,
+            ManualDeliveryAttempt.destination_id == target.destination_id,
+            ManualDeliveryAttempt.destination_url_digest == sha256(target.url.encode()).digest(),
+            ManualDeliveryAttempt.destination_url == target.url,
+            ManualDeliveryAttempt.state.in_(("started", "published")),
+        )
+        .limit(1)
+    )
+    if manual is not None:
+        raise PublicationConflict("По этому аккаунту уже начат или подтверждён ручной выпуск")
+    localized = preview.languages[target.language]
+    if localized.text is None or localized.revision_id != target.revision_id:
+        raise PublicationConflict("Согласованный текст для этого аккаунта недоступен")
+    draft = await session.get_one(Draft, intent.draft_id)
+
+    source_attribution: Literal["link", "forward"] | None = None
+    try:
+        if origin.kind is MaterialKind.EXTERNAL:
+            source_attribution = "forward" if draft.attribution == "forward" else "link"
+            expires_at = external_expires_at(draft.kind, draft.published_at)
+            if expires_at is None or draft.published_at is None:
+                raise PublicationConflict("Укажите дату исходного материала перед выпуском")
+            await reserve_external_release(
+                session, draft.id, published_at=draft.published_at, expires_at=expires_at
+            )
+        elif origin.kind is MaterialKind.DEVELOPMENT:
+            await reserve_development_release(session, principal, draft, development_sources)
+    except PublicationDeferred:
+        raise DeferJob(now + _ADMISSION_DELAY) from None
+
+    return AutomaticDeliveryAdmission(
+        adapter_key=route.adapter_key,
+        request=AutomaticDeliveryRequest(
+            attempt_id=attempt_id,
+            route_id=route.id,
+            destination_id=target.destination_id,
+            destination_url=target.url,
+            language=target.language,
+            credential_ref=route.credential_ref,
+            title=localized.title,
+            text=localized.text,
+            image=preview.image,
+            source_url=draft.source_url,
+            source_attribution=source_attribution,
+            editorial_tag=DEFAULT_DEVELOPMENT_TAG
+            if origin.kind is MaterialKind.DEVELOPMENT
+            else None,
+        ),
+    )

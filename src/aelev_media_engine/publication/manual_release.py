@@ -11,6 +11,10 @@ from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import _authorized_draft, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
+from aelev_media_engine.publication.automatic_models import (
+    OCCUPIED_AUTOMATIC_STATES,
+    AutomaticDeliveryAttempt,
+)
 from aelev_media_engine.publication.delivery import manual_material, require_delivery_active
 from aelev_media_engine.publication.development_queue import (
     DEFAULT_DEVELOPMENT_TAG,
@@ -253,6 +257,22 @@ async def start_manual_release(
             raise PublicationConflict("Для этого аккаунта уже есть попытка выпуска")
     elif attempt is None or attempt.state != "absent" or attempt.id != retry_from_id:
         raise PublicationConflict("Для повтора подтвердите отсутствие поста по последней попытке")
+    automatic = await session.scalar(
+        select(AutomaticDeliveryAttempt.id)
+        .where(
+            AutomaticDeliveryAttempt.draft_id == draft_id,
+            AutomaticDeliveryAttempt.destination_id == destination_id,
+            AutomaticDeliveryAttempt.destination_url_digest
+            == sha256(material.destination_url.encode()).digest(),
+            AutomaticDeliveryAttempt.destination_url == material.destination_url,
+            AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+        )
+        .limit(1)
+    )
+    if automatic is not None:
+        raise PublicationConflict(
+            "По этому аккаунту уже начат или подтверждён автоматический выпуск"
+        )
     now = utc_now()
     if draft.kind is MaterialKind.EXTERNAL:
         expires_at = external_expires_at(draft.kind, draft.published_at)
