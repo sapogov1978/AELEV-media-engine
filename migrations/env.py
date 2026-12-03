@@ -13,6 +13,7 @@ from aelev_media_engine.editorial import (
     selection_models,  # noqa: F401
 )
 from aelev_media_engine.editorial import models as editorial_models  # noqa: F401
+from aelev_media_engine.publication import control_route_models  # noqa: F401
 from aelev_media_engine.publication import models as publication_models  # noqa: F401
 from aelev_media_engine.security import models  # noqa: F401
 from aelev_media_engine.sources import models as source_models  # noqa: F401

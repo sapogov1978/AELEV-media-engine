@@ -51,6 +51,10 @@ class RetryJob(RuntimeError):
         self.retry_at = retry_at
 
 
+class DeferJob(RetryJob):
+    """Отложить работу по условию допуска без расходования лимита попыток."""
+
+
 class BatchProgress(StrEnum):
     STEP = "step"
     DRAINED = "drained"
@@ -158,6 +162,9 @@ async def _run_claim(
         return Outcome.LOST_LEASE
     except InvalidJobPayload:
         failure = Failure.INVALID_PAYLOAD
+    except DeferJob as error:
+        failure = Failure.DEFERRED
+        retry_at = error.retry_at
     except RetryJob as error:
         failure = Failure.HANDLER_ERROR
         retry_at = error.retry_at

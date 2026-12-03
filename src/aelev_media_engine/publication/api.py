@@ -8,8 +8,25 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.service import DraftNotFound
+from aelev_media_engine.job_models import JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
+from aelev_media_engine.publication.control_route_schemas import (
+    ControlApprovalInput,
+    ControlApprovalView,
+    ControlRouteView,
+)
+from aelev_media_engine.publication.control_routes import (
+    approve_control_route,
+    read_control_approval,
+    read_control_route,
+    revoke_control_approval,
+)
+from aelev_media_engine.publication.control_worker import (
+    control_delivery_state,
+    enqueue_control_delivery,
+    enqueue_control_reconciliation,
+)
 from aelev_media_engine.publication.delivery import get_manual_publication, get_pause, set_pause
 from aelev_media_engine.publication.external_quota import (
     UnknownEditorialTimezone,
@@ -65,7 +82,15 @@ _SCHEDULE_PATH = "/distribution/{draft_id:uuid}/schedule"
 _MANUAL_PATH = "/distribution/{draft_id:uuid}/destinations/{destination_id:uuid}/manual"
 
 
-def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
+class ControlDeliveryView(ControlApprovalView):
+    job_state: JobState | None
+
+
+def build_publication_router(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    control_adapter_keys: frozenset[str] = frozenset(),
+) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
     @asynccontextmanager
@@ -137,6 +162,96 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             )
             return PlatformView.model_validate(
                 await update_platform(session, principal, platform_id, data)
+            )
+
+    @router.get(
+        "/channels/control-routes/{route_id:uuid}",
+        tags=["channels"],
+        summary="Посмотреть маршрут для контрольной публикации",
+    )
+    async def control_route(
+        request: Request, bearer: BearerCredentials, route_id: UUID
+    ) -> ControlRouteView:
+        async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (session, principal):
+            return await read_control_route(session, principal, route_id)
+
+    @router.post(
+        "/channels/control-routes/{route_id:uuid}/approvals",
+        tags=["channels"],
+        summary="Согласовать отдельную контрольную публикацию",
+        description="Передайте токен маршрута из его карточки, текст и время контрольного выпуска.",
+        openapi_extra=json_request_body(ControlApprovalInput),
+    )
+    async def approve_route_control(
+        request: Request, bearer: BearerCredentials, route_id: UUID
+    ) -> ControlApprovalView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            route = await read_control_route(session, principal, route_id)
+            if route.adapter_key not in control_adapter_keys:
+                raise PublicationConflict("Для контрольной отправки нужен подключённый адаптер")
+            data = await read_json_request(
+                request,
+                ControlApprovalInput,
+                invalid_detail="Проверьте маршрут, текст и время выпуска",
+            )
+            approved = await approve_control_route(session, principal, route_id, data)
+            await enqueue_control_delivery(session, approved.id, scheduled_at=approved.scheduled_at)
+            return approved
+
+    @router.get(
+        "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}",
+        tags=["channels"],
+        summary="Посмотреть результат контрольной отправки",
+    )
+    async def control_result(
+        request: Request, bearer: BearerCredentials, route_id: UUID, approval_id: UUID
+    ) -> ControlDeliveryView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION) as (session, principal):
+            approval = await read_control_approval(session, principal, route_id, approval_id)
+            return ControlDeliveryView(
+                **approval.model_dump(),
+                job_state=await control_delivery_state(session, approval_id),
+            )
+
+    @router.delete(
+        "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}",
+        tags=["channels"],
+        status_code=204,
+        summary="Отозвать согласование до начала контрольной отправки",
+    )
+    async def revoke_route_control(
+        request: Request, bearer: BearerCredentials, route_id: UUID, approval_id: UUID
+    ) -> Response:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            await revoke_control_approval(session, principal, route_id, approval_id)
+        return Response(status_code=204)
+
+    @router.post(
+        "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}/reconcile",
+        tags=["channels"],
+        status_code=202,
+        summary="Возобновить сверку начатой контрольной отправки",
+    )
+    async def reconcile_route_control(
+        request: Request, bearer: BearerCredentials, route_id: UUID, approval_id: UUID
+    ) -> ControlDeliveryView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            approval = await read_control_approval(session, principal, route_id, approval_id)
+            await enqueue_control_reconciliation(
+                session, approval_id, adapter_keys=control_adapter_keys
+            )
+            return ControlDeliveryView(
+                **approval.model_dump(),
+                job_state=await control_delivery_state(session, approval_id),
             )
 
     @router.get(
