@@ -22,10 +22,12 @@ from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdapter,
     AutomaticDeliveryAdmission,
     AutomaticDeliveryRequest,
+    PublicationURLVerifier,
 )
 from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.delivery import require_delivery_active
 from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.schemas import AccountURL
 from aelev_media_engine.security.access import AuthorizationError, record_audit
 from aelev_media_engine.worker import (
     DeferJob,
@@ -40,6 +42,8 @@ AUTOMATIC_DELIVERY_KIND = "publication.automatic_delivery"
 _RECONCILE_DELAY = timedelta(seconds=30)
 _MAX_ATTEMPTS = 8
 _REQUEST = TypeAdapter(AutomaticDeliveryRequest)
+_PUBLICATION_URL = TypeAdapter(cast(type[str], AccountURL))
+_UNFINISHED = {JobState.QUEUED, JobState.RUNNING}
 
 
 class _DeliveryCancelled(RuntimeError):
@@ -76,13 +80,19 @@ def _job_scope(intent_id: UUID) -> tuple[ColumnElement[bool], ColumnElement[bool
     )
 
 
-async def _latest_job(session: AsyncSession, intent_id: UUID) -> Job | None:
-    jobs = await session.scalars(
+async def _latest_job(
+    session: AsyncSession, intent_id: UUID, *, evidence: bool | None = None
+) -> Job | None:
+    query = (
         select(Job)
         .where(*_job_scope(intent_id))
         .order_by(Job.created_at.desc(), Job.id.desc())
         .limit(1)
     )
+    if evidence is not None:
+        url = Job.payload["publication_url"].as_string()
+        query = query.where(url.is_not(None) if evidence else url.is_(None))
+    jobs = await session.scalars(query)
     return jobs.one_or_none()
 
 
@@ -162,7 +172,13 @@ async def enqueue_automatic_delivery(
 
 
 async def enqueue_automatic_reconciliation(
-    session: AsyncSession, intent_id: UUID, *, adapter_keys: frozenset[str]
+    session: AsyncSession,
+    intent_id: UUID,
+    *,
+    adapter_keys: frozenset[str],
+    publication_url: str | None = None,
+    actor_id: UUID | None = None,
+    evidence_adapter_keys: frozenset[str] = frozenset(),
 ) -> None:
     root_job = await session.scalar(
         select(Job)
@@ -174,8 +190,17 @@ async def enqueue_automatic_reconciliation(
         raise PublicationConflict("Нет автоматической отправки, ожидающей сверки")
     if attempt.adapter_key not in adapter_keys:
         raise PublicationConflict("Для сверки нужен подключённый адаптер")
-    current = await _latest_job(session, intent_id)
-    if current is None or current.state in {JobState.QUEUED, JobState.RUNNING}:
+    if publication_url is not None:
+        if attempt.state != "unknown" or attempt.provider_reference is not None:
+            raise PublicationConflict(
+                "Ссылку можно указать при неизвестном результате без ID поста"
+            )
+        if attempt.adapter_key not in evidence_adapter_keys:
+            raise PublicationConflict("Адаптер не поддерживает сверку по ссылке на пост")
+        await _enqueue_evidence(session, attempt, publication_url, actor_id)
+        return
+    current = await _latest_job(session, intent_id, evidence=False)
+    if current is None or current.state in _UNFINISHED:
         return
     await enqueue(
         session,
@@ -187,9 +212,42 @@ async def enqueue_automatic_reconciliation(
     )
 
 
+async def _enqueue_evidence(
+    session: AsyncSession,
+    attempt: AutomaticDeliveryAttempt,
+    publication_url: str,
+    actor_id: UUID | None,
+) -> None:
+    try:
+        publication_url = _PUBLICATION_URL.validate_python(publication_url)
+    except ValidationError:
+        raise PublicationConflict("Укажите HTTPS-ссылку на опубликованный пост") from None
+    current = await _latest_job(session, attempt.intent_id, evidence=True)
+    if current is not None and current.state in _UNFINISHED:
+        if current.payload["publication_url"] != publication_url:
+            raise PublicationConflict("Дождитесь результата проверки предыдущей ссылки")
+        return
+    now = utc_now()
+    await enqueue(
+        session,
+        kind=AUTOMATIC_DELIVERY_KIND,
+        idempotency_key=f"{attempt.intent_id}:evidence:{uuid4()}",
+        payload={"intent_id": str(attempt.intent_id), "publication_url": publication_url},
+        now=now,
+        max_attempts=_MAX_ATTEMPTS,
+    )
+    record_audit(
+        session,
+        actor_id=actor_id,
+        subject_id=attempt.id,
+        action="publication.automatic_evidence_submitted",
+        now=now,
+    )
+
+
 def _intent_id(lease: Lease) -> UUID:
     value = lease.payload.get("intent_id")
-    if set(lease.payload) != {"intent_id"} or not isinstance(value, str):
+    if set(lease.payload) - {"intent_id", "publication_url"} or not isinstance(value, str):
         raise InvalidJobPayload("Укажите идентификатор автоматической отправки")
     try:
         return UUID(value)
@@ -319,6 +377,7 @@ async def _reserve(
         action = "publication.automatic_reserved"
     else:
         attempt.send_number += 1
+        attempt.reserved_at = now
         attempt.state = "reserved"
         attempt.provider_reference = None
         action = "publication.automatic_resubmitted"
@@ -342,6 +401,17 @@ async def _observe(
         and attempt.provider_reference != observation.provider_reference
     ):
         raise RetryJob(utc_now() + _RECONCILE_DELAY)
+    if observation.provider_post_id is not None:
+        other = await session.scalar(
+            select(AutomaticDeliveryAttempt.id).where(
+                AutomaticDeliveryAttempt.id != attempt.id,
+                AutomaticDeliveryAttempt.destination_url_digest == attempt.destination_url_digest,
+                AutomaticDeliveryAttempt.adapter_key == attempt.adapter_key,
+                AutomaticDeliveryAttempt.provider_post_id == observation.provider_post_id,
+            )
+        )
+        if other is not None:
+            raise InvalidJobPayload("Этот пост уже подтверждает другую автоматическую отправку")
     now = utc_now()
     session.add(
         AutomaticDeliveryObservation(
@@ -355,6 +425,7 @@ async def _observe(
     )
     attempt.state = observation.state
     attempt.provider_reference = observation.provider_reference or attempt.provider_reference
+    attempt.provider_post_id = observation.provider_post_id
     record_audit(
         session,
         actor_id=None,
@@ -368,6 +439,58 @@ async def _noop(_session: AsyncSession, _lease: Lease) -> None:
     return None
 
 
+async def _verify_evidence(
+    sessions: async_sessionmaker[AsyncSession],
+    lease: Lease,
+    intent_id: UUID,
+    adapters: Mapping[str, AutomaticDeliveryAdapter],
+) -> Handler:
+    try:
+        url = _PUBLICATION_URL.validate_python(lease.payload["publication_url"])
+    except ValidationError:
+        raise InvalidJobPayload("Укажите HTTPS-ссылку на опубликованный пост") from None
+    async with sessions.begin() as session:
+        if not await lock_current_lease(session, lease, now=utc_now()):
+            raise LostLease
+        intent = await _intent(session, intent_id, lock=True)
+        attempt = await _attempt(session, intent_id)
+        if attempt is None or attempt.state != "unknown" or attempt.provider_reference is not None:
+            return _noop
+        request = _stored_request(intent, attempt)
+        adapter = _adapter(adapters, attempt.adapter_key, request, publish=False)
+        if not isinstance(adapter, PublicationURLVerifier):
+            raise InvalidJobPayload("Адаптер не поддерживает сверку по ссылке на пост")
+        expected = (attempt.id, attempt.send_number, attempt.state)
+        reserved_at = as_utc(attempt.reserved_at)
+
+    remaining = (as_utc(lease.expires_at) - utc_now()).total_seconds()
+    if remaining <= 0:
+        raise LostLease
+    try:
+        async with asyncio.timeout(min(20.0, remaining)):
+            received = await adapter.verify_publication_url(request, url, reserved_at=reserved_at)
+    except (OSError, TimeoutError):
+        raise RetryJob(utc_now() + _RECONCILE_DELAY) from None
+    if not isinstance(received, ControlObservation):
+        raise InvalidJobPayload("Адаптер вернул недействительный результат сверки")
+    try:
+        observation = ControlObservation.model_validate(received.model_dump())
+    except ValidationError:
+        raise InvalidJobPayload("Адаптер вернул недействительный результат сверки") from None
+    if (
+        observation.state != "published"
+        or observation.provider_post_id is None
+        or observation.attempt_id != request.attempt_id
+        or observation.destination_url != request.destination_url
+    ):
+        raise InvalidJobPayload("Ссылка не подтвердила эту автоматическую отправку")
+    async with sessions.begin() as session:
+        if not await lock_current_lease(session, lease, now=utc_now()):
+            raise LostLease
+        await _observe(session, intent_id, expected, observation)
+    return _noop
+
+
 def build_automatic_delivery_handler(
     adapters: Mapping[str, AutomaticDeliveryAdapter], *, admit: _Admission
 ) -> PreparedHandler:
@@ -375,6 +498,8 @@ def build_automatic_delivery_handler(
 
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         intent_id = _intent_id(lease)
+        if "publication_url" in lease.payload:
+            return await _verify_evidence(sessions, lease, intent_id, trusted)
         try:
             async with sessions.begin() as session:
                 if not await lock_current_lease(session, lease, now=utc_now()):
@@ -436,7 +561,7 @@ def build_automatic_delivery_handler(
             raise RetryJob(utc_now() + _RECONCILE_DELAY)
         if publish and observation.state in {"published", "absent"}:
             state = "accepted" if observation.state == "published" else "unknown"
-            observation = observation.model_copy(update={"state": state})
+            observation = observation.model_copy(update={"state": state, "provider_post_id": None})
 
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):

@@ -15,28 +15,32 @@ _SWAGGER_INIT = files(__package__).joinpath("swagger.js").read_text(encoding="ut
 
 
 async def read_json_request[T: BaseModel](
-    request: Request, schema: type[T], *, invalid_detail: str
+    request: Request, schema: type[T], *, invalid_detail: str, allow_empty: bool = False
 ) -> T:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if content_type != "application/json":
+    if content_type != "application/json" and not allow_empty:
         raise HTTPException(415, "Требуется application/json")
     buffer = bytearray()
     try:
         async with asyncio.timeout(10):
             async for chunk in request.stream():
+                if chunk and content_type != "application/json":
+                    raise HTTPException(415, "Требуется application/json")
                 if len(buffer) + len(chunk) > 512 * 1024:
                     raise HTTPException(413, "Запрос слишком большой")
                 buffer.extend(chunk)
     except TimeoutError:
         raise HTTPException(408, "Превышено время чтения запроса") from None
     try:
-        return schema.model_validate_json(buffer, strict=True)
+        return schema.model_validate_json(
+            b"{}" if allow_empty and not buffer else buffer, strict=True
+        )
     except ValidationError:
         raise HTTPException(422, invalid_detail) from None
 
 
 def json_request_body(
-    model: type[BaseModel], *, examples: dict[str, JsonValue] | None = None
+    model: type[BaseModel], *, examples: dict[str, JsonValue] | None = None, required: bool = True
 ) -> dict[str, Any]:
     """Показать схему тела, которое обработчик сам читает с ограничением размера."""
     schema = model.model_json_schema(ref_template="#/components/schemas/Request_{model}")
@@ -48,7 +52,7 @@ def json_request_body(
         media_type["examples"] = examples
     return {
         "requestBody": {
-            "required": True,
+            "required": required,
             "content": {"application/json": media_type},
         },
         _REQUEST_DEFINITIONS: definitions,

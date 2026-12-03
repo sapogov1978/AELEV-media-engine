@@ -50,6 +50,10 @@ class AutomaticDeliveryAttempt(Base):
             "state <> 'published' OR provider_reference IS NOT NULL",
             name="ck_automatic_attempt_published_reference",
         ),
+        CheckConstraint(
+            "provider_post_id IS NULL OR state = 'published'",
+            name="ck_automatic_attempt_provider_post",
+        ),
         Index(
             "uq_automatic_attempt_occupied_account",
             "draft_id",
@@ -63,6 +67,14 @@ class AutomaticDeliveryAttempt(Base):
             "provider_reference",
             unique=True,
             postgresql_where=text("state = 'published'"),
+        ),
+        Index(
+            "uq_automatic_attempt_provider_post",
+            "destination_url_digest",
+            "adapter_key",
+            "provider_post_id",
+            unique=True,
+            postgresql_where=text("provider_post_id IS NOT NULL"),
         ),
     )
 
@@ -78,6 +90,7 @@ class AutomaticDeliveryAttempt(Base):
     request_snapshot: Mapped[dict[str, object]] = mapped_column(JSONB)
     state: Mapped[AutomaticAttemptState] = mapped_column(String(10))
     provider_reference: Mapped[str | None] = mapped_column(String(512))
+    provider_post_id: Mapped[str | None] = mapped_column(String(128))
     send_number: Mapped[int]
     reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -17,6 +18,7 @@ from aelev_media_engine.publication.control_transport import (
     ControlObservation,
 )
 from aelev_media_engine.publication.mastodon import MastodonAccount, MastodonPublisher
+from aelev_media_engine.publication.publisher_runtime import _MastodonAccounts
 from aelev_media_engine.security.credentials import (
     CredentialUnavailable,
     CredentialVault,
@@ -26,6 +28,8 @@ _ORIGIN = "https://mastodon.example"
 _PROFILE = _ORIGIN + "/@aelev"
 _ACCOUNT_ID = "7003"
 _STATUS_ID = "4321"
+_PERMALINK = f"{_PROFILE}/{_STATUS_ID}"
+_RESERVED_AT = datetime(2026, 12, 4, 12, 0, 0, 123_456, tzinfo=UTC)
 _TEST_TOKEN = "fixture-mastodon-only"
 _REF = UUID("664ddb16-14ad-4c59-a749-81a857184a28")
 _SCOPE = MastodonAccount(_REF, _ORIGIN, _PROFILE, _ACCOUNT_ID).scope
@@ -50,6 +54,20 @@ def vault() -> AsyncMock:
 def request_data() -> ControlDeliveryRequest:
     return ControlDeliveryRequest(
         uuid4(), uuid4(), _PROFILE, Language.RU, str(_REF), "Заголовок", "Текст"
+    )
+
+
+@pytest.fixture
+def ordinary_request(request_data: ControlDeliveryRequest) -> AutomaticDeliveryRequest:
+    return AutomaticDeliveryRequest(
+        attempt_id=request_data.attempt_id,
+        route_id=request_data.route_id,
+        destination_id=uuid4(),
+        destination_url=request_data.destination_url,
+        language=request_data.language,
+        credential_ref=request_data.credential_ref,
+        title=request_data.title,
+        text=request_data.text,
     )
 
 
@@ -90,6 +108,7 @@ async def test_mastodon_post_is_accepted_until_fresh_peer_pinned_lookup_of_exact
     adapter = make_publisher(vault)
     first = await adapter.publish(request_data)
     assert first.state == "accepted" and first.provider_reference is not None
+    assert first.provider_post_id is None
     wire_request = bytes(wire.streams[1].request)
     headers, body = wire_request.split(b"\r\n\r\n", maxsplit=1)
     assert headers.startswith(b"POST /api/v1/statuses HTTP/1.1\r\n")
@@ -105,6 +124,7 @@ async def test_mastodon_post_is_accepted_until_fresh_peer_pinned_lookup_of_exact
     resumed = ControlObservation.model_validate_json(first.model_dump_json())
     result = await make_publisher(vault).lookup(request_data, resumed.provider_reference)
     assert result.state == "published" and result.provider_reference == first.provider_reference
+    assert result.provider_post_id == _STATUS_ID
     assert all(stream.tls_hostname == "mastodon.example" for stream in wire.streams)
     assert [bytes(stream.request).split(b" ", maxsplit=2)[:2] for stream in wire.streams] == [
         [b"GET", b"/api/v1/accounts/verify_credentials"],
@@ -224,3 +244,141 @@ async def test_mastodon_post_redirect_is_never_followed(
     assert result.state == "unknown"
     assert len(wire.streams) == 2 and len(wire.dials) == 2
     assert bytes(wire.streams[1].request).startswith(b"POST /api/v1/statuses ")
+
+
+@pytest.mark.parametrize(
+    "created_at",
+    ["2026-12-04T12:00:00.123Z", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00.123Z"],
+)
+async def test_mastodon_validates_operator_link_through_the_configured_account_api(
+    wire: Wire,
+    vault: AsyncMock,
+    ordinary_request: AutomaticDeliveryRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    created_at: str,
+) -> None:
+    monkeypatch.setattr(CredentialVault, "from_environment", lambda: vault)
+    other_ref = uuid4()
+    adapter = _MastodonAccounts(
+        [
+            MastodonAccount(other_ref, _ORIGIN, f"{_ORIGIN}/@other", "7"),
+            MastodonAccount(_REF, _ORIGIN, _PROFILE, _ACCOUNT_ID),
+        ],
+        async_sessionmaker(),
+    )
+    for unbound in (
+        replace(ordinary_request, credential_ref=str(other_ref)),
+        replace(ordinary_request, credential_ref=str(uuid4())),
+    ):
+        result = await adapter.verify_publication_url(unbound, _PERMALINK, reserved_at=_RESERVED_AT)
+        assert result.state == "unknown"
+    assert not wire.streams and not wire.resolutions
+
+    wire.responses.extend(
+        [
+            _json(_SERVER_ACCOUNT),
+            _status(url=_PERMALINK, created_at=created_at, edited_at=None),
+            _source("Заголовок\n\nТекст"),
+        ]
+    )
+    result = await adapter.verify_publication_url(
+        ordinary_request, _PERMALINK, reserved_at=_RESERVED_AT
+    )
+    assert result.attempt_id == ordinary_request.attempt_id and result.destination_url == _PROFILE
+    assert result.state == "published"
+    assert result.provider_reference == f"mastodon:v1:{ordinary_request.attempt_id}:{_STATUS_ID}"
+    assert result.provider_post_id == _STATUS_ID
+    assert all(stream.tls_hostname == "mastodon.example" for stream in wire.streams)
+    assert [bytes(stream.request).split(b" ", maxsplit=2)[:2] for stream in wire.streams] == [
+        [b"GET", b"/api/v1/accounts/verify_credentials"],
+        [b"GET", b"/api/v1/statuses/4321"],
+        [b"GET", b"/api/v1/statuses/4321/source"],
+    ]
+    assert all(call.args[1:] == (_REF, _SCOPE) for call in vault.resolve.await_args_list)
+
+
+async def test_mastodon_rejects_noncanonical_links_before_network_io(
+    wire: Wire, vault: AsyncMock, ordinary_request: AutomaticDeliveryRequest
+) -> None:
+    adapter = make_publisher(vault)
+    for url in (
+        f"{_PERMALINK}?foo=1",
+        f"{_PERMALINK}#fragment",
+        f"{_PROFILE}/%34%33%32%31",
+        f"{_PROFILE}/post-4321",
+        f"{_PROFILE}/٤٣٢١",
+        f"{_PERMALINK}/",
+        f"{_ORIGIN}/@other/{_STATUS_ID}",
+        f"https://token@mastodon.example/@aelev/{_STATUS_ID}",
+        f"https://mastodon.example.evil/@aelev/{_STATUS_ID}",
+        f"http://mastodon.example/@aelev/{_STATUS_ID}",
+        f"{_PROFILE}/../{_STATUS_ID}",
+    ):
+        result = await adapter.verify_publication_url(
+            ordinary_request, url, reserved_at=_RESERVED_AT
+        )
+        assert result.state == "unknown" and result.provider_reference is None
+    assert not wire.streams and not wire.resolutions
+    vault.revision.assert_not_awaited()
+
+
+async def test_mastodon_link_keeps_unknown_for_old_or_mismatched_status(
+    wire: Wire, vault: AsyncMock, ordinary_request: AutomaticDeliveryRequest
+) -> None:
+    adapter = make_publisher(vault)
+    status = {"url": _PERMALINK, "created_at": "2026-12-04T12:00:01.123Z"}
+    for changes in (
+        {"created_at": "2026-12-04T11:59:59Z"},
+        {"created_at": "2026-12-04T12:00:00.122Z"},
+        {"created_at": "2026-12-04T12:00:01"},
+        {"created_at": None},
+        {"account": {**_SERVER_ACCOUNT, "id": "1"}},
+        {"language": "en"},
+        {"poll": {"id": _STATUS_ID}},
+        {"quote": {"id": _STATUS_ID}},
+        {"url": f"{_PROFILE}/1234"},
+        {"id": "1234"},
+    ):
+        wire.responses.extend([_json(_SERVER_ACCOUNT), _status(**{**status, **changes})])
+        result = await adapter.verify_publication_url(
+            ordinary_request, _PERMALINK, reserved_at=_RESERVED_AT
+        )
+        assert result.state == "unknown" and result.provider_reference is None
+    wire.responses.extend([_json(_SERVER_ACCOUNT), _status(**status), _source("Другой текст")])
+    result = await adapter.verify_publication_url(
+        ordinary_request, _PERMALINK, reserved_at=_RESERVED_AT
+    )
+    assert result.state == "unknown" and result.provider_reference is None
+    assert result.provider_post_id is None
+    assert not wire.responses
+    assert all(bytes(stream.request).startswith(b"GET ") for stream in wire.streams)
+
+
+@pytest.mark.parametrize(
+    ("created_at", "edited_at"),
+    [
+        ("2026-12-04T12:01:00.124Z", None),
+        ("2026-12-04T12:00:01.123Z", "2026-12-04T12:00:02.123Z"),
+    ],
+    ids=["later-copy", "edited-post"],
+)
+async def test_mastodon_link_rejects_later_or_edited_post_with_same_text(
+    wire: Wire,
+    vault: AsyncMock,
+    ordinary_request: AutomaticDeliveryRequest,
+    created_at: str,
+    edited_at: str | None,
+) -> None:
+    source = _source("Заголовок\n\nТекст")
+    wire.responses.extend(
+        [
+            _json(_SERVER_ACCOUNT),
+            _status(url=_PERMALINK, created_at=created_at, edited_at=edited_at),
+            source,
+        ]
+    )
+    result = await make_publisher(vault).verify_publication_url(
+        ordinary_request, _PERMALINK, reserved_at=_RESERVED_AT
+    )
+    assert result.state == "unknown" and result.provider_post_id is None
+    assert wire.responses == [source]

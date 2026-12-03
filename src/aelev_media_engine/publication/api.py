@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -17,7 +17,10 @@ from aelev_media_engine.publication.automatic_operator import (
     list_automatic_deliveries,
     reconcile_automatic_delivery,
 )
-from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.automatic_transport import (
+    AutomaticDeliveryAdapter,
+    PublicationURLVerifier,
+)
 from aelev_media_engine.publication.control_route_schemas import (
     ControlApprovalInput,
     ControlApprovalView,
@@ -56,11 +59,13 @@ from aelev_media_engine.publication.registry import (
     update_platform,
 )
 from aelev_media_engine.publication.schemas import (
+    AccountURL,
     ApprovalView,
     ApproveInput,
     DeliveryPause,
     ExternalQuotaInput,
     ExternalQuotaView,
+    Input,
     ManualPublication,
     ManualRelease,
     ManualResult,
@@ -93,6 +98,13 @@ class ControlDeliveryView(ControlApprovalView):
     job_state: JobState | None
 
 
+class ReconcileAutomaticInput(Input):
+    publication_url: AccountURL | None = Field(
+        default=None,
+        description="HTTPS-ссылка на найденный пост в согласованном аккаунте",
+    )
+
+
 def build_publication_router(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -101,6 +113,11 @@ def build_publication_router(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
+    evidence_adapter_keys = frozenset(
+        key
+        for key, adapter in (automatic_adapters or {}).items()
+        if key in automatic_adapter_keys and isinstance(adapter, PublicationURLVerifier)
+    )
 
     @asynccontextmanager
     async def editor(
@@ -430,6 +447,21 @@ def build_publication_router(
         tags=["distribution"],
         status_code=202,
         summary="Продолжить сверку начатой автоматической отправки",
+        description=(
+            "Можно приложить ссылку на пост, который вы нашли в согласованном аккаунте. "
+            "Сервис проверит ссылку через API подключённой площадки."
+        ),
+        openapi_extra=json_request_body(
+            ReconcileAutomaticInput,
+            required=False,
+            examples={
+                "lookup": {"summary": "Сверить результат без ссылки", "value": {}},
+                "publication": {
+                    "summary": "Проверить найденный пост",
+                    "value": {"publication_url": "https://social.example/@aelev/12345"},
+                },
+            },
+        ),
     )
     async def reconcile_automatic(
         request: Request, bearer: BearerCredentials, draft_id: UUID, intent_id: UUID
@@ -438,8 +470,20 @@ def build_publication_router(
             session,
             principal,
         ):
+            data = await read_json_request(
+                request,
+                ReconcileAutomaticInput,
+                invalid_detail="Укажите HTTPS-ссылку на опубликованный пост",
+                allow_empty=True,
+            )
             return await reconcile_automatic_delivery(
-                session, principal, draft_id, intent_id, adapter_keys=automatic_adapter_keys
+                session,
+                principal,
+                draft_id,
+                intent_id,
+                adapter_keys=automatic_adapter_keys,
+                publication_url=data.publication_url,
+                evidence_adapter_keys=evidence_adapter_keys,
             )
 
     @router.delete(

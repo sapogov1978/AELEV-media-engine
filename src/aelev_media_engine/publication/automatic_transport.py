@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from datetime import datetime
+from typing import Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from aelev_media_engine.editorial.image_api import DraftImageView
@@ -48,3 +49,11 @@ class AutomaticDeliveryAdapter(Protocol):
         self, request: AutomaticDeliveryRequest, provider_reference: str | None
     ) -> ControlObservation:
         """Сверить итог этой попытки в согласованном аккаунте."""
+
+
+@runtime_checkable
+class PublicationURLVerifier(Protocol):
+    async def verify_publication_url(
+        self, request: AutomaticDeliveryRequest, publication_url: str, *, reserved_at: datetime
+    ) -> ControlObservation:
+        """Проверить найденный пост через API согласованного аккаунта."""

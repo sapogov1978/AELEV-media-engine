@@ -107,10 +107,19 @@ async def reconcile_automatic_delivery(
     intent_id: UUID,
     *,
     adapter_keys: frozenset[str],
+    publication_url: str | None = None,
+    evidence_adapter_keys: frozenset[str] = frozenset(),
 ) -> AutomaticDeliveryEntry:
     # Не удерживаем блокировок черновика и отправки перед блокировкой задания.
     intent = await load_automatic_intent(session, principal, draft_id, intent_id)
-    await enqueue_automatic_reconciliation(session, intent.id, adapter_keys=adapter_keys)
+    await enqueue_automatic_reconciliation(
+        session,
+        intent.id,
+        adapter_keys=adapter_keys,
+        publication_url=publication_url,
+        actor_id=principal.actor_id,
+        evidence_adapter_keys=evidence_adapter_keys,
+    )
     return await _entry(session, intent)
 
 

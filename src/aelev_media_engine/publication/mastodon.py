@@ -3,6 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Literal, cast
 from urllib.parse import urlsplit
@@ -30,6 +31,11 @@ from aelev_media_engine.security.egress import (
 MASTODON_ADAPTER_KEY = "mastodon"
 _ACCOUNT_PATH = re.compile(r"/@[A-Za-z0-9_]{1,64}")
 _ENTITY_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_PERMALINK_ID = re.compile(r"[0-9]{1,128}")
+_STATUS_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.([0-9]{1,6}))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 _JSON = ("application/json",)
 type MastodonRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
 
@@ -100,12 +106,15 @@ def _observation(
     request: MastodonRequest,
     state: Literal["accepted", "published", "unknown"] = "unknown",
     reference: str | None = None,
+    *,
+    provider_post_id: str | None = None,
 ) -> ControlObservation:
     return ControlObservation(
         attempt_id=request.attempt_id,
         destination_url=request.destination_url,
         state=state,
         provider_reference=reference,
+        provider_post_id=provider_post_id,
     )
 
 
@@ -119,6 +128,20 @@ def _receipt_status(request: MastodonRequest, reference: str | None) -> str | No
         return None
     status_id = reference.removeprefix(prefix)
     return status_id if _ENTITY_ID.fullmatch(status_id) else None
+
+
+def _created_for_attempt(value: object, reserved_at: datetime) -> bool:
+    match = _STATUS_TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return False
+    try:
+        created_at = datetime.fromisoformat(match[0])
+    except ValueError:
+        return False
+    # Точность ответа Mastodon может быть ниже точности записи попытки.
+    precision = 10 ** (6 - len(match[1] or ""))
+    elapsed = created_at - reserved_at
+    return -timedelta(microseconds=precision) < elapsed <= timedelta(seconds=60)
 
 
 class MastodonPublisher:
@@ -160,6 +183,8 @@ class MastodonPublisher:
             or payload.get("language") != _language(request)
             or payload.get("spoiler_text") != ""
             or payload.get("media_attachments") != []
+            or payload.get("poll") is not None
+            or payload.get("quote") is not None
             or "reblog" not in payload
             or payload["reblog"] is not None
             or "in_reply_to_id" not in payload
@@ -247,8 +272,32 @@ class MastodonPublisher:
         self, request: MastodonRequest, provider_reference: str | None
     ) -> ControlObservation:
         status_id = _receipt_status(request, provider_reference)
+        if status_id is None:
+            return _observation(request)
+        return await self._verify_status(request, status_id)
+
+    async def verify_publication_url(
+        self,
+        request: AutomaticDeliveryRequest,
+        publication_url: str,
+        *,
+        reserved_at: datetime,
+    ) -> ControlObservation:
+        prefix = f"{self._account.account_url}/"
+        status_id = publication_url.removeprefix(prefix)
+        if (
+            status_id == publication_url
+            or _PERMALINK_ID.fullmatch(status_id) is None
+            or reserved_at.utcoffset() is None
+        ):
+            return _observation(request)
+        return await self._verify_status(request, status_id, reserved_at=reserved_at)
+
+    async def _verify_status(
+        self, request: MastodonRequest, status_id: str, *, reserved_at: datetime | None = None
+    ) -> ControlObservation:
         text = _public_text(request)
-        if status_id is None or text is None or not self.permits_target(request):
+        if text is None or not self.permits_target(request):
             return _observation(request)
         path = f"/api/v1/statuses/{status_id}"
         credential = await self._verified_credential()
@@ -256,6 +305,12 @@ class MastodonPublisher:
             return _observation(request)
         status = await self._json(credential, path)
         if status is None or self._status_id(status, request) != status_id:
+            return _observation(request)
+        if reserved_at is not None and (
+            status.get("url") != f"{self._account.account_url}/{status_id}"
+            or status.get("edited_at") is not None
+            or not _created_for_attempt(status.get("created_at"), reserved_at)
+        ):
             return _observation(request)
         source = await self._json(credential, f"{path}/source")
         if (
@@ -265,4 +320,6 @@ class MastodonPublisher:
             or source.get("spoiler_text") != ""
         ):
             return _observation(request)
-        return _observation(request, "published", provider_reference)
+        return _observation(
+            request, "published", _receipt(request, status_id), provider_post_id=status_id
+        )

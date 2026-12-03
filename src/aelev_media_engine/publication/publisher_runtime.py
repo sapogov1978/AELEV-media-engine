@@ -1,12 +1,16 @@
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
-from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.automatic_transport import (
+    AutomaticDeliveryAdapter,
+    AutomaticDeliveryRequest,
+)
 from aelev_media_engine.publication.automatic_worker import (
     AUTOMATIC_DELIVERY_KIND,
     build_automatic_delivery_handler,
@@ -63,6 +67,24 @@ class _MastodonAccounts:
     ) -> ControlObservation:
         publisher = self._publisher(request)
         return await publisher.lookup(request, provider_reference)
+
+    async def verify_publication_url(
+        self,
+        request: AutomaticDeliveryRequest,
+        publication_url: str,
+        *,
+        reserved_at: datetime,
+    ) -> ControlObservation:
+        publisher = self._publishers.get(request.credential_ref)
+        if publisher is None:
+            return ControlObservation(
+                attempt_id=request.attempt_id,
+                destination_url=request.destination_url,
+                state="unknown",
+            )
+        return await publisher.verify_publication_url(
+            request, publication_url, reserved_at=reserved_at
+        )
 
     def _publisher(self, request: MastodonRequest) -> MastodonPublisher:
         publisher = self._publishers.get(request.credential_ref)
