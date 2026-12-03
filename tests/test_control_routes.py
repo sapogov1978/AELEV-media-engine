@@ -204,14 +204,24 @@ async def test_stale_route_cannot_activate_and_cancelled_approval_cannot_reserve
         assert observed.state == "published"
         old = await read_control_route(session, editor, route.id)
         assert not old.current and old.qualified_at is None
+        with pytest.raises(PublicationConflict, match="Адрес аккаунта изменился"):
+            await propose_control_route(
+                session,
+                UUID(destination["id"]),
+                adapter_key="stand",
+                credential_ref="media/control/en",
+                now=now,
+                expected_destination_url=destination["url"],
+            )
         updated = await propose_control_route(
             session,
             UUID(destination["id"]),
             adapter_key="stand",
             credential_ref="media/control/en",
             now=now,
+            expected_destination_url=initial["destinations"][0]["url"],
         )
-        assert updated.current and updated.id != route.id
+        assert updated.current and updated.id != route.id and updated.version == route.version + 1
         approval = await approve_control_route(
             session,
             editor,

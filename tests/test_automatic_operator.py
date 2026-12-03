@@ -115,9 +115,10 @@ async def test_cancel_future_automatic_target_materializes_only_exact_intent_wit
         old_intent = await ensure_automatic_intent(session, schedule, automatic)
         assert old_intent.id == first.intent_id and old_intent.cancelled_at == first.cancelled_at
         again = await cancel_bound_automatic_delivery(session, editor, draft, first.intent_id)
-        assert again == first
+        current = first.model_copy(update={"scheduled_at": schedule.scheduled_at})
+        assert again == current
         assert await list_automatic_deliveries(session, editor, other) == []
-        assert await list_automatic_deliveries(session, editor, draft) == [first]
+        assert await list_automatic_deliveries(session, editor, draft) == [current]
         with pytest.raises(PublicationConflict, match="этого поста"):
             await load_automatic_intent(session, editor, other, first.intent_id)
         with pytest.raises(PublicationConflict, match="ожидающей сверки"):

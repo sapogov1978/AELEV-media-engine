@@ -3,6 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -62,10 +63,15 @@ class MastodonAccount:
                 or not 1 <= self.max_characters <= 32_000
             ):
                 raise ValueError
-            # Совпадает с областью секрета, загруженного в зашифрованное хранилище.
-            _ = CredentialScope(MASTODON_ADAPTER_KEY, self.account_url, "publish")
         except ValueError:
             raise ValueError("Некорректная конфигурация аккаунта Mastodon") from None
+
+    @property
+    def scope(self) -> CredentialScope:
+        identity = json.dumps((self.account_url, self.account_id), separators=(",", ":")).encode()
+        return CredentialScope(
+            MASTODON_ADAPTER_KEY, f"v1:{sha256(identity).hexdigest()}", "publish"
+        )
 
 
 def _public_text(request: MastodonRequest) -> str | None:
@@ -125,7 +131,7 @@ class MastodonPublisher:
         self._account = account
         self._vault = vault
         self._sessions = sessions
-        self._scope = CredentialScope(MASTODON_ADAPTER_KEY, account.account_url, "publish")
+        self._scope = account.scope
 
     def permits_target(self, request: MastodonRequest) -> bool:
         return (

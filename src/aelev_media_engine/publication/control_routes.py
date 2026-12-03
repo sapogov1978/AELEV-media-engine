@@ -220,6 +220,7 @@ async def propose_control_route(
     adapter_key: str,
     credential_ref: str,
     now: datetime,
+    expected_destination_url: str | None = None,
 ) -> ControlRouteView:
     """Принять конфигурацию, подготовленную доверенным компонентом интеграции."""
     if (
@@ -228,6 +229,8 @@ async def propose_control_route(
     ):
         raise PublicationConflict("Проверьте локальную конфигурацию маршрута")
     platform, target = await _lock_target(session, destination_id)
+    if expected_destination_url is not None and target.url != expected_destination_url:
+        raise PublicationConflict("Адрес аккаунта изменился во время подготовки маршрута")
     if not platform.enabled or not target.enabled:
         raise PublicationConflict("Назначение выключено")
     latest = await _latest(session, destination_id)

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,7 +36,18 @@ async def _check_draft(session: AsyncSession, principal: Principal, draft_id: UU
         raise DraftNotFound("Черновик не найден")
 
 
-async def _entry(session: AsyncSession, intent: AutomaticDeliveryIntent) -> AutomaticDeliveryEntry:
+async def _entry(
+    session: AsyncSession,
+    intent: AutomaticDeliveryIntent,
+    schedule: PublicationSchedule | None = None,
+) -> AutomaticDeliveryEntry:
+    if schedule is None:
+        schedule = await session.get(PublicationSchedule, intent.draft_id, populate_existing=True)
+    scheduled_at = (
+        schedule.scheduled_at
+        if schedule is not None and schedule.approval_id == intent.approval_id
+        else intent.scheduled_at
+    )
     status = await get_automatic_delivery_status(session, intent.id)
     return AutomaticDeliveryEntry(
         **status.model_dump(),
@@ -45,7 +56,7 @@ async def _entry(session: AsyncSession, intent: AutomaticDeliveryIntent) -> Auto
         destination_id=intent.destination_id,
         route_id=intent.route_id,
         destination_url=intent.destination_url,
-        scheduled_at=intent.scheduled_at,
+        scheduled_at=scheduled_at,
     )
 
 
@@ -53,16 +64,25 @@ async def list_automatic_deliveries(
     session: AsyncSession, principal: Principal, draft_id: UUID
 ) -> list[AutomaticDeliveryEntry]:
     await _check_draft(session, principal, draft_id)
-    intents = await session.scalars(
-        select(AutomaticDeliveryIntent)
+    scheduled_at = case(
+        (
+            AutomaticDeliveryIntent.approval_id == PublicationSchedule.approval_id,
+            PublicationSchedule.scheduled_at,
+        ),
+        else_=AutomaticDeliveryIntent.scheduled_at,
+    )
+    rows = await session.execute(
+        select(AutomaticDeliveryIntent, PublicationSchedule)
+        .join(PublicationSchedule, PublicationSchedule.draft_id == AutomaticDeliveryIntent.draft_id)
         .where(AutomaticDeliveryIntent.draft_id == draft_id)
         .order_by(
-            AutomaticDeliveryIntent.scheduled_at.nulls_last(),
+            scheduled_at.nulls_last(),
             AutomaticDeliveryIntent.destination_url,
             AutomaticDeliveryIntent.id,
         )
+        .execution_options(populate_existing=True)
     )
-    return [await _entry(session, intent) for intent in intents]
+    return [await _entry(session, intent, schedule) for intent, schedule in rows.tuples()]
 
 
 async def load_automatic_intent(

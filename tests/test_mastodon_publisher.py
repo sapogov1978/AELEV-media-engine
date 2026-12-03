@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_external_egress import Wire, response
 from test_external_egress import wire as wire
 
@@ -18,7 +18,6 @@ from aelev_media_engine.publication.control_transport import (
 )
 from aelev_media_engine.publication.mastodon import MastodonAccount, MastodonPublisher
 from aelev_media_engine.security.credentials import (
-    CredentialScope,
     CredentialUnavailable,
     CredentialVault,
 )
@@ -28,8 +27,8 @@ _PROFILE = _ORIGIN + "/@aelev"
 _ACCOUNT_ID = "7003"
 _STATUS_ID = "4321"
 _TEST_TOKEN = "fixture-mastodon-only"
-_SCOPE = CredentialScope("mastodon", _PROFILE, "publish")
 _REF = UUID("664ddb16-14ad-4c59-a749-81a857184a28")
+_SCOPE = MastodonAccount(_REF, _ORIGIN, _PROFILE, _ACCOUNT_ID).scope
 _SERVER_ACCOUNT = {"id": _ACCOUNT_ID, "url": _PROFILE}
 _VERSION = b"frozen-version"
 
@@ -138,6 +137,27 @@ async def test_mastodon_publish_refuses_mismatched_account_and_rotated_vault_cre
     assert (await adapter.publish(request_data)).state == "unknown"
     assert len(wire.streams) == 2
     assert all(bytes(stream.request).startswith(b"GET ") for stream in wire.streams)
+
+
+@pytest.mark.postgres
+async def test_mastodon_rejects_credential_for_old_actor_before_network_io(
+    wire: Wire,
+    database_sessions: async_sessionmaker[AsyncSession],
+    request_data: ControlDeliveryRequest,
+) -> None:
+    vault = CredentialVault({"test": b"a" * 32}, "test")
+    configured = MastodonAccount(_REF, _ORIGIN, _PROFILE, _ACCOUNT_ID)
+    async with database_sessions.begin() as session:
+        credential_id = await vault.store(session, configured.scope, SecretStr(_TEST_TOKEN))
+    configured = replace(configured, credential_id=credential_id)
+    request = replace(request_data, credential_ref=str(credential_id))
+    changed = replace(configured, account_id="7004")
+    assert configured.scope != changed.scope
+    assert configured.scope == replace(configured, credential_id=uuid4()).scope
+    adapter = MastodonPublisher(changed, vault, database_sessions)
+    assert adapter.permits_target(request)
+    assert (await adapter.publish(request)).state == "unknown"
+    assert not wire.streams and not wire.resolutions
 
 
 async def test_mastodon_sends_no_post_and_keeps_uncertain_operation_without_its_own_proof(
