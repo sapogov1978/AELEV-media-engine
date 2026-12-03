@@ -208,7 +208,12 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
             await list_editorial_sources(session, limit=2)
             await get_editorial_source(session, current)
         assert queries
-        assert all(".text" not in query and ".title" not in query for query in queries)
+        for query in queries:
+            # Признак наличия содержимого участвует в SQL, сами поля не возвращаются.
+            metadata = query.replace("source_revisions.text IS NOT NULL", "").replace(
+                "source_revisions.title IS NOT NULL", ""
+            )
+            assert ".text" not in metadata and ".title" not in metadata
     finally:
         await engine.dispose()
 
