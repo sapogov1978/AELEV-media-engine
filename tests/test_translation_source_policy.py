@@ -217,7 +217,7 @@ async def test_translation_payload_and_revocation_before_saving(
             "title": None,
             "text": _COMMENT,
             "schema_version": 2,
-            "prompt_version": "v2",
+            "prompt_version": "v3",
         }
     draft = (await editorial_client.get(draft_url)).json()
     languages = {revision["language"] for revision in draft["revisions"]}

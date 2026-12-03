@@ -93,7 +93,7 @@ class DevelopmentNewsRequest:
     source_date: datetime
     text: str = field(repr=False)
     schema_version: Literal[1] = 1
-    prompt_version: Literal["v1"] = "v1"
+    prompt_version: Literal["v2"] = "v2"
 
 
 def _valid_text(value: str) -> str:

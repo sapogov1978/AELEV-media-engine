@@ -79,7 +79,7 @@ async def test_temporary_translation_failure_retries_without_recording_draft_tex
         "title": None,
         "text": _TEXT,
         "schema_version": 2,
-        "prompt_version": "v2",
+        "prompt_version": "v3",
     }
     assert _TEXT not in repr(request)
     assert _TEXT not in caplog.text

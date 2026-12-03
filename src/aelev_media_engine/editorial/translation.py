@@ -59,7 +59,7 @@ class TranslationRequest(BaseModel):
     title: TranslationTitle | None = Field(default=None, repr=False)
     text: TranslationText = Field(repr=False)
     schema_version: Literal[2] = 2
-    prompt_version: Literal["v2"] = "v2"
+    prompt_version: Literal["v3"] = "v3"
 
 
 class TranslationResult(BaseModel):

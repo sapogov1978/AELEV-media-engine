@@ -197,7 +197,10 @@ async def test_signed_tick_filters_chronological_development_history_after_fifth
     assert created["automatic"] and created["language"] == "ru"
     draft = await client.get(f"/api/v1/content/{created['draft_id']}")
     assert draft.json()["source_url"] == new.url and draft.json()["reader_impact"] == _IMPACT
-    assert _IMPACT in draft.json()["revisions"][0]["text"]
+    assert draft.status_code == 200
+    assert draft.json()["revisions"][0]["title"] == "Выпуск выдерживает перезапуск"
+    assert draft.json()["revisions"][0]["text"].count(_IMPACT) == 1
+    assert all(request.prompt_version == "v2" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:
