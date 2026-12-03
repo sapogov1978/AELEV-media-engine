@@ -14,11 +14,25 @@ from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
 from aelev_media_engine.scheduling import schedule_for
-from aelev_media_engine.security.access import AuthorizationError, principal_for_actor
+from aelev_media_engine.security.access import (
+    Action,
+    AuthorizationError,
+    authorize,
+    principal_for_actor,
+)
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_adapters.github import github_repository_address
-from aelev_media_engine.sources.schemas import SourceKind, SourceOperation, SourceUpdate
+from aelev_media_engine.source_adapters.telegram import telegram_channel_address
+from aelev_media_engine.source_sync import normalize_external_address
+from aelev_media_engine.sources.models import Source
+from aelev_media_engine.sources.schemas import (
+    SourceAccess,
+    SourceKind,
+    SourceOperation,
+    SourceStatus,
+    SourceUpdate,
+)
 from aelev_media_engine.sources.service import (
     SourceNotFound,
     find_confirmed_repository,
@@ -46,10 +60,9 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
         await asyncio.sleep(1)
 
 
-async def _development_analysis(
+async def _source_analysis(
     args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
-    owner, name = github_repository_address(args.url)
     async with sessions.begin() as session:
         actor = await session.scalar(
             select(Actor).where(Actor.login == args.editor.lower(), Actor.enabled.is_(True))
@@ -57,9 +70,30 @@ async def _development_analysis(
         if actor is None:
             raise AuthorizationError("Укажите логин действующего редактора")
         principal = await principal_for_actor(session, actor)
-        source = await find_confirmed_repository(session, owner, name, lock=True)
+        authorize(principal, Action.MANAGE_SOURCES)
+        if args.section == "internal":
+            owner, name = github_repository_address(args.url)
+            url = f"https://github.com/{owner}/{name}"
+            source = await find_confirmed_repository(session, owner, name, lock=True)
+        else:
+            url = normalize_external_address(args.url)
+            if (username := telegram_channel_address(url)) is not None:
+                url = f"https://t.me/{username}"
+            matches = await session.scalars(
+                select(Source)
+                .where(
+                    Source.kind == SourceKind.EXTERNAL,
+                    Source.status != SourceStatus.ARCHIVED,
+                    Source.access.in_((SourceAccess.PUBLIC, SourceAccess.AUTHORIZED)),
+                    Source.url == url,
+                )
+                .limit(2)
+                .with_for_update()
+            )
+            rows = matches.all()
+            source = rows[0] if len(rows) == 1 else None
         if source is None:
-            raise SourceNotFound("Добавьте публичный репозиторий во внутренние источники")
+            raise SourceNotFound("Укажите адрес подключённого и проверенного источника")
         permissions = {SourceOperation(permission) for permission in source.permissions}
         if args.allow:
             permissions.update((SourceOperation.STORE, SourceOperation.MODEL))
@@ -70,9 +104,9 @@ async def _development_analysis(
             source.id,
             SourceUpdate(permissions=frozenset(permissions)),
             principal,
-            kind=SourceKind.DEVELOPMENT,
+            kind=SourceKind(source.kind),
         )
-    print(json.dumps({"repository": f"https://github.com/{owner}/{name}", "enabled": args.allow}))
+    print(json.dumps({"url": url, "analysis_allowed": args.allow}))
 
 
 async def _run(args: argparse.Namespace) -> None:
@@ -81,8 +115,8 @@ async def _run(args: argparse.Namespace) -> None:
         sessions = create_sessions(engine)
         if args.command == "worker":
             await _worker(args, sessions)
-        elif args.command == "development-analysis":
-            await _development_analysis(args, sessions)
+        elif args.command == "source-analysis":
+            await _source_analysis(args, sessions)
         else:
             async with sessions.begin() as session:
                 enqueued = await enqueue(
@@ -108,8 +142,9 @@ def main() -> None:
     probe = commands.add_parser("enqueue-probe", help="Поставить в очередь проверку базы")
     probe.add_argument("--key", required=True)
     policy = commands.add_parser(
-        "development-analysis", help="Настроить допуск к анализу публичного ченджлога"
+        "source-analysis", help="Настроить допуск к анализу материалов источника"
     )
+    policy.add_argument("section", choices=("internal", "external"))
     policy.add_argument("url")
     policy.add_argument("--editor", required=True, help="Логин редактора для журнала")
     permission = policy.add_mutually_exclusive_group(required=True)

@@ -279,8 +279,9 @@ async def test_imported_post_uses_editor_text_and_rechecks_model_rights(
         assert request.model_dump(mode="json") == {
             "language": "ru",
             "text": _COMMENT,
-            "schema_version": 1,
-            "prompt_version": "v1",
+            "title": None,
+            "schema_version": 2,
+            "prompt_version": "v2",
         }
     url = f"{_CONTENT}/{created.json()['id']}/review"
     report = (await client.get(url)).json()["languages"]["ru"]["report"]
