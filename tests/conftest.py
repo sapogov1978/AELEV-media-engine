@@ -13,8 +13,11 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from aelev_media_engine import source_sync
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Principal, principal_for_actor
 from aelev_media_engine.security.models import Actor
+from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
 
 
@@ -95,3 +98,27 @@ async def editor_principal(
         actor = await session.get(Actor, actor_id)
         assert actor is not None
         return await principal_for_actor(session, actor)
+
+
+async def accept_screened_candidate(
+    client: AsyncClient,
+    sessions: async_sessionmaker[AsyncSession],
+    revision_id: UUID,
+    policy_version: int,
+) -> None:
+    async with sessions.begin() as session:
+        session.add(
+            EditorialSelection(
+                revision_id=revision_id,
+                policy_version=policy_version,
+                topic="Исследование рынка",
+                reason="Содержит материал для исследования.",
+                created_at=utc_now(),
+            )
+        )
+    response = await client.put(
+        f"/api/v1/content/inbox/{revision_id}/decision",
+        headers={CSRF_HEADER: client.cookies[CSRF_COOKIE]},
+        json={"decision": "accepted"},
+    )
+    assert response.status_code == 200, response.text

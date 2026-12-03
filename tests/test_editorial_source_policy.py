@@ -172,7 +172,9 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
         _event("deleted", revision="v2", deleted=True),
     )
     async with sessions.begin() as session:
-        assert [item.id for item in await list_editorial_sources(session, limit=20)] == [undated]
+        assert [
+            item.id for item in await list_editorial_sources(session, limit=20, view="manual")
+        ] == [undated]
         for ineligible in (original, current, expired, deleted):
             with pytest.raises(SourceConflict):
                 await get_editorial_source(session, ineligible)
@@ -180,11 +182,12 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
             await get_editorial_source(session, uuid4())
     await _prepare(sessions)
     async with sessions.begin() as session:
-        listed = await list_editorial_sources(session, limit=20)
+        listed = await list_editorial_sources(session, limit=20, view="manual")
         assert [item.id for item in listed] == [current, undated]
-        assert [item.id for item in await list_editorial_sources(session, limit=1, offset=1)] == [
-            undated
-        ]
+        assert [
+            item.id
+            for item in await list_editorial_sources(session, limit=1, offset=1, view="manual")
+        ] == [undated]
         selected = await get_editorial_source(session, current)
         assert selected == listed[0]
         assert selected.kind == SourceKind.EXTERNAL and not selected.can_forward
@@ -205,7 +208,7 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
     event.listen(engine.sync_engine, "before_cursor_execute", capture)
     try:
         async with create_sessions(engine).begin() as session:
-            await list_editorial_sources(session, limit=2)
+            await list_editorial_sources(session, limit=2, view="manual")
             await get_editorial_source(session, current)
         assert queries
         for query in queries:
@@ -292,7 +295,9 @@ async def test_native_forward_needs_both_policies_and_the_same_observed_identity
     )
     await _prepare(sessions)
     async with sessions.begin() as session:
-        listed = {item.id: item for item in await list_editorial_sources(session, limit=20)}
+        listed = {
+            item.id: item for item in await list_editorial_sources(session, limit=20, view="manual")
+        }
         assert set(listed) == {legacy, valid, wrong_channel, wrong_post}
         assert listed[valid].can_forward
         assert all(not listed[key].can_forward for key in (legacy, wrong_channel, wrong_post))
@@ -305,7 +310,7 @@ async def test_native_forward_needs_both_policies_and_the_same_observed_identity
         await session.execute(
             update(Source).where(Source.id == source_id).values(external_id="-1008888888888")
         )
-        assert await list_editorial_sources(session, limit=20) == []
+        assert await list_editorial_sources(session, limit=20, view="manual") == []
         with pytest.raises(SourceConflict):
             await get_editorial_source(session, valid)
 
@@ -344,11 +349,13 @@ async def test_current_credential_and_locked_source_gate_final_selection(
     await _prepare(sessions)
     async with sessions.begin() as session:
         called = await get_editorial_source(session, revision)
-        assert called.can_forward and [called] == await list_editorial_sources(session, limit=20)
+        assert called.can_forward and [called] == await list_editorial_sources(
+            session, limit=20, view="manual"
+        )
     async with sessions.begin() as session:
         await vault.revoke(session, credential_id, scope, now=NOW)
     async with sessions.begin() as session:
-        assert await list_editorial_sources(session, limit=20) == []
+        assert await list_editorial_sources(session, limit=20, view="manual") == []
         with pytest.raises(SourcePermissionDenied):
             await get_editorial_source(session, revision)
 

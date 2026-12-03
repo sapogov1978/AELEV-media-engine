@@ -4,7 +4,7 @@ from datetime import timedelta
 from uuid import NAMESPACE_OID, UUID, uuid5
 
 import pytest
-from conftest import editor_principal
+from conftest import accept_screened_candidate, editor_principal
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -151,9 +151,11 @@ async def _sourced_draft(
             == _SOURCE_BODY
         )
         source_id = source.id
+        source_policy = source.policy_version
     prepared = await run_batch(sessions, build_job_handlers(None))
     assert prepared.succeeded == 1
-    await _set_permissions(sessions, source_id, editor, model=current_model)
+    if observed_model:
+        await accept_screened_candidate(client, sessions, revision_id, source_policy)
 
     created = await client.post(
         _CONTENT + "/from-source",
@@ -162,6 +164,7 @@ async def _sourced_draft(
     )
     assert created.status_code == 201, created.text
     url = f"{_CONTENT}/{created.json()['id']}"
+    await _set_permissions(sessions, source_id, editor, model=current_model)
     await _accept_original(client, sessions, url)
     return url, source_id, editor
 

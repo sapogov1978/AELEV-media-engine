@@ -471,7 +471,7 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     await receive(401, post)
     await tick(1)
     content_url = "/api/v1/content"
-    inbox_url = f"{content_url}/inbox"
+    inbox_url = f"{content_url}/inbox?view=manual"
     initial = (await source_client.get(inbox_url)).json()
     assert len(initial) == 1 and initial[0]["can_forward"] is True
 

@@ -4,7 +4,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
-from conftest import editor_principal
+from conftest import accept_screened_candidate, editor_principal
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -239,7 +239,10 @@ async def test_imported_post_uses_editor_text_and_rechecks_model_rights(
             ),
         )
         source_id = source.id
+        source_policy = source.policy_version
     await _tick(client, succeeded=1)
+    revision_id = imported.records[0].revision_id
+    await accept_screened_candidate(client, database_sessions, revision_id, source_policy)
     created = await client.post(
         _CONTENT + "/from-source",
         headers=csrf(client),

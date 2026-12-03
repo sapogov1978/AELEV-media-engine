@@ -267,7 +267,9 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     assert listed.status_code == 200, listed.text
     development_id = str(dev_event.records[0].revision_id)
     external_id = str(external_events.records[0].revision_id)
-    assert {row["id"] for row in listed.json()} == {development_id, external_id}
+    assert [row["id"] for row in listed.json()] == [development_id]
+    manual = await client.get(_CONTENT + "/inbox", params={"view": "manual"})
+    assert [row["id"] for row in manual.json()] == [external_id]
     assert "Тело источника" not in listed.text
 
     endpoints = _CONTENT + "/from-source"

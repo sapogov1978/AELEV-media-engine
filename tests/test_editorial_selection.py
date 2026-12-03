@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -5,14 +6,14 @@ from typing import Literal
 from uuid import UUID
 
 import pytest
-from conftest import editor_principal
-from httpx import ASGITransport, AsyncClient
+from conftest import editor_principal, run_cli
+from httpx import ASGITransport, AsyncClient, Response
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_inbound import TICK_SECRET
 from test_openai_runtime import _tick
-from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, login
+from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.ai.budget import AiBudget, AiUsage, AiUsageState, BudgetReservation
 from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
@@ -123,6 +124,7 @@ def _result(*, model: str, topic: str | None) -> ResponsesResult:
 async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     selection_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
+    migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[str] = []
@@ -147,7 +149,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     monkeypatch.setattr(OpenAIResponses, "request_structured", request)
     editor = await editor_principal(selection_client, database_sessions)
     async with database_sessions.begin() as session:
-        _, inbox = await _observe(
+        source_id, inbox = await _observe(
             session,
             editor,
             "allowed",
@@ -175,20 +177,78 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
         )
     prepared = await run_batch(database_sessions, build_job_handlers(None))
     assert prepared.succeeded == 7
+    from_source = "/api/v1/content/from-source"
+    headers = csrf(selection_client)
+
+    def draft(revision_id: str) -> dict[str, str]:
+        return {
+            "source_revision_id": revision_id,
+            "language": "ru",
+            "text": "Сравнение полезно для исследования рынка.",
+        }
+
+    assert (await selection_client.get(_INBOX)).json() == []
+    assert (
+        await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
+    ).status_code == 409
     selected = await _tick(selection_client)
     assert selected["succeeded"] == 3 and selected["failed"] == 0
     assert set(calls) == {"relevant", "routine", "restricted-view"}
+    run_cli(migrated_schema, "alembic", "downgrade", "0019_editorial_selection")
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
     visible = await selection_client.get(_INBOX)
     assert visible.status_code == 200, visible.text
     assert {item["id"]: item["selection_reason"] for item in visible.json()} == {
         inbox[0]: _REASON,
-        inbox[2]: None,
-        metadata[0]: None,
-        previous[0]: None,
         private_result[0]: f"Материал относится к теме «{_TOPIC}».",
     }
+    assert all(item["candidate_status"] == "pending" for item in visible.json())
+    manual = (await selection_client.get(_INBOX, params={"view": "manual"})).json()
+    assert {item["id"] for item in manual} == {inbox[2], metadata[0], previous[0]}
+    assert all(item["candidate_status"] is None for item in manual)
     assert (await _tick(selection_client))["claimed"] == 0
     assert len(calls) == 3
+
+    async def decide(revision_id: str, decision: str) -> Response:
+        return await selection_client.put(
+            f"{_INBOX}/{revision_id}/decision", headers=headers, json={"decision": decision}
+        )
+
+    assert (await decide(inbox[1], "accepted")).status_code == 409
+    assert (
+        await selection_client.post(from_source, headers=headers, json=draft(inbox[1]))
+    ).status_code == 409
+    assert (
+        await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
+    ).status_code == 409
+    assert (await decide(private_result[0], "rejected")).status_code == 200
+    assert (await decide(private_result[0], "accepted")).status_code == 409
+    assert (
+        await selection_client.post(from_source, headers=headers, json=draft(private_result[0]))
+    ).status_code == 409
+
+    accepted, retry = await asyncio.gather(
+        decide(inbox[0], "accepted"), decide(inbox[0], "accepted")
+    )
+    assert accepted.status_code == retry.status_code == 200
+    assert accepted.json()["editor_id"] == str(editor.actor_id)
+    assert retry.json() == accepted.json()
+    with pytest.raises(AssertionError, match="Нельзя убрать сохранённые решения"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0019_editorial_selection")
+    assert (await selection_client.get("/api/v1/content")).json() == []
+    listed = (await selection_client.get(_INBOX)).json()
+    assert [(item["id"], item["candidate_status"]) for item in listed] == [(inbox[0], "accepted")]
+    prepared_draft = await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
+    assert prepared_draft.status_code == 201, prepared_draft.text
+
+    async with database_sessions.begin() as session:
+        await update_source(session, source_id, SourceUpdate(permissions=_STORE), editor)
+    assert (await selection_client.get(_INBOX)).json() == []
+    manual = (await selection_client.get(_INBOX, params={"view": "manual"})).json()
+    assert inbox[0] not in {item["id"] for item in manual}
+    assert (
+        await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
+    ).status_code == 409
 
 
 @pytest.mark.parametrize("phase", ["before_request", "after_request"])
@@ -200,7 +260,7 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
 ) -> None:
     editor = await editor_principal(selection_client, database_sessions)
     async with database_sessions.begin() as session:
-        source_id, inbox = await _observe(
+        source_id, _ = await _observe(
             session, editor, "policy-change", (_event("relevant"),), permissions=_PERMISSIONS
         )
     assert (await run_batch(database_sessions, build_job_handlers(None))).succeeded == 1
@@ -257,9 +317,9 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
     if phase == "before_request":
         assert calls == 0 and visible.json() == []
     else:
-        assert calls == 1
-        row = visible.json()[0]
-        assert row["id"] == inbox[0] and row["selection_reason"] is None
+        assert calls == 1 and visible.json() == []
+        manual = await selection_client.get(_INBOX, params={"view": "manual"})
+        assert manual.json() == []
     async with database_sessions() as session:
         assert await session.scalar(select(EditorialSelection)) is None
         audit = await session.scalar(

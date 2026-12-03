@@ -159,9 +159,9 @@ async def _resolve_origin(
         check_external_freshness(origin.kind, origin.published_at, now)
         return origin
 
-    from aelev_media_engine.sources.editorial import get_editorial_source
+    from aelev_media_engine.sources.editorial import get_editorial_source_for_draft
 
-    source = await get_editorial_source(session, origin.source_revision_id)
+    source = await get_editorial_source_for_draft(session, origin.source_revision_id)
     if source.kind != origin.kind.value:
         raise DraftConflict("Вид материала отличается от вида источника")
     published = as_utc(source.published_at) if source.published_at is not None else None

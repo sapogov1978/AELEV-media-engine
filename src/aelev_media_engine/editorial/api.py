@@ -12,6 +12,7 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.editorial.selection_models import CandidateDecision
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TITLE,
     DraftConflict,
@@ -24,10 +25,14 @@ from aelev_media_engine.editorial.service import (
     list_drafts,
     replay_sourced_draft,
 )
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
-from aelev_media_engine.sources.editorial import get_editorial_source, list_editorial_sources
+from aelev_media_engine.sources.editorial import (
+    decide_external_candidate,
+    get_editorial_source,
+    list_editorial_sources,
+)
 from aelev_media_engine.sources.schemas import Label, SourceKind, WebURL
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -131,6 +136,24 @@ class InboxItem(BaseModel):
     selection_reason: str | None = Field(
         description="Почему автоматический отбор показал материал в редакционной очереди."
     )
+    candidate_status: Literal["pending", "accepted"] | None = Field(
+        description="Ожидается решение редактора или подготовка разрешена."
+    )
+
+
+class CandidateDecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    decision: CandidateDecision = Field(
+        description="accepted — взять в подготовку, rejected — убрать из рекомендаций."
+    )
+
+
+class CandidateDecisionView(BaseModel):
+    revision_id: UUID
+    decision: CandidateDecision
+    editor_id: UUID
+    decided_at: datetime
 
 
 def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
@@ -258,19 +281,51 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
             )
             return await _draft_view(session, draft)
 
-    @router.get("/inbox", summary="Материалы из источников для разбора")
+    @router.get("/inbox", summary="Кандидаты из источников")
     async def inbox(
-        request: Request, bearer: BearerCredentials, limit: PageSize = 30, offset: PageOffset = 0
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+        view: Annotated[
+            Literal["editorial", "manual"],
+            Query(description="manual — отдельный список внешних материалов без автоотбора."),
+        ] = "editorial",
     ) -> list[InboxItem]:
         async with actor(request, bearer) as (session, principal):
             authorize(principal, Action.MANAGE_SOURCES)
-            rows = await list_editorial_sources(session, limit=limit, offset=offset)
+            rows = await list_editorial_sources(session, limit=limit, offset=offset, view=view)
             return [InboxItem.model_validate(item) for item in rows]
+
+    @router.put(
+        "/inbox/{source_revision_id:uuid}/decision",
+        summary="Принять решение по отобранному внешнему материалу",
+        openapi_extra=json_request_body(
+            CandidateDecisionInput, examples={"accept": {"value": {"decision": "accepted"}}}
+        ),
+    )
+    async def review_candidate(
+        request: Request, bearer: BearerCredentials, source_revision_id: UUID
+    ) -> CandidateDecisionView:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            data = await read_json_request(
+                request, CandidateDecisionInput, invalid_detail="Выберите решение по кандидату"
+            )
+            decision = await decide_external_candidate(
+                session, principal, source_revision_id, data.decision
+            )
+            return CandidateDecisionView(
+                revision_id=decision.revision_id,
+                decision=decision.decision,
+                editor_id=decision.editor_id,
+                decided_at=as_utc(decision.decided_at),
+            )
 
     @router.post(
         "/from-source",
         status_code=201,
         summary="Подготовить черновик по материалу из источника",
+        description="Отобранный по темам внешний материал сначала утверждает редактор.",
         openapi_extra=json_request_body(FromSourceInput),
     )
     async def from_source(
