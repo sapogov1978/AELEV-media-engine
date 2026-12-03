@@ -193,7 +193,10 @@ class ManualRelease(BaseModel):
 
 
 class ExternalQuotaInput(Input):
-    daily_limit: Annotated[StrictInt, Field(ge=2, le=3)]
+    daily_limit: Annotated[
+        StrictInt,
+        Field(ge=0, le=2_147_483_647, description="Количество новых внешних выпусков в сутки"),
+    ]
     timezone: Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 

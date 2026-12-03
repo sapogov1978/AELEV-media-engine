@@ -30,9 +30,7 @@ class PublicationDeliveryControl(Base):
         CheckConstraint(
             f"id = '{DELIVERY_CONTROL_ID}'", name="ck_publication_delivery_control_singleton"
         ),
-        CheckConstraint(
-            "external_daily_limit IN (2, 3)", name="ck_publication_external_daily_limit"
-        ),
+        CheckConstraint("external_daily_limit >= 0", name="ck_publication_external_daily_limit"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)

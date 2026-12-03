@@ -49,9 +49,12 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     assert (await client.get(_QUOTA, headers=author)).status_code == 403
     initial_quota = {"daily_limit": 2, "timezone": "Europe/Belgrade"}
     assert (await client.put(_QUOTA, headers=author, json=initial_quota)).status_code == 403
-    assert (
-        await client.put(_QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 4})
-    ).status_code == 422
+    for invalid_limit in (-1, 1.5, True, 2_147_483_648):
+        assert (
+            await client.put(
+                _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": invalid_limit}
+            )
+        ).status_code == 422
     assert (
         await client.put(
             _QUOTA, headers=csrf(client), json={**initial_quota, "timezone": "Belgrade"}
@@ -104,6 +107,7 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     await prepare("undated", None)
     origin = now - timedelta(days=1)
     candidates = [(await prepare(name, origin))[1] for name in ("first", "second", "third")]
+    _, fourth = await prepare("fourth", origin)
     _, next_day = await prepare("next-day", origin)
     expiring_at = now + timedelta(seconds=30)
     _, expiring = await prepare("expiring", expiring_at - timedelta(days=14))
@@ -118,6 +122,13 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     assert (await client.get(_QUOTA)).json()["used"] == 2
     duplicate = await client.post(candidates[accepted]["en"], headers=csrf(client))
     assert duplicate.json() == results[accepted].json()
+
+    stopped = await client.put(
+        _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 0}
+    )
+    assert stopped.status_code == 200 and stopped.json()["daily_limit"] == 0
+    assert stopped.json()["used"] == 2
+    assert (await client.post(candidates[rejected]["en"], headers=csrf(client))).status_code == 409
     another_language = await client.post(candidates[accepted]["ru"], headers=csrf(client))
     assert another_language.status_code == 200
     assert another_language.json()["source_attribution"] == "link"
@@ -125,11 +136,16 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     assert (await client.post(own_urls["en"], headers=csrf(client))).status_code == 200
 
     increased = await client.put(
-        _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 3}
+        _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 4}
     )
     assert increased.status_code == 200 and increased.json()["used"] == 2
     assert (await client.post(candidates[rejected]["en"], headers=csrf(client))).status_code == 200
-    assert (await client.get(_QUOTA)).json()["used"] == 3
+    assert (await client.post(fourth["en"], headers=csrf(client))).status_code == 200
+    assert (await client.get(_QUOTA)).json()["used"] == 4
+    reduced = await client.put(
+        _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 1}
+    )
+    assert reduced.status_code == 200 and reduced.json()["used"] == 4
     assert (await client.post(next_day["en"], headers=csrf(client))).status_code == 409
     now += timedelta(seconds=30)
     expired = await client.post(expiring["en"], headers=csrf(client))
@@ -145,7 +161,7 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     ):
         await login(restarted, "owner", _OWNER_PASSWORD)
         assert (await restarted.get(_QUOTA)).json() == {
-            "daily_limit": 3,
+            "daily_limit": 1,
             "timezone": "Europe/Belgrade",
             "used": 0,
             "resets_at": "2026-03-30T22:00:00Z",

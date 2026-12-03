@@ -25,7 +25,7 @@ def upgrade() -> None:
             "editorial_timezone", sa.String(128), nullable=False, server_default="Europe/Belgrade"
         ),
     )
-    op.create_check_constraint(_LIMIT_CHECK, _CONTROL, "external_daily_limit IN (2, 3)")
+    op.create_check_constraint(_LIMIT_CHECK, _CONTROL, "external_daily_limit >= 0")
     op.alter_column(_CONTROL, "external_daily_limit", server_default=None)
     op.alter_column(_CONTROL, "editorial_timezone", server_default=None)
     op.alter_column(

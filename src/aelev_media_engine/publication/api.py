@@ -242,7 +242,7 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
         summary="Установить лимит внешней очереди и часовой пояс редакции",
         openapi_extra=json_request_body(
             ExternalQuotaInput,
-            examples={"editorial": {"value": {"daily_limit": 2, "timezone": "Europe/Belgrade"}}},
+            examples={"editorial": {"value": {"daily_limit": 5, "timezone": "Europe/Belgrade"}}},
         ),
     )
     async def update_external_quota(
@@ -255,7 +255,7 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             data = await read_json_request(
                 request,
                 ExternalQuotaInput,
-                invalid_detail="Укажите лимит 2 или 3 и часовой пояс IANA",
+                invalid_detail="Укажите целое количество выпусков от нуля и часовой пояс IANA",
             )
             return await set_external_quota(session, principal, data)
 
