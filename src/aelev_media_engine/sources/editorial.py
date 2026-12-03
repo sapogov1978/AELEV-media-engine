@@ -1,14 +1,15 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
-from sqlalchemy import Select, case, exists, func, select
+from sqlalchemy import ColumnElement, Select, and_, case, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.selectable import Exists
 
+from aelev_media_engine.editorial.selection_models import EditorialSelection
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.models import Credential
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
@@ -47,6 +48,7 @@ class EditorialSource:
     published_at: datetime | None
     expires_at: datetime | None
     can_forward: bool
+    selection_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,10 +61,10 @@ class ModelSourceAccess:
 type _Metadata = tuple[Source, UUID, str, str, str, datetime | None, bool | None, dict[str, object]]
 
 
-def _eligible_metadata(now: datetime) -> Select[_Metadata]:
+def _original_publication_date() -> ColumnElement[datetime | None]:
     observed = aliased(SourceRevision)
     # Правка сообщения сохраняет срок исходной публикации, даже если адаптер прислал новую дату.
-    original_date = (
+    return (
         select(func.min(observed.published_at))
         .where(
             observed.source_id == SourceRevision.source_id,
@@ -71,8 +73,12 @@ def _eligible_metadata(now: datetime) -> Select[_Metadata]:
         )
         .scalar_subquery()
     )
+
+
+def _eligible_metadata(now: datetime) -> Select[_Metadata]:
     date = case(
-        (Source.kind == SourceKind.EXTERNAL, original_date), else_=SourceRevision.published_at
+        (Source.kind == SourceKind.EXTERNAL, _original_publication_date()),
+        else_=SourceRevision.published_at,
     )
     return (
         select(
@@ -106,6 +112,31 @@ def _eligible_metadata(now: datetime) -> Select[_Metadata]:
             | (date > now - _EXTERNAL_LIFETIME),
         )
         .order_by(date.desc().nulls_last(), SourceRevision.received_at.desc(), SourceRevision.id)
+    )
+
+
+def _selection_eligible(now: datetime) -> ColumnElement[bool]:
+    operations = [SourceOperation.STORE.value, SourceOperation.MODEL.value]
+    return and_(
+        Source.kind == SourceKind.EXTERNAL,
+        func.coalesce(_original_publication_date() <= now, False),
+        Source.permissions.contains(operations),
+        func.coalesce(SourceHistory.settings["permissions"].contains(operations), False),
+        (SourceRevision.title.is_not(None) | SourceRevision.text.is_not(None)),
+    )
+
+
+def eligible_selection_revisions(now: datetime) -> Select[tuple[UUID, int]]:
+    """Прочитать идентификаторы материалов, допускающих автоматический отбор."""
+    return (
+        _eligible_metadata(now)
+        .with_only_columns(SourceRevision.id, Source.policy_version)
+        .where(
+            _selection_eligible(now),
+            (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
+        )
+        .order_by(None)
+        .order_by(SourceRevision.received_at, SourceRevision.id)
     )
 
 
@@ -213,20 +244,39 @@ async def list_editorial_sources(
     if limit <= 0 or offset < 0:
         raise SourceConflict("Некорректная страница редакционных источников")
     now = utc_now()
-    query = _eligible_metadata(now).where(
-        (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now)
+    automatic = _selection_eligible(now)
+    can_view = Source.permissions.contains([SourceOperation.VIEW.value]) & (
+        SourceHistory.settings["permissions"].contains([SourceOperation.VIEW.value])
+    )
+    reason = case(
+        (can_view, EditorialSelection.reason),
+        else_=func.concat("Материал относится к теме «", EditorialSelection.topic, "»."),
+    )
+    query = (
+        _eligible_metadata(now)
+        .outerjoin(
+            EditorialSelection,
+            (EditorialSelection.revision_id == SourceRevision.id)
+            & (EditorialSelection.policy_version == Source.policy_version),
+        )
+        .where(
+            (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
+            ~automatic | EditorialSelection.topic.is_not(None),
+        )
+        .add_columns(case((automatic, reason)))
     )
     rows = (await session.stream(query)).tuples()
     sources: list[EditorialSource] = []
     try:
-        async for metadata in rows:
-            view = _view(metadata)
+        async for row in rows:
+            *metadata, selection_reason = row
+            view = _view(tuple(metadata))
             if view is None:
                 continue
             if offset:
                 offset -= 1
                 continue
-            sources.append(view)
+            sources.append(replace(view, selection_reason=selection_reason))
             if len(sources) == limit:
                 break
     finally:
@@ -235,7 +285,10 @@ async def list_editorial_sources(
 
 
 async def _locked_editorial_source(
-    session: AsyncSession, revision_id: UUID, *, operation: SourceOperation | None = None
+    session: AsyncSession,
+    revision_id: UUID,
+    *,
+    operations: tuple[SourceOperation, ...] = (),
 ) -> ModelSourceAccess:
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
@@ -260,10 +313,11 @@ async def _locked_editorial_source(
     )
     if metadata is None:
         raise SourceConflict("Ревизия источника недоступна для редакционной работы")
-    if operation is not None and (
-        operation.value not in source.permissions or not _snapshot_allows(metadata[-1], operation)
-    ):
-        raise SourcePermissionDenied("Операция не разрешена для этой ревизии")
+    for operation in operations:
+        if operation.value not in source.permissions or not _snapshot_allows(
+            metadata[-1], operation
+        ):
+            raise SourcePermissionDenied("Операция не разрешена для этой ревизии")
     view = _view(metadata)
     if view is None:
         raise SourceConflict("Ревизия источника недоступна для редакционной работы")
@@ -279,4 +333,4 @@ async def get_editorial_source_for_model(
     session: AsyncSession, revision_id: UUID
 ) -> ModelSourceAccess:
     """Проверить ревизию и закрепить версию политики с учётом срока учётной записи."""
-    return await _locked_editorial_source(session, revision_id, operation=SourceOperation.MODEL)
+    return await _locked_editorial_source(session, revision_id, operations=(SourceOperation.MODEL,))

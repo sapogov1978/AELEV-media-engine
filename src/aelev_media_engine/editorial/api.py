@@ -128,6 +128,9 @@ class InboxItem(BaseModel):
     published_at: datetime | None
     expires_at: datetime | None
     can_forward: bool
+    selection_reason: str | None = Field(
+        description="Почему автоматический отбор показал материал в редакционной очереди."
+    )
 
 
 def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:

@@ -24,6 +24,7 @@ def create_openai_provider(
         settings.fact_check_model,
         settings.evidence_model,
         settings.development_news_model,
+        settings.selection_model,
     }:
         settings.price(model)
     limits: dict[str, int] = {
@@ -60,4 +61,5 @@ def build_configured_job_handlers(
         development_news_provider=(
             development_news_provider if development_news_provider is not None else configured
         ),
+        selection_provider=configured,
     )

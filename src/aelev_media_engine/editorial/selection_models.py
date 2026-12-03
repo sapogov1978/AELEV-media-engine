@@ -1,0 +1,23 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from aelev_media_engine.db import Base
+
+
+class EditorialSelection(Base):
+    __tablename__ = "editorial_selections"
+    __table_args__ = (
+        CheckConstraint(
+            "policy_version > 0 AND length(reason) BETWEEN 1 AND 300",
+            name="ck_editorial_selections_result",
+        ),
+    )
+
+    revision_id: Mapped[UUID] = mapped_column(ForeignKey("source_revisions.id"), primary_key=True)
+    policy_version: Mapped[int] = mapped_column(primary_key=True)
+    topic: Mapped[str | None] = mapped_column(String(160))
+    reason: Mapped[str] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

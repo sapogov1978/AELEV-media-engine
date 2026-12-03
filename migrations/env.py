@@ -10,6 +10,7 @@ from aelev_media_engine.db import Base, create_engine
 from aelev_media_engine.editorial import (
     development_news,  # noqa: F401
     review_models,  # noqa: F401
+    selection_models,  # noqa: F401
 )
 from aelev_media_engine.editorial import models as editorial_models  # noqa: F401
 from aelev_media_engine.publication import models as publication_models  # noqa: F401

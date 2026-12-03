@@ -1,0 +1,273 @@
+import json
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from typing import Literal
+from uuid import UUID
+
+import pytest
+from conftest import editor_principal
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from test_inbound import TICK_SECRET
+from test_openai_runtime import _tick
+from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, login
+
+from aelev_media_engine.ai.budget import AiBudget, AiUsage, AiUsageState, BudgetReservation
+from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.inbound import InboundSettings
+from aelev_media_engine.job_handlers import build_job_handlers
+from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.security.access import Principal
+from aelev_media_engine.security.models import SecurityAudit
+from aelev_media_engine.sources.schemas import (
+    SourceAccess,
+    SourceDraft,
+    SourceImportBatch,
+    SourceImportEvent,
+    SourceKind,
+    SourceOperation,
+    SourceUpdate,
+)
+from aelev_media_engine.sources.service import (
+    import_source_batch,
+    register_source,
+    set_source_enabled,
+    update_source,
+)
+from aelev_media_engine.worker import run_batch
+
+pytestmark = pytest.mark.postgres
+_TOPIC = "Исследования ликвидности"
+_REASON = "Сравнивает измеримые показатели глубины и ликвидности."
+_STORE = frozenset({SourceOperation.STORE, SourceOperation.VIEW})
+_PERMISSIONS = _STORE | {SourceOperation.MODEL}
+_INBOX = "/api/v1/content/inbox"
+
+
+@pytest.fixture
+async def selection_client(
+    migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setenv("AELEV_MEDIA_OPENAI_API_KEY", "controlled-test-key")
+    monkeypatch.setenv("AELEV_MEDIA_OPENAI_SELECTION_TOPICS", json.dumps([_TOPIC]))
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://selection.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        yield client
+
+
+async def _observe(
+    session: AsyncSession,
+    editor: Principal,
+    name: str,
+    records: tuple[SourceImportEvent, ...],
+    *,
+    permissions: frozenset[SourceOperation],
+) -> tuple[UUID, list[str]]:
+    source = await register_source(
+        session,
+        SourceDraft(
+            adapter="selection-test",
+            external_id=name,
+            display_name=name,
+            url=f"https://{name}.example.test/",
+        ),
+        principal=editor,
+    )
+    await update_source(
+        session,
+        source.id,
+        SourceUpdate(access=SourceAccess.PUBLIC, permissions=permissions),
+        editor,
+    )
+    await set_source_enabled(session, source.id, True, editor, kind=SourceKind.EXTERNAL)
+    updated = await import_source_batch(
+        session, SourceImportBatch(source_id=source.id, records=records)
+    )
+    return source.id, [str(record.revision_id) for record in updated.records]
+
+
+def _event(name: str, *, days_old: int | None = 1) -> SourceImportEvent:
+    return SourceImportEvent(
+        external_id=name,
+        revision="1",
+        url=f"https://market.example.test/{name}",
+        published_at=utc_now() - timedelta(days=days_old) if days_old is not None else None,
+        text=name,
+    )
+
+
+def _result(*, model: str, topic: str | None) -> ResponsesResult:
+    return ResponsesResult(
+        model=model,
+        data={"topic": topic, "reason": _REASON},
+        input_tokens=100,
+        output_tokens=25,
+        sources=(),
+        web_search_calls=0,
+    )
+
+
+async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
+    selection_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    async def request(
+        _instance: OpenAIResponses,
+        *,
+        model: str,
+        input_text: str,
+        schema_name: str,
+        schema: dict[str, object],
+        web_search: bool,
+        **_options: object,
+    ) -> ResponsesResult:
+        assert schema_name == "aelev_editorial_selection_v1" and not web_search
+        assert schema["required"] == ["topic", "reason"]
+        payload = json.loads(input_text)
+        assert payload["topics"] == [_TOPIC]
+        calls.append(payload["text"])
+        return _result(model=model, topic=None if payload["text"] == "routine" else _TOPIC)
+
+    monkeypatch.setattr(OpenAIResponses, "request_structured", request)
+    editor = await editor_principal(selection_client, database_sessions)
+    async with database_sessions.begin() as session:
+        _, inbox = await _observe(
+            session,
+            editor,
+            "allowed",
+            (
+                _event("relevant"),
+                _event("routine"),
+                _event("undated", days_old=None),
+                _event("expired", days_old=15),
+            ),
+            permissions=_PERMISSIONS,
+        )
+        _, metadata = await _observe(
+            session, editor, "metadata", (_event("metadata-only"),), permissions=frozenset()
+        )
+        before_grant, previous = await _observe(
+            session, editor, "before-grant", (_event("recorded-before-grant"),), permissions=_STORE
+        )
+        await update_source(session, before_grant, SourceUpdate(permissions=_PERMISSIONS), editor)
+        _, private_result = await _observe(
+            session,
+            editor,
+            "restricted-view",
+            (_event("restricted-view"),),
+            permissions=_PERMISSIONS - {SourceOperation.VIEW},
+        )
+    prepared = await run_batch(database_sessions, build_job_handlers(None))
+    assert prepared.succeeded == 7
+    selected = await _tick(selection_client)
+    assert selected["succeeded"] == 3 and selected["failed"] == 0
+    assert set(calls) == {"relevant", "routine", "restricted-view"}
+    visible = await selection_client.get(_INBOX)
+    assert visible.status_code == 200, visible.text
+    assert {item["id"]: item["selection_reason"] for item in visible.json()} == {
+        inbox[0]: _REASON,
+        inbox[2]: None,
+        metadata[0]: None,
+        previous[0]: None,
+        private_result[0]: f"Материал относится к теме «{_TOPIC}».",
+    }
+    assert (await _tick(selection_client))["claimed"] == 0
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("phase", ["before_request", "after_request"])
+async def test_selection_discards_old_policy_and_only_bills_sent_request(
+    selection_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: Literal["before_request", "after_request"],
+) -> None:
+    editor = await editor_principal(selection_client, database_sessions)
+    async with database_sessions.begin() as session:
+        source_id, inbox = await _observe(
+            session, editor, "policy-change", (_event("relevant"),), permissions=_PERMISSIONS
+        )
+    assert (await run_batch(database_sessions, build_job_handlers(None))).succeeded == 1
+    calls = 0
+
+    async def revoke() -> None:
+        async with database_sessions.begin() as session:
+            await update_source(session, source_id, SourceUpdate(permissions=_STORE), editor)
+            if phase == "before_request":
+                await update_source(
+                    session, source_id, SourceUpdate(permissions=_PERMISSIONS), editor
+                )
+
+    reserve = AiBudget.reserve
+
+    async def reserve_then_change_policy(
+        budget: AiBudget,
+        *,
+        task: str,
+        model: str,
+        prompt_version: str,
+        schema_version: int,
+        maximum_microusd: int,
+    ) -> BudgetReservation:
+        result = await reserve(
+            budget,
+            task=task,
+            model=model,
+            prompt_version=prompt_version,
+            schema_version=schema_version,
+            maximum_microusd=maximum_microusd,
+        )
+        if phase == "before_request":
+            await revoke()
+        return result
+
+    async def request(
+        _instance: OpenAIResponses,
+        *,
+        model: str,
+        **_options: object,
+    ) -> ResponsesResult:
+        nonlocal calls
+        calls += 1
+        await revoke()
+        return _result(model=model, topic=_TOPIC)
+
+    monkeypatch.setattr(AiBudget, "reserve", reserve_then_change_policy)
+    monkeypatch.setattr(OpenAIResponses, "request_structured", request)
+    result = await _tick(selection_client)
+    assert result["succeeded"] == 1 and result["failed"] == 0
+    visible = await selection_client.get(_INBOX)
+    assert visible.status_code == 200, visible.text
+    if phase == "before_request":
+        assert calls == 0 and visible.json() == []
+    else:
+        assert calls == 1
+        row = visible.json()[0]
+        assert row["id"] == inbox[0] and row["selection_reason"] is None
+    async with database_sessions() as session:
+        assert await session.scalar(select(EditorialSelection)) is None
+        audit = await session.scalar(
+            select(SecurityAudit.id).where(SecurityAudit.action == "selection.model_admitted")
+        )
+        usage = await session.scalar(select(AiUsage).where(AiUsage.task == "selection"))
+        assert usage is not None
+        if phase == "before_request":
+            assert audit is None and usage.status == AiUsageState.CANCELLED
+        else:
+            assert audit is not None and usage.status == AiUsageState.SETTLED

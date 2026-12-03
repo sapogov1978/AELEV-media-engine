@@ -6,7 +6,9 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
 
-type AiTask = Literal["translation", "evidence", "fact_check", "development_news"]
+from aelev_media_engine.editorial.selection import SelectionTopic
+
+type AiTask = Literal["translation", "evidence", "fact_check", "development_news", "selection"]
 type USD = Annotated[Decimal, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
 type ModelName = Annotated[
     str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-]+$")
@@ -14,6 +16,12 @@ type ModelName = Annotated[
 
 DEFAULT_MODEL = "gpt-6-luna"
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
+_DEFAULT_SELECTION_TOPICS = (
+    "Рыночные исследования и торговая практика",
+    "Рыночная теория и идеи AELEV",
+    "Разработка и инженерные практики",
+    "Искусственный интеллект и открытое ПО",
+)
 _DEFAULT_EVIDENCE_DOMAINS = (
     "bankofengland.co.uk",
     "bls.gov",
@@ -92,14 +100,18 @@ class OpenAISettings(BaseModel):
     fact_check_model: ModelName = DEFAULT_MODEL
     evidence_model: ModelName = DEFAULT_MODEL
     development_news_model: ModelName = DEFAULT_MODEL
+    selection_model: ModelName = DEFAULT_MODEL
+    selection_topics: Annotated[tuple[SelectionTopic, ...], Field(min_length=1, max_length=25)] = (
+        _DEFAULT_SELECTION_TOPICS
+    )
     monthly_budget_usd: USD = Decimal("1.00")
     task_limits_usd: dict[AiTask, USD] = Field(default_factory=dict)
     model_prices: dict[ModelName, ModelPrice] = Field(default_factory=dict)
     evidence_domains: tuple[str, ...] = _DEFAULT_EVIDENCE_DOMAINS
 
-    @field_validator("task_limits_usd", "model_prices", mode="before")
+    @field_validator("task_limits_usd", "model_prices", "selection_topics", mode="before")
     @classmethod
-    def read_mapping(cls, value: object) -> object:
+    def read_json_setting(cls, value: object) -> object:
         return json.loads(value) if isinstance(value, str) else value
 
     @field_validator("evidence_domains", mode="before")
