@@ -1,0 +1,107 @@
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from aelev_media_engine.db import Base
+from aelev_media_engine.publication.control_transport import ControlState
+
+type AutomaticAttemptState = Literal["reserved", "accepted", "unknown", "published", "absent"]
+OCCUPIED_AUTOMATIC_STATES = ("reserved", "accepted", "unknown", "published")
+
+
+class AutomaticDeliveryIntent(Base):
+    __tablename__ = "publication_automatic_intents"
+    __table_args__ = (
+        UniqueConstraint("approval_id", "destination_id", name="uq_automatic_intent_target"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("publication_schedules.draft_id"))
+    approval_id: Mapped[UUID] = mapped_column(ForeignKey("publication_approvals.id"))
+    destination_id: Mapped[UUID] = mapped_column(ForeignKey("publication_destinations.id"))
+    route_id: Mapped[UUID] = mapped_column(ForeignKey("publication_control_routes.id"))
+    destination_url: Mapped[str] = mapped_column(String(2048))
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AutomaticDeliveryAttempt(Base):
+    __tablename__ = "publication_automatic_attempts"
+    __table_args__ = (
+        CheckConstraint("send_number > 0", name="ck_automatic_attempt_send_number"),
+        CheckConstraint(
+            "state IN ('reserved', 'accepted', 'unknown', 'published', 'absent')",
+            name="ck_automatic_attempt_state",
+        ),
+        CheckConstraint(
+            "state <> 'published' OR provider_reference IS NOT NULL",
+            name="ck_automatic_attempt_published_reference",
+        ),
+        Index(
+            "uq_automatic_attempt_occupied_account",
+            "draft_id",
+            "destination_id",
+            "destination_url_digest",
+            unique=True,
+            postgresql_where=text("state IN ('reserved', 'accepted', 'unknown', 'published')"),
+        ),
+        Index(
+            "uq_automatic_attempt_published_reference",
+            "destination_id",
+            "destination_url_digest",
+            "provider_reference",
+            unique=True,
+            postgresql_where=text("state = 'published'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    intent_id: Mapped[UUID] = mapped_column(
+        ForeignKey("publication_automatic_intents.id"), unique=True
+    )
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("publication_schedules.draft_id"))
+    destination_id: Mapped[UUID] = mapped_column(ForeignKey("publication_destinations.id"))
+    destination_url: Mapped[str] = mapped_column(String(2048))
+    destination_url_digest: Mapped[bytes] = mapped_column(LargeBinary(32))
+    adapter_key: Mapped[str] = mapped_column(String(64))
+    request_snapshot: Mapped[dict[str, object]] = mapped_column(JSONB)
+    state: Mapped[AutomaticAttemptState] = mapped_column(String(10))
+    provider_reference: Mapped[str | None] = mapped_column(String(512))
+    send_number: Mapped[int]
+    reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AutomaticDeliveryObservation(Base):
+    __tablename__ = "publication_automatic_observations"
+    __table_args__ = (
+        CheckConstraint("send_number > 0", name="ck_automatic_observation_send_number"),
+        CheckConstraint(
+            "state IN ('accepted', 'unknown', 'published', 'absent')",
+            name="ck_automatic_observation_state",
+        ),
+        CheckConstraint(
+            "state <> 'published' OR provider_reference IS NOT NULL",
+            name="ck_automatic_observation_published_reference",
+        ),
+        Index("ix_automatic_observation_history", "attempt_id", "observed_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    attempt_id: Mapped[UUID] = mapped_column(ForeignKey("publication_automatic_attempts.id"))
+    send_number: Mapped[int]
+    state: Mapped[ControlState] = mapped_column(String(10))
+    provider_reference: Mapped[str | None] = mapped_column(String(512))
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

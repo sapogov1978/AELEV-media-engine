@@ -1,0 +1,45 @@
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+from uuid import UUID
+
+from aelev_media_engine.editorial.image_api import DraftImageView
+from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.publication.control_transport import ControlObservation
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticDeliveryRequest:
+    attempt_id: UUID
+    route_id: UUID
+    destination_id: UUID
+    destination_url: str
+    language: Language
+    credential_ref: str = field(repr=False)
+    title: str | None = field(repr=False)
+    text: str = field(repr=False)
+    image: DraftImageView | None = field(default=None, repr=False)
+    source_url: str | None = None
+    source_attribution: Literal["link", "forward"] | None = None
+    editorial_tag: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AutomaticDeliveryAdmission:
+    adapter_key: str
+    request: AutomaticDeliveryRequest
+
+
+class AutomaticDeliveryAdapter(Protocol):
+    def permits_target(self, request: AutomaticDeliveryRequest) -> bool:
+        """Проверить локальную привязку аккаунта и ссылки на учётные данные."""
+
+    def supports_content(self, request: AutomaticDeliveryRequest) -> bool:
+        """Проверить, сможет ли адаптер передать весь согласованный материал."""
+
+    async def publish(self, request: AutomaticDeliveryRequest) -> ControlObservation:
+        """Отправить согласованный материал с attempt_id как устойчивым ключом."""
+
+    async def lookup(
+        self, request: AutomaticDeliveryRequest, provider_reference: str | None
+    ) -> ControlObservation:
+        """Сверить итог этой попытки в согласованном аккаунте."""
