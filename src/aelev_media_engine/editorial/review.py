@@ -13,6 +13,7 @@ from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, 
 from aelev_media_engine.editorial.review_models import (
     CheckVerdict,
     EditorialReview,
+    FactCheckEvidence,
     FactCheckFinding,
     FactCheckReport,
     ReviewDecision,
@@ -127,6 +128,7 @@ async def record_fact_check(
     revision_id: UUID,
     verdict: CheckVerdict,
     findings: list[FactCheckFinding],
+    evidence: list[FactCheckEvidence] | None = None,
 ) -> FactCheckReport:
     """Записать результат доверенного проверяющего для точной языковой ревизии."""
     try:
@@ -157,6 +159,7 @@ async def record_fact_check(
         revision_id=revision_id,
         verdict=verdict,
         findings=normalized,
+        evidence=[] if evidence is None else evidence,
         created_at=_next_created_at(previous),
     )
     session.add(report)

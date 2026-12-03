@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Text,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -32,6 +33,12 @@ class ReviewDecision(StrEnum):
 class ReviewStage(StrEnum):
     ORIGINAL = "original"
     LOCALIZED = "localized"
+
+
+class FactCheckEvidence(TypedDict):
+    url: str
+    acquired_at: str
+    sha256: str
 
 
 class FactCheckFinding(TypedDict):
@@ -76,6 +83,9 @@ class FactCheckReport(Base):
         CheckConstraint(
             "jsonb_typeof(findings) = 'array'", name="ck_editorial_fact_check_reports_findings"
         ),
+        CheckConstraint(
+            "jsonb_typeof(evidence) = 'array'", name="ck_editorial_fact_check_reports_evidence"
+        ),
         Index(
             "ix_editorial_fact_check_reports_revision_created",
             "draft_id",
@@ -91,6 +101,9 @@ class FactCheckReport(Base):
     revision_id: Mapped[UUID]
     verdict: Mapped[CheckVerdict] = mapped_column(_VERDICT_TYPE)
     findings: Mapped[list[FactCheckFinding]] = mapped_column(JSONB)
+    evidence: Mapped[list[FactCheckEvidence]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
