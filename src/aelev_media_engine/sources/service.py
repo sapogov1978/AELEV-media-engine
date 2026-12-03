@@ -103,6 +103,26 @@ async def get_source_by_external_id(
     return results.one_or_none()
 
 
+async def find_confirmed_repository(
+    session: AsyncSession, owner: str, name: str, *, lock: bool = False
+) -> Source | None:
+    prefix = f"https://github.com/{owner.lower()}/{name.lower()}/blob/"
+    rows = await session.scalars(
+        select(Source)
+        .where(
+            Source.kind == SourceKind.DEVELOPMENT,
+            Source.adapter == "github",
+            Source.access == SourceAccess.PUBLIC,
+            Source.status != SourceStatus.ARCHIVED,
+            func.lower(Source.url.collate("C")).startswith(prefix, autoescape=True),
+        )
+        .limit(2)
+        .with_for_update(read=not lock)
+    )
+    matches = rows.all()
+    return matches[0] if len(matches) == 1 else None
+
+
 async def get_source(
     session: AsyncSession,
     source_id: UUID,

@@ -17,7 +17,12 @@ from pydantic import (
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.editorial.fact_check_jobs import FactCheckJob, parse_fact_check_job
+from aelev_media_engine.editorial.fact_check_jobs import (
+    FACT_CHECK_KIND,
+    FactCheckJob,
+    enqueue_fact_check,
+    parse_fact_check_job,
+)
 from aelev_media_engine.editorial.model_admission import record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review import _VERDICT_PRIORITY, record_fact_check
@@ -28,11 +33,15 @@ from aelev_media_engine.editorial.review_models import (
     FactCheckReport,
 )
 from aelev_media_engine.editorial.service import (
+    DraftConflict,
+    DraftNotFound,
     _checked_text,
     _current_revision,
     external_expires_at,
 )
+from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import Lease, lock_current_lease, utc_now
+from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError, https_url
 from aelev_media_engine.sources.editorial import get_editorial_source_for_model
 from aelev_media_engine.sources.schemas import WebURL
@@ -130,6 +139,59 @@ class _CheckInput:
         return lease_seconds
 
 
+type ManualFactCheckStatus = Literal["queued", "completed"]
+
+
+async def request_development_fact_check(
+    session: AsyncSession, principal: Principal, draft_id: UUID
+) -> ManualFactCheckStatus:
+    authorize(principal, Action.APPROVE_PUBLICATION)
+    draft = await session.get(Draft, draft_id)
+    if draft is None:
+        raise DraftNotFound("Черновик не найден")
+    source_revision_id = draft.source_revision_id
+    if draft.kind is not MaterialKind.DEVELOPMENT or source_revision_id is None:
+        raise DraftConflict("Ручной запуск доступен для новостей разработки")
+    try:
+        await get_editorial_source_for_model(session, source_revision_id)
+    except (SourceConflict, SourceNotFound, SourcePermissionDenied):
+        raise DraftConflict(
+            "Для этой записи ченджлога требуется действующий допуск к автоматической проверке"
+        ) from None
+
+    draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
+    if draft is None or draft.source_revision_id != source_revision_id:
+        raise DraftConflict("Источник черновика изменился. Откройте новость заново")
+    revision = await _current_revision(session, draft_id, draft.language)
+    if revision is None:
+        raise DraftConflict("Исходный текст новости отсутствует")
+    if await session.scalar(select(exists().where(FactCheckReport.revision_id == revision.id))):
+        return "completed"
+    previous = await session.scalar(
+        select(Job)
+        .where(
+            Job.kind == FACT_CHECK_KIND,
+            Job.payload["revision_id"].as_string() == str(revision.id),
+        )
+        .order_by(Job.created_at.desc(), Job.id.desc())
+        .limit(1)
+    )
+    if previous is not None and previous.state in {JobState.QUEUED, JobState.RUNNING}:
+        return "queued"
+    created = await enqueue_fact_check(
+        session, draft, revision, manual=True, retry_of=previous.id if previous else None
+    )
+    if created is not None and created.created:
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=revision.id,
+            action="fact_check.requested",
+            now=utc_now(),
+        )
+    return "queued"
+
+
 async def _input(
     session: AsyncSession, job: FactCheckJob, *, lock: bool = False
 ) -> _CheckInput | None:
@@ -154,7 +216,7 @@ async def _input(
     if (
         draft is None
         or draft.source_revision_id != source_revision_id
-        or draft.kind is MaterialKind.DEVELOPMENT
+        or (draft.kind is MaterialKind.DEVELOPMENT) != job.manual
         or (access is not None and access.source.kind.value != draft.kind.value)
     ):
         return None
