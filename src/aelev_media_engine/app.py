@@ -16,6 +16,7 @@ from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
+from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
 from aelev_media_engine.sources.api import build_source_router
@@ -54,6 +55,8 @@ def create_app(
                 "name": "content",
                 "description": "Приём материалов, языковые версии и редакторская проверка.",
             },
+            {"name": "channels", "description": "Площадки и адреса на трёх языках."},
+            {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
@@ -61,6 +64,7 @@ def create_app(
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_editorial_router(sessions))
     app.include_router(build_review_router(sessions))
+    app.include_router(build_publication_router(sessions))
     app.include_router(
         build_inbound_router(
             sessions,
