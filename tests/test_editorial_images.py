@@ -164,7 +164,7 @@ async def test_upload_replace_and_detach_preserve_previous_image(
         )
 
     with pytest.raises(AssertionError, match="Нельзя убрать сохранённые вложения"):
-        run_cli(migrated_schema, "alembic", "downgrade", "-1")
+        run_cli(migrated_schema, "alembic", "downgrade", "0017_publication_targets")
     assert (await editor.get(url, headers=author)).json()["version"] == 4
 
 

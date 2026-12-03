@@ -19,8 +19,8 @@ from aelev_media_engine.editorial.fact_check import (
     FactCheckResult,
     OfficialEvidence,
 )
+from aelev_media_engine.editorial.model_admission import ModelAdmission
 from aelev_media_engine.editorial.selection import (
-    SelectionAdmission,
     SelectionRequest,
     SelectionResult,
     SelectionTopic,
@@ -147,7 +147,7 @@ class OpenAIEditorialProvider:
         max_output_tokens: int,
         prompt_version: str,
         schema_version: int,
-        admit: SelectionAdmission | None = None,
+        admit: ModelAdmission | None = None,
     ) -> ResponsesResult:
         payload = json.dumps(dict(data), ensure_ascii=False)
         price = self._settings.price(model)
@@ -253,28 +253,32 @@ class OpenAIEditorialProvider:
         return _OpenAITranslationResult.model_validate_json(json.dumps(result.data))
 
     async def propose_development_news(
-        self, request: DevelopmentNewsRequest
-    ) -> DevelopmentNewsResult:
-        result = await self._structured(
-            task="development_news",
-            model=self._settings.development_news_model,
-            instructions=_DEVELOPMENT_NEWS_PROMPT,
-            data={
-                "language": request.language.value,
-                "source_url": request.url,
-                "source_date": request.source_date.date().isoformat(),
-                "changelog": request.text,
-            },
-            schema_name="aelev_development_news_v1",
-            schema=DevelopmentNewsResult.model_json_schema(),
-            max_output_tokens=4_096,
-            prompt_version=request.prompt_version,
-            schema_version=request.schema_version,
-        )
+        self, request: DevelopmentNewsRequest, admit: ModelAdmission
+    ) -> DevelopmentNewsResult | None:
+        try:
+            result = await self._structured(
+                task="development_news",
+                model=self._settings.development_news_model,
+                instructions=_DEVELOPMENT_NEWS_PROMPT,
+                data={
+                    "language": request.language.value,
+                    "source_url": request.url,
+                    "source_date": request.source_date.date().isoformat(),
+                    "changelog": request.text,
+                },
+                schema_name="aelev_development_news_v1",
+                schema=DevelopmentNewsResult.model_json_schema(),
+                max_output_tokens=4_096,
+                prompt_version=request.prompt_version,
+                schema_version=request.schema_version,
+                admit=admit,
+            )
+        except _AdmissionClosed:
+            return None
         return DevelopmentNewsResult.model_validate_json(json.dumps(result.data))
 
     async def select_external(
-        self, request: SelectionRequest, admit: SelectionAdmission
+        self, request: SelectionRequest, admit: ModelAdmission
     ) -> SelectionResult | None:
         try:
             result = await self._structured(

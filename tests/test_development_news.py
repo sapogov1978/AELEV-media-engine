@@ -18,6 +18,7 @@ from aelev_media_engine.editorial.development_news import (
     DevelopmentNewsRequest,
     DevelopmentNewsResult,
 )
+from aelev_media_engine.editorial.model_admission import ModelAdmission
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_handlers import build_job_handlers
@@ -53,12 +54,17 @@ _ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
 class _Provider:
     def __init__(self) -> None:
         self.calls: list[DevelopmentNewsRequest] = []
+        self.before_admission: Callable[[], Awaitable[None]] | None = None
         self.before_reply: Callable[[], Awaitable[None]] | None = None
         self.quote = _EFFECT
 
     async def propose_development_news(
-        self, request: DevelopmentNewsRequest
-    ) -> DevelopmentNewsResult:
+        self, request: DevelopmentNewsRequest, admit: ModelAdmission
+    ) -> DevelopmentNewsResult | None:
+        if self.before_admission is not None:
+            await self.before_admission()
+        if not await admit():
+            return None
         self.calls.append(request)
         if self.before_reply is not None:
             await self.before_reply()
@@ -213,8 +219,11 @@ async def test_signed_tick_filters_chronological_development_history_after_fifth
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize("before_send", [True, False])
 async def test_manual_news_rejects_unobserved_model_permission_and_revoked_policy(
-    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+    before_send: bool,
 ) -> None:
     client, provider = editorial
     editor = await editor_principal(client, database_sessions)
@@ -247,11 +256,14 @@ async def test_manual_news_rejects_unobserved_model_permission_and_revoked_polic
         async with database_sessions.begin() as session:
             await revoke_source_access(session, available.id)
 
-    provider.before_reply = revoke
+    if before_send:
+        provider.before_admission = revoke
+    else:
+        provider.before_reply = revoke
     await _tick(client)
     outcome = (await client.get(accepted.headers["Location"])).json()
     assert outcome["status"] == "unavailable" and outcome["draft_id"] is None
-    assert len(provider.calls) == 1
+    assert len(provider.calls) == (0 if before_send else 1)
     assert (await client.get("/api/v1/content")).json() == []
 
 

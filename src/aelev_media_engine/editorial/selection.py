@@ -1,5 +1,4 @@
 import asyncio
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Protocol
@@ -9,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.editorial.model_admission import record_model_admission
+from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.selection_models import EditorialSelection
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import Lease, enqueue, utc_now
@@ -40,7 +39,6 @@ _REQUIRED_OPERATIONS = (SourceOperation.STORE, SourceOperation.MODEL)
 type SelectionTopic = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)
 ]
-type SelectionAdmission = Callable[[], Awaitable[bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +66,7 @@ class SelectionProvider(Protocol):
     def selection_topics(self) -> tuple[SelectionTopic, ...]: ...
 
     async def select_external(
-        self, request: SelectionRequest, admit: SelectionAdmission
+        self, request: SelectionRequest, admit: ModelAdmission
     ) -> SelectionResult | None: ...
 
 

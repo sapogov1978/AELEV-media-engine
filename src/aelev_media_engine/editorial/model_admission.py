@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from uuid import NAMESPACE_OID, uuid5
 
@@ -8,6 +9,8 @@ from aelev_media_engine.jobs import Lease, lock_current_lease, utc_now
 from aelev_media_engine.security.access import record_audit
 from aelev_media_engine.security.models import SecurityAudit
 from aelev_media_engine.worker import LostLease
+
+type ModelAdmission = Callable[[], Awaitable[bool]]
 
 
 async def record_model_admission(

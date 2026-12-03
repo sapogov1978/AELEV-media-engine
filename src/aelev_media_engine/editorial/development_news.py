@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
-from aelev_media_engine.editorial.model_admission import record_model_admission
+from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.service import DraftOrigin, create_draft
 from aelev_media_engine.job_models import Job, JobState
@@ -149,8 +149,8 @@ class DevelopmentNewsResult(BaseModel):
 
 class DevelopmentNewsProvider(Protocol):
     async def propose_development_news(
-        self, request: DevelopmentNewsRequest
-    ) -> DevelopmentNewsResult: ...
+        self, request: DevelopmentNewsRequest, admit: ModelAdmission
+    ) -> DevelopmentNewsResult | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,10 +345,6 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                         current.draft_id = existing
 
                 return use_existing
-            if not await record_model_admission(
-                session, lease, action=_MODEL_ADMISSION_ACTION, expires_at=None
-            ):
-                return _set_unavailable
             request = DevelopmentNewsRequest(
                 Language(proposal.language),
                 proposal.source_url,
@@ -356,19 +352,37 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                 evidence.text,
             )
 
+        admitted = False
+
+        async def admit() -> bool:
+            nonlocal admitted
+            async with sessions.begin() as session:
+                try:
+                    current = await _model_input(session, revision_id)
+                    await _current_editor(session, proposal.actor_id)
+                except (SourceConflict, SourceNotFound, SourcePermissionDenied, AuthorizationError):
+                    return False
+                if current != evidence:
+                    raise RetryJob(utc_now())
+                admitted = await record_model_admission(
+                    session, lease, action=_MODEL_ADMISSION_ACTION, expires_at=None
+                )
+                return admitted
+
         remaining = (lease.expires_at - utc_now()).total_seconds()
         if remaining <= 0:
             raise LostLease
         try:
             async with asyncio.timeout(min(remaining, _MODEL_TIMEOUT)):
-                result = DevelopmentNewsResult.model_validate(
-                    await provider.propose_development_news(request)
-                )
-        except RetryJob:
+                received = await provider.propose_development_news(request, admit)
+        except (LostLease, RetryJob):
             raise
         except Exception:
             raise RuntimeError("Ответ модели для новости разработки недоступен") from None
 
+        if received is None or not admitted:
+            return _set_unavailable
+        result = DevelopmentNewsResult.model_validate(received)
         if result.language != request.language or (
             result.evidence_excerpt is not None and result.evidence_excerpt not in evidence.text
         ):
