@@ -71,7 +71,10 @@ def create_app(
             },
             {"name": "channels", "description": "Площадки и адреса на трёх языках."},
             {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
-            {"name": "distribution", "description": "Общая пауза и материалы для ручного выпуска."},
+            {
+                "name": "distribution",
+                "description": "Общая пауза, расписание и ручной выпуск.",
+            },
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))

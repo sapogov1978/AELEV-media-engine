@@ -1,9 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, UniqueConstraint, Uuid
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -92,3 +103,53 @@ class PublicationApproval(Base):
     preview_token: Mapped[str] = mapped_column(String(64))
     targets: Mapped[list[dict[str, object]]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class PublicationSchedule(Base):
+    __tablename__ = "publication_schedules"
+
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
+    approval_id: Mapped[UUID] = mapped_column(ForeignKey("publication_approvals.id"))
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+type ManualDeliveryState = Literal["started", "published", "cancelled"]
+
+
+class ManualDeliveryAttempt(Base):
+    __tablename__ = "publication_manual_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "approval_id", "destination_id", name="uq_manual_attempt_approval_destination"
+        ),
+        Index(
+            "uq_manual_attempt_active_destination",
+            "draft_id",
+            "destination_id",
+            "destination_url_digest",
+            unique=True,
+            postgresql_where=text("state IN ('started', 'published')"),
+        ),
+        CheckConstraint(
+            "state IN ('started', 'published', 'cancelled')", name="ck_manual_attempt_state"
+        ),
+        CheckConstraint(
+            "(state = 'published') = (publication_url IS NOT NULL)", name="ck_manual_attempt_url"
+        ),
+        CheckConstraint(
+            "(started_at IS NULL) = (started_by IS NULL) AND "
+            "(state = 'cancelled' OR started_at IS NOT NULL)",
+            name="ck_manual_attempt_start",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("publication_schedules.draft_id"))
+    approval_id: Mapped[UUID] = mapped_column(ForeignKey("publication_approvals.id"))
+    destination_id: Mapped[UUID] = mapped_column(ForeignKey("publication_destinations.id"))
+    destination_url: Mapped[str] = mapped_column(String(2048))
+    destination_url_digest: Mapped[bytes] = mapped_column(LargeBinary(32))
+    state: Mapped[ManualDeliveryState] = mapped_column(String(10))
+    started_by: Mapped[UUID | None] = mapped_column(ForeignKey("actors.id"))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    publication_url: Mapped[str | None] = mapped_column(String(2048))

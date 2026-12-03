@@ -1,6 +1,7 @@
 import asyncio
+from datetime import timedelta
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from alembic.config import Config
@@ -20,7 +21,7 @@ from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.models import PublicationApproval
+from aelev_media_engine.publication.models import ManualDeliveryAttempt, PublicationApproval
 from aelev_media_engine.security.models import SecurityAudit
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -154,6 +155,7 @@ async def test_manual_publication_requires_current_approval_and_respects_pause(
     excluded = other["destinations"][0]["id"]
     excluded_url = f"/api/v1/distribution/{draft_id}/destinations/{excluded}/manual"
     assert (await client.get(manual_url)).status_code == 409
+
     approval = await _confirm(client, draft_id, preview["preview_token"])
     assert (await client.get(manual_url, headers=author)).status_code == 403
     assert (await client.get(excluded_url)).status_code == 409
@@ -207,6 +209,139 @@ async def test_manual_publication_requires_current_approval_and_respects_pause(
     removed = await _choose(client, draft_id, preview["selection_version"], [])
     assert not removed["approval"]["current"]
     assert (await client.get(manual_url)).status_code == 409
+
+
+async def test_scheduled_manual_release_preserves_attempts_and_confirmed_result(
+    editorial_client: AsyncClient, database_sessions: Sessions, migrated_schema: Settings
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    author = await _author(client, "schedule-author")
+    first = await _register(client, _platform("Редакционная площадка", "editorial"))
+    other = await _register(client, _platform("Другая площадка", "other"))
+    draft_id = await _new_draft(client, "Собственный пост для выпуска по расписанию.")
+    await _approve_texts(client, database_sessions, draft_id)
+    preview = await _choose(client, draft_id, 0, [first["name"]])
+    approved = await _confirm(client, draft_id, preview["preview_token"])
+    schedule_url = f"/api/v1/distribution/{draft_id}/schedule"
+    manual_root = f"/api/v1/distribution/{draft_id}/destinations"
+    urls = {
+        target["language"]: f"{manual_root}/{target['destination_id']}/manual"
+        for target in preview["targets"]
+    }
+
+    def plan(minutes: int) -> dict[str, str]:
+        return {
+            "approval_id": str(approved["id"]),
+            "scheduled_at": (utc_now() + timedelta(minutes=minutes)).isoformat(),
+        }
+
+    assert (await client.get(schedule_url)).status_code == 404
+    assert (await client.put(schedule_url, headers=author, json=plan(1))).status_code == 403
+    wrong = {**plan(1), "approval_id": str(uuid4())}
+    assert (await client.put(schedule_url, headers=csrf(client), json=wrong)).status_code == 409
+    future = await client.put(schedule_url, headers=csrf(client), json=plan(60))
+    assert future.status_code == 200, future.text
+    expected = {target["destination_id"] for target in preview["targets"]}
+    assert {row["destination_id"] for row in future.json()["destinations"]} == expected
+    assert (await client.post(urls["en"], headers=csrf(client))).status_code == 409
+
+    past = plan(-5)
+    assert (await client.put(schedule_url, headers=csrf(client), json=past)).status_code == 200
+    await client.put(_PAUSE, headers=csrf(client), json={"paused": True})
+    assert (await client.post(urls["en"], headers=csrf(client))).status_code == 409
+    await client.put(_PAUSE, headers=csrf(client), json={"paused": False})
+    foreign = f"{manual_root}/{other['destinations'][0]['id']}/manual"
+    assert (await client.post(foreign, headers=csrf(client))).status_code == 409
+    assert (await client.delete(urls["sr-Latn"], headers=csrf(client))).status_code == 204
+    assert (await client.delete(urls["sr-Latn"], headers=csrf(client))).status_code == 204
+    assert (await client.post(urls["sr-Latn"], headers=csrf(client))).status_code == 409
+
+    app = create_app(migrated_schema)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url=str(client.base_url)) as restarted,
+    ):
+        await login(restarted, "owner", _OWNER_PASSWORD)
+        responses = await asyncio.gather(
+            restarted.post(urls["en"], headers=csrf(restarted)),
+            restarted.post(urls["en"], headers=csrf(restarted)),
+        )
+        assert [response.status_code for response in responses] == [200, 200]
+        english = responses[0].json()
+        assert english == responses[1].json()
+        assert english["publication"]["text"] == "Editorial text en"
+        assert (await restarted.delete(urls["en"], headers=csrf(restarted))).status_code == 409
+
+    async with database_sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count())
+                .select_from(ManualDeliveryAttempt)
+                .where(ManualDeliveryAttempt.state == "started")
+            )
+            == 1
+        )
+
+    # Previously approved account can be reconciled after the editor changes the selection.
+    changed = await _choose(
+        client, draft_id, preview["selection_version"], [first["name"], other["name"]]
+    )
+    revised = await _confirm(client, draft_id, changed["preview_token"])
+    assert not (await client.get(schedule_url)).json()["approval_current"]
+    assert (await client.post(urls["ru"], headers=csrf(client))).status_code == 409
+    new_plan = {**past, "approval_id": revised["id"]}
+    assert (await client.put(schedule_url, headers=csrf(client), json=new_plan)).status_code == 409
+
+    result = {
+        "attempt_id": english["attempt_id"],
+        "outcome": "published",
+        "publication_url": "https://editorial.test/en/posts/first",
+    }
+    assert (await client.put(urls["ru"], headers=csrf(client), json=result)).status_code == 409
+    await client.put(_PAUSE, headers=csrf(client), json={"paused": True})
+    recorded = await client.put(urls["en"], headers=csrf(client), json=result)
+    assert recorded.status_code == 200 and recorded.json()["state"] == "published"
+    assert (
+        await client.put(urls["en"], headers=csrf(client), json=result)
+    ).json() == recorded.json()
+    with pytest.raises(AssertionError, match="Нельзя удалить сохранённое расписание"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0021_publication_pause")
+    assert (await client.get(schedule_url)).json()["approval_id"] == approved["id"]
+    different = {**result, "publication_url": "https://editorial.test/en/posts/other"}
+    assert (await client.put(urls["en"], headers=csrf(client), json=different)).status_code == 409
+    await client.put(_PAUSE, headers=csrf(client), json={"paused": False})
+
+    assert (await client.put(schedule_url, headers=csrf(client), json=new_plan)).status_code == 200
+    assert (await client.post(urls["en"], headers=csrf(client))).status_code == 409
+    russian = await client.post(urls["ru"], headers=csrf(client))
+    assert russian.status_code == 200, russian.text
+    absent = {"attempt_id": russian.json()["attempt_id"], "outcome": "not_published"}
+    cancelled = await client.put(urls["ru"], headers=csrf(client), json=absent)
+    assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+    assert (await client.post(urls["ru"], headers=csrf(client))).status_code == 409
+
+    moved = _platform(first["name"], "editorial")
+    moved["destinations"][0]["url"] = "https://editorial.test/english"
+    moved["expected_version"] = first["version"]
+    assert (
+        await client.put(f"{_CHANNELS}/{first['id']}", headers=csrf(client), json=moved)
+    ).status_code == 200
+    relocated = (await client.get(f"{_APPROVALS}/{draft_id}")).json()
+    renewed = await _confirm(client, draft_id, relocated["preview_token"])
+    assert (
+        await client.put(
+            schedule_url, headers=csrf(client), json={**past, "approval_id": renewed["id"]}
+        )
+    ).status_code == 200
+    new_attempt = await client.post(urls["en"], headers=csrf(client))
+    assert new_attempt.status_code == 200, new_attempt.text
+    assert new_attempt.json()["attempt_id"] != english["attempt_id"]
+    assert new_attempt.json()["publication"]["destination_url"] == "https://editorial.test/english"
+    assert (
+        await client.put(urls["en"], headers=csrf(client), json=result)
+    ).json() == recorded.json()
 
 
 async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(

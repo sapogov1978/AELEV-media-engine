@@ -11,6 +11,14 @@ from aelev_media_engine.editorial.service import DraftNotFound
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.delivery import get_manual_publication, get_pause, set_pause
+from aelev_media_engine.publication.manual_release import (
+    ScheduleNotFound,
+    cancel_manual_release,
+    read_schedule,
+    record_manual_result,
+    set_schedule,
+    start_manual_release,
+)
 from aelev_media_engine.publication.registry import (
     PlatformNotFound,
     PublicationConflict,
@@ -23,10 +31,15 @@ from aelev_media_engine.publication.schemas import (
     ApproveInput,
     DeliveryPause,
     ManualPublication,
+    ManualRelease,
+    ManualResult,
     PlatformInput,
     PlatformUpdate,
     PlatformView,
     PublicationPreview,
+    ScheduledDestination,
+    ScheduleInput,
+    ScheduleView,
     SelectionInput,
 )
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
@@ -40,6 +53,8 @@ _PLATFORM_EXAMPLE: dict[str, JsonValue] = {
         {"language": "en", "url": "https://platform.example/aelev-en"},
     ],
 }
+_SCHEDULE_PATH = "/distribution/{draft_id:uuid}/schedule"
+_MANUAL_PATH = "/distribution/{draft_id:uuid}/destinations/{destination_id:uuid}/manual"
 
 
 def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
@@ -58,7 +73,7 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
                 yield session, principal
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
-        except (PlatformNotFound, DraftNotFound) as error:
+        except (PlatformNotFound, DraftNotFound, ScheduleNotFound) as error:
             raise HTTPException(404, str(error)) from None
         except PublicationConflict as error:
             raise HTTPException(409, str(error)) from None
@@ -204,9 +219,44 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             return await set_pause(session, principal, data)
 
     @router.get(
-        "/distribution/{draft_id:uuid}/destinations/{destination_id:uuid}/manual",
+        _SCHEDULE_PATH,
         tags=["distribution"],
-        summary="Получить согласованный текст для ручной публикации",
+        summary="Посмотреть расписание и исходы отправок собственного поста",
+    )
+    async def scheduled(
+        request: Request, bearer: BearerCredentials, draft_id: UUID
+    ) -> ScheduleView:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            return await read_schedule(session, principal, draft_id)
+
+    @router.put(
+        _SCHEDULE_PATH,
+        tags=["distribution"],
+        summary="Назначить время публикации собственного поста",
+        description=(
+            "Возьмите approval_id из approval.id в согласованном предпросмотре. "
+            "Укажите дату и время с часовым поясом, например 2026-12-03T18:30:00+01:00."
+        ),
+        openapi_extra=json_request_body(ScheduleInput),
+    )
+    async def schedule_release(
+        request: Request, bearer: BearerCredentials, draft_id: UUID
+    ) -> ScheduleView:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request,
+                ScheduleInput,
+                invalid_detail="Укажите согласование и время с часовым поясом",
+            )
+            return await set_schedule(session, principal, draft_id, data)
+
+    @router.get(
+        _MANUAL_PATH,
+        tags=["distribution"],
+        summary="Предпросмотр согласованного материала для аккаунта",
         description=(
             "Возьмите destination_id из списка targets в предпросмотре согласования. "
             "Ответ содержит материал на языке выбранного аккаунта. "
@@ -227,5 +277,67 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             package = await get_manual_publication(session, principal, draft_id, destination_id)
         response.headers["Cache-Control"] = "private, no-store"
         return package
+
+    @router.post(
+        _MANUAL_PATH,
+        tags=["distribution"],
+        summary="Начать ручной выпуск собственного поста",
+        description=(
+            "Когда наступит выбранное время, выберите языковой аккаунт из расписания. "
+            "Сервис закрепит одну попытку и вернёт согласованные материалы для этого аккаунта."
+        ),
+    )
+    async def begin_release(
+        request: Request,
+        response: Response,
+        bearer: BearerCredentials,
+        draft_id: UUID,
+        destination_id: UUID,
+    ) -> ManualRelease:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            release = await start_manual_release(session, principal, draft_id, destination_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return release
+
+    @router.put(
+        _MANUAL_PATH,
+        tags=["distribution"],
+        summary="Зафиксировать результат ручного выпуска",
+        description=(
+            "Укажите attempt_id из расписания. При published добавьте ссылку на размещённый пост. "
+            "Выберите not_published только после проверки, что пост отсутствует."
+        ),
+        openapi_extra=json_request_body(ManualResult),
+    )
+    async def save_result(
+        request: Request, bearer: BearerCredentials, draft_id: UUID, destination_id: UUID
+    ) -> ScheduledDestination:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, ManualResult, invalid_detail="Укажите попытку и подтверждённый результат"
+            )
+            return await record_manual_result(session, principal, draft_id, destination_id, data)
+
+    @router.delete(
+        _MANUAL_PATH,
+        tags=["distribution"],
+        status_code=204,
+        summary="Отменить ещё не начатый ручной выпуск для аккаунта",
+    )
+    async def cancel_release(
+        request: Request, bearer: BearerCredentials, draft_id: UUID, destination_id: UUID
+    ) -> Response:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            await cancel_manual_release(session, principal, draft_id, destination_id)
+        return Response(status_code=204)
 
     return router
