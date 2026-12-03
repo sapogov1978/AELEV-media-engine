@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -10,6 +10,7 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.service import DraftNotFound
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
+from aelev_media_engine.publication.delivery import get_manual_publication, get_pause, set_pause
 from aelev_media_engine.publication.registry import (
     PlatformNotFound,
     PublicationConflict,
@@ -20,6 +21,8 @@ from aelev_media_engine.publication.registry import (
 from aelev_media_engine.publication.schemas import (
     ApprovalView,
     ApproveInput,
+    DeliveryPause,
+    ManualPublication,
     PlatformInput,
     PlatformUpdate,
     PlatformView,
@@ -170,5 +173,59 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             return await approve(
                 session, principal, draft_id, expected_preview_token=data.expected_preview_token
             )
+
+    @router.get(
+        "/distribution/pause", tags=["distribution"], summary="Проверить общую паузу публикаций"
+    )
+    async def pause_state(request: Request, bearer: BearerCredentials) -> DeliveryPause:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            return await get_pause(session, principal)
+
+    @router.put(
+        "/distribution/pause",
+        tags=["distribution"],
+        summary="Приостановить или возобновить выпуск",
+        openapi_extra=json_request_body(
+            DeliveryPause,
+            examples={
+                "pause": {"summary": "Приостановить", "value": {"paused": True}},
+                "resume": {"summary": "Возобновить", "value": {"paused": False}},
+            },
+        ),
+    )
+    async def change_pause(request: Request, bearer: BearerCredentials) -> DeliveryPause:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, DeliveryPause, invalid_detail="Укажите paused со значением true или false"
+            )
+            return await set_pause(session, principal, data)
+
+    @router.get(
+        "/distribution/{draft_id:uuid}/destinations/{destination_id:uuid}/manual",
+        tags=["distribution"],
+        summary="Получить согласованный текст для ручной публикации",
+        description=(
+            "Возьмите destination_id из списка targets в предпросмотре согласования. "
+            "Ответ содержит материал на языке выбранного аккаунта. "
+            "Во время общей паузы или после изменения согласованного материала возвращается 409."
+        ),
+        responses={
+            409: {"description": "Пауза, устаревшее согласование или неподтверждённое назначение"}
+        },
+    )
+    async def manual_package(
+        request: Request,
+        response: Response,
+        bearer: BearerCredentials,
+        draft_id: UUID,
+        destination_id: UUID,
+    ) -> ManualPublication:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            package = await get_manual_publication(session, principal, draft_id, destination_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        return package
 
     return router

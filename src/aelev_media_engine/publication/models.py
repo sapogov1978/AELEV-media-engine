@@ -10,6 +10,20 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from aelev_media_engine.db import Base
 from aelev_media_engine.editorial.models import _LANGUAGE_TYPE, Language
 
+DELIVERY_CONTROL_ID = UUID("b6cda75b-fad4-4680-9826-9cc4dce286cf")
+
+
+class PublicationDeliveryControl(Base):
+    __tablename__ = "publication_delivery_control"
+    __table_args__ = (
+        CheckConstraint(
+            f"id = '{DELIVERY_CONTROL_ID}'", name="ck_publication_delivery_control_singleton"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    paused: Mapped[bool]
+
 
 class Platform(Base):
     __tablename__ = "publication_platforms"
