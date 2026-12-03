@@ -110,7 +110,17 @@ def normalize_telegram_update(
         )
         if include_content
         else None,
+        telegram_protected_content=_protected_content(message, chat),
     )
+
+
+def _protected_content(message: dict[str, object], chat: dict[str, object]) -> bool | None:
+    flags = (message.get("has_protected_content", False), chat.get("has_protected_content", False))
+    if any(flag is True for flag in flags):
+        return True
+    if all(flag is False for flag in flags):
+        return False
+    return None
 
 
 def _channel_message(update: dict[str, object]) -> dict[str, object] | None:

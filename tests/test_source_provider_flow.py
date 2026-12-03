@@ -428,6 +428,102 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
 
 
 @pytest.mark.postgres
+async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
+    source_client: AsyncClient,
+    migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    headers = await _editor(source_client)
+    source_url = "https://t.me/testchan"
+    candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": source_url})
+    assert candidate.status_code == 201, candidate.text
+    source_id = UUID(candidate.json()["id"])
+    principal = await editor_principal(source_client, database_sessions)
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(permissions=frozenset({SourceOperation.REUSE})),
+            principal,
+        )
+    webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
+    date = int(time()) - 60
+    chat = {"id": -1001234567890, "type": "channel", "username": "testchan"}
+    post = {"message_id": 25, "date": date, "text": "Текст сообщения", "chat": chat}
+
+    async def receive(
+        update_id: int, message: dict[str, object], *, kind: str = "channel_post"
+    ) -> None:
+        response = await source_client.post(
+            "/webhooks/telegram", headers=webhook, json={"update_id": update_id, kind: message}
+        )
+        assert response.status_code == 202, response.text
+
+    async def tick(expected_jobs: int) -> None:
+        response = await source_client.post(
+            "/internal/tick", headers=tick_headers(uuid4(), int(time()))
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["succeeded"] == expected_jobs
+
+    await receive(400, post)
+    await _enable(source_client, str(source_id), headers)
+    await receive(401, post)
+    await tick(1)
+    content_url = "/api/v1/content"
+    inbox_url = f"{content_url}/inbox"
+    initial = (await source_client.get(inbox_url)).json()
+    assert len(initial) == 1 and initial[0]["can_forward"] is True
+
+    run_cli(migrated_schema, "alembic", "downgrade", "0011_int05_tick_batches")
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    run_cli(migrated_schema, "alembic", "check")
+    assert (await source_client.get(inbox_url)).json() == [{**initial[0], "can_forward": False}]
+
+    await receive(402, {**post, "message_id": 26, "has_protected_content": True})
+    await receive(403, {**post, "message_id": 27})
+    protected_chat = {**chat, "has_protected_content": True}
+    await receive(404, {**post, "message_id": 28, "chat": protected_chat})
+    await tick(3)
+    inbox = {item["url"]: item for item in (await source_client.get(inbox_url)).json()}
+    assert {url: item["can_forward"] for url, item in inbox.items()} == {
+        f"{source_url}/25": False,
+        f"{source_url}/26": False,
+        f"{source_url}/27": True,
+        f"{source_url}/28": False,
+    }
+
+    protected = inbox[f"{source_url}/26"]
+    request = {
+        "source_revision_id": protected["id"],
+        "language": "ru",
+        "text": "Комментарий редактора",
+        "attribution": "forward",
+    }
+    draft_url = f"{content_url}/from-source"
+    denied = await source_client.post(draft_url, headers=headers, json=request)
+    assert denied.status_code == 422
+    assert denied.json()["detail"] == "Для этого материала выберите ссылку на оригинал"
+    accepted = await source_client.post(
+        draft_url, headers=headers, json={**request, "attribution": "link"}
+    )
+    assert accepted.status_code == 201 and accepted.json()["source_url"] == protected["url"]
+    unprotected = inbox[f"{source_url}/27"]
+    forward = await source_client.post(
+        draft_url, headers=headers, json={**request, "source_revision_id": unprotected["id"]}
+    )
+    assert forward.status_code == 201, forward.text
+
+    await receive(405, {**post, "edit_date": date + 1}, kind="edited_channel_post")
+    await tick(1)
+    new_inbox = {item["url"]: item for item in (await source_client.get(inbox_url)).json()}
+    restored = new_inbox[f"{source_url}/25"]
+    assert restored["can_forward"] is True
+    assert restored["id"] != initial[0]["id"]
+    assert restored["published_at"] == initial[0]["published_at"]
+
+
+@pytest.mark.postgres
 async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_private_access(
     source_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],

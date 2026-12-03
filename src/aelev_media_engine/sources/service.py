@@ -577,10 +577,12 @@ def _snapshot_allows(snapshot: dict[str, object] | None, operation: SourceOperat
 
 def _check_replay(revision: SourceRevision, event: SourceImportEvent, may_store: bool) -> None:
     # Источники доставки могут давать разный объём метаданных. Первая запись неизменяема.
-    conflict = revision.deleted != event.deleted or (
-        revision.published_at is not None
-        and event.published_at is not None
-        and revision.published_at != event.published_at
+    conflict = revision.deleted != event.deleted or any(
+        left is not None and right is not None and left != right
+        for left, right in (
+            (revision.published_at, event.published_at),
+            (revision.telegram_protected_content, event.telegram_protected_content),
+        )
     )
     if may_store and any(
         left is not None and right is not None and left != right
@@ -637,6 +639,7 @@ async def _store_revision(
         received_at=now,
         observation_number=source.observation_number,
         deleted=event.deleted,
+        telegram_protected_content=event.telegram_protected_content,
         title=event.title if may_store and not event.deleted else None,
         text=event.text if may_store and not event.deleted else None,
         job_id=job.id,
