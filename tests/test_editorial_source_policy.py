@@ -306,9 +306,12 @@ async def test_native_forward_needs_both_policies_and_the_same_observed_identity
 async def test_current_credential_and_locked_source_gate_final_selection(
     sessions: async_sessionmaker[AsyncSession], editor: Principal
 ) -> None:
-    source_id = await _source(sessions, editor, adapter="telegram", external_id=TG_ID, url=TG_URL)
+    telegram_id = "-1997852516352"
+    source_id = await _source(
+        sessions, editor, adapter="telegram", external_id=telegram_id, url=TG_URL
+    )
     vault = CredentialVault({"fixture": b"0" * 32}, "fixture")
-    scope = CredentialScope("telegram", TG_ID, SOURCE_CREDENTIAL_OPERATION)
+    scope = CredentialScope("telegram", telegram_id, SOURCE_CREDENTIAL_OPERATION)
     async with sessions.begin() as session:
         credential_id = await vault.store(session, scope, SecretStr("fixture-only"), now=NOW)
         await update_source(
@@ -323,7 +326,7 @@ async def test_current_credential_and_locked_source_gate_final_selection(
             now=NOW,
         )
     (revision,) = await _import(
-        sessions, source_id, _event(f"{TG_ID}:8", url="https://t.me/c/1234567890/8")
+        sessions, source_id, _event(f"{telegram_id}:8", url="https://t.me/c/997852516352/8")
     )
     await _prepare(sessions)
     async with sessions.begin() as session:

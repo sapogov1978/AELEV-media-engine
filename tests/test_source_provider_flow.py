@@ -439,7 +439,7 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
     assert candidate.status_code == 201, candidate.text
     source_id = UUID(candidate.json()["id"])
     principal = await editor_principal(source_client, database_sessions)
-    channel_id = -1001234567890
+    channel_id = -1_000_000_000_123
     permissions = frozenset({SourceOperation.VIEW, SourceOperation.STORE})
     webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
 
@@ -527,7 +527,8 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
         )
     assert await channel_post(307) == 202
     private, _, _ = await _source_revisions(database_sessions, str(source_id))
-    assert private.url == "https://t.me/c/1234567890/307"
+    assert private.external_id == f"{channel_id}:307"
+    assert private.url == "https://t.me/c/123/307"
     assert private.text == "Содержимое канала"
 
     async with database_sessions.begin() as session:

@@ -168,7 +168,7 @@ def _can_forward(source: Source, snapshot: dict[str, object], external_id: str, 
     if username is not None and parsed.path.casefold() == f"/{username}/{message_id}":
         return True
     return source.access == SourceAccess.AUTHORIZED and (
-        parsed.path == f"/c/{str(channel.chat_id)[4:]}/{message_id}"
+        parsed.path == f"/c/{channel.mtproto_id}/{message_id}"
     )
 
 

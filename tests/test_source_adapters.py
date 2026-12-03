@@ -309,6 +309,25 @@ def test_telegram_checks_channel_before_touching_message_and_caps_title() -> Non
     assert hidden.title and len(hidden.title) == 300
 
 
+@pytest.mark.parametrize(
+    ("chat_id", "channel_id"),
+    [(-1_000_000_000_001, 1), (-1_997_852_516_352, 997_852_516_352)],
+)
+def test_telegram_converts_bot_id_to_participant_link(chat_id: int, channel_id: int) -> None:
+    update = _telegram(chat_fields={"id": chat_id, "username": None})
+    assert telegram_channel_id(update) == chat_id
+    record = normalize_telegram_update(update, TelegramBotChannel(chat_id))
+    assert record is not None
+    assert record.external_id == f"{chat_id}:7"
+    assert record.url == f"https://t.me/c/{channel_id}/7"
+
+
+@pytest.mark.parametrize("chat_id", [-1_000_000_000_000, -1_997_852_516_353])
+def test_telegram_rejects_ids_outside_the_channel_range(chat_id: int) -> None:
+    with pytest.raises(SourceAdapterError, match="Ожидается числовой ID Telegram-канала"):
+        telegram_channel_id(_telegram(chat_fields={"id": chat_id}))
+
+
 def test_telegram_two_edits_in_same_second_keep_distinct_revisions() -> None:
     first = normalize_telegram_update(_telegram(update_id=182, edited=True), CHANNEL)
     second = normalize_telegram_update(_telegram(update_id=183, edited=True), CHANNEL)
