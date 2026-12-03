@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -27,6 +28,15 @@ from aelev_media_engine.publication.schemas import (
 )
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
+
+_PLATFORM_EXAMPLE: dict[str, JsonValue] = {
+    "name": "Редакционная площадка",
+    "destinations": [
+        {"language": "ru", "url": "https://platform.example/aelev-ru"},
+        {"language": "sr-Latn", "url": "https://platform.example/aelev-sr"},
+        {"language": "en", "url": "https://platform.example/aelev-en"},
+    ],
+}
 
 
 def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
@@ -64,19 +74,7 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
         status_code=201,
         summary="Добавить площадку с тремя языковыми назначениями",
         openapi_extra=json_request_body(
-            PlatformInput,
-            examples={
-                "platform": {
-                    "value": {
-                        "name": "Редакционная площадка",
-                        "destinations": [
-                            {"language": "ru", "url": "https://platform.example/aelev-ru"},
-                            {"language": "sr-Latn", "url": "https://platform.example/aelev-sr"},
-                            {"language": "en", "url": "https://platform.example/aelev-en"},
-                        ],
-                    }
-                }
-            },
+            PlatformInput, examples={"platform": {"value": _PLATFORM_EXAMPLE}}
         ),
     )
     async def register(request: Request, bearer: BearerCredentials) -> PlatformView:
@@ -93,7 +91,11 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
         "/channels/{platform_id:uuid}",
         tags=["channels"],
         summary="Изменить площадку и доступность её назначений",
-        openapi_extra=json_request_body(PlatformUpdate),
+        description="Передайте текущую версию площадки в `expected_version` и её новые настройки.",
+        openapi_extra=json_request_body(
+            PlatformUpdate,
+            examples={"platform": {"value": {**_PLATFORM_EXAMPLE, "expected_version": 1}}},
+        ),
     )
     async def configure(
         request: Request, bearer: BearerCredentials, platform_id: UUID

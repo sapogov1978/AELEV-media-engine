@@ -6,7 +6,7 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from conftest import run_cli
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import _author
@@ -14,6 +14,7 @@ from test_editorial_api import editorial_client as editorial_client
 from test_editorial_translation import _accept_original, _record_passed
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.publication.models import PublicationApproval
@@ -105,7 +106,7 @@ async def _confirm(client: AsyncClient, draft_id: str, token: str) -> dict[str, 
 
 
 async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
-    editorial_client: AsyncClient, database_sessions: Sessions
+    editorial_client: AsyncClient, database_sessions: Sessions, migrated_schema: Settings
 ) -> None:
     client = editorial_client
     assert (await client.get(_CHANNELS)).status_code == 401
@@ -151,6 +152,7 @@ async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
     )
     assert rejected.status_code == 409
 
+    decisions = {}
     for draft_id, platform in zip(draft_ids, (first, second), strict=True):
         waiting = await _choose(client, draft_id, 0, [platform["name"]])
         assert waiting["blocker"] == "review_pending"
@@ -185,11 +187,27 @@ async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
         assert attempt == repeat and attempt["current"]
         assert attempt["review_id"] == text_decision["decision"]["id"]
         assert attempt["targets"] == preview["targets"]
+        decisions[draft_id] = attempt
         async with database_sessions() as session:
             assert list(await session.scalars(select(Job.id).order_by(Job.id))) == jobs
 
     async with database_sessions() as session:
         assert await session.scalar(select(func.count()).select_from(PublicationApproval)) == 2
+
+    reopened_app = create_app(migrated_schema)
+    async with (
+        reopened_app.router.lifespan_context(reopened_app),
+        AsyncClient(
+            transport=ASGITransport(app=reopened_app),
+            base_url="https://editorial.test",
+            cookies=client.cookies,
+        ) as reopened,
+    ):
+        for draft_id, platform in zip(draft_ids, (first, second), strict=True):
+            restored = await reopened.get(f"{_APPROVALS}/{draft_id}")
+            assert restored.status_code == 200
+            assert restored.json()["selected_platform_names"] == [platform["name"]]
+            assert restored.json()["approval"] == decisions[draft_id]
 
 
 async def test_route_selection_and_text_changes_require_new_approval(
