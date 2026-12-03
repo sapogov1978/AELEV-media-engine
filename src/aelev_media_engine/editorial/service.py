@@ -371,6 +371,10 @@ async def get_draft(session: AsyncSession, principal: Principal, draft_id: UUID)
     return await _authorized_draft(session, principal, draft_id, Action.READ_CONTENT)
 
 
+async def get_draft_for_edit(session: AsyncSession, principal: Principal, draft_id: UUID) -> Draft:
+    return await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
+
+
 def _page(limit: int, offset: int) -> None:
     if not 1 <= limit <= 100 or not 0 <= offset <= 2_147_483_647:
         raise DraftConflict("Некорректные параметры страницы")
@@ -435,7 +439,7 @@ async def edit_draft(
     title: str | None = None,
     replace_title: bool = False,
 ) -> Draft:
-    draft = await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
+    draft = await get_draft_for_edit(session, principal, draft_id)
     if type(expected_version) is not int or draft.version != expected_version:
         raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
     language = _language(language)

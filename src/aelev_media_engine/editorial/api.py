@@ -9,6 +9,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstrai
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.editorial.image_api import DraftImageView, image_view
+from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TITLE,
@@ -112,6 +114,7 @@ class RevisionView(BaseModel):
 
 
 class DraftView(DraftSummary):
+    image: DraftImageView | None
     revisions: list[RevisionView]
 
 
@@ -144,7 +147,9 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
 async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
     revisions = await current_revisions(session, draft.id)
     original = next(item for item in revisions if item.language == draft.language)
+    image = await get_draft_image(session, draft.id) if draft.kind is MaterialKind.OWN else None
     return DraftView(
+        image=image_view(image) if image is not None else None,
         **DraftSummary.model_validate(draft)
         .model_copy(update={"title": original.title})
         .model_dump(),

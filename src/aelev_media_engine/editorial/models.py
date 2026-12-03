@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
@@ -139,3 +140,36 @@ class DraftRevision(Base):
     translation_provider: Mapped[str | None] = mapped_column(String(80))
     author_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DraftImage(Base):
+    __tablename__ = "editorial_draft_images"
+    __table_args__ = (
+        CheckConstraint(
+            "media_type IN ('image/png', 'image/jpeg')", name="ck_editorial_image_type"
+        ),
+        CheckConstraint("size BETWEEN 1 AND 5242880", name="ck_editorial_image_size"),
+        CheckConstraint("draft_version > 1", name="ck_editorial_image_version"),
+        CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_editorial_image_digest"),
+        Index("ix_editorial_images_draft", "draft_id"),
+        Index(
+            "uq_editorial_images_current",
+            "draft_id",
+            unique=True,
+            postgresql_where=sql_text("active"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"))
+    author_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    media_type: Mapped[str] = mapped_column(String(10))
+    size: Mapped[int]
+    sha256: Mapped[str] = mapped_column(String(64))
+    draft_version: Mapped[int]
+    active: Mapped[bool]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def object_key(self) -> str:
+        return f"editorial-images/{self.draft_id}/{self.sha256}"

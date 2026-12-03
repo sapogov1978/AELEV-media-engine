@@ -15,6 +15,12 @@ from aelev_media_engine.editorial.api import build_editorial_router
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.development_news_api import build_development_news_router
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
+from aelev_media_engine.editorial.image_api import build_image_router
+from aelev_media_engine.editorial.image_storage import (
+    ImageStorage,
+    ImageStorageSettings,
+    S3ImageStorage,
+)
 from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
@@ -32,8 +38,11 @@ def create_app(
     translation_provider: TranslationProvider | None = None,
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
+    image_storage: ImageStorage | None = None,
 ) -> FastAPI:
     configured = settings or Settings.from_environment()
+    storage_settings = ImageStorageSettings.from_environment() if image_storage is None else None
+    configured_storage = S3ImageStorage(storage_settings) if storage_settings is not None else None
     engine = create_engine(configured)
     sessions = create_sessions(engine)
 
@@ -42,6 +51,8 @@ def create_app(
         try:
             yield
         finally:
+            if configured_storage is not None:
+                configured_storage.close()
             await engine.dispose()
 
     app = FastAPI(
@@ -69,6 +80,7 @@ def create_app(
     app.include_router(build_editorial_router(sessions))
     app.include_router(build_review_router(sessions))
     app.include_router(build_publication_router(sessions))
+    app.include_router(build_image_router(sessions, image_storage or configured_storage))
     app.include_router(
         build_inbound_router(
             sessions,
