@@ -2,26 +2,30 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import asdict
-from datetime import datetime
-from typing import Literal, Self
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from math import ceil
+from typing import Literal, Self, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
-from aelev_media_engine.inbound_models import InboundEvent, InboundProvider
+from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
-from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.jobs import Lease, as_utc, utc_now
 from aelev_media_engine.source_polling import enqueue_due_polls
-from aelev_media_engine.worker import Clock, JobHandler, run_batch
+from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
 TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
 GITHUB_EVENT = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -29,6 +33,12 @@ TICK_TIMESTAMP = re.compile(r"[0-9]{1,12}")
 TICK_WINDOW_SECONDS = 300
 BODY_TIMEOUT_SECONDS = 10.0
 EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+_TICK_REPLAY_WAIT_SECONDS = 1.0
+_TICK_REPLAY_POLL_SECONDS = 0.1
+_TICK_LEASE_MARGIN = timedelta(seconds=30)
+_TICK_JOB_LEASE = timedelta(seconds=60)
+
+logger = logging.getLogger(__name__)
 
 type WebhookCallback = Callable[[AsyncSession, str, bytes, datetime], Awaitable[None]]
 
@@ -81,6 +91,26 @@ class TickResponse(BaseModel):
     exhausted: int = 0
     lost_lease: int = 0
     timed_out: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TickLease:
+    event_id: UUID
+    token: UUID
+    jobs_left: int
+
+
+class TickState(StrEnum):
+    COMPLETED = "completed"
+
+
+@dataclass(frozen=True, slots=True)
+class TickBusy:
+    lease_expires_at: datetime
+
+
+class TickLeaseLost(RuntimeError):
+    """Порция потеряла право подтверждать обработку сигнала."""
 
 
 def build_inbound_router(
@@ -142,20 +172,52 @@ def build_inbound_router(
         tick_id = _verify_tick(request, secret, accepted_at)
         await _read_body(request, 0, overflow_status=400)
 
-        accepted = await _store_event(sessions, "tick", tick_id, "tick", b"", accepted_at)
-        if not accepted:
+        try:
+            lease = await _wait_for_tick(sessions, settings, tick_id, accepted_at, clock)
+        except SQLAlchemyError as error:
+            logger.warning("Недоступен журнал сигнала %s (%s)", tick_id, type(error).__name__)
+            raise HTTPException(503, "Журнал входящих событий недоступен") from None
+        if lease is TickState.COMPLETED:
             return TickResponse(status="duplicate")
+        if isinstance(lease, TickBusy):
+            remaining = (lease.lease_expires_at - as_utc(clock())).total_seconds()
+            raise HTTPException(
+                503,
+                "Сигнал планировщика уже обрабатывается",
+                headers={"Retry-After": str(max(1, ceil(remaining)))},
+            )
+
+        async def checkpoint(session: AsyncSession, progress: BatchProgress | Lease) -> None:
+            await _checkpoint_tick(session, lease, progress, as_utc(clock()))
 
         try:
             result = await run_batch(
                 sessions,
                 job_handlers,
-                max_jobs=settings.tick_max_jobs,
+                max_jobs=lease.jobs_left,
                 max_seconds=settings.tick_max_seconds,
+                lease_for=_TICK_JOB_LEASE,
                 clock=clock,
                 schedule_due=enqueue_due_polls,
+                checkpoint=checkpoint,
             )
-        except SQLAlchemyError:
+            if result.timed_out:
+                async with sessions.begin() as session:
+                    await _checkpoint_tick(
+                        session,
+                        lease,
+                        BatchProgress.DRAINED,
+                        as_utc(clock()),
+                        allow_completed=True,
+                    )
+        except (SQLAlchemyError, TickLeaseLost) as error:
+            logger.warning("Не подтверждена порция сигнала %s (%s)", tick_id, type(error).__name__)
+            try:
+                await _release_tick(sessions, lease)
+            except SQLAlchemyError as release_error:
+                logger.warning(
+                    "Не снята аренда сигнала %s (%s)", tick_id, type(release_error).__name__
+                )
             raise HTTPException(503, "Обработка очереди недоступна") from None
         return TickResponse(status="processed", **asdict(result))
 
@@ -240,6 +302,30 @@ def _verify_tick(request: Request, secret: bytes, now: datetime) -> str:
     return tick_id
 
 
+async def _insert_event(
+    session: AsyncSession,
+    provider: InboundProvider,
+    external_id: str,
+    event_name: str,
+    body_sha256: str,
+    now: datetime,
+) -> UUID | None:
+    statement = (
+        insert(InboundEvent)
+        .values(
+            id=uuid4(),
+            provider=provider,
+            external_id=external_id,
+            event_name=event_name,
+            body_sha256=body_sha256,
+            accepted_at=as_utc(now),
+        )
+        .on_conflict_do_nothing(constraint="uq_inbound_events_provider_id")
+        .returning(InboundEvent.id)
+    )
+    return cast(UUID | None, await session.scalar(statement))
+
+
 async def _store_event(
     sessions: async_sessionmaker[AsyncSession],
     provider: InboundProvider,
@@ -249,27 +335,108 @@ async def _store_event(
     now: datetime,
     callback: WebhookCallback | None = None,
 ) -> bool:
-    statement = (
-        insert(InboundEvent)
-        .values(
-            id=uuid4(),
-            provider=provider,
-            external_id=external_id,
-            event_name=event_name,
-            body_sha256=hashlib.sha256(body).hexdigest(),
-            accepted_at=as_utc(now),
-        )
-        .on_conflict_do_nothing(constraint="uq_inbound_events_provider_id")
-        .returning(InboundEvent.id)
-    )
     try:
         async with sessions.begin() as session:
-            created = await session.scalar(statement)
+            created = await _insert_event(
+                session, provider, external_id, event_name, hashlib.sha256(body).hexdigest(), now
+            )
             if created is not None and callback is not None:
                 await callback(session, event_name, body, as_utc(now))
     except SQLAlchemyError:
         raise HTTPException(503, "Журнал входящих событий недоступен") from None
     return created is not None
+
+
+async def _claim_tick(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: InboundSettings,
+    tick_id: str,
+    accepted_at: datetime,
+    clock: Clock,
+) -> TickLease | TickState | TickBusy:
+    async with sessions.begin() as session:
+        created = await _insert_event(
+            session, "tick", tick_id, "tick", EMPTY_BODY_SHA256, accepted_at
+        )
+        batch: InboundTickBatch | None
+        if created is not None:
+            batch = InboundTickBatch(event_id=created, jobs_left=settings.tick_max_jobs)
+            session.add(batch)
+        else:
+            batch = await session.scalar(
+                select(InboundTickBatch)
+                .join(InboundEvent)
+                .where(InboundEvent.provider == "tick", InboundEvent.external_id == tick_id)
+                .with_for_update(of=InboundTickBatch)
+            )
+            # Сигналы, принятые до появления состояния обработки, остаются в журнале.
+            if batch is None or batch.completed_at is not None:
+                return TickState.COMPLETED
+        now = as_utc(clock())
+        if batch.lease_expires_at is not None and batch.lease_expires_at > now:
+            return TickBusy(batch.lease_expires_at)
+        token = batch.lease_token = uuid4()
+        batch.lease_expires_at = (
+            now + timedelta(seconds=settings.tick_max_seconds) + _TICK_LEASE_MARGIN
+        )
+        return TickLease(batch.event_id, token, batch.jobs_left)
+
+
+async def _wait_for_tick(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: InboundSettings,
+    tick_id: str,
+    accepted_at: datetime,
+    clock: Clock,
+) -> TickLease | TickState | TickBusy:
+    lease = await _claim_tick(sessions, settings, tick_id, accepted_at, clock)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _TICK_REPLAY_WAIT_SECONDS
+    while isinstance(lease, TickBusy) and loop.time() < deadline:
+        await asyncio.sleep(min(_TICK_REPLAY_POLL_SECONDS, max(0, deadline - loop.time())))
+        lease = await _claim_tick(sessions, settings, tick_id, accepted_at, clock)
+    return lease
+
+
+async def _checkpoint_tick(
+    session: AsyncSession,
+    lease: TickLease,
+    progress: BatchProgress | Lease,
+    now: datetime,
+    *,
+    allow_completed: bool = False,
+) -> None:
+    batch = await session.get(InboundTickBatch, lease.event_id, with_for_update=True)
+    if allow_completed and batch is not None and batch.completed_at is not None:
+        return
+    if (
+        batch is None
+        or batch.lease_token != lease.token
+        or batch.lease_expires_at is None
+        or batch.lease_expires_at <= now
+    ):
+        raise TickLeaseLost
+    if isinstance(progress, Lease):
+        batch.lease_expires_at = max(batch.lease_expires_at, progress.expires_at)
+        return
+    if progress is BatchProgress.DRAINED or batch.jobs_left == 1:
+        batch.completed_at = now
+        batch.jobs_left = 0
+        batch.lease_token = batch.lease_expires_at = None
+    else:
+        batch.jobs_left -= 1
+
+
+async def _release_tick(sessions: async_sessionmaker[AsyncSession], lease: TickLease) -> None:
+    async with sessions.begin() as session:
+        await session.execute(
+            update(InboundTickBatch)
+            .where(
+                InboundTickBatch.event_id == lease.event_id,
+                InboundTickBatch.lease_token == lease.token,
+            )
+            .values(lease_token=None, lease_expires_at=None)
+        )
 
 
 def _webhook_response(accepted: bool, response: Response) -> WebhookResponse:
