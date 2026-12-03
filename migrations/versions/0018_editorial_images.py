@@ -39,6 +39,11 @@ def upgrade() -> None:
         postgresql_where=sa.text("active"),
     )
 
+    op.add_column("publication_approvals", sa.Column("image_id", sa.Uuid(), nullable=True))
+    op.create_foreign_key(
+        "fk_publication_approvals_image", "publication_approvals", _TABLE, ["image_id"], ["id"]
+    )
+
 
 def downgrade() -> None:
     op.execute("LOCK TABLE editorial_draft_images IN ACCESS EXCLUSIVE MODE")
@@ -53,4 +58,8 @@ def downgrade() -> None:
         $$;
         """
     )
+    op.drop_constraint(
+        "fk_publication_approvals_image", "publication_approvals", type_="foreignkey"
+    )
+    op.drop_column("publication_approvals", "image_id")
     op.drop_table(_TABLE)

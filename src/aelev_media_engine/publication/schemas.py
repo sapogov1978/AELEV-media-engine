@@ -12,6 +12,7 @@ from pydantic import (
     model_validator,
 )
 
+from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
 from aelev_media_engine.sources.schemas import Label, WebURL
@@ -106,6 +107,7 @@ class ApprovalView(BaseModel):
     editor_id: UUID
     created_at: datetime
     review_id: UUID
+    image_id: UUID | None
     draft_version: int
     selection_version: int
     targets: list[Target]
@@ -128,6 +130,7 @@ class PublicationPreview(BaseModel):
     selected_platform_names: list[str]
     unavailable_platform_names: list[str]
     languages: dict[Language, PublicationText]
+    image: DraftImageView | None
     targets: list[Target]
     blocker: ApprovalBlock | None
     preview_token: str

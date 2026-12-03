@@ -7,12 +7,14 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import _author
 from test_editorial_api import editorial_client as editorial_client
+from test_editorial_images import ImageStorageFixture, _png, _upload
 from test_editorial_translation import _accept_original, _record_passed
-from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
+from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
@@ -326,13 +328,13 @@ async def test_publication_migration_preserves_review_and_refuses_to_discard_app
     assert migration is not None and isinstance(migration.down_revision, str)
     previous = migration.down_revision
     client = editorial_client
-    run_cli(migrated_schema, "alembic", "downgrade", previous)
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     draft_id = await _new_draft(client, "Публикация существовала до миграции.")
     await _approve_texts(client, database_sessions, draft_id)
     review_path = f"{_CONTENT}/{draft_id}/review"
     review = (await client.get(review_path)).json()
+    run_cli(migrated_schema, "alembic", "downgrade", previous)
 
     run_cli(migrated_schema, "alembic", "upgrade", revision)
     assert (await client.get(_CHANNELS)).json() == []
@@ -347,3 +349,46 @@ async def test_publication_migration_preserves_review_and_refuses_to_discard_app
     with pytest.raises(AssertionError, match="Downgrade would discard publication"):
         run_cli(migrated_schema, "alembic", "downgrade", previous)
     assert (await client.get(f"{_APPROVALS}/{draft_id}")).json()["approval"] == approved
+
+
+async def test_changing_an_image_invalidates_the_exact_publication_approval(
+    migrated_schema: Settings, database_sessions: Sessions
+) -> None:
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        platform = await _register(client, _platform("Площадка с изображениями", "images"))
+        draft_id = await _new_draft(client, "Публикуем текст и изображение.")
+        url = f"{_CONTENT}/{draft_id}"
+        attached = await _upload(client, url, csrf(client), _png("blue"), 1)
+        assert attached.status_code == 200, attached.text
+        await _approve_texts(client, database_sessions, draft_id)
+        preview = await _choose(client, draft_id, 0, [platform["name"]])
+        assert preview["image"] == attached.json()["image"]
+        approved = await _confirm(client, draft_id, preview["preview_token"])
+        assert approved["image_id"] == preview["image"]["id"]
+
+        replacement = await _upload(
+            client, url, csrf(client), _png("red"), preview["draft_version"]
+        )
+        assert replacement.status_code == 200, replacement.text
+        approval_path = f"{_APPROVALS}/{draft_id}"
+        result = await client.post(
+            approval_path,
+            headers=csrf(client),
+            json={
+                "expected_preview_token": preview["preview_token"],
+            },
+        )
+        assert result.status_code == 409
+        refreshed = (await client.get(approval_path)).json()
+        assert refreshed["image"] == replacement.json()["image"]
+        assert refreshed["approval"]["image_id"] == approved["image_id"]
+        assert refreshed["approval"]["current"] is False

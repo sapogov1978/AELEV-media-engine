@@ -6,6 +6,8 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.image_api import image_view
+from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
@@ -43,6 +45,7 @@ def _approval_view(approval: PublicationApproval, *, current: bool) -> ApprovalV
         editor_id=approval.editor_id,
         created_at=as_utc(approval.created_at),
         review_id=approval.review_id,
+        image_id=approval.image_id,
         draft_version=approval.draft_version,
         selection_version=approval.selection_version,
         targets=[Target.model_validate(target) for target in approval.targets],
@@ -109,7 +112,9 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
     )
     unavailable_names = sorted(unavailable)
     blocker = _block(review, targets, unavailable_names)
-    snapshot = (
+    image = await get_draft_image(session, draft.id)
+    attachment = image_view(image) if image is not None else None
+    snapshot: tuple[object, ...] = (
         str(draft.id),
         draft.version,
         review.review_token,
@@ -118,6 +123,8 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
         unavailable_names,
         [target.model_dump(mode="json") for target in targets],
     )
+    if attachment is not None:
+        snapshot += (str(attachment.id),)
     token = sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     latest = await session.scalar(
         select(PublicationApproval)
@@ -148,6 +155,7 @@ async def _preview(session: AsyncSession, review: ReviewSnapshot) -> Publication
         selected_platform_names=sorted(platform.name for platform in platforms),
         unavailable_platform_names=unavailable_names,
         languages=languages,
+        image=attachment,
         targets=targets,
         blocker=blocker,
         preview_token=token,
@@ -224,6 +232,7 @@ async def approve(
         draft_version=review.draft.version,
         selection_version=preview.selection_version,
         review_id=review.decision.id,
+        image_id=preview.image.id if preview.image is not None else None,
         editor_id=principal.actor_id,
         preview_token=preview.preview_token,
         targets=[target.model_dump(mode="json") for target in preview.targets],

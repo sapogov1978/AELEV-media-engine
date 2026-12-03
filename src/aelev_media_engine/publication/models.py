@@ -72,6 +72,9 @@ class PublicationApproval(Base):
     selection_version: Mapped[int]
     editor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
     review_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_reviews.id"))
+    image_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("editorial_draft_images.id", name="fk_publication_approvals_image")
+    )
     preview_token: Mapped[str] = mapped_column(String(64))
     targets: Mapped[list[dict[str, object]]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
