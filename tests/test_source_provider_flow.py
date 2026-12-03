@@ -437,16 +437,21 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
     assert candidate.status_code == 201, candidate.text
     source_id = UUID(candidate.json()["id"])
     principal = await editor_principal(source_client, database_sessions)
-    chat = {"id": -1001234567890, "type": "channel"}
+    channel_id = -1001234567890
     permissions = frozenset({SourceOperation.VIEW, SourceOperation.STORE})
     webhook = {"X-Telegram-Bot-Api-Secret-Token": TELEGRAM_KEY}
 
-    async def channel_post(update_id: int, *, username: str | None = None) -> int:
+    async def channel_post(
+        update_id: int, *, username: str | None = None, chat_id: int = channel_id
+    ) -> int:
+        chat: dict[str, int | str] = {"id": chat_id, "type": "channel"}
+        if username is not None:
+            chat["username"] = username
         post = {
             "message_id": update_id,
             "date": 1_796_128_000,
             "text": "Содержимое канала",
-            "chat": {**chat, **({"username": username} if username else {})},
+            "chat": chat,
         }
         result = await source_client.post(
             "/webhooks/telegram",
@@ -465,7 +470,7 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
     assert public.text == "Содержимое канала"
 
     assert await channel_post(302) == 202
-    assert await channel_post(303, username="newchan") == 202
+    assert await channel_post(303, username="finalchan") == 202
     async with database_sessions() as session:
         source = await get_source(session, source_id)
         assert source.status == SourceStatus.PAUSED
@@ -474,7 +479,41 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
     (stored,) = await _source_revisions(database_sessions, str(source_id))
     assert stored.id == public.id and stored.text is None
 
-    scope = CredentialScope("telegram", "-1001234567890", SOURCE_CREDENTIAL_OPERATION)
+    source_path = f"{SOURCE_API}/{source_id}"
+    used_url = "https://t.me/claimedchan"
+    occupied = await source_client.post(SOURCE_API, headers=headers, json={"url": used_url})
+    assert occupied.status_code == 201, occupied.text
+    conflicting = await source_client.patch(source_path, headers=headers, json={"url": used_url})
+    assert conflicting.status_code == 409
+    assert conflicting.json()["detail"] == "Этот адрес уже подключён"
+
+    new_url = "https://t.me/finalchan"
+    recheck = await source_client.patch(source_path, headers=headers, json={"url": new_url})
+    assert recheck.status_code == 200, recheck.text
+    assert recheck.json() == {"id": str(source_id), "url": new_url, "enabled": False}
+
+    assert await channel_post(303, username="finalchan") == 200
+    assert await channel_post(304, username="finalchan", chat_id=-1001234567899) == 202
+    unconfirmed = await source_client.put(
+        f"{source_path}/enabled", headers=headers, json={"enabled": True}
+    )
+    assert unconfirmed.status_code == 409
+    async with database_sessions() as session:
+        source = await get_source(session, source_id)
+        assert source.external_id == str(channel_id)
+        assert source.status == SourceStatus.CANDIDATE
+        assert source.access == SourceAccess.UNVERIFIED
+
+    assert await channel_post(305, username="finalchan") == 202
+    assert not (await source_client.get(source_path)).json()["enabled"]
+    assert len(await _source_revisions(database_sessions, str(source_id))) == 1
+    await _enable(source_client, str(source_id), headers)
+    assert await channel_post(306, username="finalchan") == 202
+    restored, _ = await _source_revisions(database_sessions, str(source_id))
+    assert restored.url == f"{new_url}/306"
+    assert restored.text == "Содержимое канала"
+
+    scope = CredentialScope("telegram", str(channel_id), SOURCE_CREDENTIAL_OPERATION)
     vault = CredentialVault({"fixture": b"x" * 32}, "fixture")
     async with database_sessions.begin() as session:
         credential_id = await vault.store(session, scope, SecretStr("fixture-token"))
@@ -484,19 +523,18 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
             SourceUpdate(access=SourceAccess.AUTHORIZED, credential_id=credential_id),
             principal,
         )
-    await _enable(source_client, str(source_id), headers)
-    assert await channel_post(304) == 202
-    private, _ = await _source_revisions(database_sessions, str(source_id))
-    assert private.url == "https://t.me/c/1234567890/304"
+    assert await channel_post(307) == 202
+    private, _, _ = await _source_revisions(database_sessions, str(source_id))
+    assert private.url == "https://t.me/c/1234567890/307"
     assert private.text == "Содержимое канала"
 
     async with database_sessions.begin() as session:
         await vault.revoke(session, credential_id, scope)
-    assert await channel_post(305) == 503
+    assert await channel_post(308) == 503
     async with database_sessions() as session:
-        assert await session.scalar(select(func.count()).select_from(Job)) == 2
+        assert await session.scalar(select(func.count()).select_from(Job)) == 3
     after_revoke = await _source_revisions(database_sessions, str(source_id))
-    assert {item.id for item in after_revoke} == {public.id, private.id}
+    assert {item.id for item in after_revoke} == {public.id, restored.id, private.id}
     assert all(item.text is None for item in after_revoke)
 
 

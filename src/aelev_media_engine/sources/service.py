@@ -237,14 +237,13 @@ async def reconfigure_external_source(
         raise SourceNotFound("Источник не найден")
     if source.policy_version != expected_version:
         raise SourceConflict("Источник изменился во время проверки. Повторите запрос.")
-    if source.adapter != draft.adapter or source.url not in {address, draft.url}:
+    recheck_telegram = source.adapter == "telegram" and source.access == SourceAccess.REVOKED
+    channel_id = source.external_id.removeprefix("-")
+    readdress_telegram = recheck_telegram and channel_id.isascii() and channel_id.isdecimal()
+    if source.adapter != draft.adapter or (
+        source.url not in {address, draft.url} and not readdress_telegram
+    ):
         raise SourceConflict("Это другой источник. Добавьте его отдельной записью.")
-    if source.adapter == "telegram" and source.access == SourceAccess.REVOKED:
-        source.status = SourceStatus.CANDIDATE.value
-        source.access = SourceAccess.UNVERIFIED.value
-        source.credential_id = None
-        _record_policy_change(session, source, "updated", principal, utc_now())
-        return source
     if source.url != draft.url:
         known = await session.scalar(
             select(Source.id)
@@ -259,6 +258,14 @@ async def reconfigure_external_source(
         )
         if known is not None:
             raise SourceConflict("Этот адрес уже подключён")
+    if recheck_telegram:
+        # Новый адрес подтверждает событие с сохранённым числовым ID канала.
+        source.url = draft.url
+        source.status = SourceStatus.CANDIDATE.value
+        source.access = SourceAccess.UNVERIFIED.value
+        source.credential_id = None
+        _record_policy_change(session, source, "updated", principal, utc_now())
+        return source
     return await _record_external_access(session, source, draft, principal)
 
 
