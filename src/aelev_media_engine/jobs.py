@@ -163,6 +163,11 @@ async def succeed(session: AsyncSession, lease: Lease, *, now: datetime) -> bool
     return True
 
 
+async def lock_current_lease(session: AsyncSession, lease: Lease, *, now: datetime) -> bool:
+    """Проверить аренду и удерживать строку задачи до конца транзакции."""
+    return await _find_leased_job(session, lease, as_utc(now)) is not None
+
+
 async def fail(
     session: AsyncSession,
     lease: Lease,

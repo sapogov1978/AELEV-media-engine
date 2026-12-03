@@ -49,6 +49,13 @@ class EditorialSource:
     can_forward: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ModelSourceAccess:
+    source: EditorialSource
+    policy_version: int
+    credential_expires_at: datetime | None
+
+
 type _Metadata = tuple[Source, UUID, str, str, str, datetime | None, dict[str, object]]
 
 
@@ -218,7 +225,7 @@ async def list_editorial_sources(
 
 async def _locked_editorial_source(
     session: AsyncSession, revision_id: UUID, *, operation: SourceOperation | None = None
-) -> tuple[EditorialSource, datetime | None]:
+) -> ModelSourceAccess:
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
     )
@@ -249,17 +256,16 @@ async def _locked_editorial_source(
     view = _view(metadata)
     if view is None:
         raise SourceConflict("Ревизия источника недоступна для редакционной работы")
-    return view, credential_expires_at
+    return ModelSourceAccess(view, source.policy_version, credential_expires_at)
 
 
 async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> EditorialSource:
     """Проверить пригодность ревизии для редакции в транзакции вызывающей команды."""
-    source, _ = await _locked_editorial_source(session, revision_id)
-    return source
+    return (await _locked_editorial_source(session, revision_id)).source
 
 
 async def get_editorial_source_for_model(
     session: AsyncSession, revision_id: UUID
-) -> tuple[EditorialSource, datetime | None]:
-    """Проверить ревизию для передачи модели и вернуть срок текущей учётной записи."""
+) -> ModelSourceAccess:
+    """Проверить ревизию и закрепить версию политики с учётом срока учётной записи."""
     return await _locked_editorial_source(session, revision_id, operation=SourceOperation.MODEL)
