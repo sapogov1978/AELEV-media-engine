@@ -3,6 +3,8 @@ from collections.abc import Mapping
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.fact_check import FactCheckProvider, build_fact_check_handler
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.translation import TranslationProvider, build_translation_handler
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.jobs import Lease
@@ -26,7 +28,12 @@ JOB_HANDLERS: Mapping[str, JobHandler] = {
 }
 
 
-def build_job_handlers(provider: TranslationProvider | None) -> Mapping[str, JobHandler]:
-    if provider is None:
-        return JOB_HANDLERS
-    return {**JOB_HANDLERS, TRANSLATION_KIND: build_translation_handler(provider)}
+def build_job_handlers(
+    provider: TranslationProvider | None, *, fact_check_provider: FactCheckProvider | None = None
+) -> Mapping[str, JobHandler]:
+    handlers = dict(JOB_HANDLERS)
+    if provider is not None:
+        handlers[TRANSLATION_KIND] = build_translation_handler(provider)
+    if fact_check_provider is not None:
+        handlers[FACT_CHECK_KIND] = build_fact_check_handler(fact_check_provider)
+    return handlers

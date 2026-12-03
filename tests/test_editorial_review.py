@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 from conftest import editor_principal, run_cli
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import _author
@@ -13,12 +14,14 @@ from test_editorial_api import editorial_client as editorial_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.review import current_translation_approval, record_fact_check
 from aelev_media_engine.editorial.review_models import (
     CheckVerdict,
     FactCheckFinding,
 )
+from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -365,6 +368,9 @@ async def test_development_original_approval_allows_translation_without_fact_che
     accepted = await client.post(url, headers=csrf(client), json=_input(translated))
     assert accepted.status_code == 200, accepted.text
     assert accepted.json()["decision"]["decision"] == "accepted"
+    async with database_sessions() as session:
+        fact_checks = await session.scalar(select(Job.id).where(Job.kind == FACT_CHECK_KIND))
+        assert fact_checks is None
 
 
 async def test_existing_exact_localized_decision_remains_current(

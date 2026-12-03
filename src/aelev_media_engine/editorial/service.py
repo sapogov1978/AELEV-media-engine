@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import cast
 from uuid import UUID, uuid4
@@ -10,6 +10,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.fact_check_jobs import enqueue_fact_check
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -130,6 +131,13 @@ def _normal_origin(origin: DraftOrigin) -> DraftOrigin:
         published_at=published,
         reader_impact=impact,
     )
+
+
+def external_expires_at(kind: MaterialKind, published_at: datetime | None) -> datetime | None:
+    if kind is not MaterialKind.EXTERNAL or published_at is None:
+        return None
+    maximum = datetime.max.replace(tzinfo=UTC)
+    return min(published_at, maximum - _EXTERNAL_LIFETIME) + _EXTERNAL_LIFETIME
 
 
 def check_external_freshness(
@@ -318,6 +326,7 @@ async def create_draft(
     )
     session.add(revision)
     await session.flush()
+    await enqueue_fact_check(session, draft, revision)
     return draft
 
 
@@ -410,6 +419,7 @@ async def edit_draft(
     session.add(revision)
     draft.version += 1
     await session.flush()
+    await enqueue_fact_check(session, draft, revision)
     return draft
 
 
@@ -427,22 +437,22 @@ async def save_generated_translation(
     if draft is None:
         raise DraftNotFound("Черновик не найден")
     previous = await _current_revision(session, draft.id, job.target_language)
-    session.add(
-        DraftRevision(
-            id=uuid4(),
-            draft_id=draft.id,
-            language=job.target_language,
-            number=1 if previous is None else previous.number + 1,
-            text=_draft_text(text),
-            original_revision_id=job.original_revision_id,
-            translation_job_id=job_id,
-            translation_provider=_checked_text(provider, 80, "Некорректное имя поставщика"),
-            author_id=author_id,
-            created_at=utc_now(),
-        )
+    revision = DraftRevision(
+        id=uuid4(),
+        draft_id=draft.id,
+        language=job.target_language,
+        number=1 if previous is None else previous.number + 1,
+        text=_draft_text(text),
+        original_revision_id=job.original_revision_id,
+        translation_job_id=job_id,
+        translation_provider=_checked_text(provider, 80, "Некорректное имя поставщика"),
+        author_id=author_id,
+        created_at=utc_now(),
     )
+    session.add(revision)
     draft.version += 1
     await session.flush()
+    await enqueue_fact_check(session, draft, revision)
 
 
 def _revision_query(draft_id: UUID) -> Select[tuple[DraftRevision]]:

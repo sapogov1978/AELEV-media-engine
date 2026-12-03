@@ -1,7 +1,6 @@
 import asyncio
 import re
 from typing import Annotated, Literal, Protocol
-from uuid import NAMESPACE_OID, uuid5
 
 from pydantic import (
     AfterValidator,
@@ -11,16 +10,14 @@ from pydantic import (
     StringConstraints,
     ValidationError,
 )
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.model_admission import record_model_admission
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.service import MAX_DRAFT_TEXT, save_generated_translation
-from aelev_media_engine.editorial.translation_input import TranslationInput, translation_input
+from aelev_media_engine.editorial.translation_input import translation_input
 from aelev_media_engine.editorial.translation_jobs import parse_translation_job
-from aelev_media_engine.jobs import Lease, lock_current_lease, utc_now
-from aelev_media_engine.security.access import record_audit
-from aelev_media_engine.security.models import SecurityAudit
+from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.worker import Handler, LostLease, PreparedHandler, RetryJob
 
 _PROVIDER_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,79}")
@@ -81,33 +78,6 @@ async def _skip_translation(_session: AsyncSession, _lease: Lease) -> None:
     pass
 
 
-async def _record_model_admission(
-    session: AsyncSession, lease: Lease, source: TranslationInput
-) -> bool:
-    if not await lock_current_lease(session, lease, now=utc_now()):
-        raise LostLease
-    subject_id = uuid5(NAMESPACE_OID, f"{_MODEL_ADMISSION_ACTION}:{lease.token}")
-    admitted = await session.scalar(
-        select(SecurityAudit.id).where(
-            SecurityAudit.action == _MODEL_ADMISSION_ACTION,
-            SecurityAudit.subject_id == subject_id,
-        )
-    )
-    now = utc_now()
-    if admitted is not None or lease.expires_at <= now:
-        raise LostLease
-    if source.expired_at(now):
-        return False
-    record_audit(
-        session,
-        actor_id=None,
-        subject_id=subject_id,
-        action=_MODEL_ADMISSION_ACTION,
-        now=now,
-    )
-    return True
-
-
 def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
     provider_id = provider.provider
     if not isinstance(provider_id, str) or _PROVIDER_ID.fullmatch(provider_id) is None:
@@ -124,7 +94,9 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
                 target_language=source.target_language,
                 text=source.text,
             )
-            if not await _record_model_admission(session, lease, source):
+            if not await record_model_admission(
+                session, lease, action=_MODEL_ADMISSION_ACTION, expires_at=source.expires_at
+            ):
                 return _skip_translation
         now = utc_now()
         remaining = (lease.expires_at - now).total_seconds()

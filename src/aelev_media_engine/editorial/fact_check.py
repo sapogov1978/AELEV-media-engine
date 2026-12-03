@@ -1,0 +1,306 @@
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+from typing import Annotated, Literal, Protocol
+from uuid import UUID
+
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+)
+from sqlalchemy import exists, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from aelev_media_engine.editorial.fact_check_jobs import FactCheckJob, parse_fact_check_job
+from aelev_media_engine.editorial.model_admission import record_model_admission
+from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
+from aelev_media_engine.editorial.review import _VERDICT_PRIORITY, record_fact_check
+from aelev_media_engine.editorial.review_models import (
+    CheckVerdict,
+    FactCheckEvidence,
+    FactCheckFinding,
+    FactCheckReport,
+)
+from aelev_media_engine.editorial.service import (
+    _checked_text,
+    _current_revision,
+    external_expires_at,
+)
+from aelev_media_engine.jobs import Lease, lock_current_lease, utc_now
+from aelev_media_engine.source_adapters.contracts import SourceAdapterError, https_url
+from aelev_media_engine.sources.editorial import get_editorial_source_for_model
+from aelev_media_engine.sources.schemas import WebURL
+from aelev_media_engine.sources.service import (
+    SourceConflict,
+    SourceNotFound,
+    SourcePermissionDenied,
+)
+from aelev_media_engine.worker import Handler, LostLease, PreparedHandler, RetryJob
+
+_PROVIDER_TIMEOUT_SECONDS = 20.0
+_EVIDENCE_ADMISSION = "fact_check.evidence_admitted"
+_MODEL_ADMISSION = "fact_check.model_admitted"
+
+
+def _official_url(value: str) -> str:
+    try:
+        https_url(value)
+    except SourceAdapterError:
+        raise ValueError("Допускается HTTPS-ссылка на публичное доказательство") from None
+    return value
+
+
+class _ProviderData(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        hide_input_in_errors=True,
+        revalidate_instances="always",
+    )
+
+
+class FactCheckRequest(_ProviderData):
+    language: Language
+    text: str = Field(repr=False)
+    schema_version: Literal[1] = 1
+    prompt_version: Literal["v1"] = "v1"
+
+
+def _evidence_text(value: str) -> str:
+    return _checked_text(value, 8_000, "Некорректный фрагмент доказательства")
+
+
+class OfficialEvidence(_ProviderData):
+    url: Annotated[WebURL, AfterValidator(_official_url)]
+    acquired_at: AwareDatetime
+    excerpt: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=8_000),
+        AfterValidator(_evidence_text),
+    ] = Field(repr=False)
+
+
+class Finding(_ProviderData):
+    assertion: Annotated[str, StringConstraints(min_length=1, max_length=2_000)] = Field(repr=False)
+    verdict: CheckVerdict
+    note: Annotated[str, StringConstraints(max_length=2_000)] = Field(repr=False)
+    evidence_urls: Annotated[tuple[str, ...], Field(max_length=10)]
+
+
+class FactCheckResult(_ProviderData):
+    language: Language
+    verdict: CheckVerdict
+    findings: Annotated[tuple[Finding, ...], Field(max_length=100)]
+
+
+class FactCheckProvider(Protocol):
+    async def find_evidence(self, request: FactCheckRequest) -> tuple[OfficialEvidence, ...]:
+        """Получить проверенные публичные документы от официальных источников."""
+        ...
+
+    async def check(
+        self, request: FactCheckRequest, evidence: tuple[OfficialEvidence, ...]
+    ) -> FactCheckResult: ...
+
+
+class FactCheckProviderError(RuntimeError):
+    """Ошибка провайдера с безопасным сообщением для очереди."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckInput:
+    request: FactCheckRequest
+    source_policy: tuple[UUID, int] | None
+    expires_at: datetime | None
+
+    def remaining_time(self, lease: Lease) -> float:
+        now = utc_now()
+        lease_seconds = (lease.expires_at - now).total_seconds()
+        if lease_seconds <= 0:
+            raise LostLease
+        if self.expires_at is not None:
+            lease_seconds = min(lease_seconds, (self.expires_at - now).total_seconds())
+        return lease_seconds
+
+
+async def _input(
+    session: AsyncSession, job: FactCheckJob, *, lock: bool = False
+) -> _CheckInput | None:
+    reference = (
+        await session.execute(select(Draft.source_revision_id).where(Draft.id == job.draft_id))
+    ).one_or_none()
+    if reference is None:
+        return None
+
+    source_revision_id = reference[0]
+    access = None
+    if source_revision_id is not None:
+        # Связанные операции блокируют источник и учётную запись перед черновиком.
+        try:
+            access = await get_editorial_source_for_model(session, source_revision_id)
+        except (SourceConflict, SourceNotFound, SourcePermissionDenied):
+            return None
+
+    draft = await session.get(
+        Draft, job.draft_id, with_for_update={"read": not lock}, populate_existing=True
+    )
+    if (
+        draft is None
+        or draft.source_revision_id != source_revision_id
+        or draft.kind is MaterialKind.DEVELOPMENT
+        or (access is not None and access.source.kind.value != draft.kind.value)
+    ):
+        return None
+    deadlines = [external_expires_at(draft.kind, draft.published_at)]
+    policy = None
+    if access is not None:
+        policy = (access.source.id, access.policy_version)
+        deadlines.extend((access.source.expires_at, access.credential_expires_at))
+    expires_at = min((deadline for deadline in deadlines if deadline is not None), default=None)
+    if expires_at is not None and expires_at <= utc_now():
+        return None
+
+    revision = await _current_revision(session, draft.id, job.language)
+    if revision is None or revision.id != job.revision_id:
+        return None
+    if revision.original_revision_id is not None:
+        original = await _current_revision(session, draft.id, draft.language)
+        if original is None or original.id != revision.original_revision_id:
+            return None
+    existing = await session.scalar(
+        select(exists().where(FactCheckReport.revision_id == revision.id))
+    )
+    if existing:
+        return None
+    return _CheckInput(
+        request=FactCheckRequest(language=revision.language, text=revision.text),
+        source_policy=policy,
+        expires_at=expires_at,
+    )
+
+
+def _same_input(current: _CheckInput | None, expected: _CheckInput) -> bool:
+    if current is None:
+        return False
+    if current != expected:
+        raise RetryJob(utc_now())
+    return True
+
+
+def _evidence_for_report(
+    result: FactCheckResult, evidence: tuple[OfficialEvidence, ...]
+) -> tuple[CheckVerdict, list[FactCheckFinding], list[FactCheckEvidence]]:
+    by_url = {item.url: item for item in evidence}
+    references = {url for finding in result.findings for url in finding.evidence_urls}
+    if not references <= by_url.keys():
+        raise FactCheckProviderError("Проверка сослалась на отсутствующее доказательство")
+
+    findings: list[FactCheckFinding] = []
+    for finding in result.findings:
+        unsupported = finding.verdict is CheckVerdict.PASSED and not finding.evidence_urls
+        findings.append(
+            FactCheckFinding(
+                assertion=finding.assertion,
+                verdict=CheckVerdict.WARNING if unsupported else finding.verdict,
+                note="Официальное доказательство отсутствует." if unsupported else finding.note,
+                evidence_urls=list(finding.evidence_urls),
+            )
+        )
+    verdict = (
+        result.verdict
+        if findings or result.verdict != CheckVerdict.PASSED
+        else CheckVerdict.WARNING
+    )
+    verdict = max(
+        [verdict, *(finding["verdict"] for finding in findings)], key=_VERDICT_PRIORITY.__getitem__
+    )
+    snapshots = [
+        FactCheckEvidence(
+            url=item.url,
+            acquired_at=item.acquired_at.isoformat(),
+            sha256=sha256(item.excerpt.encode()).hexdigest(),
+        )
+        for item in evidence
+        if item.url in references
+    ]
+    return verdict, findings, snapshots
+
+
+async def _skip(_session: AsyncSession, _lease: Lease) -> None:
+    pass
+
+
+def build_fact_check_handler(provider: FactCheckProvider) -> PreparedHandler:
+    async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
+        job = parse_fact_check_job(lease)
+        async with sessions.begin() as session:
+            candidate = await _input(session, job)
+            if candidate is None or not await record_model_admission(
+                session, lease, action=_EVIDENCE_ADMISSION, expires_at=candidate.expires_at
+            ):
+                return _skip
+
+        try:
+            timeout = candidate.remaining_time(lease)
+            if timeout <= 0:
+                return _skip
+            request = candidate.request
+            async with asyncio.timeout(min(timeout, _PROVIDER_TIMEOUT_SECONDS)):
+                candidates = await provider.find_evidence(request)
+            if not isinstance(candidates, tuple) or len(candidates) > 20:
+                raise FactCheckProviderError("Получен недопустимый набор доказательств")
+            evidence = tuple(OfficialEvidence.model_validate(item) for item in candidates)
+            if len({item.url for item in evidence}) != len(evidence) or any(
+                item.acquired_at > utc_now() for item in evidence
+            ):
+                raise FactCheckProviderError("Неоднозначный снимок доказательств")
+
+            async with sessions.begin() as session:
+                if not _same_input(await _input(session, job), candidate):
+                    return _skip
+                if not await record_model_admission(
+                    session, lease, action=_MODEL_ADMISSION, expires_at=candidate.expires_at
+                ):
+                    return _skip
+            timeout = candidate.remaining_time(lease)
+            if timeout <= 0:
+                return _skip
+            async with asyncio.timeout(min(timeout, _PROVIDER_TIMEOUT_SECONDS)):
+                raw = await provider.check(request, evidence)
+            result = FactCheckResult.model_validate(raw)
+            if result.language is not request.language:
+                raise FactCheckProviderError("Проверку вернули для другого языка")
+            verdict, findings, snapshots = _evidence_for_report(result, evidence)
+        except (LostLease, RetryJob, FactCheckProviderError):
+            raise
+        except (ValidationError, UnicodeError):
+            raise FactCheckProviderError("Фактчекер вернул некорректные данные") from None
+        except Exception:
+            raise FactCheckProviderError("Поставщик фактчекинга недоступен") from None
+
+        async def apply(session: AsyncSession, lease: Lease) -> None:
+            if not _same_input(await _input(session, job, lock=True), candidate):
+                return
+            if not await lock_current_lease(session, lease, now=utc_now()):
+                raise LostLease
+            if candidate.remaining_time(lease) <= 0:
+                return
+            await record_fact_check(
+                session,
+                draft_id=job.draft_id,
+                revision_id=job.revision_id,
+                verdict=verdict,
+                findings=findings,
+                evidence=snapshots,
+            )
+
+        return apply
+
+    return PreparedHandler(prepare)

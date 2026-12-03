@@ -7,14 +7,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from aelev_media_engine.ai.runtime import build_configured_job_handlers
 from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.editorial.api import build_editorial_router
+from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
-from aelev_media_engine.job_handlers import build_job_handlers
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
 from aelev_media_engine.sources.api import build_source_router
@@ -26,6 +27,7 @@ def create_app(
     *,
     inbound_settings: InboundSettings | None = None,
     translation_provider: TranslationProvider | None = None,
+    fact_check_provider: FactCheckProvider | None = None,
 ) -> FastAPI:
     configured = settings or Settings.from_environment()
     engine = create_engine(configured)
@@ -67,7 +69,11 @@ def create_app(
                 "github": observe_github_webhook,
                 "telegram": import_telegram_webhook,
             },
-            job_handlers=build_job_handlers(translation_provider),
+            job_handlers=build_configured_job_handlers(
+                sessions,
+                translation_provider=translation_provider,
+                fact_check_provider=fact_check_provider,
+            ),
         )
     )
 

@@ -46,12 +46,19 @@ class FindingView(BaseModel):
     evidence_urls: list[str]
 
 
+class EvidenceView(BaseModel):
+    url: str
+    acquired_at: datetime
+    sha256: str
+
+
 class FactCheckReportView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     verdict: CheckVerdict
     findings: list[FindingView]
+    evidence: list[EvidenceView]
     created_at: datetime
 
 

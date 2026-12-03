@@ -8,14 +8,16 @@ import pytest
 from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import insert
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -368,3 +370,19 @@ async def test_review_upgrade_preserves_existing_draft(postgres_schema: Settings
         assert review.json()["decision"] is None
         assert review.json()["stage"] == "original"
         assert review.json()["original_decision"] is None
+        engine = create_engine(postgres_schema)
+        try:
+            async with engine.connect() as connection:
+                payload = await connection.scalar(
+                    select(Job.payload).where(
+                        Job.kind == FACT_CHECK_KIND, Job.idempotency_key == str(revision_id)
+                    )
+                )
+        finally:
+            await engine.dispose()
+        assert payload == {
+            "schema_version": 1,
+            "draft_id": str(draft_id),
+            "revision_id": str(revision_id),
+            "language": "ru",
+        }

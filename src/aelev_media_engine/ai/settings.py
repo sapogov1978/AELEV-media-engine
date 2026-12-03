@@ -1,0 +1,132 @@
+import json
+import os
+import re
+from decimal import ROUND_CEILING, Decimal
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
+
+type AiTask = Literal["translation", "evidence", "fact_check"]
+type USD = Annotated[Decimal, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
+type ModelName = Annotated[
+    str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-]+$")
+]
+
+DEFAULT_MODEL = "gpt-6-luna"
+_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
+_DEFAULT_EVIDENCE_DOMAINS = (
+    "bankofengland.co.uk",
+    "bls.gov",
+    "cftc.gov",
+    "developer.mozilla.org",
+    "docs.python.org",
+    "europa.eu",
+    "federalreserve.gov",
+    "gov.uk",
+    "imf.org",
+    "oecd.org",
+    "postgresql.org",
+    "sec.gov",
+    "w3.org",
+    "worldbank.org",
+)
+
+
+def microusd(amount: Decimal) -> int:
+    return int((amount * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+
+
+class ModelPrice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    input_usd_per_million: USD
+    output_usd_per_million: USD
+    search_input_tokens_per_call: Annotated[int, Field(ge=0, le=1_000_000)] = 0
+    fixed_search_input_tokens_per_call: Annotated[int, Field(ge=0, le=1_000_000)] = 0
+    long_context_threshold: Annotated[int, Field(ge=1, le=1_000_000)] | None = None
+
+    def cost_microusd(self, input_tokens: int, output_tokens: int, search_calls: int = 0) -> int:
+        billable_input = input_tokens + search_calls * self.fixed_search_input_tokens_per_call
+        input_cost = billable_input * self.input_usd_per_million
+        output_cost = output_tokens * self.output_usd_per_million
+        if self.long_context_threshold is not None and billable_input > self.long_context_threshold:
+            input_cost *= 2
+            output_cost *= Decimal("1.5")
+        return int((input_cost + output_cost).to_integral_value(rounding=ROUND_CEILING)) + (
+            search_calls * 10_000
+        )
+
+
+_DEFAULT_PRICE = ModelPrice(
+    # Верхняя ставка GPT-6 Luna с записью в кеш в стандартном режиме.
+    input_usd_per_million=Decimal("0.125"),
+    output_usd_per_million=Decimal("0.50"),
+    search_input_tokens_per_call=922_000,
+    long_context_threshold=272_000,
+)
+_MINI_PRICE = ModelPrice(
+    input_usd_per_million=Decimal("0.40"),
+    output_usd_per_million=Decimal("1.60"),
+    search_input_tokens_per_call=8_000,
+    fixed_search_input_tokens_per_call=8_000,
+)
+_NANO_PRICE = ModelPrice(
+    input_usd_per_million=Decimal("0.20"),
+    output_usd_per_million=Decimal("1.25"),
+    search_input_tokens_per_call=400_000,
+)
+_DEFAULT_PRICES = {
+    DEFAULT_MODEL: _DEFAULT_PRICE,
+    "gpt-4.1-mini": _MINI_PRICE,
+    "gpt-4.1-mini-2025-04-14": _MINI_PRICE,
+    "gpt-5.4-nano": _NANO_PRICE,
+    "gpt-5.4-nano-2026-03-17": _NANO_PRICE,
+}
+
+
+class OpenAISettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    api_key: SecretStr | None = None
+    translation_model: ModelName = DEFAULT_MODEL
+    fact_check_model: ModelName = DEFAULT_MODEL
+    evidence_model: ModelName = DEFAULT_MODEL
+    monthly_budget_usd: USD = Decimal("1.00")
+    task_limits_usd: dict[AiTask, USD] = Field(default_factory=dict)
+    model_prices: dict[ModelName, ModelPrice] = Field(default_factory=dict)
+    evidence_domains: tuple[str, ...] = _DEFAULT_EVIDENCE_DOMAINS
+
+    @field_validator("task_limits_usd", "model_prices", mode="before")
+    @classmethod
+    def read_mapping(cls, value: object) -> object:
+        return json.loads(value) if isinstance(value, str) else value
+
+    @field_validator("evidence_domains", mode="before")
+    @classmethod
+    def read_domains(cls, value: object) -> object:
+        if isinstance(value, str):
+            return tuple(domain.strip().lower().rstrip(".") for domain in value.split(","))
+        return value
+
+    @field_validator("evidence_domains")
+    @classmethod
+    def validate_domains(cls, domains: tuple[str, ...]) -> tuple[str, ...]:
+        if not 1 <= len(domains) <= 50 or any(not _DOMAIN.fullmatch(domain) for domain in domains):
+            raise ValueError("Укажите от 1 до 50 публичных доменов официальных источников")
+        return tuple(dict.fromkeys(domains))
+
+    @classmethod
+    def from_environment(cls) -> Self:
+        return cls.model_validate(
+            {
+                name: value
+                for name in cls.model_fields
+                if (value := os.environ.get(f"AELEV_MEDIA_OPENAI_{name.upper()}"))
+            }
+        )
+
+    def price(self, model: str) -> ModelPrice:
+        price = self.model_prices.get(model) or _DEFAULT_PRICES.get(model)
+        if price is None:
+            raise ValueError("Для выбранной модели OpenAI требуется указать тариф")
+        return price

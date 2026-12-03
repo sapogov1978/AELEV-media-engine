@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
+from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.review import current_translation_approval
 from aelev_media_engine.editorial.service import (
-    _EXTERNAL_LIFETIME,
     _current_revision,
+    external_expires_at,
 )
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.sources.editorial import get_editorial_source_for_model
@@ -37,13 +37,6 @@ class TranslationInput:
 
     def expired_at(self, now: datetime) -> bool:
         return self.expires_at is not None and self.expires_at <= now
-
-
-def _draft_expiry(draft: Draft) -> datetime | None:
-    if draft.kind is not MaterialKind.EXTERNAL or draft.published_at is None:
-        return None
-    maximum = datetime.max.replace(tzinfo=UTC)
-    return min(draft.published_at, maximum - _EXTERNAL_LIFETIME) + _EXTERNAL_LIFETIME
 
 
 async def translation_input(
@@ -93,7 +86,7 @@ async def translation_input(
 
     if access is not None and access.source.kind.value != draft.kind.value:
         return None
-    deadlines = [_draft_expiry(draft)]
+    deadlines = [external_expires_at(draft.kind, draft.published_at)]
     source_policy = None
     if access is not None:
         source_policy = (access.source.id, access.policy_version)
