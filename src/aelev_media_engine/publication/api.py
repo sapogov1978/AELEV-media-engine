@@ -11,6 +11,11 @@ from aelev_media_engine.editorial.service import DraftNotFound
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.delivery import get_manual_publication, get_pause, set_pause
+from aelev_media_engine.publication.external_quota import (
+    UnknownEditorialTimezone,
+    read_external_quota,
+    set_external_quota,
+)
 from aelev_media_engine.publication.manual_release import (
     ScheduleNotFound,
     cancel_manual_release,
@@ -30,6 +35,8 @@ from aelev_media_engine.publication.schemas import (
     ApprovalView,
     ApproveInput,
     DeliveryPause,
+    ExternalQuotaInput,
+    ExternalQuotaView,
     ManualPublication,
     ManualRelease,
     ManualResult,
@@ -73,6 +80,8 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
                 yield session, principal
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
+        except UnknownEditorialTimezone as error:
+            raise HTTPException(422, str(error)) from None
         except (PlatformNotFound, DraftNotFound, ScheduleNotFound) as error:
             raise HTTPException(404, str(error)) from None
         except PublicationConflict as error:
@@ -219,9 +228,41 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             return await set_pause(session, principal, data)
 
     @router.get(
+        "/distribution/external-quota",
+        tags=["distribution"],
+        summary="Посмотреть лимит внешней очереди и текущий расход",
+    )
+    async def external_quota(request: Request, bearer: BearerCredentials) -> ExternalQuotaView:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            return await read_external_quota(session, principal)
+
+    @router.put(
+        "/distribution/external-quota",
+        tags=["distribution"],
+        summary="Установить лимит внешней очереди и часовой пояс редакции",
+        openapi_extra=json_request_body(
+            ExternalQuotaInput,
+            examples={"editorial": {"value": {"daily_limit": 5, "timezone": "Europe/Belgrade"}}},
+        ),
+    )
+    async def update_external_quota(
+        request: Request, bearer: BearerCredentials
+    ) -> ExternalQuotaView:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request,
+                ExternalQuotaInput,
+                invalid_detail="Укажите целое количество выпусков от нуля и часовой пояс IANA",
+            )
+            return await set_external_quota(session, principal, data)
+
+    @router.get(
         _SCHEDULE_PATH,
         tags=["distribution"],
-        summary="Посмотреть расписание и исходы отправок собственного поста",
+        summary="Посмотреть расписание, срок актуальности и результаты отправок",
     )
     async def scheduled(
         request: Request, bearer: BearerCredentials, draft_id: UUID
@@ -232,10 +273,11 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
     @router.put(
         _SCHEDULE_PATH,
         tags=["distribution"],
-        summary="Назначить время публикации собственного поста",
+        summary="Подготовить собственный или внешний пост к выпуску",
         description=(
             "Возьмите approval_id из approval.id в согласованном предпросмотре. "
-            "Укажите дату и время с часовым поясом, например 2026-12-03T18:30:00+01:00."
+            "Для собственного поста укажите дату и время с часовым поясом. "
+            "Для внешнего материала достаточно согласования и даты оригинала в черновике."
         ),
         openapi_extra=json_request_body(ScheduleInput),
     )
@@ -249,7 +291,7 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
             data = await read_json_request(
                 request,
                 ScheduleInput,
-                invalid_detail="Укажите согласование и время с часовым поясом",
+                invalid_detail="Проверьте согласование и часовой пояс даты",
             )
             return await set_schedule(session, principal, draft_id, data)
 
@@ -281,10 +323,10 @@ def build_publication_router(sessions: async_sessionmaker[AsyncSession]) -> APIR
     @router.post(
         _MANUAL_PATH,
         tags=["distribution"],
-        summary="Начать ручной выпуск собственного поста",
+        summary="Начать ручной выпуск для выбранного аккаунта",
         description=(
-            "Когда наступит выбранное время, выберите языковой аккаунт из расписания. "
-            "Сервис закрепит одну попытку и вернёт согласованные материалы для этого аккаунта."
+            "Выберите языковой аккаунт из расписания. Сервис проверит время собственного поста "
+            "или срок и квоту внешней очереди, затем закрепит попытку и вернёт материалы."
         ),
     )
     async def begin_release(

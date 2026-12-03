@@ -1,14 +1,17 @@
+from datetime import datetime
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.models import MaterialKind
-from aelev_media_engine.editorial.service import _authorized_draft
+from aelev_media_engine.editorial.models import Draft, MaterialKind
+from aelev_media_engine.editorial.service import _authorized_draft, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.delivery import manual_material, require_delivery_active
+from aelev_media_engine.publication.external_quota import reserve_external_release
 from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
     ManualDeliveryState,
@@ -32,14 +35,25 @@ class ScheduleNotFound(LookupError):
     pass
 
 
-async def _own_draft(
+def _release_kind(draft: Draft) -> None:
+    if draft.kind is MaterialKind.DEVELOPMENT:
+        raise PublicationConflict("Новости разработки выпускаются через хронологическую очередь")
+
+
+async def _release_preview(
     session: AsyncSession, principal: Principal, draft_id: UUID, *, mutation: bool
-) -> None:
+) -> tuple[Draft, PublicationPreview]:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
-    action = Action.MANAGE_PUBLICATIONS if mutation else Action.READ_CONTENT
-    draft = await _authorized_draft(session, principal, draft_id, action)
-    if draft.kind is not MaterialKind.OWN:
-        raise PublicationConflict("Индивидуальное расписание доступно для собственных постов")
+    preview = await get_preview(session, principal, draft_id, lock_for_release=mutation)
+    draft = await session.get(Draft, draft_id)
+    assert draft is not None
+    _release_kind(draft)
+    return draft, preview
+
+
+async def _lock_result_draft(session: AsyncSession, principal: Principal, draft_id: UUID) -> None:
+    draft = await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    _release_kind(draft)
 
 
 async def _schedule(session: AsyncSession, draft_id: UUID) -> PublicationSchedule:
@@ -103,8 +117,12 @@ def _matches(preview: PublicationPreview, approval_id: UUID) -> bool:
     return approval is not None and approval.current and approval.id == approval_id
 
 
+def _scheduled_at(schedule: PublicationSchedule) -> datetime | None:
+    return as_utc(schedule.scheduled_at) if schedule.scheduled_at is not None else None
+
+
 async def _schedule_view(
-    session: AsyncSession, schedule: PublicationSchedule, *, current: bool
+    session: AsyncSession, draft: Draft, schedule: PublicationSchedule, *, current: bool
 ) -> ScheduleView:
     targets = await _approval_targets(session, schedule.draft_id, schedule.approval_id)
     attempts = await _attempts(session, schedule)
@@ -112,7 +130,8 @@ async def _schedule_view(
         draft_id=schedule.draft_id,
         approval_id=schedule.approval_id,
         approval_current=current,
-        scheduled_at=as_utc(schedule.scheduled_at),
+        scheduled_at=_scheduled_at(schedule),
+        expires_at=external_expires_at(draft.kind, draft.published_at),
         destinations=[
             _destination(target, attempts.get((target.destination_id, target.url)))
             for target in targets.values()
@@ -123,27 +142,34 @@ async def _schedule_view(
 async def read_schedule(
     session: AsyncSession, principal: Principal, draft_id: UUID
 ) -> ScheduleView:
-    await _own_draft(session, principal, draft_id, mutation=False)
+    draft, preview = await _release_preview(session, principal, draft_id, mutation=False)
     schedule = await _schedule(session, draft_id)
-    preview = await get_preview(session, principal, draft_id)
-    return await _schedule_view(session, schedule, current=_matches(preview, schedule.approval_id))
+    return await _schedule_view(
+        session, draft, schedule, current=_matches(preview, schedule.approval_id)
+    )
 
 
 async def set_schedule(
     session: AsyncSession, principal: Principal, draft_id: UUID, data: ScheduleInput
 ) -> ScheduleView:
-    await _own_draft(session, principal, draft_id, mutation=True)
-    preview = await get_preview(session, principal, draft_id)
+    draft, preview = await _release_preview(session, principal, draft_id, mutation=True)
     if not _matches(preview, data.approval_id):
         raise PublicationConflict("Выберите действующее согласование поста")
-    at = as_utc(data.scheduled_at)
+    at = as_utc(data.scheduled_at) if data.scheduled_at is not None else None
+    if draft.kind is MaterialKind.EXTERNAL:
+        if draft.published_at is None:
+            raise PublicationConflict("Укажите дату исходного материала перед выпуском")
+        if at is not None:
+            raise PublicationConflict("Внешние материалы выпускаются из суточной очереди")
+    elif at is None:
+        raise PublicationConflict("Укажите время выпуска собственного поста")
     schedule = await session.get(PublicationSchedule, draft_id)
     if (
         schedule is not None
         and schedule.approval_id == data.approval_id
-        and as_utc(schedule.scheduled_at) == at
+        and _scheduled_at(schedule) == at
     ):
-        return await _schedule_view(session, schedule, current=True)
+        return await _schedule_view(session, draft, schedule, current=True)
     if schedule is None:
         schedule = PublicationSchedule(
             draft_id=draft_id, approval_id=data.approval_id, scheduled_at=at
@@ -167,7 +193,7 @@ async def set_schedule(
         now=utc_now(),
     )
     await session.flush()
-    return await _schedule_view(session, schedule, current=True)
+    return await _schedule_view(session, draft, schedule, current=True)
 
 
 async def start_manual_release(
@@ -175,25 +201,39 @@ async def start_manual_release(
 ) -> ManualRelease:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     await require_delivery_active(session)
-    await _own_draft(session, principal, draft_id, mutation=True)
+    draft, preview = await _release_preview(session, principal, draft_id, mutation=True)
     schedule = await _schedule(session, draft_id)
-    if as_utc(schedule.scheduled_at) > utc_now():
+    at = _scheduled_at(schedule)
+    if at is not None and at > utc_now():
         raise PublicationConflict("Запланированное время публикации ещё не наступило")
-    preview = await get_preview(session, principal, draft_id)
+    if preview.blocker == "expired":
+        raise PublicationConflict("Срок актуальности внешнего материала истёк")
     if not _matches(preview, schedule.approval_id):
         raise PublicationConflict("Согласуйте актуальный пост и обновите его расписание")
-    material = manual_material(preview, destination_id, source_url=None)
+    material = manual_material(preview, destination_id, source_url=draft.source_url)
     attempts = await _attempts(session, schedule)
     attempt = attempts.get((destination_id, material.destination_url))
+    source_attribution: Literal["link", "forward"] | None = None
+    if draft.kind is MaterialKind.EXTERNAL:
+        source_attribution = "forward" if draft.attribution == "forward" else "link"
     if attempt is not None:
         if (
             attempt.state == "started"
             and attempt.started_by == principal.actor_id
             and attempt.approval_id == schedule.approval_id
         ):
-            return ManualRelease(attempt_id=attempt.id, publication=material)
+            return ManualRelease(
+                attempt_id=attempt.id, publication=material, source_attribution=source_attribution
+            )
         raise PublicationConflict("Для этого аккаунта выпуск уже начат, подтверждён или отменён")
     now = utc_now()
+    if draft.kind is MaterialKind.EXTERNAL:
+        expires_at = external_expires_at(draft.kind, draft.published_at)
+        if expires_at is None or draft.published_at is None:
+            raise PublicationConflict("Укажите дату исходного материала перед выпуском")
+        now = await reserve_external_release(
+            session, draft.id, published_at=draft.published_at, expires_at=expires_at
+        )
     attempt = ManualDeliveryAttempt(
         id=uuid4(),
         draft_id=draft_id,
@@ -213,7 +253,9 @@ async def start_manual_release(
         action="publication.manual_started",
         now=now,
     )
-    return ManualRelease(attempt_id=attempt.id, publication=material)
+    return ManualRelease(
+        attempt_id=attempt.id, publication=material, source_attribution=source_attribution
+    )
 
 
 async def record_manual_result(
@@ -223,7 +265,7 @@ async def record_manual_result(
     destination_id: UUID,
     data: ManualResult,
 ) -> ScheduledDestination:
-    await _own_draft(session, principal, draft_id, mutation=True)
+    await _lock_result_draft(session, principal, draft_id)
     attempt = await session.get(ManualDeliveryAttempt, data.attempt_id)
     if (
         attempt is None
@@ -258,7 +300,7 @@ async def record_manual_result(
 async def cancel_manual_release(
     session: AsyncSession, principal: Principal, draft_id: UUID, destination_id: UUID
 ) -> None:
-    await _own_draft(session, principal, draft_id, mutation=True)
+    await _lock_result_draft(session, principal, draft_id)
     schedule = await _schedule(session, draft_id)
     target = _target(
         await _approval_targets(session, draft_id, schedule.approval_id), destination_id
