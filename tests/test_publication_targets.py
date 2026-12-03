@@ -21,6 +21,7 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.models import PublicationApproval
+from aelev_media_engine.security.models import SecurityAudit
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
     SourceDraft,
@@ -45,6 +46,7 @@ type Sessions = async_sessionmaker[AsyncSession]
 _CHANNELS = "/api/v1/channels"
 _CONTENT = "/api/v1/content"
 _APPROVALS = "/api/v1/approvals"
+_PAUSE = "/api/v1/distribution/pause"
 _LANGUAGES = {"ru", "en", "sr-Latn"}
 
 
@@ -125,6 +127,86 @@ async def _confirm(client: AsyncClient, draft_id: str, token: str) -> dict[str, 
     )
     assert result.status_code == 200, result.text
     return cast(dict[str, Any], result.json())
+
+
+async def test_manual_publication_requires_current_approval_and_respects_pause(
+    editorial_client: AsyncClient, database_sessions: Sessions, migrated_schema: Settings
+) -> None:
+    client = editorial_client
+    assert (await client.get(_PAUSE)).status_code == 401
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    author = await _author(client, "manual-author")
+    assert (await client.get(_PAUSE, headers=author)).status_code == 403
+    assert (await client.put(_PAUSE, headers=author, json={"paused": True})).status_code == 403
+    assert (await client.put(_PAUSE, json={"paused": True})).status_code == 403
+    assert (
+        await client.put(_PAUSE, headers=csrf(client), json={"paused": "false"})
+    ).status_code == 422
+
+    platform = await _register(client, _platform("Площадка редакции", "chosen"))
+    other = await _register(client, _platform("Другая площадка", "excluded"))
+    draft_id = await _new_draft(client, "Редакционный текст.")
+    await _approve_texts(client, database_sessions, draft_id)
+    preview = await _choose(client, draft_id, 0, [platform["name"]])
+    english = next(item for item in preview["targets"] if item["language"] == "en")
+    manual_url = f"/api/v1/distribution/{draft_id}/destinations/{english['destination_id']}/manual"
+    excluded = other["destinations"][0]["id"]
+    excluded_url = f"/api/v1/distribution/{draft_id}/destinations/{excluded}/manual"
+    assert (await client.get(manual_url)).status_code == 409
+    approval = await _confirm(client, draft_id, preview["preview_token"])
+    assert (await client.get(manual_url, headers=author)).status_code == 403
+    assert (await client.get(excluded_url)).status_code == 409
+    package = await client.get(manual_url)
+    assert package.status_code == 200
+    assert package.headers["cache-control"] == "private, no-store"
+    assert package.json() == {
+        "language": "en",
+        "title": "Headline en",
+        "text": "Editorial text en",
+        "platform": platform["name"],
+        "destination_url": english["url"],
+        "image": None,
+        "source_url": None,
+    }
+
+    for _ in range(2):
+        assert (await client.put(_PAUSE, headers=csrf(client), json={"paused": True})).json() == {
+            "paused": True
+        }
+    app = create_app(migrated_schema)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url=str(client.base_url)) as restarted,
+    ):
+        await login(restarted, "owner", _OWNER_PASSWORD)
+        assert (await restarted.get(_PAUSE)).json() == {"paused": True}
+        assert (await restarted.get(manual_url)).status_code == 409
+        assert (await restarted.get(f"{_APPROVALS}/{draft_id}")).json()["approval"] == approval
+
+    with pytest.raises(AssertionError, match="Нельзя удалить настройку действующей паузы"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0020_external_candidate_decision")
+    assert (await client.put(_PAUSE, headers=csrf(client), json={"paused": False})).json() == {
+        "paused": False
+    }
+    assert (await client.get(manual_url)).json() == package.json()
+    async with database_sessions() as session:
+        actions = (
+            await session.scalars(
+                select(SecurityAudit.action).where(
+                    SecurityAudit.action.in_(("publication.paused", "publication.resumed"))
+                )
+            )
+        ).all()
+        assert sorted(actions) == ["publication.paused", "publication.resumed"]
+
+    run_cli(migrated_schema, "alembic", "downgrade", "0020_external_candidate_decision")
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    assert (await client.get(_PAUSE)).json() == {"paused": False}
+    assert (await client.get(manual_url)).json() == package.json()
+    removed = await _choose(client, draft_id, preview["selection_version"], [])
+    assert not removed["approval"]["current"]
+    assert (await client.get(manual_url)).status_code == 409
 
 
 async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
@@ -393,6 +475,9 @@ async def test_changing_an_image_invalidates_the_exact_publication_approval(
         assert preview["image"] == attached.json()["image"]
         approved = await _confirm(client, draft_id, preview["preview_token"])
         assert approved["image_id"] == preview["image"]["id"]
+        target_id = approved["targets"][0]["destination_id"]
+        manual_url = f"/api/v1/distribution/{draft_id}/destinations/{target_id}/manual"
+        assert (await client.get(manual_url)).json()["image"] == preview["image"]
 
         replacement = await _upload(
             client, url, csrf(client), _png("red"), preview["draft_version"]
@@ -411,6 +496,7 @@ async def test_changing_an_image_invalidates_the_exact_publication_approval(
         assert refreshed["image"] == replacement.json()["image"]
         assert refreshed["approval"]["image_id"] == approved["image_id"]
         assert refreshed["approval"]["current"] is False
+        assert (await client.get(manual_url)).status_code == 409
 
 
 @pytest.mark.parametrize("forward", [False, True], ids=["link", "telegram"])
@@ -472,6 +558,9 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
     await _approve_texts(client, database_sessions, draft_id)
     preview = await _choose(client, draft_id, 0, [platform["name"]])
     approved = await _confirm(client, draft_id, preview["preview_token"])
+    target_id = approved["targets"][0]["destination_id"]
+    manual_url = f"/api/v1/distribution/{draft_id}/destinations/{target_id}/manual"
+    assert (await client.get(manual_url)).json()["source_url"] == created.json()["source_url"]
 
     async with database_sessions.begin() as session:
         await revoke_source_access(session, source.id, principal=editor)
@@ -480,6 +569,7 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
     assert blocked["blocker"] == "source_unavailable"
     assert blocked["approval"]["id"] == approved["id"]
     assert blocked["approval"]["current"] is False
+    assert (await client.get(manual_url)).status_code == 409
     denied = await client.post(
         path, headers=csrf(client), json={"expected_preview_token": blocked["preview_token"]}
     )
@@ -492,5 +582,7 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
     assert restored["blocker"] is None
     assert restored["approval"]["current"] is False
     assert restored["preview_token"] != preview["preview_token"]
+    assert (await client.get(manual_url)).status_code == 409
     renewed = await _confirm(client, draft_id, restored["preview_token"])
     assert renewed["id"] != approved["id"] and renewed["current"]
+    assert (await client.get(manual_url)).status_code == 200

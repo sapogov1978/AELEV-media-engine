@@ -8,6 +8,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -139,3 +140,17 @@ class PublicationPreview(BaseModel):
     blocker: ApprovalBlock | None
     preview_token: str
     approval: ApprovalView | None
+
+
+class DeliveryPause(Input):
+    paused: StrictBool
+
+
+class ManualPublication(BaseModel):
+    platform: str
+    destination_url: str
+    language: Language
+    title: str | None
+    text: str
+    image: DraftImageView | None
+    source_url: str | None
