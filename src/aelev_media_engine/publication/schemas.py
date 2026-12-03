@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -16,6 +17,7 @@ from pydantic import (
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
+from aelev_media_engine.publication.models import ManualDeliveryState
 from aelev_media_engine.sources.schemas import Label, WebURL
 
 
@@ -154,3 +156,45 @@ class ManualPublication(BaseModel):
     text: str
     image: DraftImageView | None
     source_url: str | None
+
+
+class ScheduleInput(Input):
+    approval_id: Annotated[UUID, Field(description="ID подтверждения из поля approval.id")]
+    scheduled_at: Annotated[AwareDatetime, Field(description="Время выпуска с часовым поясом")]
+
+
+class ScheduledDestination(BaseModel):
+    destination_id: UUID
+    platform: str
+    language: Language
+    url: str
+    state: ManualDeliveryState | Literal["pending"]
+    attempt_id: UUID | None
+    publication_url: str | None
+
+
+class ScheduleView(BaseModel):
+    draft_id: UUID
+    approval_id: UUID
+    approval_current: bool
+    scheduled_at: datetime
+    destinations: list[ScheduledDestination]
+
+
+class ManualRelease(BaseModel):
+    attempt_id: UUID
+    publication: ManualPublication
+
+
+class ManualResult(Input):
+    attempt_id: Annotated[
+        UUID, Field(description="ID попытки из расписания или ответа о начале выпуска")
+    ]
+    outcome: Literal["published", "not_published"]
+    publication_url: AccountURL | None = None
+
+    @model_validator(mode="after")
+    def validate_result(self) -> Self:
+        if (self.outcome == "published") != (self.publication_url is not None):
+            raise ValueError("Укажите ссылку только для подтверждённой публикации")
+        return self

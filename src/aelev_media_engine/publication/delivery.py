@@ -8,7 +8,11 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.models import DELIVERY_CONTROL_ID, PublicationDeliveryControl
 from aelev_media_engine.publication.registry import PublicationConflict
-from aelev_media_engine.publication.schemas import DeliveryPause, ManualPublication
+from aelev_media_engine.publication.schemas import (
+    DeliveryPause,
+    ManualPublication,
+    PublicationPreview,
+)
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 
 
@@ -65,6 +69,13 @@ async def get_manual_publication(
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     await require_delivery_active(session)
     preview = await get_preview(session, principal, draft_id)
+    source_url = await session.scalar(select(Draft.source_url).where(Draft.id == draft_id))
+    return manual_material(preview, destination_id, source_url=source_url)
+
+
+def manual_material(
+    preview: PublicationPreview, destination_id: UUID, *, source_url: str | None
+) -> ManualPublication:
     approval = preview.approval
     if approval is None or not approval.current:
         raise PublicationConflict("Согласуйте актуальные тексты и назначения публикации")
@@ -76,7 +87,6 @@ async def get_manual_publication(
     localized = preview.languages[target.language]
     if localized.text is None or localized.revision_id != target.revision_id:
         raise PublicationConflict("Согласованный текст для этого адреса недоступен")
-    source_url = await session.scalar(select(Draft.source_url).where(Draft.id == draft_id))
     return ManualPublication(
         platform=target.platform_name,
         destination_url=target.url,
