@@ -13,11 +13,11 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
+from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.security.access import AuthorizationError, principal_for_actor
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_adapters.github import github_repository_address
-from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.sources.schemas import SourceKind, SourceOperation, SourceUpdate
 from aelev_media_engine.sources.service import (
     SourceNotFound,
@@ -29,6 +29,7 @@ from aelev_media_engine.worker import run_batch
 
 async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]) -> None:
     handlers = build_configured_job_handlers(sessions)
+    schedule_due = schedule_for(handlers)
     while True:
         result = await run_batch(
             sessions,
@@ -36,7 +37,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
             max_jobs=args.max_jobs,
             max_seconds=args.max_seconds,
             lease_for=timedelta(seconds=args.lease_seconds),
-            schedule_due=enqueue_due_polls,
+            schedule_due=schedule_due,
         )
         if args.once or result.claimed or result.exhausted or result.timed_out:
             print(json.dumps(asdict(result)), flush=True)

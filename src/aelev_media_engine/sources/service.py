@@ -3,7 +3,7 @@ from hashlib import sha256
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
-from sqlalchemy import exists, func, select, tuple_
+from sqlalchemy import Select, exists, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
@@ -852,10 +852,10 @@ async def read_source_revisions(
     ]
 
 
-async def development_history(
-    session: AsyncSession, *, limit: int, offset: int = 0
-) -> DevelopmentHistory:
-    sources = list(
+async def active_development_sources(
+    session: AsyncSession, *, write_lock: bool = False
+) -> list[Source]:
+    return list(
         await session.scalars(
             select(Source)
             .where(
@@ -864,37 +864,51 @@ async def development_history(
                 Source.access == SourceAccess.PUBLIC,
             )
             .order_by(Source.id)
-            .with_for_update(read=True)
+            .with_for_update(read=not write_lock)
         )
     )
+
+
+def current_development_revisions(sources: list[Source]) -> Select[tuple[SourceRevision]]:
+    return (
+        select(SourceRevision)
+        .join(Source, Source.id == SourceRevision.source_id)
+        .join(
+            SourceHistory,
+            (SourceRevision.source_id == SourceHistory.source_id)
+            & (SourceRevision.source_version == SourceHistory.version),
+        )
+        .where(
+            SourceRevision.source_id.in_([source.id for source in sources]),
+            SourceHistory.settings["url"].as_string() == Source.url,
+            SourceRevision.deleted.is_(False),
+            ~_newer_revision_exists(),
+        )
+        .order_by(
+            SourceRevision.published_at,
+            SourceRevision.source_external_id,
+            SourceRevision.external_id,
+            SourceRevision.id,
+        )
+    )
+
+
+def development_history_ready(sources: list[Source]) -> bool:
+    return len(sources) == DEVELOPMENT_SOURCE_COUNT and all(
+        source.initial_completed_at is not None for source in sources
+    )
+
+
+async def development_history(
+    session: AsyncSession, *, limit: int, offset: int = 0
+) -> DevelopmentHistory:
+    sources = await active_development_sources(session)
     completed = sum(source.initial_completed_at is not None for source in sources)
-    available = len(sources) == DEVELOPMENT_SOURCE_COUNT and completed == DEVELOPMENT_SOURCE_COUNT
+    available = development_history_ready(sources)
     events: list[SourceRevisionView] = []
     undated: list[SourceRevisionView] = []
     if available:
-        latest = (
-            select(SourceRevision)
-            .join(Source, Source.id == SourceRevision.source_id)
-            .join(
-                SourceHistory,
-                (SourceRevision.source_id == SourceHistory.source_id)
-                & (SourceRevision.source_version == SourceHistory.version),
-            )
-            .where(
-                SourceRevision.source_id.in_([source.id for source in sources]),
-                SourceHistory.settings["url"].as_string() == Source.url,
-                SourceRevision.deleted.is_(False),
-                ~_newer_revision_exists(),
-            )
-            .order_by(
-                SourceRevision.published_at,
-                SourceRevision.source_external_id,
-                SourceRevision.external_id,
-                SourceRevision.id,
-            )
-            .offset(offset)
-            .limit(limit)
-        )
+        latest = current_development_revisions(sources).offset(offset).limit(limit)
         for condition, target in (
             (SourceRevision.published_at.is_not(None), events),
             (SourceRevision.published_at.is_(None), undated),

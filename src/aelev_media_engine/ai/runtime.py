@@ -6,6 +6,7 @@ from aelev_media_engine.ai.budget import AiBudget
 from aelev_media_engine.ai.editorial import OpenAIEditorialProvider
 from aelev_media_engine.ai.responses import OpenAIResponses
 from aelev_media_engine.ai.settings import OpenAISettings, microusd
+from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.job_handlers import build_job_handlers
@@ -18,7 +19,12 @@ def create_openai_provider(
     settings = OpenAISettings.from_environment()
     if settings.api_key is None or not settings.api_key.get_secret_value().strip():
         return None
-    for model in {settings.translation_model, settings.fact_check_model, settings.evidence_model}:
+    for model in {
+        settings.translation_model,
+        settings.fact_check_model,
+        settings.evidence_model,
+        settings.development_news_model,
+    }:
         settings.price(model)
     limits: dict[str, int] = {
         task: microusd(amount) for task, amount in settings.task_limits_usd.items()
@@ -39,13 +45,19 @@ def build_configured_job_handlers(
     *,
     translation_provider: TranslationProvider | None = None,
     fact_check_provider: FactCheckProvider | None = None,
+    development_news_provider: DevelopmentNewsProvider | None = None,
 ) -> Mapping[str, JobHandler]:
     configured = (
         create_openai_provider(sessions)
-        if translation_provider is None or fact_check_provider is None
+        if translation_provider is None
+        or fact_check_provider is None
+        or development_news_provider is None
         else None
     )
     return build_job_handlers(
         translation_provider if translation_provider is not None else configured,
         fact_check_provider=fact_check_provider if fact_check_provider is not None else configured,
+        development_news_provider=(
+            development_news_provider if development_news_provider is not None else configured
+        ),
     )

@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
 
-type AiTask = Literal["translation", "evidence", "fact_check"]
+type AiTask = Literal["translation", "evidence", "fact_check", "development_news"]
 type USD = Annotated[Decimal, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
 type ModelName = Annotated[
     str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-]+$")
@@ -91,6 +91,7 @@ class OpenAISettings(BaseModel):
     translation_model: ModelName = DEFAULT_MODEL
     fact_check_model: ModelName = DEFAULT_MODEL
     evidence_model: ModelName = DEFAULT_MODEL
+    development_news_model: ModelName = DEFAULT_MODEL
     monthly_budget_usd: USD = Decimal("1.00")
     task_limits_usd: dict[AiTask, USD] = Field(default_factory=dict)
     model_prices: dict[ModelName, ModelPrice] = Field(default_factory=dict)

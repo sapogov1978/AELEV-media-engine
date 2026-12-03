@@ -1,0 +1,293 @@
+from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+from conftest import editor_principal
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from test_inbound import NOW, TICK_SECRET, _tick_headers
+from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
+
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.development_news import (
+    DEVELOPMENT_NEWS_KIND,
+    DevelopmentNewsRequest,
+    DevelopmentNewsResult,
+)
+from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.inbound import InboundSettings
+from aelev_media_engine.job_handlers import build_job_handlers
+from aelev_media_engine.job_models import Job, JobState
+from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.security.access import Principal
+from aelev_media_engine.sources.models import Source, SourceRevision
+from aelev_media_engine.sources.schemas import (
+    SourceAccess,
+    SourceDraft,
+    SourceImportBatch,
+    SourceImportEvent,
+    SourceKind,
+    SourceOperation,
+    SourceUpdate,
+)
+from aelev_media_engine.sources.service import (
+    import_source_batch,
+    register_source,
+    revoke_source_access,
+    set_source_enabled,
+    update_source,
+)
+from aelev_media_engine.worker import run_batch
+
+_PROPOSALS = "/api/v1/content/development-proposals"
+_TECHNICAL = "Версия 0.2.2. Сборки AMD64 и ARM64. Исправлена запятая."
+_EFFECT = "Публикация восстанавливается с последней подтверждённой отправки после перезапуска."
+_IMPACT = "Редакция продолжает выпуск с сохранённого результата вместо повторной отправки."
+_ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
+
+
+class _Provider:
+    def __init__(self) -> None:
+        self.calls: list[DevelopmentNewsRequest] = []
+        self.before_reply: Callable[[], Awaitable[None]] | None = None
+        self.quote = _EFFECT
+
+    async def propose_development_news(
+        self, request: DevelopmentNewsRequest
+    ) -> DevelopmentNewsResult:
+        self.calls.append(request)
+        if self.before_reply is not None:
+            await self.before_reply()
+        if request.text == _TECHNICAL:
+            return DevelopmentNewsResult(
+                language=request.language,
+                assessment="technical_only",
+                title=None,
+                text=None,
+                reader_impact=None,
+                evidence_excerpt=None,
+            )
+        return DevelopmentNewsResult(
+            language=request.language,
+            assessment="significant",
+            title="Выпуск выдерживает перезапуск",
+            text="Media Engine теперь восстанавливает очередь после перезапуска.",
+            reader_impact=_IMPACT,
+            evidence_excerpt=self.quote,
+        )
+
+
+@pytest.fixture
+async def editorial(
+    migrated_schema: Settings,
+) -> AsyncIterator[tuple[AsyncClient, _Provider]]:
+    provider = _Provider()
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
+        development_news_provider=provider,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        yield client, provider
+
+
+async def _source(
+    session: AsyncSession, editor: Principal, index: int, *, model_allowed: bool = True
+) -> Source:
+    source = await register_source(
+        session,
+        SourceDraft(
+            kind=SourceKind.DEVELOPMENT,
+            adapter="github",
+            url=f"https://github.com/aelev/repo-{index}/blob/main/CHANGELOG.md",
+            display_name=f"AELEV Repo {index}",
+            external_id=str(index + 100),
+        ),
+        principal=editor,
+    )
+    await update_source(
+        session,
+        source.id,
+        SourceUpdate(
+            access=SourceAccess.PUBLIC,
+            permissions=_ANALYSIS if model_allowed else frozenset({SourceOperation.STORE}),
+        ),
+        editor,
+    )
+    return await set_source_enabled(session, source.id, True, editor, kind=SourceKind.DEVELOPMENT)
+
+
+def _event(source: Source, body: str, *, days_ago: int, name: str) -> SourceImportEvent:
+    return SourceImportEvent(
+        external_id=name,
+        revision="revision",
+        url=source.url.replace("/main/", f"/{'a' * 40}/") + "#L5-L8",
+        published_at=utc_now() - timedelta(days=days_ago),
+        text=body,
+    )
+
+
+async def _tick(client: AsyncClient) -> None:
+    headers = _tick_headers(str(uuid4()), drift=int((utc_now() - NOW).total_seconds()))
+    reply = await client.post("/internal/tick", headers=headers)
+    assert reply.status_code == 200, reply.text
+
+
+@pytest.mark.postgres
+async def test_signed_tick_filters_chronological_development_history_after_fifth_repository(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        sources = [
+            await _source(session, editor, index, model_allowed=index != 2) for index in range(4)
+        ]
+        old = _event(sources[0], _TECHNICAL, days_ago=40, name="builds")
+        new = _event(sources[1], _EFFECT, days_ago=30, name="recovery")
+        denied = _event(sources[2], "Текст без допуска модели.", days_ago=50, name="no-model")
+        for source, records in zip(sources, ((old,), (new,), (denied,), ()), strict=True):
+            await import_source_batch(
+                session,
+                SourceImportBatch(
+                    source_id=source.id,
+                    records=records,
+                    next_cursor="initial",
+                    advance_cursor=True,
+                    initial_complete=True,
+                ),
+            )
+        await update_source(session, sources[2].id, SourceUpdate(permissions=_ANALYSIS), editor)
+
+    await _tick(client)
+    assert provider.calls == []
+    assert (await client.get(_PROPOSALS)).json() == []
+
+    async with database_sessions.begin() as session:
+        fifth = await _source(session, editor, 4)
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=fifth.id,
+                records=(),
+                next_cursor="initial",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    await _tick(client)
+    results = (await client.get(_PROPOSALS)).json()
+    assert [(item["status"], item["draft_id"]) for item in results] == [("technical_only", None)]
+    assert results[0]["source_url"] == old.url
+    await _tick(client)
+    await _tick(client)
+    results = (await client.get(_PROPOSALS)).json()
+    assert [item["status"] for item in results] == ["technical_only", "draft_created"]
+    assert [request.url for request in provider.calls] == [old.url, new.url]
+    created = results[1]
+    assert created["automatic"] and created["language"] == "ru"
+    draft = await client.get(f"/api/v1/content/{created['draft_id']}")
+    assert draft.json()["source_url"] == new.url and draft.json()["reader_impact"] == _IMPACT
+    assert _IMPACT in draft.json()["revisions"][0]["text"]
+    review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
+    assert not review.json()["original_decision"]
+    async with database_sessions() as session:
+        stored_sources = await session.scalars(
+            select(SourceRevision.url).where(SourceRevision.url.in_((old.url, denied.url)))
+        )
+        assert set(stored_sources) == {old.url, denied.url}
+        [stored] = list(await session.scalars(select(Draft)))
+        assert stored.owner_id == editor.actor_id
+
+
+@pytest.mark.postgres
+async def test_manual_news_rejects_unobserved_model_permission_and_revoked_policy(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        unavailable = await _source(session, editor, 1, model_allowed=False)
+        available = await _source(session, editor, 2)
+        records = []
+        for source in (unavailable, available):
+            imported = await import_source_batch(
+                session,
+                SourceImportBatch(
+                    source_id=source.id,
+                    records=(_event(source, _EFFECT, days_ago=1, name="recovery"),),
+                ),
+            )
+            records.append({"source_revision_id": str(imported.records[0].revision_id)})
+        await update_source(session, unavailable.id, SourceUpdate(permissions=_ANALYSIS), editor)
+    await _tick(client)
+    denied = await client.post(_PROPOSALS, headers=csrf(client), json=records[0])
+    assert denied.status_code == 403
+
+    accepted = await client.post(_PROPOSALS, headers=csrf(client), json=records[1])
+    assert accepted.status_code == 202, accepted.text
+    replay = await client.post(_PROPOSALS, headers=csrf(client), json=records[1])
+    assert replay.json() == accepted.json()
+    assert accepted.headers["Location"] == accepted.json()["url"]
+    assert provider.calls == []
+
+    async def revoke() -> None:
+        async with database_sessions.begin() as session:
+            await revoke_source_access(session, available.id)
+
+    provider.before_reply = revoke
+    await _tick(client)
+    outcome = (await client.get(accepted.headers["Location"])).json()
+    assert outcome["status"] == "unavailable" and outcome["draft_id"] is None
+    assert len(provider.calls) == 1
+    assert (await client.get("/api/v1/content")).json() == []
+
+
+@pytest.mark.postgres
+async def test_news_retries_unverifiable_model_output_without_creating_a_duplicate(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=1, name="recovery"),),
+            ),
+        )
+    await _tick(client)
+    response = await client.post(
+        _PROPOSALS,
+        headers=csrf(client),
+        json={"source_revision_id": str(imported.records[0].revision_id)},
+    )
+    assert response.status_code == 202
+    provider.quote = "Такого утверждения нет в ченджлоге."
+    await _tick(client)
+    assert (await client.get("/api/v1/content")).json() == []
+    async with database_sessions() as session:
+        [job] = list(await session.scalars(select(Job).where(Job.kind == DEVELOPMENT_NEWS_KIND)))
+        assert job.state == JobState.QUEUED and job.attempts == 1
+        due_at = job.available_at
+    provider.quote = _EFFECT
+    recovered = await run_batch(
+        database_sessions,
+        build_job_handlers(None, development_news_provider=provider),
+        clock=lambda: due_at,
+    )
+    assert recovered.succeeded == 1
+    assert len(provider.calls) == 2 and provider.calls[1].language == Language.RU
+    assert (await client.get(response.headers["Location"])).json()["status"] == "draft_created"
+    assert len((await client.get("/api/v1/content")).json()) == 1

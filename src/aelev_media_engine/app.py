@@ -12,6 +12,8 @@ from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.editorial.api import build_editorial_router
+from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
+from aelev_media_engine.editorial.development_news_api import build_development_news_router
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.translation import TranslationProvider
@@ -29,6 +31,7 @@ def create_app(
     inbound_settings: InboundSettings | None = None,
     translation_provider: TranslationProvider | None = None,
     fact_check_provider: FactCheckProvider | None = None,
+    development_news_provider: DevelopmentNewsProvider | None = None,
 ) -> FastAPI:
     configured = settings or Settings.from_environment()
     engine = create_engine(configured)
@@ -62,6 +65,7 @@ def create_app(
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
+    app.include_router(build_development_news_router(sessions))
     app.include_router(build_editorial_router(sessions))
     app.include_router(build_review_router(sessions))
     app.include_router(build_publication_router(sessions))
@@ -77,6 +81,7 @@ def create_app(
                 sessions,
                 translation_provider=translation_provider,
                 fact_check_provider=fact_check_provider,
+                development_news_provider=development_news_provider,
             ),
         )
     )
