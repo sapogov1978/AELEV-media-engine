@@ -71,7 +71,7 @@ async def _author(client: AsyncClient, name: str) -> dict[str, str]:
 
 
 @pytest.mark.postgres
-async def test_editorial_own_post_revisions_and_actor_bound_idempotency(
+async def test_editorial_own_post_and_actor_bound_idempotency(
     editorial_client: AsyncClient,
 ) -> None:
     client = editorial_client
@@ -81,32 +81,40 @@ async def test_editorial_own_post_revisions_and_actor_bound_idempotency(
     writer = await _author(client, "writer")
     other = await _author(client, "other")
     request_key = {"Idempotency-Key": str(uuid4())}
-    draft_input = {"language": "ru", "text": "Готовим исследование ликвидности."}
+    draft_input = {
+        "language": "ru",
+        "title": "Ликвидность рынка",
+        "text": "Готовим исследование ликвидности.",
+    }
     original = await client.post(_CONTENT, headers={**writer, **request_key}, json=draft_input)
     assert original.status_code == 201, original.text
     initial = original.json()
     assert initial["kind"] == "own" and initial["language"] == "ru" and initial["version"] == 1
     assert initial["source_revision_id"] is None
+    assert initial["title"] == initial["revisions"][0]["title"] == draft_input["title"]
     original_id = initial["revisions"][0]["id"]
     url = f"{_CONTENT}/{initial['id']}"
     duplicate = await client.post(_CONTENT, headers={**writer, **request_key}, json=draft_input)
     assert duplicate.status_code == 201 and duplicate.json() == initial
-    changed = {**draft_input, "text": "Другой материал."}
+    changed = {**draft_input, "title": "Другой материал"}
     conflict = await client.post(_CONTENT, headers={**writer, **request_key}, json=changed)
     assert conflict.status_code == 409
     assert (await client.get(url, headers=other)).status_code in {403, 404}
     assert (await client.get(_CONTENT, headers=other)).json() == []
-    assert [item["id"] for item in (await client.get(_CONTENT, headers=writer)).json()] == [
-        initial["id"]
-    ]
+    listed = (await client.get(_CONTENT, headers=writer)).json()
+    assert [(item["id"], item["title"]) for item in listed] == [(initial["id"], initial["title"])]
     independent = await client.post(_CONTENT, headers={**other, **request_key}, json=changed)
     assert independent.status_code == 201 and independent.json()["id"] != initial["id"]
 
+    partial = {"version": 1, "language": "en", "text": "Researching liquidity."}
+    rejected = await client.patch(url, headers=writer, json=partial)
+    assert rejected.status_code == 409, rejected.text
     translation = await client.patch(
-        url, headers=writer, json={"version": 1, "language": "en", "text": "Researching liquidity."}
+        url, headers=writer, json={**partial, "title": "Market liquidity"}
     )
     assert translation.status_code == 200, translation.text
     english = next(item for item in translation.json()["revisions"] if item["language"] == "en")
+    assert english["title"] == "Market liquidity"
     assert english["original_revision_id"] == original_id and english["stale"] is False
     concurrent = await asyncio.gather(
         *(
@@ -121,11 +129,16 @@ async def test_editorial_own_post_revisions_and_actor_bound_idempotency(
     assert {response.status_code for response in concurrent} == {200, 409}
     latest = (await client.get(url, headers=writer)).json()
     assert latest["version"] == 3
-    english = next(item for item in latest["revisions"] if item["language"] == "en")
-    assert english["original_revision_id"] == original_id and english["stale"] is True
-    recorded = await client.get(url + "/revisions", headers=writer)
-    assert recorded.status_code == 200 and len(recorded.json()) == 3
-    assert len({item["id"] for item in recorded.json()}) == 3
+    assert [item["language"] for item in latest["revisions"]] == ["ru"]
+    assert latest["title"] == latest["revisions"][0]["title"] == draft_input["title"]
+    assert (await client.get(url + "/revisions", headers=writer)).status_code == 404
+    cleared = await client.patch(
+        url,
+        headers=writer,
+        json={"version": 3, "language": "ru", "title": None, "text": draft_input["text"]},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["title"] is None and cleared.json()["revisions"][0]["title"] is None
 
 
 @pytest.mark.postgres
@@ -138,6 +151,7 @@ async def test_editor_link_creates_material_without_registering_a_source(
     data = {
         "language": "sr-Latn",
         "url": "https://papers.example.test/liquidity",
+        "title": "Dubina tržišta",
         "text": "Ova analiza je korisna za AELEV jer povezuje dubinu tržišta i likvidnost.",
     }
     invalid_date = await client.post(
@@ -162,6 +176,7 @@ async def test_editor_link_creates_material_without_registering_a_source(
     material = submitted.json()
     assert material["kind"] == "external" and material["attribution"] == "link"
     assert material["source_revision_id"] is None and material["source_url"] == data["url"]
+    assert material["title"] == material["revisions"][0]["title"] == data["title"]
     sources = await client.get("/api/v1/sources/external")
     assert sources.status_code == 200 and sources.json() == []
 
@@ -252,7 +267,9 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     assert listed.status_code == 200, listed.text
     development_id = str(dev_event.records[0].revision_id)
     external_id = str(external_events.records[0].revision_id)
-    assert {row["id"] for row in listed.json()} == {development_id, external_id}
+    assert [row["id"] for row in listed.json()] == [development_id]
+    manual = await client.get(_CONTENT + "/inbox", params={"view": "manual"})
+    assert [row["id"] for row in manual.json()] == [external_id]
     assert "Тело источника" not in listed.text
 
     endpoints = _CONTENT + "/from-source"
@@ -277,6 +294,7 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
 
     editorial = {
         "language": "en",
+        "title": "Comparing liquidity measures",
         "text": "This matters for AELEV because it compares liquidity measures.",
         "source_revision_id": external_id,
     }
@@ -288,6 +306,7 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     from_external = await client.post(endpoints, headers=retry_headers, json=editorial)
     assert from_external.status_code == 201, from_external.text
     assert from_external.json()["source_revision_id"] == external_id
+    assert from_external.json()["revisions"][0]["title"] == editorial["title"]
     assert "Тело источника" not in from_external.text
     async with database_sessions.begin() as session:
         await revoke_source_access(session, external.id)
@@ -296,7 +315,7 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     replay = await client.post(endpoints, headers=retry_headers, json=editorial)
     assert replay.status_code == 201 and replay.json() == from_external.json()
     reused = await client.post(
-        endpoints, headers=retry_headers, json={**editorial, "source_revision_id": str(uuid4())}
+        endpoints, headers=retry_headers, json={**editorial, "title": "A different title"}
     )
     assert reused.status_code == 409
     assert (await client.get(_CONTENT + "/inbox")).json()[0]["id"] == development_id
@@ -364,6 +383,7 @@ async def test_review_upgrade_preserves_existing_draft(postgres_schema: Settings
         assert saved["id"] == str(draft_id) and saved["version"] == 1
         assert saved["revisions"][0]["id"] == str(revision_id)
         assert saved["revisions"][0]["text"] == "Черновик до обновления."
+        assert saved["title"] is None and saved["revisions"][0]["title"] is None
         assert saved["revisions"][0]["translation_provider"] is None
         review = await client.get(url + "/review")
         assert review.status_code == 200, review.text

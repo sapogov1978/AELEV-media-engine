@@ -12,10 +12,19 @@ from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.editorial.api import build_editorial_router
+from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
+from aelev_media_engine.editorial.development_news_api import build_development_news_router
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
+from aelev_media_engine.editorial.image_api import build_image_router
+from aelev_media_engine.editorial.image_storage import (
+    ImageStorage,
+    ImageStorageSettings,
+    S3ImageStorage,
+)
 from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
+from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
 from aelev_media_engine.sources.api import build_source_router
@@ -28,8 +37,12 @@ def create_app(
     inbound_settings: InboundSettings | None = None,
     translation_provider: TranslationProvider | None = None,
     fact_check_provider: FactCheckProvider | None = None,
+    development_news_provider: DevelopmentNewsProvider | None = None,
+    image_storage: ImageStorage | None = None,
 ) -> FastAPI:
     configured = settings or Settings.from_environment()
+    storage_settings = ImageStorageSettings.from_environment() if image_storage is None else None
+    configured_storage = S3ImageStorage(storage_settings) if storage_settings is not None else None
     engine = create_engine(configured)
     sessions = create_sessions(engine)
 
@@ -38,6 +51,8 @@ def create_app(
         try:
             yield
         finally:
+            if configured_storage is not None:
+                configured_storage.close()
             await engine.dispose()
 
     app = FastAPI(
@@ -54,13 +69,18 @@ def create_app(
                 "name": "content",
                 "description": "Приём материалов, языковые версии и редакторская проверка.",
             },
+            {"name": "channels", "description": "Площадки и адреса на трёх языках."},
+            {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
+    app.include_router(build_development_news_router(sessions))
     app.include_router(build_editorial_router(sessions))
     app.include_router(build_review_router(sessions))
+    app.include_router(build_publication_router(sessions))
+    app.include_router(build_image_router(sessions, image_storage or configured_storage))
     app.include_router(
         build_inbound_router(
             sessions,
@@ -73,6 +93,7 @@ def create_app(
                 sessions,
                 translation_provider=translation_provider,
                 fact_check_provider=fact_check_provider,
+                development_news_provider=development_news_provider,
             ),
         )
     )

@@ -8,7 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -42,6 +42,7 @@ from aelev_media_engine.sources.service import (
     SourceNotFound,
     SourcePermissionDenied,
     archive_source,
+    find_confirmed_repository,
     get_source,
     reconfigure_external_source,
     reconfigure_internal_source,
@@ -69,24 +70,6 @@ def _repository_coordinates(address: str) -> tuple[str, str]:
         return github_repository_address(address)
     except SourceAdapterError:
         raise HTTPException(422, "Введите адрес публичного репозитория GitHub") from None
-
-
-async def _confirmed_repository(session: AsyncSession, owner: str, name: str) -> Source | None:
-    prefix = f"https://github.com/{owner.lower()}/{name.lower()}/blob/"
-    rows = await session.scalars(
-        select(Source)
-        .where(
-            Source.kind == SourceKind.DEVELOPMENT,
-            Source.adapter == "github",
-            Source.access == SourceAccess.PUBLIC,
-            Source.status != SourceStatus.ARCHIVED,
-            func.lower(Source.url.collate("C")).startswith(prefix, autoescape=True),
-        )
-        .limit(2)
-        .with_for_update(read=True)
-    )
-    matches = rows.all()
-    return matches[0] if len(matches) == 1 else None
 
 
 async def _resolve_repository(
@@ -215,7 +198,7 @@ def build_source_router(
             )
             if internal:
                 owner, name = _repository_coordinates(address.url)
-                existing = await _confirmed_repository(session, owner, name)
+                existing = await find_confirmed_repository(session, owner, name)
                 if existing is not None:
                     return source_view(existing)
         if internal:

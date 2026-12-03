@@ -9,8 +9,12 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstrai
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.editorial.image_api import DraftImageView, image_view
+from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.editorial.selection_models import CandidateDecision
 from aelev_media_engine.editorial.service import (
+    MAX_DRAFT_TITLE,
     DraftConflict,
     DraftNotFound,
     DraftOrigin,
@@ -19,13 +23,16 @@ from aelev_media_engine.editorial.service import (
     edit_draft,
     get_draft,
     list_drafts,
-    list_revisions,
     replay_sourced_draft,
 )
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
-from aelev_media_engine.sources.editorial import get_editorial_source, list_editorial_sources
+from aelev_media_engine.sources.editorial import (
+    decide_external_candidate,
+    get_editorial_source,
+    list_editorial_sources,
+)
 from aelev_media_engine.sources.schemas import Label, SourceKind, WebURL
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -35,7 +42,10 @@ from aelev_media_engine.sources.service import (
 
 type PageSize = Annotated[int, Query(ge=1, le=100)]
 type PageOffset = Annotated[int, Query(ge=0, le=2_147_483_647)]
-type RequestKey = Annotated[UUID | None, Header(alias="Idempotency-Key")]
+type RequestKey = Annotated[UUID | None, Header(alias="Idempotency-Key", include_in_schema=False)]
+type DraftTitle = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_DRAFT_TITLE)
+]
 type DraftText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100_000)
 ]
@@ -49,7 +59,10 @@ _INVALID_REQUEST = "Некорректный запрос к редакцион�
 class TextInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    language: Language
+    language: Language = Field(description="Язык заголовка и текста, написанных редактором.")
+    title: DraftTitle | None = Field(
+        default=None, title="Заголовок", description="Заголовок будущей публикации."
+    )
     text: DraftText
 
 
@@ -68,6 +81,11 @@ class FromSourceInput(TextInput):
 
 
 class EditInput(TextInput):
+    title: DraftTitle | None = Field(
+        default=None,
+        title="Заголовок",
+        description="Если поле пропущено, текущий заголовок сохраняется. null удаляет его.",
+    )
     version: Annotated[int, Field(ge=1)]
 
 
@@ -77,6 +95,7 @@ class DraftSummary(BaseModel):
     id: UUID
     kind: MaterialKind
     language: Language
+    title: str | None = None
     version: int
     source_revision_id: UUID | None
     source_url: str | None
@@ -91,6 +110,7 @@ class RevisionView(BaseModel):
     id: UUID
     language: Language
     number: int
+    title: str | None
     text: str
     original_revision_id: UUID | None
     translation_provider: str | None
@@ -99,6 +119,7 @@ class RevisionView(BaseModel):
 
 
 class DraftView(DraftSummary):
+    image: DraftImageView | None
     revisions: list[RevisionView]
 
 
@@ -112,6 +133,27 @@ class InboxItem(BaseModel):
     published_at: datetime | None
     expires_at: datetime | None
     can_forward: bool
+    selection_reason: str | None = Field(
+        description="Почему автоматический отбор показал материал в редакционной очереди."
+    )
+    candidate_status: Literal["pending", "accepted"] | None = Field(
+        description="Ожидается решение редактора или подготовка разрешена."
+    )
+
+
+class CandidateDecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    decision: CandidateDecision = Field(
+        description="accepted — взять в подготовку, rejected — убрать из рекомендаций."
+    )
+
+
+class CandidateDecisionView(BaseModel):
+    revision_id: UUID
+    decision: CandidateDecision
+    editor_id: UUID
+    decided_at: datetime
 
 
 def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
@@ -119,6 +161,7 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
         id=revision.id,
         language=Language(revision.language),
         number=revision.number,
+        title=revision.title,
         text=revision.text,
         original_revision_id=revision.original_revision_id,
         translation_provider=revision.translation_provider,
@@ -129,10 +172,18 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
 
 async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
     revisions = await current_revisions(session, draft.id)
-    original_id = next(item.id for item in revisions if item.language == draft.language)
+    original = next(item for item in revisions if item.language == draft.language)
+    image = await get_draft_image(session, draft.id) if draft.kind is MaterialKind.OWN else None
     return DraftView(
-        **DraftSummary.model_validate(draft).model_dump(),
-        revisions=[_revision_view(item, original_id) for item in revisions],
+        image=image_view(image) if image is not None else None,
+        **DraftSummary.model_validate(draft)
+        .model_copy(update={"title": original.title})
+        .model_dump(),
+        revisions=[
+            _revision_view(item, original.id)
+            for item in revisions
+            if item.id == original.id or item.original_revision_id == original.id
+        ],
     )
 
 
@@ -162,7 +213,10 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
     ) -> list[DraftSummary]:
         async with actor(request, bearer) as (session, principal):
             drafts = await list_drafts(session, principal, limit=limit, offset=offset)
-            return [DraftSummary.model_validate(draft) for draft in drafts]
+            return [
+                DraftSummary.model_validate(draft).model_copy(update={"title": title})
+                for draft, title in drafts
+            ]
 
     @router.post(
         "",
@@ -175,6 +229,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                     "summary": "Исходный текст",
                     "value": {
                         "language": "ru",
+                        "title": "Методы исследования рынка",
                         "text": "Готовим открытый разбор методов исследования рынка.",
                     },
                 }
@@ -190,6 +245,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 session,
                 principal,
                 language=data.language,
+                title=data.title,
                 text=data.text,
                 origin=DraftOrigin(kind=MaterialKind.OWN),
                 request_id=request_key or uuid4(),
@@ -212,6 +268,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 session,
                 principal,
                 language=data.language,
+                title=data.title,
                 text=data.text,
                 request_id=request_key or uuid4(),
                 origin=DraftOrigin(
@@ -224,19 +281,51 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
             )
             return await _draft_view(session, draft)
 
-    @router.get("/inbox", summary="Материалы из источников для разбора")
+    @router.get("/inbox", summary="Кандидаты из источников")
     async def inbox(
-        request: Request, bearer: BearerCredentials, limit: PageSize = 30, offset: PageOffset = 0
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+        view: Annotated[
+            Literal["editorial", "manual"],
+            Query(description="manual — отдельный список внешних материалов без автоотбора."),
+        ] = "editorial",
     ) -> list[InboxItem]:
         async with actor(request, bearer) as (session, principal):
             authorize(principal, Action.MANAGE_SOURCES)
-            rows = await list_editorial_sources(session, limit=limit, offset=offset)
+            rows = await list_editorial_sources(session, limit=limit, offset=offset, view=view)
             return [InboxItem.model_validate(item) for item in rows]
+
+    @router.put(
+        "/inbox/{source_revision_id:uuid}/decision",
+        summary="Принять решение по отобранному внешнему материалу",
+        openapi_extra=json_request_body(
+            CandidateDecisionInput, examples={"accept": {"value": {"decision": "accepted"}}}
+        ),
+    )
+    async def review_candidate(
+        request: Request, bearer: BearerCredentials, source_revision_id: UUID
+    ) -> CandidateDecisionView:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            data = await read_json_request(
+                request, CandidateDecisionInput, invalid_detail="Выберите решение по кандидату"
+            )
+            decision = await decide_external_candidate(
+                session, principal, source_revision_id, data.decision
+            )
+            return CandidateDecisionView(
+                revision_id=decision.revision_id,
+                decision=decision.decision,
+                editor_id=decision.editor_id,
+                decided_at=as_utc(decision.decided_at),
+            )
 
     @router.post(
         "/from-source",
         status_code=201,
         summary="Подготовить черновик по материалу из источника",
+        description="Отобранный по темам внешний материал сначала утверждает редактор.",
         openapi_extra=json_request_body(FromSourceInput),
     )
     async def from_source(
@@ -253,6 +342,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                     principal,
                     request_id=request_key,
                     language=data.language,
+                    title=data.title,
                     text=data.text,
                     revision_id=data.source_revision_id,
                     reader_impact=data.reader_impact,
@@ -274,6 +364,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 session,
                 principal,
                 language=data.language,
+                title=data.title,
                 text=data.text,
                 request_id=request_key or uuid4(),
                 origin=DraftOrigin(
@@ -310,25 +401,10 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 draft_id,
                 expected_version=data.version,
                 language=data.language,
+                title=data.title,
                 text=data.text,
+                replace_title="title" in data.model_fields_set,
             )
             return await _draft_view(session, draft)
-
-    @router.get("/{draft_id:uuid}/revisions", summary="История версий текста")
-    async def history(
-        request: Request,
-        draft_id: UUID,
-        bearer: BearerCredentials,
-        limit: PageSize = 30,
-        offset: PageOffset = 0,
-    ) -> list[RevisionView]:
-        async with actor(request, bearer) as (session, principal):
-            draft = await get_draft(session, principal, draft_id)
-            current = await current_revisions(session, draft_id)
-            original_id = next(item.id for item in current if item.language == draft.language)
-            revisions = await list_revisions(
-                session, principal, draft_id, limit=limit, offset=offset
-            )
-            return [_revision_view(item, original_id) for item in revisions]
 
     return router

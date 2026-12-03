@@ -4,7 +4,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
-from aelev_media_engine.jobs import Lease, enqueue
+from aelev_media_engine.jobs import EnqueuedJob, Lease, enqueue, utc_now
 from aelev_media_engine.worker import InvalidJobPayload
 
 FACT_CHECK_KIND = "editorial.fact_check"
@@ -17,6 +17,7 @@ class FactCheckJob:
     draft_id: UUID
     revision_id: UUID
     language: Language
+    manual: bool = False
 
 
 def parse_fact_check_job(lease: Lease) -> FactCheckJob:
@@ -29,30 +30,42 @@ def parse_fact_check_job(lease: Lease) -> FactCheckJob:
         lease.kind != FACT_CHECK_KIND
         or set(payload) != _FIELDS
         or type(version) is not int
-        or version != 1
+        or version not in {1, 2}
         or not isinstance(draft_id, str)
         or not isinstance(revision_id, str)
         or not isinstance(language, str)
     ):
         raise InvalidJobPayload(_INVALID)
     try:
-        return FactCheckJob(UUID(draft_id), UUID(revision_id), Language(language))
+        return FactCheckJob(
+            UUID(draft_id), UUID(revision_id), Language(language), manual=version == 2
+        )
     except ValueError:
         raise InvalidJobPayload(_INVALID) from None
 
 
-async def enqueue_fact_check(session: AsyncSession, draft: Draft, revision: DraftRevision) -> None:
-    if draft.kind is MaterialKind.DEVELOPMENT:
-        return
-    await enqueue(
+async def enqueue_fact_check(
+    session: AsyncSession,
+    draft: Draft,
+    revision: DraftRevision,
+    *,
+    manual: bool = False,
+    retry_of: UUID | None = None,
+) -> EnqueuedJob | None:
+    if (draft.kind is MaterialKind.DEVELOPMENT) != manual:
+        return None
+    key = str(revision.id)
+    if retry_of is not None:
+        key = f"{key}:{retry_of}"
+    return await enqueue(
         session,
         kind=FACT_CHECK_KIND,
-        idempotency_key=str(revision.id),
+        idempotency_key=key,
         payload={
-            "schema_version": 1,
+            "schema_version": 2 if manual else 1,
             "draft_id": str(draft.id),
             "revision_id": str(revision.id),
             "language": revision.language.value,
         },
-        now=revision.created_at,
+        now=utc_now() if manual else revision.created_at,
     )

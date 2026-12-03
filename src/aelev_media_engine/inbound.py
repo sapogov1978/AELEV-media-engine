@@ -24,7 +24,7 @@ from starlette.requests import ClientDisconnect
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
-from aelev_media_engine.source_polling import enqueue_due_polls
+from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
 TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -123,6 +123,7 @@ def build_inbound_router(
 ) -> APIRouter:
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
+    schedule_due = schedule_for(job_handlers)
 
     @router.post(
         "/webhooks/github",
@@ -198,7 +199,7 @@ def build_inbound_router(
                 max_seconds=settings.tick_max_seconds,
                 lease_for=_TICK_JOB_LEASE,
                 clock=clock,
-                schedule_due=enqueue_due_polls,
+                schedule_due=schedule_due,
                 checkpoint=checkpoint,
             )
             if result.timed_out:

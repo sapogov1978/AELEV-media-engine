@@ -1,0 +1,394 @@
+import asyncio
+from typing import Any, cast
+from uuid import UUID
+
+import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from conftest import run_cli
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from test_editorial_api import _author
+from test_editorial_api import editorial_client as editorial_client
+from test_editorial_images import ImageStorageFixture, _png, _upload
+from test_editorial_translation import _accept_original, _record_passed
+from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
+
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.job_models import Job
+from aelev_media_engine.publication.models import PublicationApproval
+
+pytestmark = pytest.mark.postgres
+type Sessions = async_sessionmaker[AsyncSession]
+_CHANNELS = "/api/v1/channels"
+_CONTENT = "/api/v1/content"
+_APPROVALS = "/api/v1/approvals"
+_LANGUAGES = {"ru", "en", "sr-Latn"}
+
+
+def _platform(name: str, slug: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "destinations": [
+            {"language": language, "url": f"https://{slug}.test/{language}"}
+            for language in sorted(_LANGUAGES)
+        ],
+    }
+
+
+async def _register(client: AsyncClient, data: dict[str, Any]) -> dict[str, Any]:
+    result = await client.post(_CHANNELS, headers=csrf(client), json=data)
+    assert result.status_code == 201, result.text
+    return cast(dict[str, Any], result.json())
+
+
+async def _new_draft(client: AsyncClient, text: str) -> str:
+    response = await client.post(
+        _CONTENT, headers=csrf(client), json={"language": "ru", "title": "Заголовок", "text": text}
+    )
+    assert response.status_code == 201, response.text
+    return str(response.json()["id"])
+
+
+async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str) -> dict[str, Any]:
+    url = f"{_CONTENT}/{draft_id}"
+    await _accept_original(client, sessions, url)
+    current = (await client.get(url)).json()
+    for language in ("en", "sr-Latn"):
+        result = await client.patch(
+            url,
+            headers=csrf(client),
+            json={
+                "version": current["version"],
+                "language": language,
+                "title": f"Headline {language}",
+                "text": f"Editorial text {language}",
+            },
+        )
+        assert result.status_code == 200, result.text
+        current = result.json()
+        revision = next(item for item in current["revisions"] if item["language"] == language)
+        await _record_passed(sessions, UUID(draft_id), UUID(revision["id"]))
+    review_path = f"{url}/review"
+    review = (await client.get(review_path)).json()
+    assert review["stage"] == "localized" and review["decision"] is None
+    response = await client.post(
+        review_path,
+        headers=csrf(client),
+        json={
+            "decision": "accepted",
+            "expected_version": review["version"],
+            "expected_review_token": review["review_token"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return cast(dict[str, Any], response.json())
+
+
+async def _choose(
+    client: AsyncClient, draft_id: str, version: int, platform_names: list[str]
+) -> dict[str, Any]:
+    result = await client.put(
+        f"{_APPROVALS}/{draft_id}/destinations",
+        headers=csrf(client),
+        json={"expected_version": version, "platform_names": platform_names},
+    )
+    assert result.status_code == 200, result.text
+    return cast(dict[str, Any], result.json())
+
+
+async def _confirm(client: AsyncClient, draft_id: str, token: str) -> dict[str, Any]:
+    result = await client.post(
+        f"{_APPROVALS}/{draft_id}", headers=csrf(client), json={"expected_preview_token": token}
+    )
+    assert result.status_code == 200, result.text
+    return cast(dict[str, Any], result.json())
+
+
+async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
+    editorial_client: AsyncClient, database_sessions: Sessions, migrated_schema: Settings
+) -> None:
+    client = editorial_client
+    assert (await client.get(_CHANNELS)).status_code == 401
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    assert (await client.get(_CHANNELS)).json() == []
+    author = await _author(client, "channel-author")
+    assert (await client.get(_CHANNELS, headers=author)).status_code == 403
+    first_payload = _platform("Форум редакции", "forum")
+    assert (await client.post(_CHANNELS, headers=author, json=first_payload)).status_code == 403
+    bad = {**first_payload, "destinations": first_payload["destinations"][:2]}
+    assert (await client.post(_CHANNELS, headers=csrf(client), json=bad)).status_code == 422
+    first = await _register(client, first_payload)
+    assert (
+        await client.post(_CHANNELS, headers=csrf(client), json=first_payload)
+    ).status_code == 409
+    second = await _register(client, _platform("Другая площадка", "other"))
+    assert {target["language"] for target in first["destinations"]} == _LANGUAGES
+
+    draft_ids = [
+        await _new_draft(client, text) for text in ("Первый материал.", "Второй материал.")
+    ]
+    first_approval = f"{_APPROVALS}/{draft_ids[0]}"
+    assert (await client.get(first_approval, headers=author)).status_code == 403
+    assert (
+        await client.put(
+            f"{first_approval}/destinations",
+            headers=author,
+            json={"expected_version": 0, "platform_names": [first["name"]]},
+        )
+    ).status_code == 403
+    empty = (await client.get(first_approval)).json()
+    assert empty["selection_version"] == 0 and empty["blocker"] == "choose_destinations"
+    assert set(empty["available_platform_names"]) == {first["name"], second["name"]}
+    assert empty["selected_platform_names"] == []
+    token = {"expected_preview_token": empty["preview_token"]}
+    assert (await client.post(first_approval, headers=author, json=token)).status_code == 403
+    assert (await client.post(first_approval, headers=csrf(client), json=token)).status_code == 409
+    rejected = await client.put(
+        f"{_APPROVALS}/{draft_ids[0]}/destinations",
+        headers=csrf(client),
+        json={"expected_version": 0, "platform_names": ["Отсутствующая площадка"]},
+    )
+    assert rejected.status_code == 409
+
+    decisions = {}
+    for draft_id, platform in zip(draft_ids, (first, second), strict=True):
+        waiting = await _choose(client, draft_id, 0, [platform["name"]])
+        assert waiting["blocker"] == "review_pending"
+        assert (
+            await client.put(
+                f"{_APPROVALS}/{draft_id}/destinations",
+                headers=csrf(client),
+                json={"expected_version": 0, "platform_names": []},
+            )
+        ).status_code == 409
+        text_decision = await _approve_texts(client, database_sessions, draft_id)
+        url = f"{_APPROVALS}/{draft_id}"
+        preview = (await client.get(url)).json()
+        assert preview["blocker"] is None and preview["selected_platform_names"] == [
+            platform["name"]
+        ]
+        assert {target["destination_id"] for target in preview["targets"]} == {
+            target["id"] for target in platform["destinations"]
+        }
+        for target in preview["targets"]:
+            version = text_decision["languages"][target["language"]]
+            assert target["revision_id"] == version["revision_id"]
+            assert target["report_id"] == version["report"]["id"]
+            assert target["mode"] == "manual"
+            language = target["language"]
+            assert preview["languages"][language]["text"] == version["text"]
+            assert preview["languages"][language]["title"] == version["title"]
+        async with database_sessions() as session:
+            jobs = list(await session.scalars(select(Job.id).order_by(Job.id)))
+        attempt, repeat = await asyncio.gather(
+            _confirm(client, draft_id, preview["preview_token"]),
+            _confirm(client, draft_id, preview["preview_token"]),
+        )
+        assert attempt == repeat and attempt["current"]
+        assert attempt["review_id"] == text_decision["decision"]["id"]
+        assert attempt["targets"] == preview["targets"]
+        decisions[draft_id] = attempt
+        async with database_sessions() as session:
+            assert list(await session.scalars(select(Job.id).order_by(Job.id))) == jobs
+
+    async with database_sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(PublicationApproval)) == 2
+
+    reopened_app = create_app(migrated_schema)
+    async with (
+        reopened_app.router.lifespan_context(reopened_app),
+        AsyncClient(
+            transport=ASGITransport(app=reopened_app),
+            base_url="https://editorial.test",
+            cookies=client.cookies,
+        ) as reopened,
+    ):
+        for draft_id, platform in zip(draft_ids, (first, second), strict=True):
+            restored = await reopened.get(f"{_APPROVALS}/{draft_id}")
+            assert restored.status_code == 200
+            assert restored.json()["selected_platform_names"] == [platform["name"]]
+            assert restored.json()["approval"] == decisions[draft_id]
+
+
+async def test_route_selection_and_text_changes_require_new_approval(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform_input = _platform("Площадка с изменениями", "mutable")
+    platform = await _register(client, platform_input)
+    draft_id = await _new_draft(client, "Материал для согласования.")
+    await _approve_texts(client, database_sessions, draft_id)
+    preview = await _choose(client, draft_id, 0, [platform["name"]])
+    original = await _confirm(client, draft_id, preview["preview_token"])
+    updated = {**platform_input, "expected_version": 1}
+    updated["destinations"][0] = {**updated["destinations"][0], "enabled": False}
+    result = await client.put(f"{_CHANNELS}/{platform['id']}", headers=csrf(client), json=updated)
+    assert result.status_code == 200 and result.json()["version"] == 2
+    assert (
+        await client.put(f"{_CHANNELS}/{platform['id']}", headers=csrf(client), json=updated)
+    ).status_code == 409
+
+    url = f"{_APPROVALS}/{draft_id}"
+    refreshed = (await client.get(url)).json()
+    assert refreshed["approval"]["id"] == original["id"] and not refreshed["approval"]["current"]
+    assert len(refreshed["targets"]) == 2 and len(original["targets"]) == 3
+    assert (
+        await client.post(
+            url, headers=csrf(client), json={"expected_preview_token": preview["preview_token"]}
+        )
+    ).status_code == 409
+    second = await _confirm(client, draft_id, refreshed["preview_token"])
+    assert second["id"] != original["id"]
+    removed = await _choose(client, draft_id, 1, [])
+    assert removed["blocker"] == "choose_destinations" and not removed["approval"]["current"]
+    restored = await _choose(client, draft_id, 2, [platform["name"]])
+    assert restored["selection_version"] == 3 and not restored["approval"]["current"]
+    third = await _confirm(client, draft_id, restored["preview_token"])
+    assert third["id"] != second["id"]
+
+    platform_url = f"{_CHANNELS}/{platform['id']}"
+    disabled = await client.put(
+        platform_url,
+        headers=csrf(client),
+        json={**updated, "expected_version": 2, "enabled": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+    unavailable = (await client.get(url)).json()
+    assert unavailable["blocker"] == "unavailable_platforms"
+    assert unavailable["unavailable_platform_names"] == [platform["name"]]
+    assert unavailable["available_platform_names"] == []
+    assert not unavailable["approval"]["current"]
+    reactivated = await client.put(
+        platform_url, headers=csrf(client), json={**updated, "expected_version": 3}
+    )
+    assert reactivated.status_code == 200, reactivated.text
+    preview_again = (await client.get(url)).json()
+    assert preview_again["blocker"] is None and not preview_again["approval"]["current"]
+    fourth = await _confirm(client, draft_id, preview_again["preview_token"])
+    assert fourth["id"] != third["id"]
+
+    draft_url = f"{_CONTENT}/{draft_id}"
+    current_draft = (await client.get(draft_url)).json()
+    changed = await client.patch(
+        draft_url,
+        headers=csrf(client),
+        json={
+            "version": current_draft["version"],
+            "language": "en",
+            "text": "Changed publication.",
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    stale = (await client.get(url)).json()
+    assert stale["blocker"] == "review_pending" and not stale["approval"]["current"]
+    assert stale["approval"]["targets"] == fourth["targets"]
+
+
+async def test_new_fact_check_invalidates_the_exact_publication_approval(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = await _register(client, _platform("Редакционная площадка", "forum"))
+    draft_id = await _new_draft(client, "Материал для проверки.")
+    await _approve_texts(client, database_sessions, draft_id)
+    preview = await _choose(client, draft_id, 0, [platform["name"]])
+    approved = await _confirm(client, draft_id, preview["preview_token"])
+
+    await _record_passed(
+        database_sessions, UUID(draft_id), UUID(preview["languages"]["en"]["revision_id"])
+    )
+    path = f"{_APPROVALS}/{draft_id}"
+    updated = (await client.get(path)).json()
+    assert updated["languages"]["en"]["report_id"] != preview["languages"]["en"]["report_id"]
+    assert updated["blocker"] == "review_pending"
+    assert updated["approval"]["targets"] == approved["targets"]
+    assert not updated["approval"]["current"]
+    assert (
+        await client.post(
+            path, headers=csrf(client), json={"expected_preview_token": preview["preview_token"]}
+        )
+    ).status_code == 409
+
+
+async def test_publication_migration_preserves_review_and_refuses_to_discard_approval(
+    editorial_client: AsyncClient, database_sessions: Sessions, migrated_schema: Settings
+) -> None:
+    revision = "0017_publication_targets"
+    scripts = ScriptDirectory.from_config(Config("alembic.ini"))
+    migration = scripts.get_revision(revision)
+    assert migration is not None and isinstance(migration.down_revision, str)
+    previous = migration.down_revision
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    draft_id = await _new_draft(client, "Публикация существовала до миграции.")
+    await _approve_texts(client, database_sessions, draft_id)
+    review_path = f"{_CONTENT}/{draft_id}/review"
+    review = (await client.get(review_path)).json()
+    run_cli(migrated_schema, "alembic", "downgrade", previous)
+
+    run_cli(migrated_schema, "alembic", "upgrade", revision)
+    assert (await client.get(_CHANNELS)).json() == []
+    assert (await client.get(review_path)).json() == review
+    run_cli(migrated_schema, "alembic", "downgrade", previous)
+    assert (await client.get(review_path)).json() == review
+
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    platform = await _register(client, _platform("Редакционная площадка", "forum"))
+    preview = await _choose(client, draft_id, 0, [platform["name"]])
+    approved = await _confirm(client, draft_id, preview["preview_token"])
+    with pytest.raises(AssertionError, match="Downgrade would discard publication"):
+        run_cli(migrated_schema, "alembic", "downgrade", previous)
+    assert (await client.get(f"{_APPROVALS}/{draft_id}")).json()["approval"] == approved
+
+
+async def test_changing_an_image_invalidates_the_exact_publication_approval(
+    migrated_schema: Settings, database_sessions: Sessions
+) -> None:
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        platform = await _register(client, _platform("Площадка с изображениями", "images"))
+        draft_id = await _new_draft(client, "Публикуем текст и изображение.")
+        url = f"{_CONTENT}/{draft_id}"
+        attached = await _upload(client, url, csrf(client), _png("blue"), 1)
+        assert attached.status_code == 200, attached.text
+        await _approve_texts(client, database_sessions, draft_id)
+        preview = await _choose(client, draft_id, 0, [platform["name"]])
+        assert preview["image"] == attached.json()["image"]
+        approved = await _confirm(client, draft_id, preview["preview_token"])
+        assert approved["image_id"] == preview["image"]["id"]
+
+        replacement = await _upload(
+            client, url, csrf(client), _png("red"), preview["draft_version"]
+        )
+        assert replacement.status_code == 200, replacement.text
+        approval_path = f"{_APPROVALS}/{draft_id}"
+        result = await client.post(
+            approval_path,
+            headers=csrf(client),
+            json={
+                "expected_preview_token": preview["preview_token"],
+            },
+        )
+        assert result.status_code == 409
+        refreshed = (await client.get(approval_path)).json()
+        assert refreshed["image"] == replacement.json()["image"]
+        assert refreshed["approval"]["image_id"] == approved["image_id"]
+        assert refreshed["approval"]["current"] is False

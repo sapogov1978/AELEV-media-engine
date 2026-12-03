@@ -2,11 +2,15 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.editorial.fact_check import (
+    ManualFactCheckStatus,
+    request_development_fact_check,
+)
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import (
     LanguageReviewState,
@@ -64,6 +68,7 @@ class FactCheckReportView(BaseModel):
 
 class LanguageReviewView(BaseModel):
     revision_id: UUID | None
+    title: str | None
     text: str | None
     state: LanguageReviewState
     report: FactCheckReportView | None
@@ -95,25 +100,25 @@ class EditorialReviewView(BaseModel):
 
 
 def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
+    languages = {}
+    for language, item in snapshot.languages.items():
+        revision = item.revision if item.state is not LanguageReviewState.STALE else None
+        languages[language] = LanguageReviewView(
+            revision_id=revision.id if revision is not None else None,
+            title=revision.title if revision is not None else None,
+            text=revision.text if revision is not None else None,
+            state=item.state,
+            report=(
+                FactCheckReportView.model_validate(item.report) if item.report is not None else None
+            ),
+        )
     return EditorialReviewView(
         draft_id=snapshot.draft.id,
         version=snapshot.draft.version,
         review_token=snapshot.review_token,
         original_language=snapshot.draft.language,
         stage=snapshot.stage,
-        languages={
-            language: LanguageReviewView(
-                revision_id=item.revision.id if item.revision is not None else None,
-                text=item.revision.text if item.revision is not None else None,
-                state=item.state,
-                report=(
-                    FactCheckReportView.model_validate(item.report)
-                    if item.report is not None
-                    else None
-                ),
-            )
-            for language, item in snapshot.languages.items()
-        },
+        languages=languages,
         original_decision=(
             DecisionView.model_validate(snapshot.original_decision)
             if snapshot.original_decision is not None
@@ -180,6 +185,33 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                     reason=data.reason,
                 )
                 return _review_view(snapshot)
+        except AuthorizationError as error:
+            raise HTTPException(403, str(error)) from None
+        except DraftConflict as error:
+            raise HTTPException(409, str(error)) from None
+        except DraftNotFound as error:
+            raise HTTPException(404, str(error)) from None
+
+    @router.post(
+        "/{draft_id:uuid}/fact-check",
+        status_code=202,
+        summary="Проверить факты новости разработки",
+        description=(
+            "Ставит проверку текущего оригинала в очередь. "
+            "Отчёт доступен при просмотре согласования той же новости."
+        ),
+    )
+    async def start_fact_check(
+        request: Request, response: Response, draft_id: UUID, bearer: BearerCredentials
+    ) -> dict[str, ManualFactCheckStatus]:
+        try:
+            async with sessions.begin() as session:
+                _, principal = await require_api_session(
+                    session, request, bearer, now=utc_now(), mutation=True
+                )
+                status = await request_development_fact_check(session, principal, draft_id)
+                response.headers["Location"] = f"/api/v1/content/{draft_id}/review"
+                return {"status": status}
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
         except DraftConflict as error:

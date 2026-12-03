@@ -163,9 +163,10 @@ async def test_signed_tick_writes_versioned_translations_only_after_approval(
         assert received.model_dump() == {
             "source_language": Language.RU,
             "target_language": received.target_language,
+            "title": None,
             "text": _ORIGINAL_TEXT,
-            "schema_version": 1,
-            "prompt_version": "v1",
+            "schema_version": 2,
+            "prompt_version": "v3",
         }
 
     ready = (await client.get(url)).json()
@@ -188,7 +189,7 @@ async def test_signed_tick_writes_versioned_translations_only_after_approval(
         },
     )
     assert edited.status_code == 200, edited.text
-    assert sum(item["stale"] for item in edited.json()["revisions"]) == 2
+    assert [item["language"] for item in edited.json()["revisions"]] == ["ru"]
     assert len(await _jobs_for(database_sessions, draft["id"])) == 2
     assert await _process(client) == 0
     assert len(translator.requests) == 2

@@ -584,3 +584,72 @@ async def test_changing_source_url_restarts_import_and_revokes_old_content_acces
                 SourceOperation.MODEL,
                 source_revision_id=historical.id,
             )
+
+
+@pytest.mark.postgres
+async def test_cli_sets_specific_development_analysis_permission(
+    migrated_schema: Settings,
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    repository = "https://github.com/AELEV/Public-Component"
+    principal = await editor_principal(editor_client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await register_source(
+            session,
+            SourceDraft(
+                kind=SourceKind.DEVELOPMENT,
+                adapter="github",
+                external_id="working-example",
+                display_name="Example",
+                url=f"{repository}/blob/main/CHANGELOG.md",
+            ),
+            principal=principal,
+        )
+        await update_source(
+            session,
+            source.id,
+            SourceUpdate(access=SourceAccess.PUBLIC, permissions=frozenset({SourceOperation.VIEW})),
+            principal,
+        )
+    args = ("aelev_media_engine", "source-analysis", "internal", repository, "--editor", "owner")
+    assert json.loads(run_cli(migrated_schema, *args, "--allow"))["analysis_allowed"]
+    assert json.loads(run_cli(migrated_schema, *args, "--allow"))["analysis_allowed"]
+    async with database_sessions() as session:
+        current = await get_source(session, source.id)
+        assert current.status == SourceStatus.CANDIDATE
+        assert set(current.permissions) == {"view", "store", "model"}
+        version = current.policy_version
+
+    assert not json.loads(run_cli(migrated_schema, *args, "--deny"))["analysis_allowed"]
+    async with database_sessions() as session:
+        current = await get_source(session, source.id)
+        assert set(current.permissions) == {"view", "store"}
+        assert current.policy_version == version + 1
+        audit = await session.get(SourceHistory, (source.id, current.policy_version))
+        assert audit is not None and audit.actor_id == principal.actor_id
+
+
+@pytest.mark.postgres
+async def test_cli_sets_external_analysis_for_the_registered_address(
+    migrated_schema: Settings,
+    editor_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    source = await _register(editor_client, database_sessions, "editorial-feed")
+    await _confirm(editor_client, database_sessions, source.id, SourceOperation.VIEW)
+    response = run_cli(
+        migrated_schema,
+        "aelev_media_engine",
+        "source-analysis",
+        "external",
+        source.url,
+        "--editor",
+        "owner",
+        "--allow",
+    )
+    assert json.loads(response)["analysis_allowed"] is True
+    async with database_sessions() as session:
+        current = await get_source(session, source.id)
+        assert current.status == SourceStatus.ACTIVE
+        assert set(current.permissions) == {"view", "store", "model"}

@@ -4,7 +4,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
-from conftest import editor_principal
+from conftest import accept_screened_candidate, editor_principal
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -239,7 +239,10 @@ async def test_imported_post_uses_editor_text_and_rechecks_model_rights(
             ),
         )
         source_id = source.id
+        source_policy = source.policy_version
     await _tick(client, succeeded=1)
+    revision_id = imported.records[0].revision_id
+    await accept_screened_candidate(client, database_sessions, revision_id, source_policy)
     created = await client.post(
         _CONTENT + "/from-source",
         headers=csrf(client),
@@ -279,8 +282,9 @@ async def test_imported_post_uses_editor_text_and_rechecks_model_rights(
         assert request.model_dump(mode="json") == {
             "language": "ru",
             "text": _COMMENT,
-            "schema_version": 1,
-            "prompt_version": "v1",
+            "title": None,
+            "schema_version": 2,
+            "prompt_version": "v2",
         }
     url = f"{_CONTENT}/{created.json()['id']}/review"
     report = (await client.get(url)).json()["languages"]["ru"]["report"]
@@ -343,3 +347,98 @@ async def test_expired_lease_blocks_second_fact_check_call(
     assert not checker.checks
     review = (await fact_client.get(f"{_CONTENT}/{created.json()['id']}/review")).json()
     assert review["languages"]["ru"]["report"] is None
+
+
+async def test_news_fact_check_requires_an_editor_request_and_current_source_permission(
+    fact_client: AsyncClient,
+    checker: Checker,
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    client = fact_client
+    editor = await editor_principal(client, database_sessions)
+    changelog = "https://github.com/aelev/example/blob/main/CHANGELOG.md"
+    model_permissions = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
+    async with database_sessions.begin() as session:
+        source = await register_source(
+            session,
+            SourceDraft(
+                kind=SourceKind.DEVELOPMENT,
+                adapter="github",
+                url=changelog,
+                display_name="AELEV Example",
+                external_id="106",
+            ),
+            principal=editor,
+        )
+        source_id = source.id
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(access=SourceAccess.PUBLIC, permissions=model_permissions),
+            editor,
+        )
+        await set_source_enabled(session, source_id, True, editor, kind=SourceKind.DEVELOPMENT)
+        observed = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source_id,
+                records=(
+                    SourceImportEvent(
+                        external_id="latest-release",
+                        revision="v1",
+                        url=changelog.replace("/main/", f"/{'a' * 40}/") + "#L5-L8",
+                        published_at=utc_now(),
+                        text="Исходная строка ченджлога.",
+                    ),
+                ),
+            ),
+        )
+
+    await _tick(client, succeeded=1)
+    text = "Пользователь получает рассчитанные значения."
+    created = await client.post(
+        f"{_CONTENT}/from-source",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "text": text,
+            "reader_impact": text,
+            "source_revision_id": str(observed.records[0].revision_id),
+        },
+    )
+    assert created.status_code == 201, created.text
+    draft_url = f"{_CONTENT}/{created.json()['id']}"
+    check_url = draft_url + "/fact-check"
+    review_url = draft_url + "/review"
+    await _tick(client, succeeded=0)
+    assert checker.searches == []
+    assert (await client.get(review_url)).json()["languages"]["ru"]["state"] == "optional"
+
+    assert (await client.post(check_url)).status_code == 403
+    async with database_sessions.begin() as session:
+        await update_source(
+            session,
+            source_id,
+            SourceUpdate(permissions=frozenset({SourceOperation.STORE})),
+            editor,
+        )
+    rejected = await client.post(check_url, headers=csrf(client))
+    assert rejected.status_code == 409
+    await _tick(client, succeeded=0)
+
+    async with database_sessions.begin() as session:
+        await update_source(session, source_id, SourceUpdate(permissions=model_permissions), editor)
+    for _ in range(2):
+        requested = await client.post(check_url, headers=csrf(client))
+        assert requested.status_code == 202 and requested.json()["status"] == "queued"
+        assert requested.headers["Location"] == review_url
+
+    await _tick(client, succeeded=1)
+    assert [request.text for request in checker.searches] == [text]
+    assert [request.text for request in checker.checks] == [text]
+    reviewed = (await client.get(review_url)).json()["languages"]["ru"]
+    assert reviewed["report"]["verdict"] == "passed"
+    assert reviewed["report"]["evidence"][0]["url"] == _EVIDENCE_URL
+    completed = await client.post(check_url, headers=csrf(client))
+    assert completed.status_code == 202 and completed.json()["status"] == "completed"
+    await _tick(client, succeeded=0)

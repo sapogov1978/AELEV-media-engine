@@ -14,7 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.editorial.model_admission import record_model_admission
 from aelev_media_engine.editorial.models import Language
-from aelev_media_engine.editorial.service import MAX_DRAFT_TEXT, save_generated_translation
+from aelev_media_engine.editorial.service import (
+    MAX_DRAFT_TEXT,
+    MAX_DRAFT_TITLE,
+    save_generated_translation,
+)
 from aelev_media_engine.editorial.translation_input import translation_input
 from aelev_media_engine.editorial.translation_jobs import parse_translation_job
 from aelev_media_engine.jobs import Lease, utc_now
@@ -40,14 +44,22 @@ type TranslationText = Annotated[
 ]
 
 
+type TranslationTitle = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_DRAFT_TITLE),
+    AfterValidator(_valid_text),
+]
+
+
 class TranslationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
 
     source_language: Language
     target_language: Language
+    title: TranslationTitle | None = Field(default=None, repr=False)
     text: TranslationText = Field(repr=False)
-    schema_version: Literal[1] = 1
-    prompt_version: Literal["v1"] = "v1"
+    schema_version: Literal[2] = 2
+    prompt_version: Literal["v3"] = "v3"
 
 
 class TranslationResult(BaseModel):
@@ -60,6 +72,7 @@ class TranslationResult(BaseModel):
     )
 
     target_language: Language
+    title: TranslationTitle | None = Field(default=None, repr=False)
     text: TranslationText = Field(repr=False)
 
 
@@ -92,6 +105,7 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
             request = TranslationRequest(
                 source_language=source.source_language,
                 target_language=source.target_language,
+                title=source.title,
                 text=source.text,
             )
             if not await record_model_admission(
@@ -118,6 +132,8 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
             raise TranslationProviderError("Некорректный ответ поставщика перевода") from None
         if result.target_language is not request.target_language:
             raise TranslationProviderError("Поставщик вернул перевод на другой язык")
+        if (result.title is None) != (request.title is None):
+            raise TranslationProviderError("Поставщик неверно перевёл заголовок")
 
         async def apply(session: AsyncSession, lease: Lease) -> None:
             current = await translation_input(session, job, lock=True)
@@ -129,6 +145,7 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
                 session,
                 job,
                 author_id=current.author_id,
+                title=result.title,
                 text=result.text,
                 job_id=lease.job_id,
                 provider=provider_id,
