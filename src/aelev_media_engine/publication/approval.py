@@ -19,7 +19,10 @@ from aelev_media_engine.editorial.service import (
     check_external_freshness,
 )
 from aelev_media_engine.jobs import as_utc, utc_now
-from aelev_media_engine.publication.automatic_content import automatic_delivery_request
+from aelev_media_engine.publication.automatic_content import (
+    automatic_delivery_request,
+    publication_source,
+)
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.models import (
@@ -139,6 +142,7 @@ def _supports_automatic_route(
         title=revision.title,
         text=revision.text,
         image=image,
+        source=publication_source(review.draft),
     )
     return adapter.permits_target(request) and adapter.supports_content(request)
 
@@ -295,6 +299,7 @@ async def _preview(
     }
     image = await get_draft_image(session, draft.id)
     attachment = image_view(image) if image is not None else None
+    source_material = publication_source(draft)
     available_automatic_routes = await _automatic_route_options(
         session, automatic_adapter_keys, review, attachment, automatic_adapters
     )
@@ -330,6 +335,8 @@ async def _preview(
         snapshot += (str(attachment.id),)
     if draft.source_revision_id is not None:
         snapshot += (source.version,)
+    if source_material is not None:
+        snapshot += (source_material.model_dump(mode="json"),)
     token = sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     latest = await session.scalar(
         select(PublicationApproval)
@@ -361,6 +368,7 @@ async def _preview(
         unavailable_platform_names=unavailable_names,
         languages=languages,
         image=attachment,
+        source=source_material,
         targets=targets,
         blocker=blocker,
         preview_token=token,
@@ -493,7 +501,9 @@ async def approve(
         automatic_adapters=automatic_adapters,
     )
     if preview.preview_token != expected_preview_token:
-        raise PublicationConflict("Тексты или назначения изменились. Перечитайте предпросмотр.")
+        raise PublicationConflict(
+            "Тексты, источник или назначения изменились. Перечитайте предпросмотр."
+        )
     if preview.blocker == "source_unavailable":
         raise PublicationConflict("Источник недоступен или Telegram ограничивает пересылку")
     if preview.blocker == "duplicate_destinations":

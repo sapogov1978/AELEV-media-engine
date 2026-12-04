@@ -214,6 +214,25 @@ async def test_transport_blocks_unsupported_method_raw_send_and_unbound_credenti
     vault.resolve.assert_not_awaited()
 
 
+@pytest.mark.parametrize("method", ["editMessageText", "editMessageCaption", "editMessageMedia"])
+async def test_publication_transport_cannot_edit_a_live_post(
+    wire: Wire, vault: AsyncMock, method: str
+) -> None:
+    reference = CredentialReference(uuid4(), _SCOPE, TELEGRAM_BOT_ORIGIN)
+    result = await call_telegram_bot(
+        cast(TelegramMethod, method),
+        {"chat_id": -1000000000010, "message_id": 5, "text": "Уточнение"},
+        scope=_SCOPE,
+        credential=reference,
+        vault=vault,
+        sessions=async_sessionmaker(),
+        attempt_id=uuid4(),
+    )
+    assert result is None
+    assert not wire.resolutions and not wire.dials
+    vault.resolve.assert_not_awaited()
+
+
 async def test_telegram_checks_dns_before_decrypting_and_blocks_revoked_token(
     wire: Wire, vault: AsyncMock
 ) -> None:

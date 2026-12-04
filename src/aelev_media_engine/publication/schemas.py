@@ -169,6 +169,13 @@ class PublicationText(BaseModel):
     report_id: UUID | None
 
 
+class PublicationSource(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+    attribution: Literal["link", "forward"] | None
+
+
 class PublicationPreview(BaseModel):
     draft_id: UUID
     draft_version: int
@@ -178,6 +185,7 @@ class PublicationPreview(BaseModel):
     unavailable_platform_names: list[str]
     languages: dict[Language, PublicationText]
     image: DraftImageView | None
+    source: PublicationSource | None
     targets: list[Target]
     blocker: ApprovalBlock | None
     preview_token: str

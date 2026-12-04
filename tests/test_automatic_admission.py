@@ -18,6 +18,7 @@ from test_publication_targets import (
 )
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
@@ -284,6 +285,65 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
     assert (
         await client.put(pause_url, headers=csrf(client), json={"paused": False})
     ).status_code == 200
+
+    original_url = "https://t.me/testmarket/42"
+    external = await client.post(
+        "/api/v1/content/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "text": "Редакционный комментарий.",
+            "url": original_url,
+            "published_at": now.isoformat(),
+        },
+    )
+    assert external.status_code == 201, external.text
+    external_id = UUID(external.json()["id"])
+    await _approve_texts(client, database_sessions, str(external_id))
+    async with database_sessions.begin() as session:
+        chosen = await set_selection(
+            session,
+            editor,
+            external_id,
+            selection(english_id).model_copy(update={"expected_version": 0}),
+            automatic_adapter_keys=_ADAPTER_KEYS,
+        )
+        external_approval = await approve(
+            session,
+            editor,
+            external_id,
+            expected_preview_token=chosen.preview_token,
+            automatic_adapter_keys=_ADAPTER_KEYS,
+        )
+    scheduled = await client.put(
+        f"/api/v1/distribution/{external_id}/schedule",
+        headers=csrf(client),
+        json={"approval_id": str(external_approval.id)},
+    )
+    assert scheduled.status_code == 200, scheduled.text
+    external_intent = AutomaticDeliveryIntent(
+        id=uuid4(),
+        draft_id=external_id,
+        approval_id=external_approval.id,
+        destination_id=english_id,
+        route_id=route.id,
+        destination_url=english["url"],
+    )
+    async with database_sessions.begin() as session:
+        allowed = await admit_automatic_delivery(
+            session,
+            external_intent,
+            attempt_id=uuid4(),
+            now=now,
+            automatic_adapter_keys=_ADAPTER_KEYS,
+        )
+        assert allowed.request.source_url == original_url
+        assert allowed.request.source_attribution == "link"
+        external_draft = await session.get_one(Draft, external_id)
+        external_draft.source_url = "https://t.me/testmarket/43"
+    with pytest.raises(PublicationConflict, match="действующего согласования"):
+        await admit(external_intent)
+
     async with database_sessions.begin() as session:
         actor = await session.get_one(Actor, editor.actor_id)
         actor.enabled = False

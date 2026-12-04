@@ -1,4 +1,3 @@
-from typing import Literal
 from uuid import UUID
 
 from aelev_media_engine.editorial.image_api import DraftImageView
@@ -6,6 +5,18 @@ from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
+from aelev_media_engine.publication.schemas import PublicationSource
+
+
+def publication_source(draft: Draft) -> PublicationSource | None:
+    if draft.source_url is None:
+        return None
+    if draft.kind is MaterialKind.EXTERNAL:
+        return PublicationSource(
+            url=draft.source_url,
+            attribution="forward" if draft.attribution == "forward" else "link",
+        )
+    return PublicationSource(url=draft.source_url, attribution=None)
 
 
 def automatic_delivery_request(
@@ -16,10 +27,8 @@ def automatic_delivery_request(
     title: str | None,
     text: str,
     image: DraftImageView | None,
+    source: PublicationSource | None,
 ) -> AutomaticDeliveryRequest:
-    source_attribution: Literal["link", "forward"] | None = None
-    if draft.kind is MaterialKind.EXTERNAL:
-        source_attribution = "forward" if draft.attribution == "forward" else "link"
     return AutomaticDeliveryRequest(
         attempt_id=attempt_id,
         route_id=route.id,
@@ -30,7 +39,7 @@ def automatic_delivery_request(
         title=title,
         text=text,
         image=image,
-        source_url=draft.source_url,
-        source_attribution=source_attribution,
+        source_url=source.url if source is not None else None,
+        source_attribution=source.attribution if source is not None else None,
         editorial_tag=DEFAULT_DEVELOPMENT_TAG if draft.kind is MaterialKind.DEVELOPMENT else None,
     )
