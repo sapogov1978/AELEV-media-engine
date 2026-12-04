@@ -206,6 +206,21 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         started = (await client.get(result_path)).json()
         assert len(started) == 1 and started[0]["attempt_state"] == "accepted"
         sent_id = started[0]["attempt_id"]
+
+        async def recorded_automatic_state() -> str:
+            plan = (await client.get("/api/v1/content/media-plan")).json()
+            return str(
+                next(
+                    target["state"]
+                    for day in plan["days"]
+                    for entry in day["entries"]
+                    if entry["draft_id"] == draft_id
+                    for target in entry["destinations"]
+                    if target["attempt_id"] == sent_id
+                )
+            )
+
+        assert await recorded_automatic_state() == "accepted"
         move_started = {
             "approval_id": approval_id,
             "scheduled_at": (utc_now() + timedelta(hours=2)).isoformat(),
@@ -224,6 +239,7 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         published = (await client.get(result_path)).json()
         assert len(published) == 1 and published[0]["attempt_state"] == "published"
         assert published[0]["attempt_id"] == sent_id
+        assert await recorded_automatic_state() == "published"
         assert len(publisher.checked) == 1 and len(publisher.sent) == 1
         response = await client.put(schedule_path, headers=csrf(client), json=move_started)
         assert response.status_code == 409 and "уже начался" in response.json()["detail"]

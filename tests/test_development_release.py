@@ -108,6 +108,11 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     assert "пяти репозиториев" in incomplete.json()["detail"]
     incomplete_queue = (await client.get(queue_url)).json()
     assert not incomplete_queue["history_ready"] and incomplete_queue["blocked_by"] is None
+    plan_url = "/api/v1/content/media-plan"
+    incomplete_plan = (await client.get(plan_url)).json()
+    assert {item["blocker"] for item in incomplete_plan["unscheduled"]} == {
+        "development_import_pending"
+    }
 
     async with database_sessions.begin() as session:
         await import_source_batch(
@@ -128,6 +133,8 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     assert before_screening["history_ready"]
     assert before_screening["blocked_by"]["source_revision_id"] == str(revisions[0])
     assert before_screening["blocked_by"]["state"] == "preparation_pending"
+    blocked_plan = (await client.get(plan_url)).json()
+    assert {item["blocker"] for item in blocked_plan["unscheduled"]} == {"development_head_pending"}
     await _tick(client)
     proposals_url = "/api/v1/content/development-proposals"
     proposals = (await client.get(proposals_url)).json()
@@ -176,6 +183,12 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     assert reviewed["items"][1]["state"] == "rejected"
     assert reviewed["blocked_by"]["source_revision_id"] == str(revisions[2])
 
+    first_day, second_day, *_ = (await client.get(plan_url)).json()["days"]
+    assert first_day["development"] == {"limit": 1, "used": 0, "forecast": 1}
+    assert second_day["development"] == {"limit": 1, "used": 0, "forecast": 1}
+    assert first_day["entries"][0]["source_revision_id"] == str(revisions[2])
+    assert second_day["entries"][0]["source_revision_id"] == str(revisions[3])
+
     started_at = utc_now()
     monkeypatch.setattr(development_queue, "utc_now", lambda: started_at)
     earlier, later = await asyncio.gather(
@@ -193,6 +206,10 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     release_queue = (await client.get(queue_url)).json()
     assert release_queue["items"][2]["state"] == "release_started"
     assert release_queue["blocked_by"]["source_revision_id"] == str(revisions[3])
+    first_day, second_day, *_ = (await client.get(plan_url)).json()["days"]
+    assert first_day["development"] == {"limit": 1, "used": 1, "forecast": 0}
+    assert first_day["entries"][0]["timing"] == "started"
+    assert second_day["entries"][0]["timing"] == "forecast"
 
     monkeypatch.setattr(development_queue, "utc_now", lambda: started_at + timedelta(days=1))
     assert (await client.post(first["sr-Latn"], headers=csrf(client))).status_code == 200

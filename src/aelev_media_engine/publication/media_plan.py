@@ -1,0 +1,508 @@
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
+from aelev_media_engine.editorial.service import external_expires_at
+from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.approval import get_preview
+from aelev_media_engine.publication.automatic_models import (
+    AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
+)
+from aelev_media_engine.publication.development_queue import (
+    PendingDevelopmentNews,
+    pending_development_news,
+)
+from aelev_media_engine.publication.models import (
+    DELIVERY_CONTROL_ID,
+    DevelopmentRelease,
+    ExternalRelease,
+    ManualDeliveryAttempt,
+    PublicationApproval,
+    PublicationDeliveryControl,
+    PublicationSchedule,
+)
+from aelev_media_engine.publication.schemas import ApprovalBlock, Target
+from aelev_media_engine.security.access import Action, Principal, authorize
+from aelev_media_engine.sources.service import active_development_sources, development_history_ready
+
+_DAYS = 14
+type PlanTiming = Literal["started", "scheduled", "forecast"]
+type PlanBlock = (
+    ApprovalBlock
+    | Literal[
+        "approval_stale",
+        "paused",
+        "missing_source_date",
+        "development_import_pending",
+        "development_head_pending",
+        "source_not_current",
+        "quota_unavailable",
+        "expires_before_slot",
+    ]
+)
+type DeliveryState = Literal[
+    "pending", "started", "published", "cancelled", "absent", "reserved", "accepted", "unknown"
+]
+
+
+class PlanDestination(BaseModel):
+    destination_id: UUID
+    platform: str
+    language: Language
+    url: str
+    mode: Literal["manual", "automatic"]
+    state: DeliveryState = "pending"
+    attempt_id: UUID | None = None
+    started_at: datetime | None = None
+    publication_url: str | None = None
+    provider_post_id: str | None = None
+
+
+class PlanEntry(BaseModel):
+    draft_id: UUID
+    kind: MaterialKind
+    approval_id: UUID
+    timing: PlanTiming | None = None
+    scheduled_at: datetime | None = None
+    started_at: datetime | None = None
+    source_revision_id: UUID | None = None
+    source_published_at: datetime | None = None
+    expires_at: datetime | None = None
+    blocker: PlanBlock | None = None
+    destinations: list[PlanDestination]
+
+
+class PlanQuota(BaseModel):
+    limit: int
+    used: int = 0
+    forecast: int = 0
+
+
+class PlanDay(BaseModel):
+    date: date
+    development: PlanQuota
+    external: PlanQuota
+    entries: list[PlanEntry] = Field(default_factory=list)
+
+
+class MediaPlan(BaseModel):
+    timezone: str
+    as_of: datetime
+    paused: bool
+    days: list[PlanDay]
+    unscheduled: list[PlanEntry]
+
+
+@dataclass(frozen=True, slots=True)
+class _Delivery:
+    state: DeliveryState
+    attempt_id: UUID | None = None
+    started_at: datetime | None = None
+    publication_url: str | None = None
+    provider_post_id: str | None = None
+
+
+type _Deliveries = dict[tuple[UUID, UUID, str], _Delivery]
+
+
+def _instant(value: datetime | None) -> datetime | None:
+    return None if value is None else as_utc(value)
+
+
+def _midnight(day: date, zone: ZoneInfo) -> datetime:
+    return datetime.combine(day, time.min, zone).astimezone(UTC)
+
+
+async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict[UUID, _Deliveries]:
+    results: dict[UUID, _Deliveries] = defaultdict(dict)
+    successor = aliased(ManualDeliveryAttempt)
+    manual = await session.scalars(
+        select(ManualDeliveryAttempt)
+        .where(
+            ManualDeliveryAttempt.draft_id.in_(draft_ids),
+            ~select(successor.id)
+            .where(successor.retry_from_id == ManualDeliveryAttempt.id)
+            .exists(),
+        )
+        .order_by(ManualDeliveryAttempt.started_at.asc().nulls_first(), ManualDeliveryAttempt.id)
+    )
+    for attempt in manual:
+        key = (attempt.approval_id, attempt.destination_id, attempt.destination_url)
+        results[attempt.draft_id][key] = _Delivery(
+            attempt.state, attempt.id, _instant(attempt.started_at), attempt.publication_url
+        )
+    automatic = await session.execute(
+        select(
+            AutomaticDeliveryIntent,
+            AutomaticDeliveryAttempt.id,
+            AutomaticDeliveryAttempt.state,
+            AutomaticDeliveryAttempt.reserved_at,
+            AutomaticDeliveryAttempt.provider_post_id,
+        )
+        .where(AutomaticDeliveryIntent.draft_id.in_(draft_ids))
+        .outerjoin(
+            AutomaticDeliveryAttempt,
+            AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
+        )
+    )
+    for intent, attempt_id, state, reserved_at, provider_post_id in automatic:
+        key = (intent.approval_id, intent.destination_id, intent.destination_url)
+        results[intent.draft_id][key] = _Delivery(
+            "cancelled" if intent.cancelled_at else state or "pending",
+            attempt_id,
+            _instant(reserved_at),
+            provider_post_id=provider_post_id,
+        )
+    return results
+
+
+def _destination(target: Target, delivery: _Delivery) -> PlanDestination:
+    return PlanDestination(
+        destination_id=target.destination_id,
+        platform=target.platform_name,
+        language=target.language,
+        url=target.url,
+        mode=target.mode,
+        state=delivery.state,
+        attempt_id=delivery.attempt_id,
+        started_at=delivery.started_at,
+        publication_url=delivery.publication_url,
+        provider_post_id=delivery.provider_post_id,
+    )
+
+
+def _destinations(
+    current: PublicationApproval,
+    deliveries: _Deliveries,
+    approvals: dict[UUID, PublicationApproval],
+) -> list[PlanDestination]:
+    targets: dict[tuple[UUID, str], PlanDestination] = {}
+    for (approval_id, destination_id, url), delivery in deliveries.items():
+        if approval_id == current.id or delivery.state not in {
+            "started",
+            "reserved",
+            "accepted",
+            "unknown",
+            "published",
+        }:
+            continue
+        for item in approvals[approval_id].targets:
+            target = Target.model_validate(item)
+            if target.destination_id == destination_id and target.url == url:
+                targets[destination_id, url] = _destination(target, delivery)
+                break
+    for item in current.targets:
+        target = Target.model_validate(item)
+        key = (target.destination_id, target.url)
+        if key not in targets:
+            delivery = deliveries.get((current.id, *key), _Delivery("pending"))
+            targets[key] = _destination(target, delivery)
+    return list(targets.values())
+
+
+async def _entries(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    start: datetime,
+    end: datetime,
+    paused: bool,
+) -> list[PlanEntry]:
+    rows = (
+        await session.execute(
+            select(
+                Draft,
+                PublicationSchedule,
+                DevelopmentRelease.started_at,
+                ExternalRelease.started_at,
+            )
+            .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+            .outerjoin(DevelopmentRelease, DevelopmentRelease.draft_id == Draft.id)
+            .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
+            .where(
+                or_(
+                    PublicationSchedule.scheduled_at.is_(None),
+                    PublicationSchedule.scheduled_at < end,
+                    select(ManualDeliveryAttempt.id)
+                    .where(
+                        ManualDeliveryAttempt.draft_id == Draft.id,
+                        ManualDeliveryAttempt.started_at >= start,
+                        ManualDeliveryAttempt.started_at < end,
+                    )
+                    .exists(),
+                    select(AutomaticDeliveryAttempt.id)
+                    .where(
+                        AutomaticDeliveryAttempt.draft_id == Draft.id,
+                        AutomaticDeliveryAttempt.reserved_at >= start,
+                        AutomaticDeliveryAttempt.reserved_at < end,
+                    )
+                    .exists(),
+                )
+            )
+            .order_by(Draft.created_at, Draft.id)
+        )
+    ).all()
+    draft_ids = {draft.id for draft, _, _, _ in rows}
+    if not draft_ids:
+        return []
+    results = await _delivery_results(session, draft_ids)
+    approval_ids = {schedule.approval_id for _, schedule, _, _ in rows}
+    approval_ids.update(key[0] for deliveries in results.values() for key in deliveries)
+    approvals = {
+        approval.id: approval
+        for approval in await session.scalars(
+            select(PublicationApproval).where(PublicationApproval.id.in_(approval_ids))
+        )
+    }
+    entries = []
+    for draft, schedule, development_start, external_start in rows:
+        targets = _destinations(approvals[schedule.approval_id], results[draft.id], approvals)
+        started_at = _instant(development_start or external_start)
+        if started_at is None:
+            started_at = min(
+                (target.started_at for target in targets if target.started_at is not None),
+                default=None,
+            )
+        pending = any(target.state == "pending" for target in targets)
+        open_attempt = any(
+            target.state in {"started", "reserved", "accepted", "unknown"} for target in targets
+        )
+        recent_attempt = any(
+            target.started_at is not None and start <= target.started_at < end for target in targets
+        )
+        if (
+            started_at is not None
+            and started_at < start
+            and not (pending or open_attempt or recent_attempt)
+        ):
+            continue
+        blocker: PlanBlock | None = None
+        if pending:
+            preview = await get_preview(session, principal, draft.id)
+            blocker = preview.blocker
+            if blocker is None and (
+                preview.approval is None
+                or not preview.approval.current
+                or preview.approval.id != schedule.approval_id
+            ):
+                blocker = "approval_stale"
+            if blocker is None and paused:
+                blocker = "paused"
+        entries.append(
+            PlanEntry(
+                draft_id=draft.id,
+                kind=draft.kind,
+                approval_id=schedule.approval_id,
+                started_at=started_at,
+                scheduled_at=_instant(schedule.scheduled_at),
+                source_revision_id=draft.source_revision_id,
+                source_published_at=_instant(draft.published_at),
+                expires_at=external_expires_at(draft.kind, draft.published_at),
+                blocker=blocker,
+                destinations=targets,
+            )
+        )
+    return entries
+
+
+def _estimate(
+    days: dict[date, PlanDay],
+    zone: ZoneInfo,
+    entry: PlanEntry,
+    *,
+    available_at: datetime,
+) -> bool:
+    for day in days.values():
+        if day.date < available_at.astimezone(zone).date():
+            continue
+        if (
+            entry.expires_at is not None
+            and max(available_at, _midnight(day.date, zone)) >= entry.expires_at
+        ):
+            entry.blocker = "expires_before_slot"
+            return False
+        quota = day.development if entry.kind == MaterialKind.DEVELOPMENT else day.external
+        if quota.used + quota.forecast < quota.limit:
+            quota.forecast += 1
+            entry.timing = "forecast"
+            day.entries.append(entry)
+            return True
+    entry.blocker = "quota_unavailable"
+    return False
+
+
+def _place_started(
+    entry: PlanEntry,
+    days: dict[date, PlanDay],
+    zone: ZoneInfo,
+    unscheduled: list[PlanEntry],
+) -> None:
+    assert entry.started_at is not None
+    first_day = entry.started_at.astimezone(zone).date()
+    groups: dict[date, list[PlanDestination]] = defaultdict(list)
+    for target in entry.destinations:
+        instant = target.started_at or entry.started_at
+        groups[instant.astimezone(zone).date()].append(target)
+    for date_key, targets in groups.items():
+        day = days.get(date_key)
+        if day is not None:
+            started_at = (
+                entry.started_at
+                if date_key == first_day
+                else min(target.started_at for target in targets if target.started_at is not None)
+            )
+            day.entries.append(
+                entry.model_copy(
+                    update={"timing": "started", "started_at": started_at, "destinations": targets}
+                )
+            )
+        elif date_key < next(iter(days)):
+            ongoing = [
+                target
+                for target in targets
+                if target.state in {"pending", "started", "reserved", "accepted", "unknown"}
+            ]
+            if ongoing:
+                unscheduled.append(
+                    entry.model_copy(update={"timing": "started", "destinations": ongoing})
+                )
+
+
+async def _counts(
+    session: AsyncSession, zone: ZoneInfo, start: datetime, end: datetime
+) -> tuple[Counter[date], Counter[date]]:
+    development = await session.scalars(
+        select(DevelopmentRelease.started_at).where(
+            DevelopmentRelease.started_at >= start, DevelopmentRelease.started_at < end
+        )
+    )
+    external = await session.scalars(
+        select(ExternalRelease.started_at).where(
+            ExternalRelease.started_at >= start, ExternalRelease.started_at < end
+        )
+    )
+    return (
+        Counter(instant.astimezone(zone).date() for instant in development),
+        Counter(instant.astimezone(zone).date() for instant in external),
+    )
+
+
+async def read_media_plan(
+    session: AsyncSession, principal: Principal, *, start_date: date | None = None
+) -> MediaPlan:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
+    zone = ZoneInfo(control.editorial_timezone)
+    now = utc_now()
+    first = start_date or now.astimezone(zone).date()
+    start = _midnight(first, zone)
+    end = _midnight(first + timedelta(days=_DAYS), zone)
+    development_counts, external_counts = await _counts(session, zone, start, end)
+    days = {}
+    for offset in range(_DAYS):
+        day_date = first + timedelta(days=offset)
+        days[day_date] = PlanDay(
+            date=day_date,
+            development=PlanQuota(limit=1, used=development_counts[day_date]),
+            external=PlanQuota(limit=control.external_daily_limit, used=external_counts[day_date]),
+        )
+    sources = await active_development_sources(session)
+    entries = await _entries(session, principal, start=start, end=end, paused=control.paused)
+    unscheduled: list[PlanEntry] = []
+    development: dict[UUID, PlanEntry] = {}
+    external = []
+    for entry in entries:
+        if entry.started_at is not None:
+            _place_started(entry, days, zone, unscheduled)
+            continue
+        if entry.scheduled_at is not None:
+            entry.timing = "scheduled"
+            day = days.get(entry.scheduled_at.astimezone(zone).date())
+            if day is not None:
+                day.entries.append(entry)
+            elif entry.scheduled_at < start and any(
+                target.state == "pending" for target in entry.destinations
+            ):
+                unscheduled.append(entry)
+            continue
+        if not any(target.state == "pending" for target in entry.destinations):
+            unscheduled.append(entry)
+            continue
+        if entry.kind == MaterialKind.DEVELOPMENT and entry.source_revision_id is not None:
+            development[entry.draft_id] = entry
+        elif entry.kind == MaterialKind.EXTERNAL:
+            external.append(entry)
+
+    history_ready = development_history_ready(sources)
+    current_development_ids: set[UUID] = set()
+    if history_ready:
+        candidates: dict[UUID, list[PendingDevelopmentNews]] = defaultdict(list)
+        async for news in pending_development_news(session, principal, sources):
+            candidates[news.revision_id].append(news)
+            if news.draft_id is not None:
+                current_development_ids.add(news.draft_id)
+        head_blocked = False
+        for revisions in candidates.values():
+            for news in revisions:
+                candidate = development.get(news.draft_id) if news.draft_id is not None else None
+                if candidate is not None and candidate.blocker is None:
+                    break
+            else:
+                head_blocked = True
+                continue
+            assert candidate is not None
+            entry = candidate
+            development.pop(entry.draft_id)
+            if entry.blocker is None and head_blocked:
+                entry.blocker = "development_head_pending"
+            if entry.blocker is not None or not _estimate(
+                days, zone, entry, available_at=max(now, as_utc(news.published_at))
+            ):
+                head_blocked = True
+                unscheduled.append(entry)
+    for entry in development.values():
+        if entry.blocker is None:
+            if not history_ready:
+                entry.blocker = "development_import_pending"
+            elif entry.draft_id in current_development_ids:
+                entry.blocker = "development_head_pending"
+            else:
+                entry.blocker = "source_not_current"
+        unscheduled.append(entry)
+
+    for entry in sorted(
+        external,
+        key=lambda item: (
+            item.source_published_at or datetime.max.replace(tzinfo=UTC),
+            item.draft_id,
+        ),
+    ):
+        if entry.source_published_at is None:
+            entry.blocker = entry.blocker or "missing_source_date"
+        if entry.blocker is not None or not _estimate(
+            days, zone, entry, available_at=max(now, entry.source_published_at or now)
+        ):
+            unscheduled.append(entry)
+    for day in days.values():
+        day.entries.sort(
+            key=lambda item: (
+                item.started_at or item.scheduled_at or datetime.max.replace(tzinfo=UTC)
+            )
+        )
+    return MediaPlan(
+        timezone=control.editorial_timezone,
+        as_of=now,
+        paused=control.paused,
+        days=list(days.values()),
+        unscheduled=unscheduled,
+    )
