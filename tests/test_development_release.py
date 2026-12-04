@@ -24,7 +24,7 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import development_queue
 from aelev_media_engine.publication.models import DevelopmentRelease
 from aelev_media_engine.sources.schemas import SourceImportBatch
-from aelev_media_engine.sources.service import import_source_batch
+from aelev_media_engine.sources.service import active_development_sources, import_source_batch
 
 pytestmark = pytest.mark.postgres
 
@@ -109,7 +109,12 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     incomplete_queue = (await client.get(queue_url)).json()
     assert not incomplete_queue["history_ready"] and incomplete_queue["blocked_by"] is None
     plan_url = "/api/v1/content/media-plan"
-    incomplete_plan = (await client.get(plan_url)).json()
+    async with database_sessions.begin() as reader:
+        await active_development_sources(reader)
+        async with asyncio.timeout(5):
+            response = await client.get(plan_url)
+    assert response.status_code == 200, response.text
+    incomplete_plan = response.json()
     assert {item["blocker"] for item in incomplete_plan["unscheduled"]} == {
         "development_import_pending"
     }

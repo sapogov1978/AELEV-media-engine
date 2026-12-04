@@ -64,8 +64,10 @@ class _SourcePolicy:
     version: int | None = None
 
 
-async def _publication_source_policy(session: AsyncSession, draft_id: UUID) -> _SourcePolicy:
-    # Источник блокируется до черновика, как при проверке и переводе текста.
+async def _publication_source_policy(
+    session: AsyncSession, draft_id: UUID, *, lock: bool = True
+) -> _SourcePolicy:
+    # Команды блокируют источник перед черновиком в том же порядке, что и проверка текста.
     origin = (
         await session.execute(
             select(Draft.source_revision_id, Draft.attribution).where(Draft.id == draft_id)
@@ -74,7 +76,9 @@ async def _publication_source_policy(session: AsyncSession, draft_id: UUID) -> _
     if origin is None or origin.source_revision_id is None:
         return _SourcePolicy(available=True)
     try:
-        access = await get_editorial_source_for_publication(session, origin.source_revision_id)
+        access = await get_editorial_source_for_publication(
+            session, origin.source_revision_id, lock=lock
+        )
     except (SourceConflict, SourceNotFound, SourcePermissionDenied):
         return _SourcePolicy(available=False)
     available = origin.attribution != "forward" or access.source.can_forward
@@ -386,11 +390,14 @@ async def get_preview(
     draft_id: UUID,
     *,
     lock_for_release: bool = False,
+    lock_source_policy: bool = True,
     automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
     authorize(principal, Action.APPROVE_PUBLICATION)
-    source = await _publication_source_policy(session, draft_id)
+    source = await _publication_source_policy(
+        session, draft_id, lock=lock_for_release or lock_source_policy
+    )
     if lock_for_release:
         await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     return await _preview(

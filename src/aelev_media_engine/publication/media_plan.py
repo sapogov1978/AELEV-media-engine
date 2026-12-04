@@ -196,6 +196,7 @@ def _destinations(
     titles: dict[UUID, str | None],
 ) -> list[PlanDestination]:
     targets: dict[tuple[UUID, str], PlanDestination] = {}
+    occupied_urls: set[str] = set()
     for (approval_id, destination_id, url), delivery in deliveries.items():
         if approval_id == current.id or delivery.state not in {
             "started",
@@ -209,11 +210,12 @@ def _destinations(
             target = Target.model_validate(item)
             if target.destination_id == destination_id and target.url == url:
                 targets[destination_id, url] = _destination(target, delivery, titles)
+                occupied_urls.add(url)
                 break
     for item in current.targets:
         target = Target.model_validate(item)
         key = (target.destination_id, target.url)
-        if key not in targets:
+        if target.url not in occupied_urls:
             delivery = deliveries.get((current.id, *key), _Delivery("pending"))
             targets[key] = _destination(target, delivery, titles)
     return list(targets.values())
@@ -309,7 +311,7 @@ async def _entries(
             continue
         blocker: PlanBlock | None = None
         if pending:
-            preview = await get_preview(session, principal, draft.id)
+            preview = await get_preview(session, principal, draft.id, lock_source_policy=False)
             blocker = preview.blocker
             if blocker is None and (
                 preview.approval is None

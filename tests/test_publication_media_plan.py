@@ -198,3 +198,68 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     )
     assert previous_schedule["blocker"] is not None
     assert previous_schedule["destinations"] == second_own["destinations"]
+
+
+async def test_media_plan_keeps_one_destination_when_an_account_is_added_under_a_new_id(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    original = await _register(client, _platform("Первая площадка", "same-account"))
+    alias = await _register(client, _platform("Вторая площадка", "same-account"))
+    draft_id = await _new_draft(client, "Заметка для общего аккаунта.")
+    await _approve_texts(client, database_sessions, draft_id)
+    scheduled_at = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    distribution = f"/api/v1/distribution/{draft_id}"
+
+    async def schedule(platform_name: str, selection_version: int) -> dict[str, str]:
+        preview = await _choose(client, draft_id, selection_version, [platform_name])
+        approval = await _confirm(client, draft_id, preview["preview_token"])
+        result = await client.put(
+            f"{distribution}/schedule",
+            headers=csrf(client),
+            json={"approval_id": approval["id"], "scheduled_at": scheduled_at},
+        )
+        assert result.status_code == 200, result.text
+        return next(
+            target for target in result.json()["destinations"] if target["language"] == "ru"
+        )
+
+    first = await schedule(original["name"], 0)
+    first_manual = f"{distribution}/destinations/{first['destination_id']}/manual"
+    release = await client.post(first_manual, headers=csrf(client))
+    assert release.status_code == 200, release.text
+    published_url = "https://same-account.test/posts/first"
+    finished = await client.put(
+        first_manual,
+        headers=csrf(client),
+        json={
+            "attempt_id": release.json()["attempt_id"],
+            "outcome": "published",
+            "publication_url": published_url,
+        },
+    )
+    assert finished.status_code == 200, finished.text
+
+    second = await schedule(alias["name"], 1)
+    assert first["destination_id"] != second["destination_id"]
+    assert first["url"] == second["url"]
+    denied = await client.post(
+        f"{distribution}/destinations/{second['destination_id']}/manual", headers=csrf(client)
+    )
+    assert denied.status_code == 409
+    assert "уже начат или подтверждён" in denied.json()["detail"]
+
+    result = await client.get(_PLAN)
+    assert result.status_code == 200, result.text
+    [shown] = [
+        target
+        for day in result.json()["days"]
+        for entry in day["entries"]
+        if entry["draft_id"] == draft_id
+        for target in entry["destinations"]
+        if target["url"] == first["url"]
+    ]
+    assert shown["destination_id"] == first["destination_id"]
+    assert shown["state"] == "published" and shown["publication_url"] == published_url

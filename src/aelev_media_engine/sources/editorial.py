@@ -395,10 +395,36 @@ async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> Edit
 
 
 async def get_editorial_source_for_publication(
-    session: AsyncSession, revision_id: UUID
+    session: AsyncSession, revision_id: UUID, *, lock: bool = True
 ) -> EditorialSourceAccess:
-    """Проверить происхождение и закрепить версию политики перед согласованием выпуска."""
-    return await _locked_editorial_source(session, revision_id)
+    """Проверить происхождение. Для команд закрепить версию политики."""
+    if lock:
+        return await _locked_editorial_source(session, revision_id)
+    now = utc_now()
+    expires_at = (
+        select(Credential.expires_at).where(Credential.id == Source.credential_id).scalar_subquery()
+    )
+    row = (
+        (
+            await session.execute(
+                _eligible_metadata(now)
+                .where(
+                    SourceRevision.id == revision_id,
+                    (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
+                )
+                .add_columns(expires_at)
+                .execution_options(populate_existing=True)
+            )
+        )
+        .tuples()
+        .one_or_none()
+    )
+    if row is not None:
+        *metadata, credential_expires_at = row
+        view = _view(tuple(metadata))
+        if view is not None:
+            return EditorialSourceAccess(view, metadata[0].policy_version, credential_expires_at)
+    raise SourceConflict("Ревизия источника недоступна для редакционной работы")
 
 
 async def get_editorial_source_for_model(
