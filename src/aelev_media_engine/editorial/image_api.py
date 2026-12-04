@@ -20,9 +20,11 @@ from aelev_media_engine.editorial.images import (
     detach_image,
     get_draft_image,
     read_image,
+    require_own_post,
     validate_image,
 )
-from aelev_media_engine.editorial.models import DraftImage
+from aelev_media_engine.editorial.models import DraftImage, MaterialKind
+from aelev_media_engine.editorial.original_photo import attach_original_photo
 from aelev_media_engine.editorial.service import (
     DraftConflict,
     DraftNotFound,
@@ -32,6 +34,13 @@ from aelev_media_engine.editorial.service import (
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import AuthorizationError, Principal
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
+from aelev_media_engine.security.egress import ExternalRequestError
+from aelev_media_engine.sources.editorial import require_editorial_photo_access
+from aelev_media_engine.sources.service import (
+    SourceConflict,
+    SourceNotFound,
+    SourcePermissionDenied,
+)
 
 _MAX_REQUEST_BYTES = MAX_IMAGE_BYTES + 16 * 1024
 type Version = Annotated[int, Query(ge=1, description="Текущая версия из карточки черновика.")]
@@ -122,16 +131,18 @@ def build_image_router(
                     session, request, bearer, now=utc_now(), mutation=mutation
                 )
                 yield session, principal
-        except AuthorizationError as error:
+        except (AuthorizationError, SourcePermissionDenied) as error:
             raise HTTPException(403, str(error)) from None
-        except DraftNotFound as error:
+        except (DraftNotFound, SourceNotFound) as error:
             raise HTTPException(404, str(error)) from None
-        except DraftConflict as error:
+        except (DraftConflict, SourceConflict) as error:
             raise HTTPException(409, str(error)) from None
         except InvalidDraftImage as error:
             raise HTTPException(422, str(error)) from None
         except ImageStorageUnavailable as error:
             raise HTTPException(503, str(error)) from None
+        except ExternalRequestError:
+            raise HTTPException(503, "Фото исходного сообщения временно недоступно") from None
 
     @router.put(
         "",
@@ -164,6 +175,7 @@ def build_image_router(
             image_storage = _require_storage(storage)
             content, media_type = await _upload(request)
             draft = await get_draft_for_edit(session, principal, draft_id)
+            require_own_post(draft)
             attachment = await attach_image(
                 session,
                 image_storage,
@@ -175,9 +187,28 @@ def build_image_router(
             )
             return DraftImageChange(version=draft.version, image=image_view(attachment))
 
+    @router.post("/original", summary="Получить фото исходного сообщения Telegram")
+    async def import_original_image(
+        draft_id: UUID, version: Version, request: Request, bearer: BearerCredentials
+    ) -> DraftImageChange:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            image_storage = _require_storage(storage)
+            draft = await get_draft(session, principal, draft_id, lock=False)
+            if draft.kind is not MaterialKind.EXTERNAL:
+                raise DraftConflict("Получить фото можно для внешнего поста")
+            if draft.source_revision_id is not None:
+                await require_editorial_photo_access(session, draft.source_revision_id)
+            draft = await get_draft_for_edit(session, principal, draft_id)
+            attachment = await attach_original_photo(
+                session, image_storage, draft, version=version, actor_id=principal.actor_id
+            )
+            if attachment is None:
+                raise DraftConflict("У исходного сообщения нет доступного фото PNG или JPEG")
+            return DraftImageChange(version=draft.version, image=image_view(attachment))
+
     @router.get(
         "",
-        summary="Скачать изображение собственного поста",
+        summary="Скачать изображение черновика",
         response_class=Response,
         responses={
             200: {

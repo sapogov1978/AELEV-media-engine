@@ -100,7 +100,7 @@ def create_app(
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_development_news_router(sessions))
-    app.include_router(build_editorial_router(sessions))
+    app.include_router(build_editorial_router(sessions, image_storage or configured_storage))
     app.include_router(build_tags_router(sessions))
     app.include_router(build_review_router(sessions))
     app.include_router(

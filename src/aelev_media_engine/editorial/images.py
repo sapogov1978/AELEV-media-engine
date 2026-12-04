@@ -53,6 +53,11 @@ def require_own_post(draft: Draft) -> None:
         raise DraftConflict("Прикреплять изображение можно к собственному посту")
 
 
+def _require_image_post(draft: Draft) -> None:
+    if draft.kind not in (MaterialKind.OWN, MaterialKind.EXTERNAL):
+        raise DraftConflict("Изображения доступны для собственных и внешних постов")
+
+
 def _check_version(draft: Draft, version: int) -> None:
     if draft.version != version:
         raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
@@ -68,7 +73,7 @@ async def attach_image(
     content: bytes,
     media_type: str,
 ) -> DraftImage:
-    require_own_post(draft)
+    _require_image_post(draft)
     current = await get_draft_image(session, draft.id)
     digest = sha256(content).hexdigest()
     if current is not None and current.sha256 == digest:
@@ -98,7 +103,7 @@ async def attach_image(
 
 
 async def detach_image(session: AsyncSession, draft: Draft, *, version: int) -> None:
-    require_own_post(draft)
+    _require_image_post(draft)
     _check_version(draft, version)
     current = await get_draft_image(session, draft.id)
     if current is not None:

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
+from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.queues import (
@@ -189,7 +190,7 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
 async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
     revisions = await current_revisions(session, draft.id)
     original = next(item for item in revisions if item.language == draft.language)
-    image = await get_draft_image(session, draft.id) if draft.kind is MaterialKind.OWN else None
+    image = await get_draft_image(session, draft.id)
     return DraftView(
         image=image_view(image) if image is not None else None,
         **DraftSummary.model_validate(draft)
@@ -203,7 +204,9 @@ async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
     )
 
 
-def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
+def build_editorial_router(
+    sessions: async_sessionmaker[AsyncSession], image_storage: ImageStorage | None = None
+) -> APIRouter:
     router = APIRouter(prefix="/api/v1/content", tags=["content"])
 
     @asynccontextmanager
@@ -303,6 +306,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 title=data.title,
                 text=data.text,
                 request_id=request_key or uuid4(),
+                image_storage=image_storage,
                 origin=DraftOrigin(
                     kind=MaterialKind.EXTERNAL,
                     source_url=data.url,
@@ -431,6 +435,7 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 title=data.title,
                 text=data.text,
                 request_id=request_key or uuid4(),
+                image_storage=image_storage,
                 origin=DraftOrigin(
                     kind=MaterialKind.DEVELOPMENT if development else MaterialKind.EXTERNAL,
                     source_revision_id=item.id,

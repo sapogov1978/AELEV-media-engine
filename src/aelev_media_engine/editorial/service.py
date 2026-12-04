@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.fact_check_jobs import enqueue_fact_check
+from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -288,6 +289,7 @@ async def create_draft(
     origin: DraftOrigin,
     request_id: UUID,
     title: str | None = None,
+    image_storage: ImageStorage | None = None,
 ) -> Draft:
     authorize(principal, Action.CREATE_CONTENT)
     if origin.kind != MaterialKind.OWN:
@@ -345,18 +347,27 @@ async def create_draft(
     session.add(revision)
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
+    if origin.kind is MaterialKind.EXTERNAL and image_storage is not None:
+        from aelev_media_engine.editorial.original_photo import attach_initial_original_photo
+
+        await attach_initial_original_photo(
+            session, image_storage, draft, actor_id=principal.actor_id
+        )
     return draft
 
 
 async def _authorized_draft(
-    session: AsyncSession, principal: Principal, draft_id: UUID, action: Action
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    action: Action,
+    *,
+    lock: bool = True,
 ) -> Draft:
-    results = await session.scalars(
-        select(Draft)
-        .where(Draft.id == draft_id)
-        .with_for_update(read=action is Action.READ_CONTENT)
-        .execution_options(populate_existing=True)
-    )
+    statement = select(Draft).where(Draft.id == draft_id)
+    if lock:
+        statement = statement.with_for_update(read=action is Action.READ_CONTENT)
+    results = await session.scalars(statement.execution_options(populate_existing=True))
     draft = results.one_or_none()
     if draft is None:
         raise DraftNotFound("Черновик не найден")
@@ -364,8 +375,10 @@ async def _authorized_draft(
     return draft
 
 
-async def get_draft(session: AsyncSession, principal: Principal, draft_id: UUID) -> Draft:
-    return await _authorized_draft(session, principal, draft_id, Action.READ_CONTENT)
+async def get_draft(
+    session: AsyncSession, principal: Principal, draft_id: UUID, *, lock: bool = True
+) -> Draft:
+    return await _authorized_draft(session, principal, draft_id, Action.READ_CONTENT, lock=lock)
 
 
 async def get_draft_for_edit(session: AsyncSession, principal: Principal, draft_id: UUID) -> Draft:
