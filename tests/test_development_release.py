@@ -4,7 +4,7 @@ from uuid import UUID
 
 import pytest
 from conftest import editor_principal
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from test_development_news import _EFFECT, _IMPACT, _TECHNICAL, _event, _Provider, _source, _tick
 from test_development_news import editorial as editorial
@@ -16,12 +16,14 @@ from test_publication_targets import (
     _platform,
     _register,
 )
-from test_security_api import csrf
+from test_security_api import _OWNER_PASSWORD, csrf, login
 
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.development_news import DevelopmentProposal
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication import development_queue
+from aelev_media_engine.publication import development_queue, media_plan
 from aelev_media_engine.publication.models import DevelopmentRelease
 from aelev_media_engine.sources.schemas import SourceImportBatch
 from aelev_media_engine.sources.service import (
@@ -73,6 +75,7 @@ async def _schedule_news(
 async def test_news_releases_from_one_repository_before_an_older_source_finishes(
     editorial: tuple[AsyncClient, _Provider],
     database_sessions: Sessions,
+    migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, _ = editorial
@@ -134,10 +137,41 @@ async def test_news_releases_from_one_repository_before_an_older_source_finishes
                 initial_complete=True,
             ),
         )
-    same_day = await client.post(older_routes["ru"], headers=csrf(client))
-    assert same_day.status_code == 409 and "Сегодня уже начат" in same_day.json()["detail"]
-    monkeypatch.setattr(development_queue, "utc_now", lambda: started_at + timedelta(days=1))
-    assert (await client.post(older_routes["ru"], headers=csrf(client))).status_code == 200
+    monkeypatch.setattr(media_plan, "utc_now", lambda: started_at)
+    app = create_app(migrated_schema)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url=str(client.base_url)) as restarted,
+    ):
+        await login(restarted, "owner", _OWNER_PASSWORD)
+        same_day = await restarted.post(older_routes["ru"], headers=csrf(restarted))
+        assert same_day.status_code == 409 and "Сегодня уже начат" in same_day.json()["detail"]
+
+        restored = await restarted.get("/api/v1/content/media-plan")
+        assert restored.status_code == 200, restored.text
+        first_day, next_day, *_ = restored.json()["days"]
+        assert first_day["development"] == {"limit": 1, "used": 1, "forecast": 0}
+        assert next_day["development"] == {"limit": 1, "used": 0, "forecast": 1}
+        assert first_day["entries"][0]["source_revision_id"] == str(first.records[0].revision_id)
+        assert next_day["entries"][0]["source_revision_id"] == str(older.records[0].revision_id)
+
+        next_date = started_at + timedelta(days=1)
+        monkeypatch.setattr(development_queue, "utc_now", lambda: next_date)
+        monkeypatch.setattr(media_plan, "utc_now", lambda: next_date)
+        released = await restarted.post(older_routes["ru"], headers=csrf(restarted))
+        assert released.status_code == 200, released.text
+        restored = await restarted.get(
+            "/api/v1/content/media-plan", params={"start_date": first_day["date"]}
+        )
+        assert restored.status_code == 200, restored.text
+        assert [
+            (entry["source_revision_id"], entry["timing"])
+            for day in restored.json()["days"][:2]
+            for entry in day["entries"]
+        ] == [
+            (str(first.records[0].revision_id), "started"),
+            (str(older.records[0].revision_id), "started"),
+        ]
 
 
 async def test_news_release_uses_each_ready_source_and_reserves_one_material_per_day(

@@ -439,21 +439,29 @@ async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(
     path = _PLAN + "?start_date=2026-10-24"
     response = await client.get(path)
     assert response.status_code == 200, response.text
-    previous_day, current_day, *_ = response.json()["days"]
-    assert previous_day["external"] == {"limit": 2, "used": 1, "forecast": 0}
-    assert previous_day["entries"][0]["draft_id"] == recorded
-    assert previous_day["entries"][0]["started_at"] == "2026-10-25T00:20:00Z"
-    assert current_day["external"] == {"limit": 2, "used": 0, "forecast": 1}
-    assert current_day["entries"][0]["draft_id"] == fresh
-    assert current_day["entries"][0]["timing"] == "forecast"
-    [blocked] = response.json()["unscheduled"]
-    assert blocked["draft_id"] == expires and blocked["blocker"] == "expires_before_slot"
+    previous_day, current_day, next_day, *_ = response.json()["days"]
+    assert previous_day["external"] == {"limit": 2, "used": 0, "forecast": 0}
+    assert previous_day["entries"] == []
+    assert current_day["external"] == {"limit": 2, "used": 1, "forecast": 1}
+    recorded_entry, expiring_entry = current_day["entries"]
+    assert recorded_entry["draft_id"] == recorded
+    assert recorded_entry["started_at"] == "2026-10-25T00:20:00Z"
+    assert expiring_entry["draft_id"] == expires and expiring_entry["timing"] == "forecast"
+    [later_forecast] = next_day["entries"]
+    assert later_forecast["draft_id"] == fresh and later_forecast["timing"] == "forecast"
+    assert response.json()["unscheduled"] == []
     assert (await client.get(quota_path)).json()["used"] == current_day["external"]["used"]
 
     now = datetime(2026, 10, 25, 1, 0, tzinfo=UTC)
     started = await client.post(fresh_path, headers=csrf(client))
     assert started.status_code == 200, started.text
-    _, current_day, *_ = (await client.get(path)).json()["days"]
-    assert current_day["external"] == {"limit": 2, "used": 1, "forecast": 0}
-    assert current_day["entries"][0]["started_at"] == "2026-10-25T01:00:00Z"
+    after_release = (await client.get(path)).json()
+    _, current_day, *_ = after_release["days"]
+    assert current_day["external"] == {"limit": 2, "used": 2, "forecast": 0}
+    assert [item["started_at"] for item in current_day["entries"]] == [
+        "2026-10-25T00:20:00Z",
+        "2026-10-25T01:00:00Z",
+    ]
+    [expired] = after_release["unscheduled"]
+    assert expired["draft_id"] == expires and expired["blocker"] == "expired"
     assert (await client.get(quota_path)).json()["used"] == current_day["external"]["used"]
