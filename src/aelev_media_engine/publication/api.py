@@ -53,7 +53,7 @@ from aelev_media_engine.publication.manual_release import (
     set_schedule,
     start_manual_release,
 )
-from aelev_media_engine.publication.media_plan import MediaPlan, read_media_plan
+from aelev_media_engine.publication.media_plan import InvalidPlanWindow, MediaPlan, read_media_plan
 from aelev_media_engine.publication.registry import (
     PlatformNotFound,
     PublicationConflict,
@@ -149,14 +149,15 @@ def build_publication_router(
         start_date: Annotated[
             date | None,
             Query(
-                ge=date(2, 1, 1),
-                le=date(9998, 12, 31),
                 description="Первый день плана. По умолчанию текущая дата редакции.",
             ),
         ] = None,
     ) -> MediaPlan:
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
-            return await read_media_plan(session, principal, start_date=start_date)
+            try:
+                return await read_media_plan(session, principal, start_date=start_date)
+            except InvalidPlanWindow as error:
+                raise HTTPException(422, str(error)) from None
 
     @router.get("/channels", tags=["channels"], summary="Площадки и их языковые назначения")
     async def channels(request: Request, bearer: BearerCredentials) -> list[PlatformView]:

@@ -44,7 +44,13 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     await login(client, "owner", _OWNER_PASSWORD)
     author = await _author(client, "plan-author")
     assert (await client.get(_PLAN, headers=author)).status_code == 403
-    assert (await client.get(_PLAN + "?start_date=9999-12-31")).status_code == 422
+    for invalid_date in ("0001-01-01", "9999-12-18", "9999-12-31"):
+        invalid = await client.get(f"{_PLAN}?start_date={invalid_date}")
+        assert invalid.status_code == 422, invalid.text
+        assert invalid.json()["detail"] == "Укажите дату, для которой доступны все 14 дней плана"
+    last_window = await client.get(_PLAN + "?start_date=9999-12-17")
+    assert last_window.status_code == 200, last_window.text
+    assert last_window.json()["days"][-1]["date"] == "9999-12-30"
 
     platform = await _register(client, _platform("Редакционная площадка", "editorial"))
     other = await _register(client, _platform("Вторая площадка", "other"))
@@ -132,6 +138,11 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     assert first_own["draft_id"] == own and first_own["timing"] == "scheduled"
     assert second_own["draft_id"] == own_other and second_own["timing"] == "scheduled"
     assert {row["platform"] for row in second_own["destinations"]} == {other["name"]}
+    assert {row["language"]: row["title"] for row in first_own["destinations"]} == {
+        "ru": "Заголовок",
+        "en": "Headline en",
+        "sr-Latn": "Headline sr-Latn",
+    }
     [forecast] = second["entries"]
     assert forecast["draft_id"] == waiting
     assert forecast["timing"] == "forecast"
@@ -167,3 +178,23 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     assert recorded_next["draft_id"] == published and recorded_next["timing"] == "started"
     assert recorded_next["destinations"][0]["destination_id"] == next_destination_id
     assert history.json()["unscheduled"][0]["blocker"] == "expired"
+
+    draft_url = f"/api/v1/content/{own_other}"
+    draft = (await client.get(draft_url)).json()
+    changed = await client.patch(
+        draft_url,
+        headers=csrf(client),
+        json={
+            "version": draft["version"],
+            "language": "ru",
+            "title": "Новый заголовок черновика",
+            "text": "Новый текст черновика.",
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    plan_with_edit = (await client.get(_PLAN + "?start_date=2026-03-29")).json()
+    previous_schedule = next(
+        entry for entry in plan_with_edit["days"][0]["entries"] if entry["draft_id"] == own_other
+    )
+    assert previous_schedule["blocker"] is not None
+    assert previous_schedule["destinations"] == second_own["destinations"]

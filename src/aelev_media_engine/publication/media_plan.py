@@ -10,7 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
+from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.service import external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
@@ -55,10 +55,15 @@ type DeliveryState = Literal[
 ]
 
 
+class InvalidPlanWindow(ValueError):
+    pass
+
+
 class PlanDestination(BaseModel):
     destination_id: UUID
     platform: str
     language: Language
+    title: str | None = None
     url: str
     mode: Literal["manual", "automatic"]
     state: DeliveryState = "pending"
@@ -166,11 +171,14 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
     return results
 
 
-def _destination(target: Target, delivery: _Delivery) -> PlanDestination:
+def _destination(
+    target: Target, delivery: _Delivery, titles: dict[UUID, str | None]
+) -> PlanDestination:
     return PlanDestination(
         destination_id=target.destination_id,
         platform=target.platform_name,
         language=target.language,
+        title=titles.get(target.revision_id) if target.revision_id is not None else None,
         url=target.url,
         mode=target.mode,
         state=delivery.state,
@@ -185,6 +193,7 @@ def _destinations(
     current: PublicationApproval,
     deliveries: _Deliveries,
     approvals: dict[UUID, PublicationApproval],
+    titles: dict[UUID, str | None],
 ) -> list[PlanDestination]:
     targets: dict[tuple[UUID, str], PlanDestination] = {}
     for (approval_id, destination_id, url), delivery in deliveries.items():
@@ -199,14 +208,14 @@ def _destinations(
         for item in approvals[approval_id].targets:
             target = Target.model_validate(item)
             if target.destination_id == destination_id and target.url == url:
-                targets[destination_id, url] = _destination(target, delivery)
+                targets[destination_id, url] = _destination(target, delivery, titles)
                 break
     for item in current.targets:
         target = Target.model_validate(item)
         key = (target.destination_id, target.url)
         if key not in targets:
             delivery = deliveries.get((current.id, *key), _Delivery("pending"))
-            targets[key] = _destination(target, delivery)
+            targets[key] = _destination(target, delivery, titles)
     return list(targets.values())
 
 
@@ -264,9 +273,21 @@ async def _entries(
             select(PublicationApproval).where(PublicationApproval.id.in_(approval_ids))
         )
     }
+    revision_ids = {
+        target.revision_id
+        for approval in approvals.values()
+        for payload in approval.targets
+        if (target := Target.model_validate(payload)).revision_id is not None
+    }
+    revisions = await session.execute(
+        select(DraftRevision.id, DraftRevision.title).where(DraftRevision.id.in_(revision_ids))
+    )
+    titles = {revision_id: title for revision_id, title in revisions}
     entries = []
     for draft, schedule, development_start, external_start in rows:
-        targets = _destinations(approvals[schedule.approval_id], results[draft.id], approvals)
+        targets = _destinations(
+            approvals[schedule.approval_id], results[draft.id], approvals, titles
+        )
         started_at = _instant(development_start or external_start)
         if started_at is None:
             started_at = min(
@@ -405,8 +426,11 @@ async def read_media_plan(
     zone = ZoneInfo(control.editorial_timezone)
     now = utc_now()
     first = start_date or now.astimezone(zone).date()
-    start = _midnight(first, zone)
-    end = _midnight(first + timedelta(days=_DAYS), zone)
+    try:
+        start = _midnight(first, zone)
+        end = _midnight(first + timedelta(days=_DAYS), zone)
+    except OverflowError:
+        raise InvalidPlanWindow("Укажите дату, для которой доступны все 14 дней плана") from None
     development_counts, external_counts = await _counts(session, zone, start, end)
     days = {}
     for offset in range(_DAYS):
