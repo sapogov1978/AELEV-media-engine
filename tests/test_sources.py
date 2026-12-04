@@ -311,7 +311,7 @@ async def test_manual_import_metadata_and_idempotent_preparation(
 
 
 @pytest.mark.postgres
-async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
+async def test_development_history_supports_69_repositories_and_reads_each_after_import(
     editor_client: AsyncClient, database_sessions: async_sessionmaker[AsyncSession]
 ) -> None:
     actor_id = UUID((await editor_client.get("/api/v1/auth/session")).json()["actor"]["actor_id"])
@@ -320,10 +320,14 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
         assert actor is not None
         principal = await principal_for_actor(session, actor)
         repositories = []
-        for name in ("repo-b", "repo-a", "repo-c", "repo-d", "repo-e", "repo-z"):
+        names = ("repo-b", "repo-a", "repo-c", "repo-d", "repo-e", "repo-z") + tuple(
+            f"repo-extra-{index:02d}" for index in range(63)
+        )
+        identifiers = {name: str(1000 + index) for index, name in enumerate(sorted(names))}
+        for name in names:
             draft = SourceDraft(
                 adapter="github",
-                external_id=str(1000 + ord(name[-1])),
+                external_id=identifiers[name],
                 display_name=name,
                 url=f"https://github.com/aelev/{name}/blob/main/CHANGELOG.md",
                 kind=SourceKind.DEVELOPMENT,
@@ -332,13 +336,27 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
             repositories.append(
                 await reconfigure_internal_source(session, source.id, draft, principal)
             )
-    for source in repositories[:5]:
+    for source in repositories:
         enabled = await editor_client.put(
             f"{_INTERNAL}/{source.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
         )
         assert enabled.status_code == 200
     earlier = datetime(2026, 11, 1, tzinfo=UTC)
     shared = datetime(2026, 11, 2, tzinfo=UTC)
+    async with database_sessions.begin() as session:
+        waiting = await development_history(session, limit=100)
+    assert not waiting.available and (waiting.confirmed, waiting.completed) == (69, 0)
+
+    pending = repositories[4]
+    await _import(
+        database_sessions,
+        SourceImportBatch(
+            source_id=pending.id,
+            records=(_event("unverified-date"),),
+            advance_cursor=True,
+            next_cursor="cursor-partial",
+        ),
+    )
     for index, source in enumerate(repositories[:4]):
         await _import(
             database_sessions,
@@ -350,19 +368,24 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
                 initial_complete=True,
             ),
         )
+        if index == 0:
+            async with database_sessions.begin() as session:
+                first = await development_history(session, limit=100)
+            assert first.available and (first.confirmed, first.completed) == (69, 1)
+            assert [item.source_name for item in first.events] == ["repo-b"]
+            assert not first.undated
     async with database_sessions.begin() as session:
         state = await development_history(session, limit=100)
-    assert not state.available
-    assert (state.confirmed, state.completed, state.required) == (5, 4, 5)
-    assert not state.events
+    assert state.available and (state.confirmed, state.completed) == (69, 4)
+    assert len(state.events) == 4
     assert not state.undated
 
-    fifth = repositories[4]
     await _import(
         database_sessions,
         SourceImportBatch(
-            source_id=fifth.id,
-            records=(_event("unverified-date"),),
+            source_id=pending.id,
+            records=(),
+            expected_cursor="cursor-partial",
             advance_cursor=True,
             next_cursor="cursor-final",
             initial_complete=True,
@@ -374,33 +397,21 @@ async def test_development_history_waits_for_the_fifth_and_rechecks_publicity(
     assert [item.source_name for item in ready.events] == ["repo-c", "repo-a", "repo-b", "repo-d"]
     assert [item.external_id for item in ready.undated] == ["unverified-date"]
 
-    sixth = repositories[5]
-    conflict = await editor_client.put(
-        f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
-    )
-    assert conflict.status_code == 409
-
     async with database_sessions.begin() as session:
-        paused = await revoke_source_access(session, fifth.id)
+        paused = await revoke_source_access(session, pending.id)
         assert paused.status == SourceStatus.PAUSED
         assert paused.access == SourceAccess.REVOKED
         assert paused.cursor == "cursor-final"
         assert paused.initial_completed_at is not None
         public = await development_history(session, limit=100)
-    assert not public.available and not public.events and not public.undated
-    assert (await _revisions(database_sessions, fifth.id))[0].external_id == "unverified-date"
+    assert public.available and (public.confirmed, public.completed) == (68, 4)
+    assert public.events == ready.events and not public.undated
+    assert (await _revisions(database_sessions, pending.id))[0].external_id == "unverified-date"
 
     denied = await editor_client.put(
-        f"{_INTERNAL}/{fifth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
+        f"{_INTERNAL}/{pending.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
     )
     assert denied.status_code == 409
-    replacement = await editor_client.put(
-        f"{_INTERNAL}/{sixth.id}/enabled", headers=_csrf(editor_client), json={"enabled": True}
-    )
-    assert replacement.status_code == 200 and replacement.json()["enabled"]
-    async with database_sessions.begin() as session:
-        state = await development_history(session, limit=100)
-        assert not state.available and (state.confirmed, state.completed) == (5, 4)
 
 
 @pytest.mark.postgres

@@ -32,7 +32,6 @@ from aelev_media_engine.worker import InvalidJobPayload
 
 SOURCE_REVISION_KIND = "sources.prepare_revision"
 SOURCE_CREDENTIAL_OPERATION = "source.read"
-DEVELOPMENT_SOURCE_COUNT = 5
 _DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
 _EXTERNAL_REGISTRATION_LOCK = 0x4145_4C45_5654_454C
 
@@ -437,7 +436,7 @@ async def set_source_enabled(
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     if enabled and kind is SourceKind.DEVELOPMENT:
-        # Два параллельных включения не могут занять последнее место одновременно.
+        # Включение источника и начало выпуска используют общую блокировку.
         await lock_development_selection(session)
     source = await get_source(session, source_id, lock=True, kind=kind)
     if source.status == SourceStatus.ARCHIVED:
@@ -455,14 +454,6 @@ async def set_source_enabled(
         await _validate_source_access(
             session, source, SourceAccess(source.access), source.credential_id, now
         )
-        if kind is SourceKind.DEVELOPMENT:
-            selected = await session.scalar(
-                select(func.count())
-                .select_from(Source)
-                .where(Source.kind == kind, Source.status == SourceStatus.ACTIVE)
-            )
-            if selected is not None and selected >= DEVELOPMENT_SOURCE_COUNT:
-                raise SourceConflict("Пять репозиториев разработки уже включены")
     source.status = SourceStatus.ACTIVE.value if enabled else SourceStatus.PAUSED.value
     _record_policy_change(session, source, "enabled" if enabled else "disabled", principal, now)
     return source
@@ -884,6 +875,7 @@ def current_development_revisions(sources: list[Source]) -> Select[tuple[SourceR
         )
         .where(
             SourceRevision.source_id.in_([source.id for source in sources]),
+            Source.initial_completed_at.is_not(None),
             SourceHistory.settings["url"].as_string() == Source.url,
             SourceRevision.deleted.is_(False),
             ~_newer_revision_exists(),
@@ -898,9 +890,7 @@ def current_development_revisions(sources: list[Source]) -> Select[tuple[SourceR
 
 
 def development_history_ready(sources: list[Source]) -> bool:
-    return len(sources) == DEVELOPMENT_SOURCE_COUNT and all(
-        source.initial_completed_at is not None for source in sources
-    )
+    return any(source.initial_completed_at is not None for source in sources)
 
 
 async def development_history(
@@ -923,7 +913,6 @@ async def development_history(
 
     return DevelopmentHistory(
         available=available,
-        required=DEVELOPMENT_SOURCE_COUNT,
         confirmed=len(sources),
         completed=completed,
         events=events,
