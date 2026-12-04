@@ -186,6 +186,36 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
 
         draft_id, approval_id = await prepare("first", -timedelta(minutes=1))
         waiting_id, waiting_approval = await prepare("waiting", timedelta(hours=1))
+
+        async def plan_blocker(reader: AsyncClient) -> str | None:
+            response = await reader.get("/api/v1/content/media-plan")
+            assert response.status_code == 200, response.text
+            [planned] = [
+                entry
+                for day in response.json()["days"]
+                for entry in day["entries"]
+                if entry["draft_id"] == waiting_id
+            ]
+            blocker = planned["blocker"]
+            assert blocker is None or isinstance(blocker, str)
+            return blocker
+
+        assert await plan_blocker(client) is None
+        unconfigured = create_app(migrated_schema, control_adapters={}, automatic_adapters={})
+        async with (
+            unconfigured.router.lifespan_context(unconfigured),
+            AsyncClient(
+                transport=ASGITransport(app=unconfigured), base_url=str(client.base_url)
+            ) as observer,
+        ):
+            await login(observer, "owner", _OWNER_PASSWORD)
+            offline_preview = await observer.get(f"/api/v1/approvals/{waiting_id}")
+            assert offline_preview.status_code == 200
+            assert offline_preview.json()["blocker"] == "automatic_route_unavailable"
+            assert await plan_blocker(observer) == "automatic_route_unavailable"
+        assert await plan_blocker(client) is None
+        assert publisher.sent == []
+
         waiting = f"/api/v1/distribution/{waiting_id}"
         cancelled = await client.delete(
             f"{waiting}/destinations/{destination}/automatic", headers=csrf(client)

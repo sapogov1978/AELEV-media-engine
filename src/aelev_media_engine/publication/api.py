@@ -155,7 +155,13 @@ def build_publication_router(
     ) -> MediaPlan:
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
             try:
-                return await read_media_plan(session, principal, start_date=start_date)
+                return await read_media_plan(
+                    session,
+                    principal,
+                    start_date=start_date,
+                    automatic_adapter_keys=automatic_adapter_keys,
+                    automatic_adapters=automatic_adapters,
+                )
             except InvalidPlanWindow as error:
                 raise HTTPException(422, str(error)) from None
 

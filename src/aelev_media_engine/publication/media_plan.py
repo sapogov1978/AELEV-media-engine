@@ -1,6 +1,6 @@
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
@@ -20,6 +20,7 @@ from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
 )
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.development_queue import (
     PendingDevelopmentNews,
     pending_development_news,
@@ -253,6 +254,8 @@ async def _entries(
     start: datetime,
     end: datetime,
     paused: bool,
+    automatic_adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
 ) -> list[PlanEntry]:
     rows = (
         await session.execute(
@@ -336,7 +339,14 @@ async def _entries(
             continue
         blocker: PlanBlock | None = None
         if pending:
-            preview = await get_preview(session, principal, draft.id, lock_source_policy=False)
+            preview = await get_preview(
+                session,
+                principal,
+                draft.id,
+                lock_source_policy=False,
+                automatic_adapter_keys=automatic_adapter_keys,
+                automatic_adapters=automatic_adapters,
+            )
             blocker = preview.blocker
             if blocker is None and (
                 preview.approval is None
@@ -449,7 +459,12 @@ async def _counts(
 
 
 async def read_media_plan(
-    session: AsyncSession, principal: Principal, *, start_date: date | None = None
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    start_date: date | None = None,
+    automatic_adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
 ) -> MediaPlan:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
@@ -467,7 +482,15 @@ async def read_media_plan(
             external=PlanQuota(limit=control.external_daily_limit, used=external_counts[day_date]),
         )
     sources = await active_development_sources(session)
-    entries = await _entries(session, principal, start=start, end=end, paused=control.paused)
+    entries = await _entries(
+        session,
+        principal,
+        start=start,
+        end=end,
+        paused=control.paused,
+        automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
+    )
     unscheduled: list[PlanEntry] = []
     development: dict[UUID, PlanEntry] = {}
     external = []
