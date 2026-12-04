@@ -1,8 +1,9 @@
 import argparse
 import json
+from asyncio import gather
 from base64 import b64encode
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -21,6 +22,8 @@ from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import viber_control, viber_webhook
 from aelev_media_engine.publication.control_route_models import ControlAttempt
+from aelev_media_engine.publication.control_routes import record_control_observation
+from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.security.egress import (
     CredentialReference,
@@ -28,6 +31,7 @@ from aelev_media_engine.security.egress import (
     ExternalResponse,
     ViberSetupMethod,
 )
+from aelev_media_engine.security.models import SecurityAudit
 
 pytestmark = pytest.mark.postgres
 
@@ -102,7 +106,7 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
     ):
-        await create_owner(client)
+        owner_id = UUID(await create_owner(client))
         await login(client, "owner", _OWNER_PASSWORD)
         platform = _platform("Вайбер тест", "viber-test")
         for destination in platform["destinations"]:
@@ -147,6 +151,8 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
         assert response.status_code == 200, response.text
         approval_id = response.json()["id"]
         status_path = f"{route_path}/approvals/{approval_id}"
+        confirm_path = f"{status_path}/confirm"
+        assert (await client.post(confirm_path, headers=csrf(client))).status_code == 409
         expected = "accepted" if result == "accepted" else "unknown"
         for _ in range(3):
             async with database_sessions.begin() as session:
@@ -158,17 +164,69 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
             await _tick(client)
             status = await client.get(status_path)
             assert status.json()["attempt_state"] == expected
+            assert status.json()["job_state"] == "succeeded"
         assert account_checks == 2
         assert real_posts == (
             [] if result == "wrong_channel" else [("sender-fixture", f"*{_TITLE}*\n\n{_TEXT}")]
         )
         assert (await client.get(route_path)).json()["qualified_at"] is None
-        async with database_sessions() as session:
+        assert (
+            await client.post(f"{status_path}/reconcile", headers=csrf(client))
+        ).status_code == 409
+        assert (await client.post(confirm_path)).status_code == 403
+        missing = await client.post(
+            f"{route_path}/approvals/{uuid4()}/confirm", headers=csrf(client)
+        )
+        assert missing.status_code == 404
+        if result == "accepted":
+            first, repeated = await gather(
+                client.post(confirm_path, headers=csrf(client)),
+                client.post(confirm_path, headers=csrf(client)),
+            )
+            assert first.status_code == repeated.status_code == 200
+            assert first.json() == repeated.json()
+            assert first.json()["attempt_state"] == "published"
+            assert first.json()["title"] == _TITLE and first.json()["text"] == _TEXT
+            assert (await client.get(route_path)).json()["qualified_at"] is not None
+        else:
+            assert (await client.post(confirm_path, headers=csrf(client))).status_code == 409
+            assert (await client.get(route_path)).json()["qualified_at"] is None
+
+        async with database_sessions.begin() as session:
             attempt = await session.scalar(
                 select(ControlAttempt).where(ControlAttempt.approval_id == UUID(approval_id))
             )
             assert attempt is not None
             if result == "accepted":
                 assert attempt.provider_reference == f"viber:v1:{attempt.id}:7451876841241793"
+                saved = await record_control_observation(
+                    session,
+                    UUID(approval_id),
+                    ControlObservation(
+                        state="accepted",
+                        attempt_id=attempt.id,
+                        destination_url=_CHANNEL,
+                        provider_reference=attempt.provider_reference,
+                    ),
+                    now=utc_now(),
+                )
+                assert saved.state == "published"
+                audits = (
+                    await session.scalars(
+                        select(SecurityAudit).where(
+                            SecurityAudit.action.in_(
+                                (
+                                    "publication.control_confirmed_by_editor",
+                                    "publication.control_qualified",
+                                )
+                            )
+                        )
+                    )
+                ).all()
+                assert len(audits) == 2
+                assert {(item.action, item.actor_id) for item in audits} == {
+                    ("publication.control_confirmed_by_editor", owner_id),
+                    ("publication.control_qualified", owner_id),
+                }
             else:
                 assert attempt.provider_reference is None

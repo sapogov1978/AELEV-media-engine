@@ -30,6 +30,7 @@ from aelev_media_engine.publication.control_route_schemas import (
 )
 from aelev_media_engine.publication.control_routes import (
     approve_control_route,
+    confirm_viber_control_publication,
     read_control_approval,
     read_control_route,
     revoke_control_approval,
@@ -269,6 +270,32 @@ def build_publication_router(
     ) -> ControlDeliveryView:
         async with editor(request, bearer, Action.APPROVE_PUBLICATION) as (session, principal):
             approval = await read_control_approval(session, principal, route_id, approval_id)
+            return ControlDeliveryView(
+                **approval.model_dump(),
+                job_state=await control_delivery_state(session, approval_id),
+            )
+
+    @router.post(
+        "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}/confirm",
+        tags=["channels"],
+        summary="Подтвердить появление контрольного поста Viber",
+        description="Сверьте заголовок, текст и канал в Viber с контрольным согласованием.",
+        responses={
+            403: {"description": "Требуется право согласования"},
+            404: {"description": "Маршрут или согласование не найдено"},
+            409: {"description": "Подтверждение недоступно для этой попытки или маршрута"},
+        },
+    )
+    async def confirm_route_control(
+        request: Request, bearer: BearerCredentials, route_id: UUID, approval_id: UUID
+    ) -> ControlDeliveryView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            approval = await confirm_viber_control_publication(
+                session, principal, route_id, approval_id
+            )
             return ControlDeliveryView(
                 **approval.model_dump(),
                 job_state=await control_delivery_state(session, approval_id),
