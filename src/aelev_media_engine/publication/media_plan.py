@@ -37,6 +37,7 @@ from aelev_media_engine.publication.models import (
 )
 from aelev_media_engine.publication.schemas import ApprovalBlock, Target
 from aelev_media_engine.security.access import Action, Principal, authorize
+from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.service import active_development_sources, development_history_ready
 
 _DAYS = 14
@@ -543,9 +544,22 @@ async def read_media_plan(
             ):
                 head_blocked = True
                 unscheduled.append(entry)
+    importing_sources = {source.id for source in sources if source.initial_completed_at is None}
+    importing_revisions: set[UUID] = set()
+    if development and importing_sources:
+        importing_revisions.update(
+            await session.scalars(
+                select(SourceRevision.id).where(
+                    SourceRevision.id.in_(
+                        [entry.source_revision_id for entry in development.values()]
+                    ),
+                    SourceRevision.source_id.in_(importing_sources),
+                )
+            )
+        )
     for entry in development.values():
         if entry.blocker is None:
-            if not history_ready:
+            if entry.source_revision_id in importing_revisions:
                 entry.blocker = "development_import_pending"
             elif entry.draft_id in current_development_ids:
                 entry.blocker = "development_head_pending"

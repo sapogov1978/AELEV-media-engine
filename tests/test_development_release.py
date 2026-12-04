@@ -24,7 +24,13 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import development_queue
 from aelev_media_engine.publication.models import DevelopmentRelease
 from aelev_media_engine.sources.schemas import SourceImportBatch
-from aelev_media_engine.sources.service import active_development_sources, import_source_batch
+from aelev_media_engine.sources.service import (
+    SOURCE_REVISION_KIND,
+    active_development_sources,
+    import_source_batch,
+    prepare_source_revision,
+)
+from aelev_media_engine.worker import run_batch
 
 pytestmark = pytest.mark.postgres
 
@@ -64,7 +70,77 @@ async def _schedule_news(
     }
 
 
-async def test_news_release_requires_all_sources_and_reserves_one_material_per_day(
+async def test_news_releases_from_one_repository_before_an_older_source_finishes(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = editorial
+    editor = await editor_principal(client, database_sessions)
+    platform = await _register(client, _platform("Площадка редакции", "editorial"))
+    async with database_sessions.begin() as session:
+        ready = await _source(session, editor, 0)
+        importing = await _source(session, editor, 1)
+        first = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=ready.id,
+                records=(_event(ready, _EFFECT, days_ago=2, name="first-event"),),
+                next_cursor="complete",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+        older = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=importing.id,
+                records=(_event(importing, _EFFECT, days_ago=3, name="older-event"),),
+            ),
+        )
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    first_routes = await _schedule_news(
+        client, database_sessions, first.records[0].revision_id, platform["name"]
+    )
+    older_routes = await _schedule_news(
+        client, database_sessions, older.records[0].revision_id, platform["name"]
+    )
+    response = await client.get("/api/v1/content/media-plan")
+    assert response.status_code == 200, response.text
+    plan = response.json()
+    assert [
+        (item["source_revision_id"], item["timing"])
+        for day in plan["days"]
+        for item in day["entries"]
+    ] == [(str(first.records[0].revision_id), "forecast")]
+    assert [(item["source_revision_id"], item["blocker"]) for item in plan["unscheduled"]] == [
+        (str(older.records[0].revision_id), "development_import_pending")
+    ]
+    started_at = utc_now()
+    monkeypatch.setattr(development_queue, "utc_now", lambda: started_at)
+    assert (await client.post(first_routes["ru"], headers=csrf(client))).status_code == 200
+    waiting = await client.post(older_routes["ru"], headers=csrf(client))
+    assert waiting.status_code == 409
+    assert "первичного импорта репозитория этой новости" in waiting.json()["detail"]
+
+    async with database_sessions.begin() as session:
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=importing.id,
+                records=(),
+                next_cursor="complete",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    same_day = await client.post(older_routes["ru"], headers=csrf(client))
+    assert same_day.status_code == 409 and "Сегодня уже начат" in same_day.json()["detail"]
+    monkeypatch.setattr(development_queue, "utc_now", lambda: started_at + timedelta(days=1))
+    assert (await client.post(older_routes["ru"], headers=csrf(client))).status_code == 200
+
+
+async def test_news_release_uses_each_ready_source_and_reserves_one_material_per_day(
     editorial: tuple[AsyncClient, _Provider],
     database_sessions: Sessions,
     monkeypatch: pytest.MonkeyPatch,
@@ -93,21 +169,31 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
                     ),
                     next_cursor="initial",
                     advance_cursor=True,
-                    initial_complete=True,
+                    initial_complete=index != 2,
                 ),
             )
             revisions.append(imported.records[0].revision_id)
 
-    await _tick(client)
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
     async with database_sessions.begin() as session:
-        fifth = await _source(session, editor, 4)
+        newcomer = await _source(session, editor, 4)
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=newcomer.id,
+                records=(_event(newcomer, _EFFECT, days_ago=60, name="partial-history"),),
+                next_cursor="partial",
+                advance_cursor=True,
+            ),
+        )
     first = await _schedule_news(client, database_sessions, revisions[2], platform["name"])
     second = await _schedule_news(client, database_sessions, revisions[3], platform["name"])
     incomplete = await client.post(first["en"], headers=csrf(client))
     assert incomplete.status_code == 409
-    assert "пяти репозиториев" in incomplete.json()["detail"]
+    assert "первичного импорта репозитория этой новости" in incomplete.json()["detail"]
     incomplete_queue = (await client.get(queue_url)).json()
-    assert not incomplete_queue["history_ready"] and incomplete_queue["blocked_by"] is None
+    assert incomplete_queue["history_ready"]
+    assert incomplete_queue["blocked_by"]["source_revision_id"] == str(revisions[0])
     plan_url = "/api/v1/content/media-plan"
     async with database_sessions.begin() as reader:
         await active_development_sources(reader)
@@ -116,16 +202,18 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     assert response.status_code == 200, response.text
     incomplete_plan = response.json()
     assert {item["blocker"] for item in incomplete_plan["unscheduled"]} == {
-        "development_import_pending"
+        "development_import_pending",
+        "development_head_pending",
     }
 
     async with database_sessions.begin() as session:
         await import_source_batch(
             session,
             SourceImportBatch(
-                source_id=fifth.id,
+                source_id=sources[2].id,
                 records=(),
-                next_cursor="initial",
+                expected_cursor="initial",
+                next_cursor="complete",
                 advance_cursor=True,
                 initial_complete=True,
             ),

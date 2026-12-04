@@ -36,7 +36,6 @@ from aelev_media_engine.sources.service import (
     SourcePermissionDenied,
     active_development_sources,
     current_development_revisions,
-    development_history_ready,
     require_source_permission,
 )
 from aelev_media_engine.worker import (
@@ -244,8 +243,12 @@ async def queue_development_proposal(
 
 
 async def enqueue_next_development_proposal(session: AsyncSession) -> None:
-    sources = await active_development_sources(session, write_lock=True)
-    if not development_history_ready(sources):
+    sources = [
+        source
+        for source in await active_development_sources(session, write_lock=True)
+        if source.initial_completed_at is not None
+    ]
+    if not sources:
         return
     active = await session.scalar(
         select(DevelopmentProposal.id)

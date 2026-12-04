@@ -149,7 +149,7 @@ async def _tick(client: AsyncClient) -> None:
 
 
 @pytest.mark.postgres
-async def test_signed_tick_filters_chronological_development_history_after_fifth_repository(
+async def test_signed_tick_filters_ready_repositories_while_other_histories_are_imported(
     editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
 ) -> None:
     client, provider = editorial
@@ -161,15 +161,15 @@ async def test_signed_tick_filters_chronological_development_history_after_fifth
         old = _event(sources[0], _TECHNICAL, days_ago=40, name="builds")
         new = _event(sources[1], _EFFECT, days_ago=30, name="recovery")
         denied = _event(sources[2], "Текст без допуска модели.", days_ago=50, name="no-model")
-        for source, records in zip(sources, ((old,), (new,), (denied,), ()), strict=True):
+        partial = _event(sources[3], _EFFECT, days_ago=60, name="partial-history")
+        for source, event in zip(sources, (old, new, denied, partial), strict=True):
             await import_source_batch(
                 session,
                 SourceImportBatch(
                     source_id=source.id,
-                    records=records,
+                    records=(event,),
                     next_cursor="initial",
                     advance_cursor=True,
-                    initial_complete=True,
                 ),
             )
         await update_source(session, sources[2].id, SourceUpdate(permissions=_ANALYSIS), editor)
@@ -179,17 +179,18 @@ async def test_signed_tick_filters_chronological_development_history_after_fifth
     assert (await client.get(_PROPOSALS)).json() == []
 
     async with database_sessions.begin() as session:
-        fifth = await _source(session, editor, 4)
-        await import_source_batch(
-            session,
-            SourceImportBatch(
-                source_id=fifth.id,
-                records=(),
-                next_cursor="initial",
-                advance_cursor=True,
-                initial_complete=True,
-            ),
-        )
+        for source in sources[:3]:
+            await import_source_batch(
+                session,
+                SourceImportBatch(
+                    source_id=source.id,
+                    records=(),
+                    expected_cursor="initial",
+                    next_cursor="done",
+                    advance_cursor=True,
+                    initial_complete=True,
+                ),
+            )
     await _tick(client)
     results = (await client.get(_PROPOSALS)).json()
     assert [(item["status"], item["draft_id"]) for item in results] == [("technical_only", None)]

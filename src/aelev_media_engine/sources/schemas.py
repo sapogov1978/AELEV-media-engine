@@ -227,7 +227,6 @@ class SourceRevisionView(BaseModel):
 
 class DevelopmentHistory(BaseModel):
     available: bool
-    required: int
     confirmed: int
     completed: int
     events: list[SourceRevisionView]
