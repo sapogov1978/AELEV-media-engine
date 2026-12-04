@@ -68,21 +68,14 @@ async def _publication_source_policy(
     session: AsyncSession, draft_id: UUID, *, lock: bool = True
 ) -> _SourcePolicy:
     # Команды блокируют источник перед черновиком в том же порядке, что и проверка текста.
-    origin = (
-        await session.execute(
-            select(Draft.source_revision_id, Draft.attribution).where(Draft.id == draft_id)
-        )
-    ).one_or_none()
-    if origin is None or origin.source_revision_id is None:
+    revision_id = await session.scalar(select(Draft.source_revision_id).where(Draft.id == draft_id))
+    if revision_id is None:
         return _SourcePolicy(available=True)
     try:
-        access = await get_editorial_source_for_publication(
-            session, origin.source_revision_id, lock=lock
-        )
+        access = await get_editorial_source_for_publication(session, revision_id, lock=lock)
     except (SourceConflict, SourceNotFound, SourcePermissionDenied):
         return _SourcePolicy(available=False)
-    available = origin.attribution != "forward" or access.source.can_forward
-    return _SourcePolicy(available=available, version=access.policy_version)
+    return _SourcePolicy(available=True, version=access.policy_version)
 
 
 def _approval_view(approval: PublicationApproval, *, current: bool) -> ApprovalView:

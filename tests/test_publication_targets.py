@@ -23,12 +23,17 @@ from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication import approval
+from aelev_media_engine.publication.automatic_content import publication_source
 from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
     Platform,
     PublicationApproval,
 )
+from aelev_media_engine.publication.schemas import PublicationSource
+from aelev_media_engine.security.access import Principal
 from aelev_media_engine.security.models import SecurityAudit
+from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
     SourceDraft,
@@ -765,15 +770,13 @@ async def test_changing_an_image_invalidates_the_exact_publication_approval(
         assert (await client.get(manual_url)).status_code == 409
 
 
-@pytest.mark.parametrize("forward", [False, True], ids=["link", "telegram"])
-async def test_source_revocation_invalidates_approval_until_editor_renews_it(
-    editorial_client: AsyncClient, database_sessions: Sessions, forward: bool
-) -> None:
-    client = editorial_client
-    await create_owner(client)
-    await login(client, "owner", _OWNER_PASSWORD)
-    editor = await editor_principal(client, database_sessions)
-    platform = await _register(client, _platform("Редакционная площадка", "editorial"))
+async def _external_draft_for_publication(
+    client: AsyncClient,
+    database_sessions: Sessions,
+    editor: Principal,
+    *,
+    telegram: bool,
+) -> tuple[str, UUID, UUID, str]:
     access = SourceUpdate(access=SourceAccess.PUBLIC)
     channel = "https://t.me/testmarket"
     channel_id = "-1001234567890"
@@ -781,10 +784,10 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
         source = await register_source(
             session,
             SourceDraft(
-                adapter="telegram" if forward else "rss",
-                external_id=channel_id if forward else "source-for-release",
+                adapter="telegram" if telegram else "rss",
+                external_id=channel_id if telegram else "source-for-release",
                 display_name="Контрольный источник",
-                url=channel if forward else "https://example.test/feed",
+                url=channel if telegram else "https://example.test/feed",
             ),
             principal=editor,
         )
@@ -796,13 +799,13 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
                 source_id=source.id,
                 records=(
                     SourceImportEvent(
-                        external_id=f"{channel_id}:8" if forward else "publication",
+                        external_id=f"{channel_id}:8" if telegram else "publication",
                         revision="one",
                         url=f"{channel}/8"
-                        if forward
+                        if telegram
                         else "https://example.test/articles/reference",
                         published_at=utc_now(),
-                        telegram_protected_content=False if forward else None,
+                        telegram_protected_content=False if telegram else None,
                     ),
                 ),
             ),
@@ -816,20 +819,35 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
             "language": "ru",
             "text": "Сравниваем методы измерения ликвидности.",
             "source_revision_id": str(result.records[0].revision_id),
-            "attribution": "forward" if forward else "link",
         },
     )
     assert created.status_code == 201, created.text
-    draft_id = created.json()["id"]
+    draft = created.json()
+    return str(draft["id"]), source.id, result.records[0].revision_id, str(draft["source_url"])
+
+
+@pytest.mark.parametrize("telegram", [False, True], ids=["rss", "telegram"])
+async def test_source_revocation_invalidates_approval_until_editor_renews_it(
+    editorial_client: AsyncClient, database_sessions: Sessions, telegram: bool
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(client, database_sessions)
+    platform = await _register(client, _platform("Редакционная площадка", "editorial"))
+    access = SourceUpdate(access=SourceAccess.PUBLIC)
+    draft_id, source_id, _, source_url = await _external_draft_for_publication(
+        client, database_sessions, editor, telegram=telegram
+    )
     await _approve_texts(client, database_sessions, draft_id)
     preview = await _choose(client, draft_id, 0, [platform["name"]])
     approved = await _confirm(client, draft_id, preview["preview_token"])
     target_id = approved["targets"][0]["destination_id"]
     manual_url = f"/api/v1/distribution/{draft_id}/destinations/{target_id}/manual"
-    assert (await client.get(manual_url)).json()["source_url"] == created.json()["source_url"]
+    assert (await client.get(manual_url)).json()["source_url"] == source_url
 
     async with database_sessions.begin() as session:
-        await revoke_source_access(session, source.id, principal=editor)
+        await revoke_source_access(session, source_id, principal=editor)
     path = f"{_APPROVALS}/{draft_id}"
     blocked = (await client.get(path)).json()
     assert blocked["blocker"] == "source_unavailable"
@@ -842,8 +860,8 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
     assert denied.status_code == 409
 
     async with database_sessions.begin() as session:
-        await update_source(session, source.id, access, editor)
-        await set_source_enabled(session, source.id, True, editor, kind=SourceKind.EXTERNAL)
+        await update_source(session, source_id, access, editor)
+        await set_source_enabled(session, source_id, True, editor, kind=SourceKind.EXTERNAL)
     restored = (await client.get(path)).json()
     assert restored["blocker"] is None
     assert restored["approval"]["current"] is False
@@ -852,3 +870,92 @@ async def test_source_revocation_invalidates_approval_until_editor_renews_it(
     renewed = await _confirm(client, draft_id, restored["preview_token"])
     assert renewed["id"] != approved["id"] and renewed["current"]
     assert (await client.get(manual_url)).status_code == 200
+
+
+async def test_legacy_forward_draft_requires_approval_of_the_link_before_new_delivery(
+    editorial_client: AsyncClient, database_sessions: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(client, database_sessions)
+    platform = await _register(client, _platform("Редакционная площадка", "editorial"))
+    draft_id, _, revision_id, source_url = await _external_draft_for_publication(
+        client, database_sessions, editor, telegram=True
+    )
+    async with database_sessions.begin() as session:
+        draft = await session.get_one(Draft, UUID(draft_id))
+        draft.attribution = "forward"
+    await _approve_texts(client, database_sessions, draft_id)
+
+    def old_publication_source(draft: Draft) -> PublicationSource | None:
+        source = publication_source(draft)
+        assert source is not None
+        return source.model_copy(update={"attribution": "forward"})
+
+    path = f"{_APPROVALS}/{draft_id}"
+    distribution = f"/api/v1/distribution/{draft_id}"
+    schedule_url = f"{distribution}/schedule"
+    with monkeypatch.context() as old_runtime:
+        old_runtime.setattr(approval, "publication_source", old_publication_source)
+        original = await _choose(client, draft_id, 0, [platform["name"]])
+        assert original["source"] == {"url": source_url, "attribution": "forward"}
+        approved = await _confirm(client, draft_id, original["preview_token"])
+        schedule = await client.put(
+            schedule_url, headers=csrf(client), json={"approval_id": approved["id"]}
+        )
+        assert schedule.status_code == 200, schedule.text
+        urls = {
+            target["language"]: f"{distribution}/destinations/{target['destination_id']}/manual"
+            for target in schedule.json()["destinations"]
+        }
+        started = await client.post(urls["en"], headers=csrf(client))
+        assert started.status_code == 200, started.text
+        assert started.json()["source_attribution"] == "forward"
+
+    current = (await client.get(path)).json()
+    assert current["source"] == {"url": source_url, "attribution": "link"}
+    assert current["approval"]["id"] == approved["id"]
+    assert current["approval"]["current"] is False
+    assert current["preview_token"] != original["preview_token"]
+    assert (await client.post(urls["ru"], headers=csrf(client))).status_code == 409
+    stale = await client.post(
+        path, headers=csrf(client), json={"expected_preview_token": original["preview_token"]}
+    )
+    assert stale.status_code == 409, stale.text
+
+    async with database_sessions.begin() as session:
+        revision = await session.get_one(SourceRevision, revision_id)
+        revision.telegram_protected_content = True
+    refresh = (await client.get(path)).json()
+    assert refresh["blocker"] is None
+    assert refresh["preview_token"] == current["preview_token"]
+    confirmed = await _confirm(client, draft_id, refresh["preview_token"])
+    assert confirmed["id"] != approved["id"]
+    assert (await client.post(urls["ru"], headers=csrf(client))).status_code == 409
+
+    public_url = "https://editorial.test/en/posts/original"
+    result = {
+        "attempt_id": started.json()["attempt_id"],
+        "outcome": "published",
+        "publication_url": public_url,
+    }
+    recorded = await client.put(urls["en"], headers=csrf(client), json=result)
+    assert recorded.status_code == 200 and recorded.json()["publication_url"] == public_url
+    schedule = await client.put(
+        schedule_url, headers=csrf(client), json={"approval_id": confirmed["id"]}
+    )
+    assert schedule.status_code == 200, schedule.text
+    assert (await client.post(urls["en"], headers=csrf(client))).status_code == 409
+    renewed = await client.post(urls["ru"], headers=csrf(client))
+    assert renewed.status_code == 200, renewed.text
+    assert renewed.json()["source_attribution"] == "link"
+    assert renewed.json()["publication"]["source_url"] == source_url
+    assert (
+        await client.put(urls["en"], headers=csrf(client), json=result)
+    ).json() == recorded.json()
+
+    async with database_sessions() as session:
+        assert (await session.get_one(Draft, UUID(draft_id))).attribution == "forward"
+        legacy = await session.get_one(PublicationApproval, UUID(approved["id"]))
+        assert legacy.preview_token == original["preview_token"]

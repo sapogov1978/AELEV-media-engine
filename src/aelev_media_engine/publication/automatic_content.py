@@ -12,12 +12,10 @@ from aelev_media_engine.publication.schemas import PublicationSource
 def publication_source(draft: Draft) -> PublicationSource | None:
     if draft.source_url is None:
         return None
-    if draft.kind is MaterialKind.EXTERNAL:
-        return PublicationSource(
-            url=draft.source_url,
-            attribution="forward" if draft.attribution == "forward" else "link",
-        )
-    return PublicationSource(url=draft.source_url, attribution=None)
+    return PublicationSource(
+        url=draft.source_url,
+        attribution="link" if draft.kind is MaterialKind.EXTERNAL else None,
+    )
 
 
 def append_publication_tags(text: str, tags: Sequence[str]) -> str:
