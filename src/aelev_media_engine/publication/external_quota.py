@@ -10,7 +10,7 @@ from aelev_media_engine.publication.models import (
     ExternalRelease,
     PublicationDeliveryControl,
 )
-from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
 from aelev_media_engine.publication.schemas import ExternalQuotaInput, ExternalQuotaView
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 
@@ -107,12 +107,12 @@ async def reserve_external_release(
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_QUOTA_LOCK)))
     now = utc_now()
     if as_utc(published_at) > now:
-        raise PublicationConflict("Время исходной публикации ещё не наступило")
+        raise PublicationDeferred("Время исходной публикации ещё не наступило")
     if as_utc(expires_at) <= now:
         raise PublicationConflict("Срок актуальности внешнего материала истёк")
     if await session.get(ExternalRelease, draft_id) is None:
         quota = await _quota(session, await _control(session), now)
         if quota.used >= quota.daily_limit:
-            raise PublicationConflict("Суточный лимит внешних материалов исчерпан")
+            raise PublicationDeferred("Суточный лимит внешних материалов исчерпан")
         session.add(ExternalRelease(draft_id=draft_id, started_at=now))
     return now

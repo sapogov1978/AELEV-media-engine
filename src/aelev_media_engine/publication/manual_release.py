@@ -11,6 +11,11 @@ from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import _authorized_draft, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
+from aelev_media_engine.publication.automatic_models import (
+    OCCUPIED_AUTOMATIC_STATES,
+    AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
+)
 from aelev_media_engine.publication.delivery import manual_material, require_delivery_active
 from aelev_media_engine.publication.development_queue import (
     DEFAULT_DEVELOPMENT_TAG,
@@ -69,12 +74,12 @@ async def _approval_targets(
     if approval is None or approval.draft_id != draft_id:
         raise PublicationConflict("Согласование этого поста недоступно")
     targets = [Target.model_validate(item) for item in approval.targets]
-    return {target.destination_id: target for target in targets if target.mode == "manual"}
+    return {target.destination_id: target for target in targets}
 
 
 def _target(targets: dict[UUID, Target], destination_id: UUID) -> Target:
     target = targets.get(destination_id)
-    if target is None:
+    if target is None or target.mode != "manual":
         raise PublicationConflict("Этот аккаунт отсутствует в согласованном выпуске")
     return target
 
@@ -138,7 +143,9 @@ async def _schedule_view(
         destinations=[
             _destination(target, attempts.get((target.destination_id, target.url)))
             for target in targets.values()
+            if target.mode == "manual"
         ],
+        automatic_targets=[target for target in targets.values() if target.mode == "automatic"],
     )
 
 
@@ -180,10 +187,37 @@ async def set_schedule(
         session.add(schedule)
     else:
         attempts = await _attempts(session, schedule)
+        automatic = await session.execute(
+            select(AutomaticDeliveryAttempt.state, AutomaticDeliveryIntent.approval_id)
+            .join(
+                AutomaticDeliveryIntent,
+                AutomaticDeliveryIntent.id == AutomaticDeliveryAttempt.intent_id,
+            )
+            .where(
+                AutomaticDeliveryAttempt.draft_id == draft_id,
+                AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+            )
+            .distinct()
+        )
+        automatic_attempts = automatic.all()
+        current_states = {
+            state
+            for state, approval_id in automatic_attempts
+            if approval_id == schedule.approval_id
+        }
+        same_approval = schedule.approval_id == data.approval_id
         if any(attempt.state == "started" for attempt in attempts.values()):
             raise PublicationConflict("Сначала укажите результат начатой отправки")
-        if schedule.approval_id == data.approval_id and any(
-            attempt.state == "published" for attempt in attempts.values()
+        if any(state == "reserved" for state, _ in automatic_attempts) or (
+            same_approval and current_states.intersection({"accepted", "unknown"})
+        ):
+            raise PublicationConflict("Сначала дождитесь сверки начатой автоматической отправки")
+        if same_approval and (
+            "published" in current_states
+            or any(
+                attempt.state == "published" and attempt.approval_id == schedule.approval_id
+                for attempt in attempts.values()
+            )
         ):
             raise PublicationConflict("Выпуск по этому расписанию уже начался")
         schedule.approval_id = data.approval_id
@@ -253,6 +287,33 @@ async def start_manual_release(
             raise PublicationConflict("Для этого аккаунта уже есть попытка выпуска")
     elif attempt is None or attempt.state != "absent" or attempt.id != retry_from_id:
         raise PublicationConflict("Для повтора подтвердите отсутствие поста по последней попытке")
+    destination_digest = sha256(material.destination_url.encode()).digest()
+    manual = await session.scalar(
+        select(ManualDeliveryAttempt.id)
+        .where(
+            ManualDeliveryAttempt.draft_id == draft_id,
+            ManualDeliveryAttempt.destination_url_digest == destination_digest,
+            ManualDeliveryAttempt.destination_url == material.destination_url,
+            ManualDeliveryAttempt.state.in_(("started", "published")),
+        )
+        .limit(1)
+    )
+    if manual is not None:
+        raise PublicationConflict("По этому адресу уже начат или подтверждён ручной выпуск")
+    automatic = await session.scalar(
+        select(AutomaticDeliveryAttempt.id)
+        .where(
+            AutomaticDeliveryAttempt.draft_id == draft_id,
+            AutomaticDeliveryAttempt.destination_url_digest == destination_digest,
+            AutomaticDeliveryAttempt.destination_url == material.destination_url,
+            AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+        )
+        .limit(1)
+    )
+    if automatic is not None:
+        raise PublicationConflict(
+            "По этому аккаунту уже начат или подтверждён автоматический выпуск"
+        )
     now = utc_now()
     if draft.kind is MaterialKind.EXTERNAL:
         expires_at = external_expires_at(draft.kind, draft.published_at)
@@ -269,7 +330,7 @@ async def start_manual_release(
         approval_id=schedule.approval_id,
         destination_id=destination_id,
         destination_url=material.destination_url,
-        destination_url_digest=sha256(material.destination_url.encode()).digest(),
+        destination_url_digest=destination_digest,
         state="started",
         started_by=principal.actor_id,
         started_at=now,

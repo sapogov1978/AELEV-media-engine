@@ -103,6 +103,30 @@ async def test_credential_scope_expiry_rotation_and_revocation(
 
 
 @pytest.mark.postgres
+async def test_credential_revision_prevents_reuse_after_token_changes(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    vault = CredentialVault({"v1": b"1" * 32}, "v1")
+    async with sessions.begin() as session:
+        key = await vault.store(session, _SCOPE, _TOKEN, now=_NOW)
+    async with sessions() as session:
+        version = await vault.revision(session, key, _SCOPE)
+    async with sessions.begin() as session:
+        await vault.rotate(session, key, _SCOPE, replacement=_REPLACEMENT, now=_NOW)
+    async with sessions() as session:
+        with pytest.raises(CredentialUnavailable):
+            await vault.resolve(session, key, _SCOPE, expected_revision=version)
+        newer = await vault.revision(session, key, _SCOPE)
+        assert newer != version
+        assert await vault.resolve(session, key, _SCOPE, expected_revision=newer) == _REPLACEMENT
+    async with sessions.begin() as session:
+        await vault.revoke(session, key, _SCOPE, now=_NOW)
+    async with sessions() as session:
+        with pytest.raises(CredentialUnavailable):
+            await vault.revision(session, key, _SCOPE)
+
+
+@pytest.mark.postgres
 async def test_aes_gcm_binds_ciphertext_to_reference_and_scope(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:

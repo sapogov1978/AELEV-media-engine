@@ -15,6 +15,10 @@ class PublicationConflict(ValueError):
     pass
 
 
+class PublicationDeferred(PublicationConflict):
+    pass
+
+
 class PlatformNotFound(LookupError):
     pass
 

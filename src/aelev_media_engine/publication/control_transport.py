@@ -30,11 +30,14 @@ class ControlObservation(BaseModel):
     provider_reference: Annotated[str, StringConstraints(min_length=1, max_length=512)] | None = (
         None
     )
+    provider_post_id: Annotated[str, StringConstraints(min_length=1, max_length=128)] | None = None
 
     @model_validator(mode="after")
     def published_has_reference(self) -> Self:
         if self.state == "published" and self.provider_reference is None:
             raise ValueError("Для опубликованного контрольного поста нужен внешний идентификатор")
+        if self.provider_post_id is not None and self.state != "published":
+            raise ValueError("ID поста подтверждается после сверки публикации")
         return self
 
 

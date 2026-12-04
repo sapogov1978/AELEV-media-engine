@@ -120,10 +120,11 @@ def build_inbound_router(
     clock: Clock = utc_now,
     webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
     job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
+    automatic_adapter_keys: frozenset[str] = frozenset(),
 ) -> APIRouter:
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
-    schedule_due = schedule_for(job_handlers)
+    schedule_due = schedule_for(job_handlers, automatic_adapter_keys=automatic_adapter_keys)
 
     @router.post(
         "/webhooks/github",
