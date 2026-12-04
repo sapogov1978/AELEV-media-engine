@@ -72,7 +72,7 @@ class _OriginalPhoto(HTMLParser):
             and tag == "a"
             and self.photo is None
             and "tgme_widget_message_photo_wrap" in classes
-            and fields.get("href") == self.post_url
+            and (fields.get("href") or "").casefold() == self.post_url
         ):
             match = _PHOTO.search(fields.get("style") or "")
             if match is not None:

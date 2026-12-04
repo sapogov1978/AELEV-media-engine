@@ -97,6 +97,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
             )
 
     source = "https://t.me/example_market_news/219"
+    visible_source = "https://t.me/Example_Market_News/219"
     cdn_url = "https://cdn4.telesco.pe/file/example_photo"
     photo = _png("blue")
     wrong_post = original == "wrong-post"
@@ -108,7 +109,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         if url == f"{source}?embed=1":
             post_id = 220 if wrong_post else 219
             photo_markup = (
-                f'<a class="tgme_widget_message_photo_wrap" href="{source}" '
+                f'<a class="tgme_widget_message_photo_wrap" href="{visible_source}" '
                 f"""style="background-image:url('{cdn_url}')"></a>"""
                 if with_photo
                 else ""
