@@ -19,9 +19,14 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.models import ManualDeliveryAttempt, PublicationApproval
+from aelev_media_engine.publication.models import (
+    ManualDeliveryAttempt,
+    Platform,
+    PublicationApproval,
+)
 from aelev_media_engine.security.models import SecurityAudit
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -94,6 +99,10 @@ async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str)
         current = result.json()
         revision = next(item for item in current["revisions"] if item["language"] == language)
         await _record_passed(sessions, UUID(draft_id), UUID(revision["id"]))
+    return await _accept_localized(client, url)
+
+
+async def _accept_localized(client: AsyncClient, url: str) -> dict[str, Any]:
     review_path = f"{url}/review"
     review = (await client.get(review_path)).json()
     assert review["stage"] == "localized" and review["decision"] is None
@@ -209,6 +218,50 @@ async def test_manual_publication_requires_current_approval_and_respects_pause(
     removed = await _choose(client, draft_id, preview["selection_version"], [])
     assert not removed["approval"]["current"]
     assert (await client.get(manual_url)).status_code == 409
+
+
+async def test_manual_publication_requires_review_of_changed_tags(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = await _register(client, _platform("Площадка редакции", "manual"))
+    draft_id = await _new_draft(client, "Редакционный текст.")
+    await _approve_texts(client, database_sessions, draft_id)
+    preview = await _choose(client, draft_id, 0, [platform["name"]])
+    await _confirm(client, draft_id, preview["preview_token"])
+
+    draft_path = f"{_CONTENT}/{draft_id}"
+    draft = (await client.get(draft_path)).json()
+    tags = ["#Validation", "#Experimentation"]
+    changed = await client.put(
+        draft_path + "/tags",
+        headers=csrf(client),
+        json={"version": draft["version"], "tags": tags},
+    )
+    assert changed.status_code == 200, changed.text
+
+    approval_path = f"{_APPROVALS}/{draft_id}"
+    stale = await client.post(
+        approval_path,
+        headers=csrf(client),
+        json={"expected_preview_token": preview["preview_token"]},
+    )
+    assert stale.status_code == 409, stale.text
+    current = (await client.get(approval_path)).json()
+    assert current["tags"] == tags
+    assert not current["approval"]["current"]
+
+    english = next(item for item in current["targets"] if item["language"] == "en")
+    manual_url = f"/api/v1/distribution/{draft_id}/destinations/{english['destination_id']}/manual"
+    assert (await client.get(manual_url)).status_code == 409
+    await _accept_localized(client, draft_path)
+    current = (await client.get(approval_path)).json()
+    await _confirm(client, draft_id, current["preview_token"])
+    package = await client.get(manual_url)
+    assert package.status_code == 200, package.text
+    assert package.json()["text"] == f"Editorial text en\n\n{' '.join(tags)}"
 
 
 async def test_scheduled_manual_release_preserves_attempts_and_confirmed_result(
@@ -570,15 +623,32 @@ async def test_publication_migration_preserves_review_and_refuses_to_discard_app
     await _approve_texts(client, database_sessions, draft_id)
     review_path = f"{_CONTENT}/{draft_id}/review"
     review = (await client.get(review_path)).json()
+    review_query = (
+        select(
+            EditorialReview.id,
+            EditorialReview.draft_version,
+            EditorialReview.decision,
+            EditorialReview.revision_ids,
+            EditorialReview.report_ids,
+        )
+        .where(EditorialReview.draft_id == UUID(draft_id))
+        .order_by(EditorialReview.id)
+    )
+    async with database_sessions() as session:
+        saved_reviews = (await session.execute(review_query)).all()
+    assert len(saved_reviews) == 2
     run_cli(migrated_schema, "alembic", "downgrade", previous)
 
     run_cli(migrated_schema, "alembic", "upgrade", revision)
-    assert (await client.get(_CHANNELS)).json() == []
-    assert (await client.get(review_path)).json() == review
+    async with database_sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Platform)) == 0
+        assert (await session.execute(review_query)).all() == saved_reviews
     run_cli(migrated_schema, "alembic", "downgrade", previous)
-    assert (await client.get(review_path)).json() == review
+    async with database_sessions() as session:
+        assert (await session.execute(review_query)).all() == saved_reviews
 
     run_cli(migrated_schema, "alembic", "upgrade", "head")
+    assert (await client.get(review_path)).json() == review
     platform = await _register(client, _platform("Редакционная площадка", "forum"))
     preview = await _choose(client, draft_id, 0, [platform["name"]])
     approved = await _confirm(client, draft_id, preview["preview_token"])

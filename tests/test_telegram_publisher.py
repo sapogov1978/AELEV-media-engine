@@ -281,9 +281,17 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
             files={"image": ("fixture.png", photo, "image/png")},
         )
         assert attached.status_code == 200, attached.text
+        tags = ["#SignalDetection", "#Experimentation", "#Validation"]
+        tagged = await client.put(
+            draft_path + "/tags",
+            headers=csrf(client),
+            json={"version": attached.json()["version"], "tags": tags},
+        )
+        assert tagged.status_code == 200, tagged.text
         await _approve_texts(client, database_sessions, draft_id)
         preview_path = f"/api/v1/approvals/{draft_id}"
         preview = (await client.get(preview_path)).json()
+        assert preview["tags"] == tags
         assert [item["route_id"] for item in preview["available_automatic_routes"]] == [
             str(route.id)
         ]
@@ -308,7 +316,8 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
             },
         )
         assert scheduled.status_code == 200, scheduled.text
-        caption = f"Заголовок\n\n{caption}"
+        caption_without_tags = f"Заголовок\n\n{caption}"
+        caption = f"{caption_without_tags}\n\n{' '.join(tags)}"
         api.reset_mock()
         api.side_effect = [
             _CHAT,
@@ -321,14 +330,18 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
             },
             _CHAT,
             _CHAT,
+            _CHAT,
         ]
         proof.reset_mock()
         proof.side_effect = [
             TelegramPublicPost(caption, datetime.fromtimestamp(date, UTC)),
+            TelegramPublicPost(
+                caption_without_tags, datetime.fromtimestamp(date, UTC), has_photo=True
+            ),
             TelegramPublicPost(caption, datetime.fromtimestamp(date, UTC), has_photo=True),
         ]
         status_path = distribution + "/automatic"
-        for expected in ("accepted", "unknown", "published"):
+        for expected in ("accepted", "unknown", "unknown", "published"):
             await _tick(client)
             status = (await client.get(status_path)).json()
             assert status[0]["attempt_state"] == expected
@@ -343,8 +356,9 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
             "sendPhoto",
             "getChat",
             "getChat",
+            "getChat",
         ]
         send = api.await_args_list[1]
         assert send.args[1] == {"chat_id": _CHAT["id"], "caption": caption}
         assert send.kwargs["photo"].content == photo
-        assert [call.args for call in proof.await_args_list] == [("aelev_channel", 124)] * 2
+        assert [call.args for call in proof.await_args_list] == [("aelev_channel", 124)] * 3

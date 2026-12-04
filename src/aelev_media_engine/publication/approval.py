@@ -330,6 +330,8 @@ async def _preview(
         snapshot += (str(attachment.id),)
     if draft.source_revision_id is not None:
         snapshot += (source.version,)
+    if draft.tags:
+        snapshot += (draft.tags,)
     token = sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     latest = await session.scalar(
         select(PublicationApproval)
@@ -356,6 +358,7 @@ async def _preview(
         draft_id=draft.id,
         draft_version=draft.version,
         selection_version=selection_version,
+        tags=draft.tags,
         available_platform_names=await available_platform_names(session),
         selected_platform_names=sorted(platform.name for platform in platforms),
         unavailable_platform_names=unavailable_names,
