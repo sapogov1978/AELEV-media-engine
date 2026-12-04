@@ -53,7 +53,7 @@ class EditorialTag(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(65))
-    name_key: Mapped[str] = mapped_column(String(192))
+    name_key: Mapped[str] = mapped_column(String(193))
 
 
 class Draft(Base):

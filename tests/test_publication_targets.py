@@ -160,14 +160,24 @@ async def test_replacing_original_blocks_release_until_approved_again(
     )
     assert created.status_code == 201, created.text
     draft_id = created.json()["id"]
+    tags = ["#SignalDetection", "#Validation"]
+    selected = await client.put(
+        f"{_CONTENT}/{draft_id}/tags",
+        headers=csrf(client),
+        json={"version": created.json()["version"], "tags": tags},
+    )
+    assert selected.status_code == 200, selected.text
     await _approve_texts(client, database_sessions, draft_id)
     preview = await _choose(client, draft_id, 0, [platform["name"]])
     assert preview["source"] == {"url": original_url, "attribution": "link"}
+    assert preview["tags"] == tags
     approved = await _confirm(client, draft_id, preview["preview_token"])
     path = f"{_APPROVALS}/{draft_id}"
     target_id = approved["targets"][0]["destination_id"]
     manual_url = f"/api/v1/distribution/{draft_id}/destinations/{target_id}/manual"
-    assert (await client.get(manual_url)).json()["source_url"] == original_url
+    package = (await client.get(manual_url)).json()
+    assert package["source_url"] == original_url
+    assert package["text"].splitlines()[-1] == " ".join(tags)
 
     async with database_sessions.begin() as session:
         await session.execute(

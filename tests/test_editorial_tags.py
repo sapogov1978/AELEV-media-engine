@@ -76,6 +76,12 @@ async def test_catalog_seeds_tags_and_limits_mutation_to_editors(
     assert renamed.json() == {"id": tag["id"], "name": "#PriceFormation"}
     assert (await client.delete(url, headers=owner)).status_code == 204
     assert (await client.get(url)).status_code == 404
+    long_tag = "ΐ" * 64
+    maximum = await client.post(_TAGS, headers=owner, json={"name": long_tag})
+    assert maximum.status_code == 201, maximum.text
+    assert maximum.json()["name"] == f"#{long_tag}"
+    removed = await client.delete(f"{_TAGS}/{maximum.json()['id']}", headers=owner)
+    assert removed.status_code == 204, removed.text
     assert (await client.get(_TAGS)).json() == seeds
 
 

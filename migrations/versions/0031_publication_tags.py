@@ -40,7 +40,7 @@ def upgrade() -> None:
         "editorial_tags",
         sa.Column("id", sa.Uuid(), primary_key=True),
         sa.Column("name", sa.String(65), nullable=False),
-        sa.Column("name_key", sa.String(192), nullable=False),
+        sa.Column("name_key", sa.String(193), nullable=False),
         sa.UniqueConstraint("name_key", name="uq_editorial_tags_name_key"),
     )
     op.bulk_insert(
