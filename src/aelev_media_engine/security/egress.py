@@ -526,27 +526,45 @@ def _telegram_photo_body(content: bytes, photo: TelegramPhoto) -> tuple[bytes, s
         or not isinstance(photo.content, bytes)
         or not 0 < len(photo.content) <= _MAX_TELEGRAM_PHOTO_BYTES
         or not isinstance(params, dict)
-        or set(params) != {"chat_id", "caption"}
-        or type(params["chat_id"]) is not int
+        or params.keys() - {"chat_id", "caption", "caption_entities"}
+        or type(params.get("chat_id")) is not int
         or params["chat_id"] >= 0
-        or not isinstance(params["caption"], str)
+        or not isinstance(params.get("caption"), str)
     ):
         raise ExternalRequestError("invalid_publication_request")
     try:
         caption = params["caption"].encode("utf-8")
     except UnicodeEncodeError:
         raise ExternalRequestError("invalid_publication_request") from None
+    fields = [("chat_id", str(params["chat_id"]).encode("ascii")), ("caption", caption)]
+    if "caption_entities" in params:
+        entities = params["caption_entities"]
+        if not isinstance(entities, list) or len(entities) != 1:
+            raise ExternalRequestError("invalid_publication_request")
+        entity = entities[0]
+        if (
+            not isinstance(entity, dict)
+            or entity.keys() != {"type", "offset", "length"}
+            or entity["type"] != "bold"
+            or type(entity["offset"]) is not int
+            or entity["offset"] != 0
+            or type(entity["length"]) is not int
+            or not 0 < entity["length"] <= len(params["caption"].encode("utf-16-le")) // 2
+        ):
+            raise ExternalRequestError("invalid_publication_request")
+        fields.append(("caption_entities", json.dumps(entities).encode("ascii")))
     boundary = uuid4().hex
+    field_parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode("ascii")
+        + value
+        + b"\r\n"
+        for name, value in fields
+    ]
     body = b"".join(
         (
+            *field_parts,
             (
-                f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'
-                f"{params['chat_id']}\r\n"
-                f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n'
-            ).encode("ascii"),
-            caption,
-            (
-                f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
                 f'filename="image.{extension}"\r\nContent-Type: {photo.media_type}\r\n\r\n'
             ).encode("ascii"),
             photo.content,

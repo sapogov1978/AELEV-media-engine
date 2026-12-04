@@ -58,6 +58,7 @@ class TelegramPublicPost:
     text: str
     published_at: datetime
     has_photo: bool = False
+    bold_title: str | None = None
 
 
 class _InvalidWidget(ValueError):
@@ -83,6 +84,7 @@ class _PostWidget(HTMLParser):
         self._found_card = False
         self._found_text = False
         self._has_photo = False
+        self._bold_title: str | None = None
         self._in_text = False
         self._parts: list[str] = []
         self._inline: tuple[str, int] | None = None
@@ -157,13 +159,19 @@ class _PostWidget(HTMLParser):
     def _inline_start(self, tag: str, fields: dict[str, str], parent: str, attr_count: int) -> str:
         if len(fields) != attr_count:
             raise _InvalidWidget
-        if tag == "br" and parent == _TEXT and not fields:
+        if tag == "b" and parent == _TEXT and not fields and not self._parts:
+            return "bold_title"
+        if tag == "br" and parent in {_TEXT, "bold_title"} and not fields:
             self._parts.append("\n")
             return ""
-        if tag == "a" and parent == _TEXT and fields.keys() <= {"href", "rel", "target"}:
+        if (
+            tag == "a"
+            and parent in {_TEXT, "bold_title"}
+            and fields.keys() <= {"href", "rel", "target"}
+        ):
             self._inline = (fields.get("href", ""), len(self._parts))
             return "link"
-        if tag == "i" and parent == _TEXT and fields.keys() == {"class", "style"}:
+        if tag == "i" and parent in {_TEXT, "bold_title"} and fields.keys() == {"class", "style"}:
             sprite = _EMOJI_STYLE.fullmatch(fields["style"]) if fields["class"] == "emoji" else None
             if sprite is not None:
                 self._inline = (sprite[1], len(self._parts))
@@ -191,6 +199,10 @@ class _PostWidget(HTMLParser):
             raise _InvalidWidget
         if role == _TEXT:
             self._in_text = False
+        elif role == "bold_title":
+            self._bold_title = "".join(self._parts)
+            if not self._bold_title.strip():
+                raise _InvalidWidget
         elif role == _DATE and self._published_at is None:
             raise _InvalidWidget
         elif role in {"link", "emoji"}:
@@ -207,7 +219,11 @@ class _PostWidget(HTMLParser):
         text = "".join(self._parts)
         if self._stack or not text.strip() or self._published_at is None:
             return None
-        return TelegramPublicPost(text, self._published_at, has_photo=self._has_photo)
+        if self._bold_title is not None and not text.startswith(self._bold_title + "\n\n"):
+            return None
+        return TelegramPublicPost(
+            text, self._published_at, has_photo=self._has_photo, bold_title=self._bold_title
+        )
 
 
 async def read_telegram_post(username: str, message_id: int) -> TelegramPublicPost | None:

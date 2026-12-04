@@ -255,18 +255,22 @@ class TelegramPublisher:
         if credential is None:
             return _unknown(request)
         image = request.image if isinstance(request, AutomaticDeliveryRequest) else None
+        content_key = "text" if image is None else "caption"
+        entities_key = "entities" if image is None else "caption_entities"
+        parameters: dict[str, object] = {"chat_id": self._account.chat_id, content_key: text}
+        bold = None
+        if request.title:
+            bold = {
+                "type": "bold",
+                "offset": 0,
+                "length": len(request.title.encode("utf-16-le")) // 2,
+            }
+            parameters[entities_key] = [bold]
         if image is None:
+            parameters["link_preview_options"] = {"is_disabled": True}
             result = await self._call(
-                credential,
-                "sendMessage",
-                {
-                    "chat_id": self._account.chat_id,
-                    "text": text,
-                    "link_preview_options": {"is_disabled": True},
-                },
-                attempt_id=request.attempt_id,
+                credential, "sendMessage", parameters, attempt_id=request.attempt_id
             )
-            content_key = "text"
         else:
             photo = await self._read_photo(image)
             if photo is None:
@@ -274,16 +278,18 @@ class TelegramPublisher:
             result = await self._call(
                 credential,
                 "sendPhoto",
-                {"chat_id": self._account.chat_id, "caption": text},
+                parameters,
                 attempt_id=request.attempt_id,
                 photo=photo,
             )
-            content_key = "caption"
         if (
             result is None
             or result.get(content_key) != text
             or _channel(result.get("chat"), self._account.username) != self._account.chat_id
         ):
+            return _unknown(request)
+        entities = result.get(entities_key)
+        if bold is not None and (not isinstance(entities, list) or bold not in entities):
             return _unknown(request)
         if image is not None:
             variants = result.get("photo")
@@ -351,6 +357,7 @@ class TelegramPublisher:
         if (
             post is None
             or post.text != text
+            or (post.bold_title is not None and post.bold_title != request.title)
             or post.has_photo != expects_photo
             or not from_time <= post.published_at <= to_time
         ):
