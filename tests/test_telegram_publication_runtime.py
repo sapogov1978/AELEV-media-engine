@@ -40,7 +40,7 @@ _CHANNEL = "https://t.me/fixtureeditor"
 _MIXED_CASE_CHANNEL = "https://t.me/FixtureEditor"
 _CHAT_ID = -1_001_234_567_890
 _CHANNELS_ENV = "AELEV_MEDIA_TELEGRAM_CHANNELS_JSON"
-_MASTODON_ENV = "AELEV_MEDIA_MASTODON_ACCOUNTS_JSON"
+_VIBER_ENV = "AELEV_MEDIA_VIBER_CHANNELS_JSON"
 
 
 @pytest.fixture
@@ -49,10 +49,10 @@ def vault_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_KEYS_JSON", json.dumps({"fixture": key}))
     monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "fixture")
     monkeypatch.delenv(_CHANNELS_ENV, raising=False)
-    monkeypatch.delenv(_MASTODON_ENV, raising=False)
+    monkeypatch.delenv(_VIBER_ENV, raising=False)
 
 
-def test_runtime_loads_both_providers_and_checks_exact_telegram_target(
+def test_runtime_separates_control_and_automatic_adapters(
     monkeypatch: pytest.MonkeyPatch, vault_settings: None
 ) -> None:
     sessions = async_sessionmaker[AsyncSession]()
@@ -66,24 +66,20 @@ def test_runtime_loads_both_providers_and_checks_exact_telegram_target(
     }
     monkeypatch.setenv(_CHANNELS_ENV, json.dumps([telegram_configuration]))
     monkeypatch.setenv(
-        _MASTODON_ENV,
+        _VIBER_ENV,
         json.dumps(
             [
                 {
                     "credential_id": str(uuid4()),
-                    "origin": "https://mastodon.test",
-                    "account_url": "https://mastodon.test/@editor",
-                    "account_id": "1",
+                    "channel_url": "https://invite.viber.com/?g2=ControlTest0123",
+                    "channel_id": "pa:123",
                 }
             ]
         ),
     )
     configured = configure_publication_runtime(sessions, {})
-    assert (
-        configured.control_adapter_keys
-        == configured.automatic_adapter_keys
-        == {"telegram", "mastodon"}
-    )
+    assert configured.control_adapter_keys == {"telegram", "viber"}
+    assert configured.automatic_adapter_keys == {"telegram"}
     assert set(configured.handlers) == {CONTROL_DELIVERY_KIND, AUTOMATIC_DELIVERY_KIND}
     adapter = configured.automatic_adapters["telegram"]
     assert isinstance(adapter, PublicationURLVerifier)

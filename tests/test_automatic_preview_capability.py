@@ -1,19 +1,15 @@
 from datetime import timedelta
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 from conftest import editor_principal
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from test_automatic_delivery_app import AutomaticPublisherFixture
 from test_editorial_images import ImageStorageFixture, _png, _upload
 from test_publication_targets import Sessions, _approve_texts, _new_draft, _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
-from aelev_media_engine.adapters.mastodon.publisher import (
-    MASTODON_ADAPTER_KEY,
-    MastodonAccount,
-    MastodonPublisher,
-)
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.jobs import utc_now
@@ -21,23 +17,16 @@ from aelev_media_engine.publication.approval import set_selection
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.schemas import SelectionInput
-from aelev_media_engine.security.credentials import CredentialVault
 
 
 @pytest.mark.postgres
 async def test_preview_selection_and_approval_share_the_adapter_capability(
     migrated_schema: Settings, database_sessions: Sessions
 ) -> None:
-    account = MastodonAccount(
-        uuid4(), "https://mastodon.example", "https://mastodon.example/@editor", "32"
-    )
-    adapter = MastodonPublisher(
-        account, CredentialVault({"test": b"a" * 32}, "test"), database_sessions
-    )
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         image_storage=ImageStorageFixture(),
-        automatic_adapters={MASTODON_ADAPTER_KEY: adapter},
+        automatic_adapters={"fixture": AutomaticPublisherFixture()},
     )
     async with (
         app.router.lifespan_context(app),
@@ -45,19 +34,15 @@ async def test_preview_selection_and_approval_share_the_adapter_capability(
     ):
         await create_owner(client)
         await login(client, "owner", _OWNER_PASSWORD)
-        data = _platform("Редакция", "editorial")
-        for destination in data["destinations"]:
-            if destination["language"] == "en":
-                destination["url"] = account.account_url
-        platform = await _register(client, data)
+        platform = await _register(client, _platform("Редакция", "editorial"))
         routes: dict[str, str] = {}
         async with database_sessions.begin() as session:
             for destination in platform["destinations"]:
                 route = await propose_control_route(
                     session,
                     UUID(destination["id"]),
-                    adapter_key=MASTODON_ADAPTER_KEY,
-                    credential_ref=str(account.credential_id),
+                    adapter_key="fixture",
+                    credential_ref="fixture:auto-en",
                     now=utc_now(),
                 )
                 await session.flush()
@@ -126,7 +111,7 @@ async def test_preview_selection_and_approval_share_the_adapter_capability(
                 principal,
                 UUID(image_draft_id),
                 SelectionInput.model_validate(selection),
-                automatic_adapter_keys=frozenset({MASTODON_ADAPTER_KEY}),
+                automatic_adapter_keys=frozenset({"fixture"}),
             )
         assert legacy_preview.blocker is None
         response = await client.get(path)

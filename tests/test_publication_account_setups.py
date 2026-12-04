@@ -8,8 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_external_egress import Wire, response
 from test_external_egress import wire as wire
 
-from aelev_media_engine.adapters.mastodon import integration as mastodon
-from aelev_media_engine.adapters.mastodon.publisher import MastodonAccount
 from aelev_media_engine.adapters.telegram import integration as telegram
 from aelev_media_engine.adapters.viber import integration as viber
 from aelev_media_engine.adapters.viber.webhook import (
@@ -22,9 +20,6 @@ from aelev_media_engine.publication.control_transport import ControlDeliveryRequ
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.models import Actor, Credential
 
-_ORIGIN = "https://mastodon.example"
-_PROFILE = _ORIGIN + "/@description"
-_ACCOUNT = {"id": "3020", "url": _PROFILE}
 _VIBER_CHANNEL_URL = "https://invite.viber.com/?g2=TestInvite%2F%2B0123"
 _VIBER_CHANNEL_ID = "pa:1011"
 _TOKEN = SecretStr("publication-account-test-token")
@@ -53,58 +48,6 @@ async def actor_id(database_sessions: async_sessionmaker[AsyncSession]) -> UUID:
 
 def _json(value: object) -> bytes:
     return response(200, json.dumps(value).encode(), b"Content-Type: application/json")
-
-
-@pytest.mark.parametrize("declared", [False, True])
-@pytest.mark.postgres
-async def test_mastodon_checks_profile_and_id_before_retaining_secret(
-    database_sessions: async_sessionmaker[AsyncSession],
-    vault: CredentialVault,
-    actor_id: UUID,
-    wire: Wire,
-    declared: bool,
-) -> None:
-    fields = {"token": _TOKEN}
-    if declared:
-        fields["account_id"] = SecretStr("3020")
-    else:
-        wire.responses.append(_json(_ACCOUNT))
-    wire.responses.append(_json(_ACCOUNT))
-    async with database_sessions.begin() as session:
-        prepared = await mastodon.PUBLICATION_ACCOUNT_SETUP.prepare(
-            session, vault, actor_id, _PROFILE, fields
-        )
-    paths = [bytes(stream.request).split(b" ", maxsplit=2)[1] for stream in wire.streams]
-    assert paths == (
-        [b"/api/v1/accounts/verify_credentials"]
-        if declared
-        else [b"/api/v1/accounts/lookup?acct=description", b"/api/v1/accounts/verify_credentials"]
-    )
-    authorization = f"Authorization: Bearer {_TOKEN.get_secret_value()}".lower().encode()
-    assert authorization in wire.streams[-1].request.lower()
-    if not declared:
-        assert authorization not in wire.streams[0].request.lower()
-    assert prepared.options == {"origin": _ORIGIN, "account_url": _PROFILE, "account_id": "3020"}
-    account = MastodonAccount(prepared.credential_id, _ORIGIN, _PROFILE, "3020")
-    async with database_sessions() as session:
-        assert await vault.resolve(session, prepared.credential_id, account.scope) == _TOKEN
-
-
-@pytest.mark.postgres
-async def test_mastodon_rolls_back_secret_on_wrong_owner(
-    database_sessions: async_sessionmaker[AsyncSession],
-    vault: CredentialVault,
-    actor_id: UUID,
-    wire: Wire,
-) -> None:
-    wire.responses.extend([_json(_ACCOUNT), _json({**_ACCOUNT, "url": _ORIGIN + "/@different"})])
-    async with database_sessions.begin() as session:
-        with pytest.raises(ValueError, match="Mastodon не подтвердил токен"):
-            await mastodon.PUBLICATION_ACCOUNT_SETUP.prepare(
-                session, vault, actor_id, _PROFILE, {"token": _TOKEN}
-            )
-    async with database_sessions() as session:
-        assert await session.scalar(select(Credential.id)) is None
 
 
 @pytest.mark.postgres
