@@ -15,6 +15,7 @@ from aelev_media_engine.cli_support import CommandHandler, command_editor
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.editorial.image_storage import ImageStorageSettings, S3ImageStorage
+from aelev_media_engine.inbound_adapters.discovery import inbound_adapter_modules
 from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
@@ -157,7 +158,7 @@ def main() -> None:
     worker.set_defaults(handler=_worker)
     probe.set_defaults(handler=_enqueue_probe)
     policy.set_defaults(handler=_source_analysis)
-    for module in adapter_modules("cli"):
+    for module in (*adapter_modules("cli"), *inbound_adapter_modules("cli")):
         module.register_cli(commands)
     args = parser.parse_args()
     if args.command == "worker" and (

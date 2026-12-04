@@ -5,12 +5,12 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.adapters.telegram.source import (
+from aelev_media_engine.source_adapters.contracts import SourceAdapterError
+from aelev_media_engine.source_adapters.telegram.source import (
     TelegramBotChannel,
     normalize_telegram_update,
     telegram_channel,
 )
-from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.schemas import (
     SourceAccess,

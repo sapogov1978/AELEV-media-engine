@@ -10,16 +10,16 @@ from test_source_provider_flow import INTERNAL_API, _editor
 from test_source_provider_flow import source_client as source_client
 
 from aelev_media_engine import source_sync
-from aelev_media_engine.adapters.github.budget import (
-    MAX_PUBLIC_GITHUB_REQUESTS_PER_HOUR,
-    GitHubRequestBudget,
-)
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
+from aelev_media_engine.source_adapters.github.budget import (
+    MAX_PUBLIC_GITHUB_REQUESTS_PER_HOUR,
+    GitHubRequestBudget,
+)
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import run_batch
 

@@ -20,7 +20,6 @@ from test_telegram_publisher import _CHANNEL, _CHAT, _TOKEN
 
 from aelev_media_engine.adapters.telegram import post as telegram_post
 from aelev_media_engine.adapters.telegram import publisher as telegram_publisher
-from aelev_media_engine.adapters.telegram import source_photo as original_photo
 from aelev_media_engine.adapters.telegram.publisher import TelegramAccount
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
@@ -32,6 +31,7 @@ from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
+from aelev_media_engine.source_adapters.telegram import source_photo as original_photo
 
 pytestmark = pytest.mark.postgres
 

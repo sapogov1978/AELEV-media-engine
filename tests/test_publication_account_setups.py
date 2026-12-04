@@ -10,12 +10,10 @@ from test_external_egress import wire as wire
 
 from aelev_media_engine.adapters.telegram import integration as telegram
 from aelev_media_engine.adapters.viber import integration as viber
-from aelev_media_engine.adapters.viber.webhook import (
-    resolve_viber_webhook_token,
-    viber_channel_scope,
-)
 from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.inbound_adapters.viber.webhook import resolve_viber_webhook_token
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.provider_clients.viber.channel import viber_channel_scope
 from aelev_media_engine.publication.control_transport import ControlDeliveryRequest
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.models import Actor, Credential

@@ -12,9 +12,9 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.adapters.viber import transport as viber_transport
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.provider_clients.viber import transport as viber_transport
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.credentials import (
     CredentialScope,

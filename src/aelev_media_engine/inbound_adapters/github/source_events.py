@@ -4,14 +4,14 @@ from datetime import datetime
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.adapters.github.source import github_changelog_push
-from aelev_media_engine.adapters.github.sources import github_changelog
 from aelev_media_engine.jobs import enqueue
 from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
     json_value,
     object_value,
 )
+from aelev_media_engine.source_adapters.github.source import github_changelog_push
+from aelev_media_engine.source_adapters.github.sources import github_changelog
 from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND
 from aelev_media_engine.sources.schemas import SourceAccess, SourceStatus
 from aelev_media_engine.sources.service import (

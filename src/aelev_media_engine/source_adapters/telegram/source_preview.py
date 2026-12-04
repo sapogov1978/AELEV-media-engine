@@ -4,7 +4,10 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from aelev_media_engine.adapters.telegram.source import telegram_channel_address
+from aelev_media_engine.provider_clients.telegram import (
+    TELEGRAM_PUBLIC_ORIGIN,
+    telegram_channel_address,
+)
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     Fetch,
@@ -18,7 +21,6 @@ from aelev_media_engine.source_adapters.contracts import (
 )
 from aelev_media_engine.source_adapters.markup import published_time
 
-TELEGRAM_PREVIEW_ORIGIN = "https://t.me"
 _MAX_PAGE_BYTES = 512 * 1024
 _MAX_PAGES = 4
 _ANCHORS = 8
@@ -33,12 +35,12 @@ def _post_id(value: str) -> int:
 
 
 def _preview_url(username: str, before: int | None = None) -> str:
-    base = f"{TELEGRAM_PREVIEW_ORIGIN}/s/{username}"
+    base = f"{TELEGRAM_PUBLIC_ORIGIN}/s/{username}"
     return base if before is None else f"{base}?before={before}"
 
 
 def _post_url(username: str, post_id: int) -> str:
-    return f"{TELEGRAM_PREVIEW_ORIGIN}/{username}/{post_id}"
+    return f"{TELEGRAM_PUBLIC_ORIGIN}/{username}/{post_id}"
 
 
 class _Preview(HTMLParser):
@@ -79,7 +81,7 @@ class _Preview(HTMLParser):
         if tag == "a" and "tme_messages_more" in classes and "data-before" in fields:
             before = _post_id(fields.get("data-before") or "")
             if self.before is not None or urljoin(
-                TELEGRAM_PREVIEW_ORIGIN, fields.get("href") or ""
+                TELEGRAM_PUBLIC_ORIGIN, fields.get("href") or ""
             ) != _preview_url(self.username, before):
                 raise SourceAdapterError("Некорректная ссылка на предыдущую страницу Telegram")
             self.before = before
@@ -126,13 +128,13 @@ class _Preview(HTMLParser):
     def validate(self, final_url: str, before: int | None) -> None:
         requested = _preview_url(self.username, before)
         if (
-            final_url in {requested, f"{TELEGRAM_PREVIEW_ORIGIN}/{self.username}"}
+            final_url in {requested, f"{TELEGRAM_PUBLIC_ORIGIN}/{self.username}"}
             and self.stub
             and not self.posts
             and not self.canonical
         ):
             raise SourceUnavailable("Публичный предпросмотр Telegram недоступен")
-        canonical = urlsplit(urljoin(TELEGRAM_PREVIEW_ORIGIN, self.canonical))
+        canonical = urlsplit(urljoin(TELEGRAM_PUBLIC_ORIGIN, self.canonical))
         if (
             final_url != requested
             or (canonical.scheme, canonical.netloc, canonical.path)
@@ -205,7 +207,7 @@ async def read_telegram_preview(
     fetch: Fetch, username: str, *, cursor: str | None = None
 ) -> SourceBatch:
     username = username.lower()
-    if telegram_channel_address(f"{TELEGRAM_PREVIEW_ORIGIN}/{username}") != username:
+    if telegram_channel_address(f"{TELEGRAM_PUBLIC_ORIGIN}/{username}") != username:
         raise SourceAdapterError("Ожидается имя публичного канала Telegram")
     anchors = _cursor_anchors(username, cursor)
     posts: dict[int, datetime] = {}

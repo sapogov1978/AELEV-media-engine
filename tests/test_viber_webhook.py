@@ -11,12 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, create_owner
 
-from aelev_media_engine.adapters.viber import cli
-from aelev_media_engine.adapters.viber import webhook as viber_webhook
-from aelev_media_engine.adapters.viber.transport import ViberSetupMethod
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.inbound_adapters.viber import cli
 from aelev_media_engine.inbound_models import InboundEvent
+from aelev_media_engine.provider_clients.viber import channel as viber_channel
+from aelev_media_engine.provider_clients.viber.transport import ViberSetupMethod
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
@@ -91,7 +91,7 @@ async def test_viber_registration_reuses_credential_and_checks_signed_callback(
                 f"https://chatapi.viber.com/pa/{method}",
             )
 
-        monkeypatch.setattr(viber_webhook, "request_viber_setup", fake_viber_setup)
+        monkeypatch.setattr(viber_channel, "request_viber_setup", fake_viber_setup)
         with pytest.raises(AuthorizationError):
             await cli._connect_viber_webhook(
                 argparse.Namespace(

@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.telegram.source_events import import_telegram_webhook
 from aelev_media_engine.inbound import (
     InboundSettings,
     WebhookCallback,
@@ -17,6 +16,7 @@ from aelev_media_engine.inbound import (
     _store_event,
     _webhook_response,
 )
+from aelev_media_engine.inbound_adapters.telegram.source_events import import_telegram_webhook
 from aelev_media_engine.inbound_models import InboundProvider
 from aelev_media_engine.worker import Clock
 

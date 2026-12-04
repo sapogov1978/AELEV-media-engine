@@ -6,13 +6,15 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.discovery import adapter_modules
+import aelev_media_engine.source_adapters as package
+from aelev_media_engine.adapter_discovery import discover_components
 from aelev_media_engine.security.access import Principal
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceDraft
 
 DEFAULT_POLL_SECONDS = 3600
+_INSTALLED_PATH = tuple(package.__path__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +124,9 @@ class SourceAdapter:
 
 def source_adapters() -> dict[str, SourceAdapter]:
     adapters: dict[str, SourceAdapter] = {}
-    for module in adapter_modules("sources"):
+    for module in discover_components(
+        package, _INSTALLED_PATH, "AELEV_MEDIA_SOURCE_ADAPTERS_DIR", "sources"
+    ):
         adapter = getattr(module, "SOURCE_ADAPTER", None)
         if not isinstance(adapter, SourceAdapter):
             raise ValueError(f"Модуль {module.__name__} не объявляет SOURCE_ADAPTER")

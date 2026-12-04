@@ -8,11 +8,14 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.viber.transport import (
+from aelev_media_engine.provider_clients.viber.channel import (
+    discover_viber_channel,
+    viber_channel_scope,
+)
+from aelev_media_engine.provider_clients.viber.transport import (
     VIBER_CHANNEL_ORIGIN,
     request_viber_control_post,
 )
-from aelev_media_engine.adapters.viber.webhook import discover_viber_channel, viber_channel_scope
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,

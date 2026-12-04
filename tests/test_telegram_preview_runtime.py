@@ -9,7 +9,6 @@ from test_security_integration import tick_headers
 from test_source_provider_flow import TELEGRAM_KEY, _editor, _source_revisions
 from test_source_provider_flow import source_client as source_client
 
-from aelev_media_engine.adapters.telegram import sources as telegram_sources
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.source_adapters.contracts import (
@@ -18,6 +17,7 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceRecord,
     SourceUnavailable,
 )
+from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceStatus
 

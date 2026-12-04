@@ -19,7 +19,6 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 from test_security_integration import TICK_SECRET, tick_headers
 
 from aelev_media_engine import source_sync
-from aelev_media_engine.adapters.github.budget import GitHubBudgetState
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.models import Draft
@@ -28,7 +27,8 @@ from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
-from aelev_media_engine.source_adapters.runtime import RepositoryLocation
+from aelev_media_engine.source_adapters.github.budget import GitHubBudgetState
+from aelev_media_engine.source_adapters.runtime import RepositoryLocation, source_adapters
 from aelev_media_engine.sources import api as source_api
 from aelev_media_engine.sources.models import SourceHistory
 from aelev_media_engine.sources.schemas import (
@@ -986,6 +986,8 @@ SOURCE_ADAPTER = SourceAdapter("mounted-feed", read, find_address=find, probe_ad
         encoding="utf-8",
     )
     monkeypatch.setenv("AELEV_MEDIA_ADAPTERS_DIR", str(tmp_path))
+    assert "mounted-feed" not in source_adapters()
+    monkeypatch.setenv("AELEV_MEDIA_SOURCE_ADAPTERS_DIR", str(tmp_path))
 
     candidate = await source_client.post(
         SOURCE_API, headers=headers, json={"url": "https://mounted-source.example.test/feed"}

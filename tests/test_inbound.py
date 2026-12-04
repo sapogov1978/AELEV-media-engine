@@ -4,6 +4,7 @@ import hmac
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -107,6 +108,35 @@ async def _client(
             yield client
     finally:
         await engine.dispose()
+
+
+async def test_mounted_webhooks_load_from_inbound_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "mounted_inbound_fixture"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "inbound.py").write_text(
+        """
+INBOUND_ENVIRONMENT = {"fixture_secret": "AELEV_MEDIA_TEST_INBOUND_SECRET"}
+
+def register_inbound(router, sessions, settings, **options):
+    @router.get("/webhooks/fixture")
+    async def webhook():
+        return {"configured": settings.adapter_secret("fixture_secret") is not None}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AELEV_MEDIA_ADAPTERS_DIR", str(tmp_path))
+    monkeypatch.setenv("AELEV_MEDIA_TEST_INBOUND_SECRET", "fixture")
+    async with _client(InboundSettings.from_environment()) as client:
+        assert (await client.get("/webhooks/fixture")).status_code == 404
+
+    monkeypatch.setenv("AELEV_MEDIA_INBOUND_ADAPTERS_DIR", str(tmp_path))
+    async with _client(InboundSettings.from_environment()) as client:
+        result = await client.get("/webhooks/fixture")
+        assert result.status_code == 200, result.text
+        assert result.json() == {"configured": True}
 
 
 @pytest.mark.parametrize(

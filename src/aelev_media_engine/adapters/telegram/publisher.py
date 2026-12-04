@@ -19,12 +19,12 @@ from aelev_media_engine.adapters.telegram.bot_api import (
     call_telegram_bot,
 )
 from aelev_media_engine.adapters.telegram.post import read_telegram_post
-from aelev_media_engine.adapters.telegram.source import canonical_telegram_channel_url
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import read_image
 from aelev_media_engine.editorial.models import DraftImage
+from aelev_media_engine.provider_clients.telegram import canonical_telegram_channel_url
 from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (

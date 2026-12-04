@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
-from aelev_media_engine.adapters.discovery import adapter_modules
+from aelev_media_engine.inbound_adapters.discovery import inbound_adapter_modules
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
@@ -55,7 +55,7 @@ class InboundSettings(BaseModel):
 
     @model_validator(mode="after")
     def validate_adapter_settings(self) -> Self:
-        for module in adapter_modules("inbound"):
+        for module in inbound_adapter_modules():
             if validate := getattr(module, "validate_inbound_settings", None):
                 validate(self)
         return self
@@ -68,7 +68,7 @@ class InboundSettings(BaseModel):
             "tick_max_jobs": "AELEV_MEDIA_TICK_MAX_JOBS",
             "tick_max_seconds": "AELEV_MEDIA_TICK_MAX_SECONDS",
         }
-        for module in adapter_modules("inbound"):
+        for module in inbound_adapter_modules():
             names.update(getattr(module, "INBOUND_ENVIRONMENT", {}))
         return cls.model_validate(
             {name: value for name, key in names.items() if (value := os.environ.get(key))}
@@ -123,7 +123,7 @@ def build_inbound_router(
     callbacks = dict(webhook_callbacks or {})
     schedule_due = schedule_for(job_handlers, automatic_adapter_keys=automatic_adapter_keys)
 
-    for module in adapter_modules("inbound"):
+    for module in inbound_adapter_modules():
         module.register_inbound(router, sessions, settings, clock=clock, callbacks=callbacks)
 
     @router.post("/internal/tick", include_in_schema=False)

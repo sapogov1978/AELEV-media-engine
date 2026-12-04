@@ -3,14 +3,9 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.telegram.source import TelegramBotChannel, telegram_channel_address
-from aelev_media_engine.adapters.telegram.source_photo import (
-    accepts_photo_address,
-    read_original_photo,
-)
-from aelev_media_engine.adapters.telegram.source_preview import (
-    TELEGRAM_PREVIEW_ORIGIN,
-    read_telegram_preview,
+from aelev_media_engine.provider_clients.telegram import (
+    TELEGRAM_PUBLIC_ORIGIN,
+    telegram_channel_address,
 )
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError, SourceBatch
@@ -19,6 +14,14 @@ from aelev_media_engine.source_adapters.runtime import (
     SourceAdapter,
     SourceSnapshot,
     SourceTransport,
+)
+from aelev_media_engine.source_adapters.telegram.source import TelegramBotChannel
+from aelev_media_engine.source_adapters.telegram.source_photo import (
+    accepts_photo_address,
+    read_original_photo,
+)
+from aelev_media_engine.source_adapters.telegram.source_preview import (
+    read_telegram_preview,
 )
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceDraft
@@ -43,9 +46,7 @@ async def _read_preview(
     transport: SourceTransport, username: str, *, cursor: str | None
 ) -> SourceBatch:
     return await read_telegram_preview(
-        transport.fetch_for(
-            "telegram", f"@{username}", TELEGRAM_PREVIEW_ORIGIN, _WEB_CONTENT_TYPES
-        ),
+        transport.fetch_for("telegram", f"@{username}", TELEGRAM_PUBLIC_ORIGIN, _WEB_CONTENT_TYPES),
         username,
         cursor=cursor,
     )

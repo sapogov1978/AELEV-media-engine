@@ -7,8 +7,8 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.viber.webhook import resolve_viber_webhook_token
 from aelev_media_engine.inbound import InboundSettings, WebhookCallback, _auth_header, _read_body
+from aelev_media_engine.inbound_adapters.viber.webhook import resolve_viber_webhook_token
 from aelev_media_engine.inbound_models import InboundProvider
 from aelev_media_engine.security.credentials import (
     CredentialConfigurationError,

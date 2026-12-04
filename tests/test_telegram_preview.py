@@ -3,13 +3,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from aelev_media_engine.adapters.telegram.source_preview import read_telegram_preview
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     SourceAdapterError,
     SourceRateLimited,
     SourceUnavailable,
 )
+from aelev_media_engine.source_adapters.telegram.source_preview import read_telegram_preview
 
 _URL = "https://t.me/s/mql5ru"
 _DATE = "2026-12-02T09:00:00+00:00"

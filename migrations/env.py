@@ -4,7 +4,6 @@ from alembic import context
 from sqlalchemy.engine import Connection
 
 from aelev_media_engine import inbound_models, job_models  # noqa: F401
-from aelev_media_engine.adapters.github import budget as source_budget  # noqa: F401
 from aelev_media_engine.ai import budget as ai_budget  # noqa: F401
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine
@@ -20,6 +19,7 @@ from aelev_media_engine.publication import (
 )
 from aelev_media_engine.publication import models as publication_models  # noqa: F401
 from aelev_media_engine.security import models  # noqa: F401
+from aelev_media_engine.source_adapters.github import budget as source_budget  # noqa: F401
 from aelev_media_engine.sources import models as source_models  # noqa: F401
 
 metadata = Base.metadata

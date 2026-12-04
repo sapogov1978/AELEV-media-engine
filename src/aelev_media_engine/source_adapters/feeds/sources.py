@@ -2,8 +2,8 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.pages.source import PAGE_CONTENT_TYPES, read_web_page
-from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch
+from aelev_media_engine.source_adapters.contracts import SourceBatch
+from aelev_media_engine.source_adapters.feeds.source import FEED_CONTENT_TYPES, read_feed
 from aelev_media_engine.source_adapters.runtime import (
     SourceAdapter,
     SourceSnapshot,
@@ -15,9 +15,9 @@ async def _read(
     source: SourceSnapshot, _sessions: async_sessionmaker[AsyncSession], transport: SourceTransport
 ) -> SourceBatch:
     address = urlsplit(source.url)
-    return await read_web_page(
+    return await read_feed(
         transport.fetch_for(
-            "web", str(source.id), f"{address.scheme}://{address.netloc}", PAGE_CONTENT_TYPES
+            "rss", str(source.id), f"{address.scheme}://{address.netloc}", FEED_CONTENT_TYPES
         ),
         source.url,
         cursor=source.cursor,
@@ -25,14 +25,9 @@ async def _read(
     )
 
 
-async def _read_evidence(fetch: Fetch, url: str) -> SourceBatch:
-    return await read_web_page(fetch, url, include_content=True)
-
-
 SOURCE_ADAPTER = SourceAdapter(
-    key="web",
+    key="rss",
     read=_read,
-    content_types=PAGE_CONTENT_TYPES,
-    probe_content=read_web_page,
-    read_evidence=_read_evidence,
+    content_types=FEED_CONTENT_TYPES,
+    probe_content=read_feed,
 )

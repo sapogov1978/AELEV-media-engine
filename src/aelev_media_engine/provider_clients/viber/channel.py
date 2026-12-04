@@ -2,14 +2,16 @@ import hmac
 import json
 from dataclasses import dataclass, field
 from hashlib import sha256
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.adapters.viber.transport import ViberSetupMethod, request_viber_setup
+from aelev_media_engine.provider_clients.viber.transport import (
+    ViberSetupMethod,
+    request_viber_setup,
+)
 from aelev_media_engine.security.credentials import (
     CredentialScope,
     CredentialUnavailable,
@@ -17,7 +19,6 @@ from aelev_media_engine.security.credentials import (
 )
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.security.models import Credential
-from aelev_media_engine.source_adapters.contracts import https_url
 
 VIBER_PROVIDER = "viber"
 
@@ -38,7 +39,7 @@ def viber_channel_scope(channel_id: str) -> CredentialScope:
     return CredentialScope(VIBER_PROVIDER, f"v1:{identifier}", "publish")
 
 
-async def _call_viber_setup(
+async def call_viber_setup(
     method: ViberSetupMethod, token: SecretStr, *, callback_url: str | None = None
 ) -> dict[str, object]:
     try:
@@ -54,7 +55,7 @@ async def _call_viber_setup(
 
 
 async def discover_viber_channel(token: SecretStr) -> ViberChannel:
-    result = await _call_viber_setup("get_account_info", token)
+    result = await call_viber_setup("get_account_info", token)
     channel_id = result.get("Id") or result.get("id")
     name = result.get("chat_hostname") or result.get("name")
     members = result.get("members")
@@ -75,18 +76,6 @@ async def discover_viber_channel(token: SecretStr) -> ViberChannel:
     if not sender_ids:
         raise ValueError("Viber не подтвердил отправителя с ролью суперадминистратора")
     return ViberChannel(channel_id, name, sender_ids)
-
-
-def viber_callback_origin(origin: str) -> str:
-    address = urlsplit(https_url(origin))
-    if address.path not in {"", "/"} or address.query or address.fragment:
-        raise ValueError("Укажите основной HTTPS-адрес Media Engine")
-    return f"{address.scheme}://{address.netloc}"
-
-
-async def register_viber_webhook(token: SecretStr, credential_id: UUID, *, origin: str) -> None:
-    callback_url = f"{viber_callback_origin(origin)}/webhooks/viber/{credential_id}"
-    await _call_viber_setup("set_webhook", token, callback_url=callback_url)
 
 
 async def store_viber_credential(
@@ -120,20 +109,3 @@ async def store_viber_credential(
         ):
             return credential_id
     return await vault.store(session, scope, token, actor_id=actor_id)
-
-
-async def resolve_viber_webhook_token(session: AsyncSession, credential_id: UUID) -> SecretStr:
-    account = await session.scalar(
-        select(Credential.account).where(
-            Credential.id == credential_id,
-            Credential.provider == VIBER_PROVIDER,
-            Credential.operation == "publish",
-            Credential.revoked_at.is_(None),
-        )
-    )
-    if account is None:
-        raise CredentialUnavailable()
-    vault = CredentialVault.from_environment()
-    return await vault.resolve(
-        session, credential_id, CredentialScope(VIBER_PROVIDER, account, "publish")
-    )

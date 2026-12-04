@@ -10,7 +10,6 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from aelev_media_engine.adapters.telegram import sources as telegram_sources
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.editorial.selection_models import EditorialSelection
@@ -19,6 +18,7 @@ from aelev_media_engine.security.access import Principal, principal_for_actor
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
+from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
 
 
 @pytest.fixture

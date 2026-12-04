@@ -3,12 +3,12 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
-from aelev_media_engine.adapters.telegram.source_preview import TELEGRAM_PREVIEW_ORIGIN
 from aelev_media_engine.editorial.images import (
     IMAGE_MEDIA_TYPES,
     MAX_IMAGE_BYTES,
     validate_image,
 )
+from aelev_media_engine.provider_clients.telegram import TELEGRAM_PUBLIC_ORIGIN
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import request_external
 
@@ -83,12 +83,12 @@ async def read_original_photo(source_url: str) -> tuple[bytes, str] | None:
         return None
     username = post[1].lower()
     identifier = f"{username}/{post[2]}"
-    source = f"{TELEGRAM_PREVIEW_ORIGIN}/{identifier}"
+    source = f"{TELEGRAM_PUBLIC_ORIGIN}/{identifier}"
     scope = CredentialScope("telegram", f"@{username}", "read")
     page = await request_external(
         scope,
         f"{source}?embed=1",
-        allowed_origins=(TELEGRAM_PREVIEW_ORIGIN,),
+        allowed_origins=(TELEGRAM_PUBLIC_ORIGIN,),
         allowed_content_types=("text/html",),
         max_body_bytes=512 * 1024,
         timeout_seconds=5,

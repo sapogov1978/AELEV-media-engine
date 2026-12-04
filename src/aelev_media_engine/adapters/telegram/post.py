@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
-from aelev_media_engine.adapters.telegram.source import telegram_channel_address
-from aelev_media_engine.adapters.telegram.source_preview import TELEGRAM_PREVIEW_ORIGIN
+from aelev_media_engine.provider_clients.telegram import (
+    TELEGRAM_PUBLIC_ORIGIN,
+    telegram_channel_address,
+)
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalRequestError, request_external
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
@@ -69,7 +71,7 @@ def _declares_link(text: str, href: str) -> bool:
     if text.startswith(("http://", "https://")):
         return href == text
     if text.startswith("@"):
-        return href.lower() == f"{TELEGRAM_PREVIEW_ORIGIN}/{text[1:].lower()}"
+        return href.lower() == f"{TELEGRAM_PUBLIC_ORIGIN}/{text[1:].lower()}"
     if "@" in text:
         return href == f"mailto:{text}"
     return bool(text) and href in {f"http://{text}", f"https://{text}"}
@@ -79,7 +81,7 @@ class _PostWidget(HTMLParser):
     def __init__(self, username: str, message_id: int) -> None:
         super().__init__(convert_charrefs=True)
         self._address = f"{username}/{message_id}"
-        self._url = f"{TELEGRAM_PREVIEW_ORIGIN}/{self._address}"
+        self._url = f"{TELEGRAM_PUBLIC_ORIGIN}/{self._address}"
         self._stack: list[tuple[str, str]] = []
         self._found_card = False
         self._found_text = False
@@ -229,18 +231,18 @@ class _PostWidget(HTMLParser):
 async def read_telegram_post(username: str, message_id: int) -> TelegramPublicPost | None:
     """Подтвердить текст, время и наличие фото у одного публичного поста."""
     try:
-        normalized = telegram_channel_address(f"{TELEGRAM_PREVIEW_ORIGIN}/{username}")
+        normalized = telegram_channel_address(f"{TELEGRAM_PUBLIC_ORIGIN}/{username}")
     except (SourceAdapterError, ValueError):
         return None
     if normalized != username.lower() or type(message_id) is not int or not 0 < message_id < 2**31:
         return None
     assert normalized is not None
-    url = f"{TELEGRAM_PREVIEW_ORIGIN}/{normalized}/{message_id}?embed=1"
+    url = f"{TELEGRAM_PUBLIC_ORIGIN}/{normalized}/{message_id}?embed=1"
     try:
         response = await request_external(
             CredentialScope("telegram", f"@{normalized}", "read"),
             url,
-            allowed_origins=(TELEGRAM_PREVIEW_ORIGIN,),
+            allowed_origins=(TELEGRAM_PUBLIC_ORIGIN,),
             allowed_content_types=("text/html",),
             max_body_bytes=_MAX_PAGE_BYTES,
             timeout_seconds=5,
