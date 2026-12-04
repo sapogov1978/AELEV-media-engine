@@ -3,7 +3,6 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_content import append_publication_tags
@@ -70,13 +69,10 @@ async def get_manual_publication(
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     await require_delivery_active(session)
     preview = await get_preview(session, principal, draft_id)
-    source_url = await session.scalar(select(Draft.source_url).where(Draft.id == draft_id))
-    return manual_material(preview, destination_id, source_url=source_url)
+    return manual_material(preview, destination_id)
 
 
-def manual_material(
-    preview: PublicationPreview, destination_id: UUID, *, source_url: str | None
-) -> ManualPublication:
+def manual_material(preview: PublicationPreview, destination_id: UUID) -> ManualPublication:
     approval = preview.approval
     if approval is None or not approval.current:
         raise PublicationConflict("Согласуйте актуальные тексты и назначения публикации")
@@ -95,5 +91,5 @@ def manual_material(
         title=localized.title,
         text=append_publication_tags(localized.text, preview.tags),
         image=preview.image,
-        source_url=source_url,
+        source_url=preview.source.url if preview.source is not None else None,
     )

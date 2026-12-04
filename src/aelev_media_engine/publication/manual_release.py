@@ -1,6 +1,5 @@
 from datetime import datetime
 from hashlib import sha256
-from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import or_, select
@@ -262,13 +261,11 @@ async def start_manual_release(
         raise PublicationConflict("Срок актуальности внешнего материала истёк")
     if not _matches(preview, schedule.approval_id):
         raise PublicationConflict("Согласуйте актуальный пост и обновите его расписание")
-    material = manual_material(preview, destination_id, source_url=draft.source_url)
+    material = manual_material(preview, destination_id)
     attempts = await _attempts(session, schedule)
     attempt = attempts.get((destination_id, material.destination_url))
-    source_attribution: Literal["link", "forward"] | None = None
+    source_attribution = preview.source.attribution if preview.source is not None else None
     editorial_tag = DEFAULT_DEVELOPMENT_TAG if draft.kind is MaterialKind.DEVELOPMENT else None
-    if draft.kind is MaterialKind.EXTERNAL:
-        source_attribution = "forward" if draft.attribution == "forward" else "link"
     if (
         attempt is not None
         and attempt.state == "started"

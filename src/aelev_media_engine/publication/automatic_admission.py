@@ -172,5 +172,6 @@ async def admit_automatic_delivery(
             title=localized.title,
             text=localized.text,
             image=preview.image,
+            source=preview.source,
         ),
     )

@@ -9,7 +9,7 @@ from alembic.script import ScriptDirectory
 from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import _author
 from test_editorial_api import editorial_client as editorial_client
@@ -19,6 +19,7 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
@@ -137,6 +138,56 @@ async def _confirm(client: AsyncClient, draft_id: str, token: str) -> dict[str, 
     )
     assert result.status_code == 200, result.text
     return cast(dict[str, Any], result.json())
+
+
+async def test_replacing_original_blocks_release_until_approved_again(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = await _register(client, _platform("Редакционная площадка", "editorial"))
+    original_url = "https://t.me/testmarket/42"
+    substituted_url = "https://t.me/testmarket/43"
+    created = await client.post(
+        f"{_CONTENT}/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "text": "Почему имеет смысл сохранять результаты проверки гипотез.",
+            "url": original_url,
+        },
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    await _approve_texts(client, database_sessions, draft_id)
+    preview = await _choose(client, draft_id, 0, [platform["name"]])
+    assert preview["source"] == {"url": original_url, "attribution": "link"}
+    approved = await _confirm(client, draft_id, preview["preview_token"])
+    path = f"{_APPROVALS}/{draft_id}"
+    target_id = approved["targets"][0]["destination_id"]
+    manual_url = f"/api/v1/distribution/{draft_id}/destinations/{target_id}/manual"
+    assert (await client.get(manual_url)).json()["source_url"] == original_url
+
+    async with database_sessions.begin() as session:
+        await session.execute(
+            update(Draft).where(Draft.id == UUID(draft_id)).values(source_url=substituted_url)
+        )
+
+    changed = (await client.get(path)).json()
+    assert changed["draft_version"] == preview["draft_version"]
+    assert changed["source"] == {"url": substituted_url, "attribution": "link"}
+    assert changed["approval"]["current"] is False
+    assert (await client.get(manual_url)).status_code == 409
+    rejected = await client.post(
+        path, headers=csrf(client), json={"expected_preview_token": preview["preview_token"]}
+    )
+    assert rejected.status_code == 409
+    assert "источник" in rejected.json()["detail"]
+
+    renewed = await _confirm(client, draft_id, changed["preview_token"])
+    assert renewed["id"] != approved["id"]
+    assert (await client.get(manual_url)).json()["source_url"] == substituted_url
 
 
 async def test_manual_publication_requires_current_approval_and_respects_pause(
