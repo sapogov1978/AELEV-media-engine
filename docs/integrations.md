@@ -117,6 +117,20 @@ uv run --locked python -m aelev_media_engine connect-viber-webhook \
 
 Запустите команду после выкладки обработчика `POST /webhooks/viber/{credential_id}`. Обработчик проверяет HMAC подпись по телу запроса и токену канала. Он отвечает HTTP `200` на достоверный запрос. Этот ответ подтверждает доступность webhook. Перед приёмкой отправки отдельно согласуйте контрольный пост. [Подпись Viber](https://developers.viber.com/docs/api/rest-bot-api/#callbacks), [проверка канала](integration-qualification.md#канал-viber-для-int-04)
 
+### Контрольная отправка Viber
+
+Добавьте ссылку на канал как языковое назначение площадки. Используйте ту же ссылку и токен при подготовке контрольного маршрута. Команда определяет ID канала и проверяет, что Viber вернул одного суперадминистратора.
+
+```sh
+uv run --locked --env-file .env.viber-test python -m aelev_media_engine prepare-viber-control \
+  --channel-name 'Aelev test channel' \
+  --editor editor
+```
+
+Добавьте объект `account` из ответа команды в массив `AELEV_MEDIA_VIBER_CHANNELS_JSON` в настройках сервиса. Используйте `route_id` для согласования контрольного поста. Перед отправкой приложение повторно сверяет ID канала и роль отправителя. Viber получает одно текстовое сообщение с заголовком и ссылками из согласования. [Viber Channels Post API](https://developers.viber.com/docs/tools/channels-post-api/), [формат текста](https://help.viber.com/hc/en-us/articles/9423180947869-Chat-knowledge-base)
+
+Успешный ответ Viber переводит попытку в состояние `accepted`. При потере ответа попытка получает состояние `unknown`. Повторный сигнал планировщика сохраняет одну попытку. Редактор сверяет контрольный пост в канале. [Квалификация Viber](integration-qualification.md#канал-viber-для-int-04)
+
 ## Развёртывание и бесплатные лимиты
 
 Обязательное приложение размещается на бесплатном Render Web Service. Render останавливает бесплатный веб-сервис через 15 минут без входящего трафика, а бесплатные базы Render Postgres истекают через 30 дней. Данные и таймеры поэтому выносятся за пределы этого экземпляра. Плановое обращение к защищённой точке входа запускает обработку реальных задач. В приёмке измеряется холодный старт и учитываются лимиты сети, процесса и бюджета. [Условия бесплатного Render](https://render.com/docs/free), [описание Blueprint](https://render.com/docs/blueprint-spec)

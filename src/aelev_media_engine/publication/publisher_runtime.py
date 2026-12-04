@@ -36,13 +36,20 @@ from aelev_media_engine.publication.telegram_publisher import (
     TelegramAccount,
     TelegramPublisher,
 )
+from aelev_media_engine.publication.viber_control import (
+    VIBER_ADAPTER_KEY,
+    ViberControlAccount,
+    ViberControlPublisher,
+)
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.worker import JobHandler
 
 _MASTODON_CONFIGURATION = "AELEV_MEDIA_MASTODON_ACCOUNTS_JSON"
 _TELEGRAM_CONFIGURATION = "AELEV_MEDIA_TELEGRAM_CHANNELS_JSON"
+_VIBER_CONFIGURATION = "AELEV_MEDIA_VIBER_CHANNELS_JSON"
 _MASTODON_ACCOUNTS = TypeAdapter(list[MastodonAccount])
 _TELEGRAM_CHANNELS = TypeAdapter(list[TelegramAccount])
+_VIBER_CHANNELS = TypeAdapter(list[ViberControlAccount])
 type _DeliveryRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
 
 
@@ -184,6 +191,12 @@ def configure_publication_runtime(
     control: dict[str, ControlDeliveryAdapter] = dict(
         providers if control_adapters is None else control_adapters
     )
+    if control_adapters is None:
+        viber_accounts = _read_accounts(_VIBER_CONFIGURATION, _VIBER_CHANNELS)
+        if viber_accounts:
+            control[VIBER_ADAPTER_KEY] = ViberControlPublisher(
+                viber_accounts, CredentialVault.from_environment(), sessions
+            )
     automatic: dict[str, AutomaticDeliveryAdapter] = dict(
         providers if automatic_adapters is None else automatic_adapters
     )

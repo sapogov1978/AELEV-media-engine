@@ -1,6 +1,6 @@
 import hmac
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -29,11 +29,16 @@ VIBER_PROVIDER = "viber"
 class ViberChannel:
     id: str
     name: str
+    sender_ids: tuple[str, ...] = field(repr=False)
 
     @property
     def scope(self) -> CredentialScope:
-        identifier = sha256(self.id.encode()).hexdigest()
-        return CredentialScope(VIBER_PROVIDER, f"v1:{identifier}", "publish")
+        return viber_channel_scope(self.id)
+
+
+def viber_channel_scope(channel_id: str) -> CredentialScope:
+    identifier = sha256(channel_id.encode()).hexdigest()
+    return CredentialScope(VIBER_PROVIDER, f"v1:{identifier}", "publish")
 
 
 async def _call_viber_setup(
@@ -58,15 +63,21 @@ async def discover_viber_channel(token: SecretStr) -> ViberChannel:
     members = result.get("members")
     if not isinstance(channel_id, str) or not channel_id or not isinstance(name, str) or not name:
         raise ValueError("Viber не вернул сведения о канале")
-    if not isinstance(members, list) or not any(
-        isinstance(row, dict)
-        and row.get("role") == "superadmin"
-        and isinstance(row.get("id"), str)
-        and row["id"]
-        for row in members
-    ):
+    if not isinstance(members, list):
+        raise ValueError("Viber не вернул список отправителей")
+    sender_ids = tuple(
+        dict.fromkeys(
+            row["id"]
+            for row in members
+            if isinstance(row, dict)
+            and row.get("role") == "superadmin"
+            and isinstance(row.get("id"), str)
+            and row["id"]
+        )
+    )
+    if not sender_ids:
         raise ValueError("Viber не подтвердил отправителя с ролью суперадминистратора")
-    return ViberChannel(channel_id, name)
+    return ViberChannel(channel_id, name, sender_ids)
 
 
 def viber_callback_origin(origin: str) -> str:

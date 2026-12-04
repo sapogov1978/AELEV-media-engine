@@ -681,27 +681,59 @@ async def request_viber_setup(
         callback_url is not None
     ):
         raise ExternalRequestError("invalid_publication_request")
-    secret = token.get_secret_value()
-    if not _VIBER_TOKEN.fullmatch(secret):
-        raise ExternalRequestError("credential_unavailable")
-    endpoint = _parse_endpoint(f"{VIBER_CHANNEL_ORIGIN}/pa/{method}")
-    payload = {"auth_token": secret}
-    if callback_url is not None:
-        payload["url"] = callback_url
-    content = json.dumps(payload, separators=(",", ":")).encode()
-    if len(content) > _MAX_PUBLICATION_BYTES:
+    fields = {"url": callback_url} if callback_url is not None else {}
+    return await _request_viber_channel(method, fields, token)
+
+
+async def request_viber_control_post(
+    credential_ref: CredentialReference,
+    *,
+    vault: CredentialVault,
+    credential_sessions: async_sessionmaker[AsyncSession],
+    sender_id: str,
+    text: str,
+) -> ExternalResponse:
+    scope = credential_ref.scope
+    if scope.provider != "viber" or scope.operation != "publish":
+        raise ExternalRequestError("credential_scope")
+    if credential_ref.origin != VIBER_CHANNEL_ORIGIN:
+        raise ExternalRequestError("credential_origin")
+    if credential_ref.revision is None or not sender_id or not 0 < len(text) <= 7000:
         raise ExternalRequestError("invalid_publication_request")
+
+    async def resolve() -> SecretStr:
+        async with credential_sessions() as session:
+            return await _resolve_credential(scope, credential_ref, vault, session)
+
+    return await _request_viber_channel(
+        "post", {"from": sender_id, "type": "text", "text": text}, resolve
+    )
+
+
+async def _request_viber_channel(
+    method: str,
+    fields: Mapping[str, str],
+    credential: SecretStr | Callable[[], Awaitable[SecretStr]],
+) -> ExternalResponse:
+    endpoint = _parse_endpoint(f"{VIBER_CHANNEL_ORIGIN}/pa/{method}")
     types = frozenset({"application/json"})
-    headers = {
-        **_request_headers(None, types),
-        "host": endpoint.authority,
-        "content-type": "application/json",
-        "content-length": str(len(content)),
-    }
     log_context = _EXTERNAL_REQUEST.set(True)
     try:
         async with asyncio.timeout(10):
             addresses = await _addresses(endpoint)
+            token = credential if isinstance(credential, SecretStr) else await credential()
+            secret = token.get_secret_value()
+            if not _VIBER_TOKEN.fullmatch(secret):
+                raise ExternalRequestError("credential_unavailable")
+            content = json.dumps({**fields, "auth_token": secret}, separators=(",", ":")).encode()
+            if len(content) > _MAX_PUBLICATION_BYTES:
+                raise ExternalRequestError("invalid_publication_request")
+            headers = {
+                **_request_headers(None, types),
+                "host": endpoint.authority,
+                "content-type": "application/json",
+                "content-length": str(len(content)),
+            }
             async with _pinned_exchange(
                 endpoint,
                 addresses,

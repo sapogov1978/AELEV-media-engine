@@ -82,6 +82,7 @@ from aelev_media_engine.publication.schemas import (
     ScheduleView,
     SelectionInput,
 )
+from aelev_media_engine.publication.viber_control import VIBER_ADAPTER_KEY, viber_control_text
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 
@@ -249,6 +250,11 @@ def build_publication_router(
                 ControlApprovalInput,
                 invalid_detail="Проверьте маршрут, текст и время выпуска",
             )
+            if route.adapter_key == VIBER_ADAPTER_KEY:
+                try:
+                    viber_control_text(data.title, data.text)
+                except ValueError as error:
+                    raise HTTPException(422, str(error)) from None
             approved = await approve_control_route(session, principal, route_id, data)
             await enqueue_control_delivery(session, approved.id, scheduled_at=approved.scheduled_at)
             return approved
