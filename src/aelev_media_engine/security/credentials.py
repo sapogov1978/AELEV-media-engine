@@ -1,4 +1,5 @@
 import base64
+import hmac
 import json
 import os
 import re
@@ -6,13 +7,14 @@ import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from typing import Self
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -37,6 +39,10 @@ class CredentialScope:
     provider: str
     account: str
     operation: str
+
+    @classmethod
+    def for_hashed_account(cls, provider: str, account: str, operation: str) -> Self:
+        return cls(provider, f"v1:{sha256(account.encode()).hexdigest()}", operation)
 
     def __post_init__(self) -> None:
         for value, limit in ((self.provider, 80), (self.account, 160), (self.operation, 80)):
@@ -98,6 +104,36 @@ class CredentialVault:
         )
         await session.flush()
         return record.id
+
+    async def store_or_reuse(
+        self,
+        session: AsyncSession,
+        scope: CredentialScope,
+        value: SecretStr,
+        *,
+        lock_name: str,
+        actor_id: UUID,
+    ) -> UUID:
+        lock = int.from_bytes(sha256(lock_name.encode()).digest()[:8], signed=True)
+        await session.execute(select(func.pg_advisory_xact_lock(lock)))
+        existing = await session.scalars(
+            select(Credential.id).where(
+                Credential.provider == scope.provider,
+                Credential.account == scope.account,
+                Credential.operation == scope.operation,
+                Credential.revoked_at.is_(None),
+            )
+        )
+        for credential_id in existing:
+            try:
+                current = await self.resolve(session, credential_id, scope)
+            except CredentialUnavailable:
+                continue
+            if hmac.compare_digest(
+                current.get_secret_value().encode(), value.get_secret_value().encode()
+            ):
+                return credential_id
+        return await self.store(session, scope, value, actor_id=actor_id)
 
     async def resolve(
         self,

@@ -4,10 +4,6 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from aelev_media_engine.provider_clients.telegram import (
-    TELEGRAM_PUBLIC_ORIGIN,
-    telegram_channel_address,
-)
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     Fetch,
@@ -20,6 +16,10 @@ from aelev_media_engine.source_adapters.contracts import (
     revision_digest,
 )
 from aelev_media_engine.source_adapters.markup import published_time
+from aelev_media_engine.source_adapters.telegram.address import (
+    TELEGRAM_PUBLIC_ORIGIN,
+    telegram_channel_address,
+)
 
 _MAX_PAGE_BYTES = 512 * 1024
 _MAX_PAGES = 4

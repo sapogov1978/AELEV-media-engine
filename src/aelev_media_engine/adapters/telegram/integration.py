@@ -13,6 +13,7 @@ from aelev_media_engine.adapters.publication import (
     merge_stored_accounts,
     read_accounts,
 )
+from aelev_media_engine.adapters.telegram.address import canonical_telegram_channel_url
 from aelev_media_engine.adapters.telegram.publisher import (
     TELEGRAM_ADAPTER_KEY,
     TelegramAccount,
@@ -20,7 +21,6 @@ from aelev_media_engine.adapters.telegram.publisher import (
     discover_telegram_channel,
 )
 from aelev_media_engine.editorial.image_storage import ImageStorage
-from aelev_media_engine.provider_clients.telegram import canonical_telegram_channel_url
 from aelev_media_engine.security.credentials import CredentialVault
 
 _CONFIGURATION = "AELEV_MEDIA_TELEGRAM_CHANNELS_JSON"

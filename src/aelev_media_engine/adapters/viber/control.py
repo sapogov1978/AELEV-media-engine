@@ -8,11 +8,11 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.provider_clients.viber.channel import (
+from aelev_media_engine.adapters.viber.channel import (
     discover_viber_channel,
     viber_channel_scope,
 )
-from aelev_media_engine.provider_clients.viber.transport import (
+from aelev_media_engine.adapters.viber.transport import (
     VIBER_CHANNEL_ORIGIN,
     request_viber_control_post,
 )
@@ -26,7 +26,6 @@ from aelev_media_engine.security.credentials import (
     CredentialVault,
 )
 from aelev_media_engine.security.egress import CredentialReference, ExternalRequestError
-from aelev_media_engine.source_adapters.contracts import SourceAdapterError, https_url
 
 VIBER_ADAPTER_KEY = "viber"
 _INVITATION = re.compile(r"[A-Za-z0-9+/=]{8,512}")
@@ -34,14 +33,17 @@ _CHANNEL_ID = re.compile(r"pa:[0-9]{1,40}")
 
 
 def viber_channel_url(value: str) -> str:
+    if len(value) > 2048 or any(ord(char) < 33 or ord(char) == 127 for char in value):
+        raise ValueError("Укажите HTTPS-ссылку на канал Viber")
     try:
-        url = urlsplit(https_url(value))
-    except SourceAdapterError:
+        url = urlsplit(value)
+    except ValueError:
         raise ValueError("Укажите HTTPS-ссылку на канал Viber") from None
     query = parse_qs(url.query, keep_blank_values=True)
     invitations = query.get("g2", [])
     if (
-        url.netloc != "invite.viber.com"
+        url.scheme != "https"
+        or url.netloc != "invite.viber.com"
         or url.path not in {"", "/"}
         or url.fragment
         or set(query) - {"g2", "lang"}

@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.telegram.address import canonical_telegram_channel_url
 from aelev_media_engine.adapters.telegram.bot_api import (
     TELEGRAM_BOT_ORIGIN,
     TelegramMethod,
@@ -24,7 +25,6 @@ from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import read_image
 from aelev_media_engine.editorial.models import DraftImage
-from aelev_media_engine.provider_clients.telegram import canonical_telegram_channel_url
 from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (

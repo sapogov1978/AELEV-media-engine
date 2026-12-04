@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from aelev_media_engine.provider_clients.telegram import CHANNEL_USERNAME
 from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
     SourceRecord,
@@ -9,6 +8,7 @@ from aelev_media_engine.source_adapters.contracts import (
     object_value,
     text_value,
 )
+from aelev_media_engine.source_adapters.telegram.address import CHANNEL_USERNAME
 
 _BOT_CHANNEL_ID_OFFSET = 10**12
 _MAX_MTPROTO_CHANNEL_ID = 997_852_516_352

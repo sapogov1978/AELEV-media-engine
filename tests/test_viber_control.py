@@ -13,6 +13,7 @@ from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_publication_targets import _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.adapters.viber import channel as viber_channel
 from aelev_media_engine.adapters.viber import cli
 from aelev_media_engine.adapters.viber import control as viber_control
 from aelev_media_engine.app import create_app
@@ -20,8 +21,6 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.provider_clients.viber import channel as viber_channel
-from aelev_media_engine.provider_clients.viber.transport import ViberSetupMethod
 from aelev_media_engine.publication.control_route_models import ControlAttempt
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.security.egress import (
@@ -60,12 +59,9 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
     account_checks = 0
     real_posts: list[tuple[str, str]] = []
 
-    async def account_info(
-        method: ViberSetupMethod, token: SecretStr, *, callback_url: str | None = None
-    ) -> ExternalResponse:
+    async def account_info(token: SecretStr) -> ExternalResponse:
         nonlocal account_checks
         account_checks += 1
-        assert method == "get_account_info" and callback_url is None
         assert token.get_secret_value() == _TOKEN
         channel_id = "pa:1002" if result == "wrong_channel" and account_checks > 1 else "pa:1001"
         payload = {
@@ -97,7 +93,7 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
             "https://chatapi.viber.com/pa/post",
         )
 
-    monkeypatch.setattr(viber_channel, "request_viber_setup", account_info)
+    monkeypatch.setattr(viber_channel, "request_viber_channel_info", account_info)
     monkeypatch.setattr(viber_control, "request_viber_control_post", post)
     async with (
         app.router.lifespan_context(app),

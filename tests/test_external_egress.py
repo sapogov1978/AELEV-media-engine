@@ -12,9 +12,10 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.adapters.viber import transport as viber_transport
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
-from aelev_media_engine.provider_clients.viber import transport as viber_transport
+from aelev_media_engine.inbound_adapters.viber.transport import request_viber_setup
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.credentials import (
     CredentialScope,
@@ -462,9 +463,7 @@ async def test_viber_webhook_registration_delivers_token_only_to_viber(wire: Wir
     wire.responses.append(response(200, b'{"status":0}', b"Content-Type: application/json"))
     wire.responses.append(response(307, b"", b"Location: https://other.example.net/redirect"))
 
-    result = await viber_transport.request_viber_setup(
-        "set_webhook", SecretStr(token), callback_url=callback_url
-    )
+    result = await request_viber_setup("set_webhook", SecretStr(token), callback_url=callback_url)
     assert result.status_code == 200 and json.loads(result.body) == {"status": 0}
     headers, body = bytes(wire.streams[0].request).split(b"\r\n\r\n", 1)
     assert wire.streams[0].tls_hostname == "chatapi.viber.com"
@@ -473,9 +472,7 @@ async def test_viber_webhook_registration_delivers_token_only_to_viber(wire: Wir
     assert json.loads(body) == {"auth_token": token, "url": callback_url}
 
     with pytest.raises(ExternalRequestError, match="too_many_redirects"):
-        await viber_transport.request_viber_setup(
-            "set_webhook", SecretStr(token), callback_url=callback_url
-        )
+        await request_viber_setup("set_webhook", SecretStr(token), callback_url=callback_url)
     assert wire.resolutions == [("chatapi.viber.com", 443)] * 2
 
 

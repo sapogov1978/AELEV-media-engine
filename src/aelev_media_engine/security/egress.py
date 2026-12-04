@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -379,6 +380,66 @@ async def _pinned_exchange(
         ) as response,
     ):
         yield response
+
+
+async def request_secret_json(
+    origin: str,
+    path: str,
+    fields: Mapping[str, str],
+    credential: SecretStr | Callable[[], Awaitable[SecretStr]],
+    *,
+    credential_field: str,
+    token_pattern: re.Pattern[str],
+) -> ExternalResponse:
+    """Отправить JSON с секретом на фиксированный адрес без перенаправлений."""
+    endpoint = _parse_endpoint(origin + path)
+    if endpoint.origin != origin:
+        raise ExternalRequestError("credential_origin")
+
+    types = frozenset({"application/json"})
+    log_context = _EXTERNAL_REQUEST.set(True)
+    try:
+        async with asyncio.timeout(10):
+            addresses = await _addresses(endpoint)
+            token = credential if isinstance(credential, SecretStr) else await credential()
+            secret = token.get_secret_value()
+            if not token_pattern.fullmatch(secret):
+                raise ExternalRequestError("credential_unavailable")
+            content = json.dumps(
+                {**fields, credential_field: secret}, separators=(",", ":")
+            ).encode()
+            if len(content) > _MAX_PUBLICATION_BYTES:
+                raise ExternalRequestError("invalid_publication_request")
+            headers = {
+                **_request_headers(None, types),
+                "host": endpoint.authority,
+                "content-type": "application/json",
+                "content-length": str(len(content)),
+            }
+            async with _pinned_exchange(
+                endpoint,
+                addresses,
+                ssl_context=httpcore.default_ssl_context(),
+                method="POST",
+                url=endpoint.url,
+                headers=headers,
+                content=content,
+                timeout_seconds=10,
+            ) as response:
+                if response.status in _REDIRECTS:
+                    raise ExternalRequestError("too_many_redirects")
+                result = await _read_response(response, endpoint, types, 131_072)
+                if secret.encode() in result.body:
+                    raise ExternalRequestError("unsupported_response")
+                return ExternalResponse(
+                    result.status_code, result.content_type, {}, result.body, result.url
+                )
+    except (TimeoutError, httpcore.TimeoutException):
+        raise ExternalRequestError("timeout") from None
+    except (httpcore.NetworkError, httpcore.ProtocolError, OSError, ValueError):
+        raise ExternalRequestError("network_failed") from None
+    finally:
+        _EXTERNAL_REQUEST.reset(log_context)
 
 
 async def request_external(

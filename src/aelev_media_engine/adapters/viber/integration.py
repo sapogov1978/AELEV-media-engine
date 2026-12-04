@@ -12,6 +12,7 @@ from aelev_media_engine.adapters.publication import (
     merge_stored_accounts,
     read_accounts,
 )
+from aelev_media_engine.adapters.viber.channel import discover_viber_channel
 from aelev_media_engine.adapters.viber.control import (
     VIBER_ADAPTER_KEY,
     ViberControlAccount,
@@ -20,7 +21,6 @@ from aelev_media_engine.adapters.viber.control import (
     viber_control_text,
 )
 from aelev_media_engine.editorial.image_storage import ImageStorage
-from aelev_media_engine.provider_clients.viber.channel import discover_viber_channel
 from aelev_media_engine.security.credentials import CredentialVault
 
 _CONFIGURATION = "AELEV_MEDIA_VIBER_CHANNELS_JSON"

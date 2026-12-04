@@ -2,17 +2,15 @@
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 
-from aelev_media_engine.provider_clients.telegram import (
+from aelev_media_engine.adapters.telegram.address import (
     TELEGRAM_PUBLIC_ORIGIN,
-    telegram_channel_address,
+    canonical_telegram_channel_url,
 )
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalRequestError, request_external
-from aelev_media_engine.source_adapters.contracts import SourceAdapterError
-from aelev_media_engine.source_adapters.markup import published_time
 
 _CARD = "tgme_widget_message"
 _BUBBLE = "tgme_widget_message_bubble"
@@ -151,7 +149,12 @@ class _PostWidget(HTMLParser):
         elif tag == "time":
             if parent != _DATE or self._published_at is not None or len(fields) != len(attrs):
                 raise _InvalidWidget
-            self._published_at = published_time(fields.get("datetime"))
+            try:
+                timestamp = datetime.fromisoformat(fields.get("datetime", ""))
+                if timestamp.utcoffset() is not None:
+                    self._published_at = timestamp.astimezone(UTC)
+            except (ValueError, OverflowError):
+                raise _InvalidWidget from None
             if self._published_at is None:
                 raise _InvalidWidget
 
@@ -230,14 +233,11 @@ class _PostWidget(HTMLParser):
 
 async def read_telegram_post(username: str, message_id: int) -> TelegramPublicPost | None:
     """Подтвердить текст, время и наличие фото у одного публичного поста."""
-    try:
-        normalized = telegram_channel_address(f"{TELEGRAM_PUBLIC_ORIGIN}/{username}")
-    except (SourceAdapterError, ValueError):
+    channel = canonical_telegram_channel_url(f"{TELEGRAM_PUBLIC_ORIGIN}/{username}")
+    if channel is None or type(message_id) is not int or not 0 < message_id < 2**31:
         return None
-    if normalized != username.lower() or type(message_id) is not int or not 0 < message_id < 2**31:
-        return None
-    assert normalized is not None
-    url = f"{TELEGRAM_PUBLIC_ORIGIN}/{normalized}/{message_id}?embed=1"
+    normalized = channel.rsplit("/", 1)[1]
+    url = f"{channel}/{message_id}?embed=1"
     try:
         response = await request_external(
             CredentialScope("telegram", f"@{normalized}", "read"),

@@ -3,10 +3,6 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.provider_clients.telegram import (
-    TELEGRAM_PUBLIC_ORIGIN,
-    telegram_channel_address,
-)
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError, SourceBatch
 from aelev_media_engine.source_adapters.runtime import (
@@ -14,6 +10,10 @@ from aelev_media_engine.source_adapters.runtime import (
     SourceAdapter,
     SourceSnapshot,
     SourceTransport,
+)
+from aelev_media_engine.source_adapters.telegram.address import (
+    TELEGRAM_PUBLIC_ORIGIN,
+    telegram_channel_address,
 )
 from aelev_media_engine.source_adapters.telegram.source import TelegramBotChannel
 from aelev_media_engine.source_adapters.telegram.source_photo import (

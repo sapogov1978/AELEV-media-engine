@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
@@ -63,6 +65,45 @@ def load_publication(sessions, image_storage):
         key="registry-fixture.v1", control=adapter, automatic=adapter, validate_control=validate,
     )
 """
+
+
+def test_publication_adapters_load_without_provider_input_packages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AELEV_MEDIA_ADAPTERS_DIR", raising=False)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from importlib.abc import MetaPathFinder
+
+
+class BlockProviderInputs(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith((
+            'aelev_media_engine.inbound_adapters',
+            'aelev_media_engine.source_adapters.telegram',
+            'aelev_media_engine.provider_clients',
+        )):
+            raise ImportError(fullname)
+
+
+sys.meta_path.insert(0, BlockProviderInputs())
+from aelev_media_engine.adapters.discovery import adapter_modules
+from aelev_media_engine.adapters.publication import account_setups
+
+assert set(account_setups()) == {'telegram', 'viber'}
+assert len(list(adapter_modules('cli'))) == 2
+""",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.postgres

@@ -8,9 +8,9 @@ from aelev_media_engine.editorial.images import (
     MAX_IMAGE_BYTES,
     validate_image,
 )
-from aelev_media_engine.provider_clients.telegram import TELEGRAM_PUBLIC_ORIGIN
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import request_external
+from aelev_media_engine.source_adapters.telegram.address import TELEGRAM_PUBLIC_ORIGIN
 
 _POST = re.compile(
     r"https://(?:t\.me|telegram\.me)/(?:s/)?([a-z][a-z0-9_]{3,31})/([1-9][0-9]{0,9})"
