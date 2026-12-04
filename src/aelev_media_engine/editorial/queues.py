@@ -259,10 +259,7 @@ async def _external_item(
     started_at: datetime | None,
 ) -> QueueEntry:
     if draft.source_revision_id is not None and (
-        source is None
-        or source.kind is not SourceKind.EXTERNAL
-        or source.url != draft.source_url
-        or (draft.attribution == "forward" and not source.can_forward)
+        source is None or source.kind is not SourceKind.EXTERNAL or source.url != draft.source_url
     ):
         state = (
             QueueState.RELEASE_STARTED if started_at is not None else QueueState.SOURCE_UNAVAILABLE
