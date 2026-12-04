@@ -81,13 +81,19 @@ async def test_send_message_uses_bound_vault_token_only_in_pinned_https_path(
     assert _TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize("with_title", [False, True])
 async def test_send_photo_uploads_only_the_approved_caption_and_file(
-    wire: Wire, vault: AsyncMock
+    wire: Wire, vault: AsyncMock, with_title: bool
 ) -> None:
     from test_editorial_images import _png
 
     photo = TelegramPhoto("image/png", _png("navy"))
-    params = {"chat_id": -1000000000010, "caption": "Тест\n\nhttps://public.example/post"}
+    params: dict[str, object] = {
+        "chat_id": -1000000000010,
+        "caption": "🔬 Тест\n\nhttps://public.example/post",
+    }
+    if with_title:
+        params["caption_entities"] = [{"type": "bold", "offset": 0, "length": 7}]
     reference = CredentialReference(uuid4(), _SCOPE, TELEGRAM_BOT_ORIGIN)
     sent = {
         "message_id": 74,
@@ -127,15 +133,20 @@ async def test_send_photo_uploads_only_the_approved_caption_and_file(
     assert first_line == f"POST /bot{_TOKEN}/sendPhoto HTTP/1.1".encode()
     assert _TOKEN.encode() not in mime
     parts = list(BytesParser(policy=default).parsebytes(mime).iter_parts())
+    expected_fields = ["chat_id", "caption"]
+    if with_title:
+        expected_fields.append("caption_entities")
+        entities = parts[2].get_payload(decode=True)
+        assert isinstance(entities, bytes)
+        assert json.loads(entities) == params["caption_entities"]
     assert [part.get_param("name", header="Content-Disposition") for part in parts] == [
-        "chat_id",
-        "caption",
+        *expected_fields,
         "photo",
     ]
     assert parts[0].get_payload(decode=True) == str(params["chat_id"]).encode()
     assert parts[1].get_payload(decode=True) == str(params["caption"]).encode()
-    assert parts[2].get_content_type() == "image/png"
-    assert parts[2].get_payload(decode=True) == photo.content
+    assert parts[-1].get_content_type() == "image/png"
+    assert parts[-1].get_payload(decode=True) == photo.content
 
 
 @pytest.mark.parametrize("method", ["getChat", "getMe", "getChatMember"])

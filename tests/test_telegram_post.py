@@ -86,7 +86,8 @@ async def test_reads_photo_caption_with_link_in_the_expected_post(
         '<div class="tgme_widget_message_photo"></div></a>'
     )
     html = _widget(
-        'Подпись<br><br><a href="https://public.example/">https://public.example/</a>',
+        "<b>Заголовок &amp; план</b><br><br>Подпись<br><br>"
+        '<a href="https://public.example/">https://public.example/</a>',
         additional=photo,
     )
     request = AsyncMock(
@@ -95,9 +96,10 @@ async def test_reads_photo_caption_with_link_in_the_expected_post(
     monkeypatch.setattr(telegram_post, "request_external", request)
     post = await read_telegram_post("aelev_news", 42)
     assert post == TelegramPublicPost(
-        "Подпись\n\nhttps://public.example/",
+        "Заголовок & план\n\nПодпись\n\nhttps://public.example/",
         datetime(2026, 12, 4, 9, 5, 9, tzinfo=UTC),
         has_photo=True,
+        bold_title="Заголовок & план",
     )
     assert await read_telegram_post("aelev_news", 42) is None
 
@@ -121,6 +123,8 @@ async def test_reads_photo_caption_with_link_in_the_expected_post(
         _widget(additional='<a class="tgme_widget_message_photo_wrap">Caption</a>'),
         _widget(additional='<a class="tgme_widget_message_link_preview">Link preview</a>'),
         _widget("<b>Formatted</b>"),
+        _widget("Подпись <b>внутри строки</b>"),
+        _widget('<b><a href="https://other.example">https://public.example</a></b><br><br>Текст'),
         _widget("<tg-emoji emoji-id='42'>😀</tg-emoji>"),
         _widget('<a href="https://other.example">https://public.example</a>'),
         _widget('<a href="https://public.example" title="tooltip">https://public.example</a>'),

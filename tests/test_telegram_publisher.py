@@ -76,13 +76,21 @@ async def test_telegram_receipt_requires_an_independent_read_in_the_same_channel
     account = TelegramAccount(uuid4(), _CHANNEL, -1001234567890)
     async with database_sessions.begin() as session:
         ref = await vault.store(session, account.scope, _TOKEN, actor_id=None)
-    request = replace(request_to_channel, credential_ref=str(ref))
+    title = "🔬 & <AELEV>"
+    request = replace(request_to_channel, credential_ref=str(ref), title=title)
     adapter = TelegramPublisher(replace(account, credential_id=ref), vault, database_sessions)
-    text = "Заголовок\n\nТекст"
+    text = f"{title}\n\nТекст"
+    entities = [{"type": "bold", "offset": 0, "length": 12}]
     api = AsyncMock(
         side_effect=[
             _CHAT,
-            {"text": text, "message_id": 91, "date": _SECONDS, "chat": _CHAT},
+            {
+                "text": text,
+                "entities": entities,
+                "message_id": 91,
+                "date": _SECONDS,
+                "chat": _CHAT,
+            },
             _CHAT,
             _CHAT,
         ]
@@ -90,7 +98,7 @@ async def test_telegram_receipt_requires_an_independent_read_in_the_same_channel
     reader = AsyncMock(
         side_effect=[
             TelegramPublicPost(text + ".", datetime.fromtimestamp(_SECONDS, UTC)),
-            TelegramPublicPost(text, datetime.fromtimestamp(_SECONDS, UTC)),
+            TelegramPublicPost(text, datetime.fromtimestamp(_SECONDS, UTC), bold_title=title),
         ]
     )
     monkeypatch.setattr(telegram_publisher, "call_telegram_bot", api)
@@ -104,7 +112,12 @@ async def test_telegram_receipt_requires_an_independent_read_in_the_same_channel
     assert accepted.provider_post_id is None
     assert api.await_args_list[1].args == (
         "sendMessage",
-        {"chat_id": _CHAT["id"], "text": text, "link_preview_options": {"is_disabled": True}},
+        {
+            "chat_id": _CHAT["id"],
+            "text": text,
+            "entities": entities,
+            "link_preview_options": {"is_disabled": True},
+        },
     )
     assert api.await_args_list[1].kwargs["attempt_id"] == request.attempt_id
     assert (
@@ -316,13 +329,16 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
             },
         )
         assert scheduled.status_code == 200, scheduled.text
-        caption_without_tags = f"Заголовок\n\n{caption}"
+        title = "Заголовок"
+        caption_without_tags = f"{title}\n\n{caption}"
         caption = f"{caption_without_tags}\n\n{' '.join(tags)}"
+        caption_entities = [{"type": "bold", "offset": 0, "length": 9}]
         api.reset_mock()
         api.side_effect = [
             _CHAT,
             {
                 "caption": caption,
+                "caption_entities": caption_entities,
                 "photo": [{"file_unique_id": "fixture"}],
                 "message_id": 124,
                 "date": date,
@@ -336,9 +352,14 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
         proof.side_effect = [
             TelegramPublicPost(caption, datetime.fromtimestamp(date, UTC)),
             TelegramPublicPost(
-                caption_without_tags, datetime.fromtimestamp(date, UTC), has_photo=True
+                caption_without_tags,
+                datetime.fromtimestamp(date, UTC),
+                has_photo=True,
+                bold_title=title,
             ),
-            TelegramPublicPost(caption, datetime.fromtimestamp(date, UTC), has_photo=True),
+            TelegramPublicPost(
+                caption, datetime.fromtimestamp(date, UTC), has_photo=True, bold_title=title
+            ),
         ]
         status_path = distribution + "/automatic"
         for expected in ("accepted", "unknown", "unknown", "published"):
@@ -359,6 +380,10 @@ async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_lin
             "getChat",
         ]
         send = api.await_args_list[1]
-        assert send.args[1] == {"chat_id": _CHAT["id"], "caption": caption}
+        assert send.args[1] == {
+            "chat_id": _CHAT["id"],
+            "caption": caption,
+            "caption_entities": caption_entities,
+        }
         assert send.kwargs["photo"].content == photo
         assert [call.args for call in proof.await_args_list] == [("aelev_channel", 124)] * 3
