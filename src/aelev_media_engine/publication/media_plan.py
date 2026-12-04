@@ -1,4 +1,6 @@
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
@@ -22,6 +24,7 @@ from aelev_media_engine.publication.development_queue import (
     PendingDevelopmentNews,
     pending_development_news,
 )
+from aelev_media_engine.publication.external_quota import editorial_midnight
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
     DevelopmentRelease,
@@ -120,12 +123,34 @@ class _Delivery:
 type _Deliveries = dict[tuple[UUID, UUID, str], _Delivery]
 
 
+@dataclass(frozen=True, slots=True)
+class _Calendar:
+    dates: tuple[date, ...]
+    boundaries: tuple[datetime, ...]
+
+    def day_of(self, instant: datetime) -> date | None:
+        index = bisect_right(self.boundaries, instant) - 1
+        return self.dates[index] if 0 <= index < len(self.dates) else None
+
+    def intervals(self) -> Iterator[tuple[date, datetime, datetime]]:
+        return zip(self.dates, self.boundaries[:-1], self.boundaries[1:], strict=True)
+
+
 def _instant(value: datetime | None) -> datetime | None:
     return None if value is None else as_utc(value)
 
 
-def _midnight(day: date, zone: ZoneInfo) -> datetime:
-    return datetime.combine(day, time.min, zone).astimezone(UTC)
+async def _read_calendar(session: AsyncSession, zone: ZoneInfo, first: date) -> _Calendar:
+    try:
+        dates = tuple(first + timedelta(days=offset) for offset in range(_DAYS + 1))
+        for day in (dates[0], dates[-1]):
+            datetime.combine(day, time.min, zone).replace(fold=1).astimezone(UTC)
+    except OverflowError:
+        raise InvalidPlanWindow("Укажите дату, для которой доступны все 14 дней плана") from None
+    row = (
+        await session.execute(select(*(editorial_midnight(zone.key, day) for day in dates)))
+    ).one()
+    return _Calendar(dates[:-1], tuple(as_utc(instant) for instant in row))
 
 
 async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict[UUID, _Deliveries]:
@@ -340,20 +365,21 @@ async def _entries(
 
 def _estimate(
     days: dict[date, PlanDay],
+    calendar: _Calendar,
     zone: ZoneInfo,
     entry: PlanEntry,
     *,
     available_at: datetime,
 ) -> bool:
-    for day in days.values():
-        if day.date < available_at.astimezone(zone).date():
+    available_date = available_at.astimezone(zone).date()
+    for local_date, start, end in calendar.intervals():
+        earliest = max(available_at, start)
+        if local_date < available_date or earliest >= end:
             continue
-        if (
-            entry.expires_at is not None
-            and max(available_at, _midnight(day.date, zone)) >= entry.expires_at
-        ):
+        if entry.expires_at is not None and earliest >= entry.expires_at:
             entry.blocker = "expires_before_slot"
             return False
+        day = days[local_date]
         quota = day.development if entry.kind == MaterialKind.DEVELOPMENT else day.external
         if quota.used + quota.forecast < quota.limit:
             quota.forecast += 1
@@ -367,43 +393,45 @@ def _estimate(
 def _place_started(
     entry: PlanEntry,
     days: dict[date, PlanDay],
-    zone: ZoneInfo,
+    calendar: _Calendar,
     unscheduled: list[PlanEntry],
 ) -> None:
     assert entry.started_at is not None
-    first_day = entry.started_at.astimezone(zone).date()
+    first_day = calendar.day_of(entry.started_at)
     groups: dict[date, list[PlanDestination]] = defaultdict(list)
+    ongoing = []
     for target in entry.destinations:
         instant = target.started_at or entry.started_at
-        groups[instant.astimezone(zone).date()].append(target)
+        local_date = calendar.day_of(instant)
+        if local_date is not None:
+            groups[local_date].append(target)
+        elif instant < calendar.boundaries[0] and target.state in {
+            "pending",
+            "started",
+            "reserved",
+            "accepted",
+            "unknown",
+        }:
+            ongoing.append(target)
     for date_key, targets in groups.items():
-        day = days.get(date_key)
-        if day is not None:
-            started_at = (
-                entry.started_at
-                if date_key == first_day
-                else min(target.started_at for target in targets if target.started_at is not None)
+        started_at = (
+            entry.started_at
+            if date_key == first_day
+            else min(target.started_at for target in targets if target.started_at is not None)
+        )
+        days[date_key].entries.append(
+            entry.model_copy(
+                update={"timing": "started", "started_at": started_at, "destinations": targets}
             )
-            day.entries.append(
-                entry.model_copy(
-                    update={"timing": "started", "started_at": started_at, "destinations": targets}
-                )
-            )
-        elif date_key < next(iter(days)):
-            ongoing = [
-                target
-                for target in targets
-                if target.state in {"pending", "started", "reserved", "accepted", "unknown"}
-            ]
-            if ongoing:
-                unscheduled.append(
-                    entry.model_copy(update={"timing": "started", "destinations": ongoing})
-                )
+        )
+    if ongoing:
+        unscheduled.append(entry.model_copy(update={"timing": "started", "destinations": ongoing}))
 
 
 async def _counts(
-    session: AsyncSession, zone: ZoneInfo, start: datetime, end: datetime
+    session: AsyncSession, calendar: _Calendar
 ) -> tuple[Counter[date], Counter[date]]:
+    start, end = calendar.boundaries[0], calendar.boundaries[-1]
     development = await session.scalars(
         select(DevelopmentRelease.started_at).where(
             DevelopmentRelease.started_at >= start, DevelopmentRelease.started_at < end
@@ -415,8 +443,8 @@ async def _counts(
         )
     )
     return (
-        Counter(instant.astimezone(zone).date() for instant in development),
-        Counter(instant.astimezone(zone).date() for instant in external),
+        Counter(day for instant in development if (day := calendar.day_of(instant)) is not None),
+        Counter(day for instant in external if (day := calendar.day_of(instant)) is not None),
     )
 
 
@@ -428,15 +456,11 @@ async def read_media_plan(
     zone = ZoneInfo(control.editorial_timezone)
     now = utc_now()
     first = start_date or now.astimezone(zone).date()
-    try:
-        start = _midnight(first, zone)
-        end = _midnight(first + timedelta(days=_DAYS), zone)
-    except OverflowError:
-        raise InvalidPlanWindow("Укажите дату, для которой доступны все 14 дней плана") from None
-    development_counts, external_counts = await _counts(session, zone, start, end)
+    calendar = await _read_calendar(session, zone, first)
+    start, end = calendar.boundaries[0], calendar.boundaries[-1]
+    development_counts, external_counts = await _counts(session, calendar)
     days = {}
-    for offset in range(_DAYS):
-        day_date = first + timedelta(days=offset)
+    for day_date in calendar.dates:
         days[day_date] = PlanDay(
             date=day_date,
             development=PlanQuota(limit=1, used=development_counts[day_date]),
@@ -449,13 +473,13 @@ async def read_media_plan(
     external = []
     for entry in entries:
         if entry.started_at is not None:
-            _place_started(entry, days, zone, unscheduled)
+            _place_started(entry, days, calendar, unscheduled)
             continue
         if entry.scheduled_at is not None:
             entry.timing = "scheduled"
-            day = days.get(entry.scheduled_at.astimezone(zone).date())
-            if day is not None:
-                day.entries.append(entry)
+            scheduled_date = calendar.day_of(entry.scheduled_at)
+            if scheduled_date is not None:
+                days[scheduled_date].entries.append(entry)
             elif entry.scheduled_at < start and any(
                 target.state == "pending" for target in entry.destinations
             ):
@@ -492,7 +516,7 @@ async def read_media_plan(
             if entry.blocker is None and head_blocked:
                 entry.blocker = "development_head_pending"
             if entry.blocker is not None or not _estimate(
-                days, zone, entry, available_at=max(now, as_utc(news.published_at))
+                days, calendar, zone, entry, available_at=max(now, as_utc(news.published_at))
             ):
                 head_blocked = True
                 unscheduled.append(entry)
@@ -516,7 +540,7 @@ async def read_media_plan(
         if entry.source_published_at is None:
             entry.blocker = entry.blocker or "missing_source_date"
         if entry.blocker is not None or not _estimate(
-            days, zone, entry, available_at=max(now, entry.source_published_at or now)
+            days, calendar, zone, entry, available_at=max(now, entry.source_published_at or now)
         ):
             unscheduled.append(entry)
     for day in days.values():

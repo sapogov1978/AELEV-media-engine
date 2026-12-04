@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, DateTime, Interval, cast, func, literal, select, text
@@ -35,11 +35,17 @@ def editorial_day_bounds(
 ) -> tuple[ColumnElement[datetime], ColumnElement[datetime]]:
     zoned_type = DateTime(timezone=True)
     local_start = func.date_trunc("day", func.timezone(zone, cast(now, zoned_type)))
-    start = func.timezone(zone, local_start, type_=zoned_type)
-    end = func.timezone(
-        zone, local_start + literal(timedelta(days=1), Interval()), type_=zoned_type
-    )
+    start = _editorial_boundary(zone, local_start)
+    end = _editorial_boundary(zone, local_start + literal(timedelta(days=1), Interval()))
     return start, end
+
+
+def _editorial_boundary(zone: str, local_time: ColumnElement[datetime]) -> ColumnElement[datetime]:
+    return func.timezone(zone, local_time, type_=DateTime(timezone=True))
+
+
+def editorial_midnight(zone: str, day: date) -> ColumnElement[datetime]:
+    return _editorial_boundary(zone, literal(datetime.combine(day, time.min), DateTime()))
 
 
 async def _quota(

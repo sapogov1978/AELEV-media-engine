@@ -263,3 +263,79 @@ async def test_media_plan_keeps_one_destination_when_an_account_is_added_under_a
     ]
     assert shown["destination_id"] == first["destination_id"]
     assert shown["state"] == "published" and shown["publication_url"] == published_url
+
+
+async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = editorial_client
+    now = datetime(2026, 10, 25, 0, 20, tzinfo=UTC)
+
+    def fixed_clock() -> datetime:
+        return now
+
+    for module in (service, review, approval, external_quota, manual_release, media_plan):
+        monkeypatch.setattr(module, "utc_now", fixed_clock)
+
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = await _register(client, _platform("Редакционная площадка", "editorial"))
+    quota_path = "/api/v1/distribution/external-quota"
+    quota = await client.put(
+        quota_path, headers=csrf(client), json={"daily_limit": 2, "timezone": "Atlantic/Azores"}
+    )
+    assert quota.status_code == 200, quota.text
+
+    async def external(label: str, published_at: datetime) -> tuple[str, str]:
+        created = await client.post(
+            "/api/v1/content/external",
+            headers=csrf(client),
+            json={
+                "language": "ru",
+                "text": f"Разбор материала {label}.",
+                "url": f"https://original.example/{label}",
+                "published_at": published_at.isoformat(),
+            },
+        )
+        assert created.status_code == 201, created.text
+        draft_id = created.json()["id"]
+        await _approve_texts(client, database_sessions, draft_id)
+        preview = await _choose(client, draft_id, 0, [platform["name"]])
+        approved = await _confirm(client, draft_id, preview["preview_token"])
+        base = f"/api/v1/distribution/{draft_id}"
+        scheduled = await client.put(
+            f"{base}/schedule", headers=csrf(client), json={"approval_id": approved["id"]}
+        )
+        assert scheduled.status_code == 200, scheduled.text
+        destination_id = scheduled.json()["destinations"][0]["destination_id"]
+        return str(draft_id), f"{base}/destinations/{destination_id}/manual"
+
+    recorded, release_path = await external("recorded", now - timedelta(days=1))
+    result = await client.post(release_path, headers=csrf(client))
+    assert result.status_code == 200, result.text
+    expires, _ = await external("expires", now - timedelta(days=14) + timedelta(minutes=20))
+    fresh, fresh_path = await external("fresh", now - timedelta(hours=2))
+
+    path = _PLAN + "?start_date=2026-10-24"
+    response = await client.get(path)
+    assert response.status_code == 200, response.text
+    previous_day, current_day, *_ = response.json()["days"]
+    assert previous_day["external"] == {"limit": 2, "used": 1, "forecast": 0}
+    assert previous_day["entries"][0]["draft_id"] == recorded
+    assert previous_day["entries"][0]["started_at"] == "2026-10-25T00:20:00Z"
+    assert current_day["external"] == {"limit": 2, "used": 0, "forecast": 1}
+    assert current_day["entries"][0]["draft_id"] == fresh
+    assert current_day["entries"][0]["timing"] == "forecast"
+    [blocked] = response.json()["unscheduled"]
+    assert blocked["draft_id"] == expires and blocked["blocker"] == "expires_before_slot"
+    assert (await client.get(quota_path)).json()["used"] == current_day["external"]["used"]
+
+    now = datetime(2026, 10, 25, 1, 0, tzinfo=UTC)
+    started = await client.post(fresh_path, headers=csrf(client))
+    assert started.status_code == 200, started.text
+    _, current_day, *_ = (await client.get(path)).json()["days"]
+    assert current_day["external"] == {"limit": 2, "used": 1, "forecast": 0}
+    assert current_day["entries"][0]["started_at"] == "2026-10-25T01:00:00Z"
+    assert (await client.get(quota_path)).json()["used"] == current_day["external"]["used"]
