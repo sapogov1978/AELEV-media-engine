@@ -1,4 +1,4 @@
-"""Чтение точного текстового сообщения через публичный Telegram Post Widget."""
+"""Чтение текста, времени и признака фото через публичный Telegram Post Widget."""
 
 import re
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ from aelev_media_engine.source_adapters.telegram_preview import TELEGRAM_PREVIEW
 _CARD = "tgme_widget_message"
 _BUBBLE = "tgme_widget_message_bubble"
 _TEXT = "tgme_widget_message_text"
+_PHOTO = "tgme_widget_message_photo_wrap"
 _FOOTER = "tgme_widget_message_footer"
 _DATE = "tgme_widget_message_date"
 _CARD_CHILDREN = {"tgme_widget_message_user": "div", _BUBBLE: "div"}
@@ -24,6 +25,7 @@ _BUBBLE_CHILDREN = {
     "tgme_widget_message_author": "div",
     "tgme_widget_message_reactions": "div",
     _TEXT: "div",
+    _PHOTO: "a",
     _FOOTER: "div",
 }
 _VOID = frozenset(
@@ -55,6 +57,7 @@ _MAX_PAGE_BYTES = 128 * 1024
 class TelegramPublicPost:
     text: str
     published_at: datetime
+    has_photo: bool = False
 
 
 class _InvalidWidget(ValueError):
@@ -79,6 +82,7 @@ class _PostWidget(HTMLParser):
         self._stack: list[tuple[str, str]] = []
         self._found_card = False
         self._found_text = False
+        self._has_photo = False
         self._in_text = False
         self._parts: list[str] = []
         self._inline: tuple[str, int] | None = None
@@ -120,6 +124,10 @@ class _PostWidget(HTMLParser):
 
         if self._in_text:
             role = self._inline_start(tag, fields, parent, len(attrs))
+        elif _PHOTO in classes:
+            if role != _PHOTO or self._has_photo or fields.get("href", "").lower() != self._url:
+                raise _InvalidWidget
+            self._has_photo = True
         elif _TEXT in classes:
             if role != _TEXT or self._found_text or fields.keys() - {"class", "dir"}:
                 raise _InvalidWidget
@@ -199,11 +207,11 @@ class _PostWidget(HTMLParser):
         text = "".join(self._parts)
         if self._stack or not text.strip() or self._published_at is None:
             return None
-        return TelegramPublicPost(text, self._published_at)
+        return TelegramPublicPost(text, self._published_at, has_photo=self._has_photo)
 
 
 async def read_telegram_post(username: str, message_id: int) -> TelegramPublicPost | None:
-    """Подтвердить текущий видимый текст и время одного публичного поста."""
+    """Подтвердить текст, время и наличие фото у одного публичного поста."""
     try:
         normalized = telegram_channel_address(f"{TELEGRAM_PREVIEW_ORIGIN}/{username}")
     except (SourceAdapterError, ValueError):

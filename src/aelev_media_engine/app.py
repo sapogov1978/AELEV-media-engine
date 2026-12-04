@@ -60,6 +60,7 @@ def create_app(
         ),
         control_adapters=control_adapters,
         automatic_adapters=automatic_adapters,
+        image_storage=image_storage or configured_storage,
     )
 
     @asynccontextmanager

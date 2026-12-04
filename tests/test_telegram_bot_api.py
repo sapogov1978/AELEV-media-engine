@@ -1,6 +1,8 @@
 import json
 import logging
 import ssl
+from email.parser import BytesParser
+from email.policy import default
 from traceback import format_exception
 from typing import cast
 from unittest.mock import AsyncMock
@@ -26,6 +28,7 @@ from aelev_media_engine.security.credentials import (
 from aelev_media_engine.security.egress import (
     CredentialReference,
     ExternalRequestError,
+    TelegramPhoto,
     request_telegram_bot,
 )
 
@@ -76,6 +79,63 @@ async def test_send_message_uses_bound_vault_token_only_in_pinned_https_path(
     assert await_args.args[1:] == (reference.id, _SCOPE)
     assert await_args.kwargs == {"expected_revision": b"frozen"}
     assert _TOKEN not in caplog.text
+
+
+async def test_send_photo_uploads_only_the_approved_caption_and_file(
+    wire: Wire, vault: AsyncMock
+) -> None:
+    from test_editorial_images import _png
+
+    photo = TelegramPhoto("image/png", _png("navy"))
+    params = {"chat_id": -1000000000010, "caption": "Тест\n\nhttps://public.example/post"}
+    reference = CredentialReference(uuid4(), _SCOPE, TELEGRAM_BOT_ORIGIN)
+    sent = {
+        "message_id": 74,
+        "caption": params["caption"],
+        "photo": [{"file_unique_id": "fixture"}],
+    }
+    wire.responses.append(response(200, json.dumps({"ok": True, "result": sent}).encode(), _JSON))
+
+    assert (
+        await call_telegram_bot(
+            "sendPhoto",
+            params,
+            scope=_SCOPE,
+            setup_token=SecretStr(_TOKEN),
+            attempt_id=uuid4(),
+            photo=photo,
+        )
+        is None
+    )
+    assert not wire.streams
+
+    result = await call_telegram_bot(
+        "sendPhoto",
+        params,
+        scope=_SCOPE,
+        credential=reference,
+        vault=vault,
+        sessions=async_sessionmaker(),
+        attempt_id=uuid4(),
+        photo=photo,
+    )
+
+    assert result == sent
+    assert wire.resolutions == [("api.telegram.org", 443)] and wire.dials == [(PUBLIC, 443)]
+    wire_request = bytes(wire.streams[0].request)
+    first_line, mime = wire_request.split(b"\r\n", maxsplit=1)
+    assert first_line == f"POST /bot{_TOKEN}/sendPhoto HTTP/1.1".encode()
+    assert _TOKEN.encode() not in mime
+    parts = list(BytesParser(policy=default).parsebytes(mime).iter_parts())
+    assert [part.get_param("name", header="Content-Disposition") for part in parts] == [
+        "chat_id",
+        "caption",
+        "photo",
+    ]
+    assert parts[0].get_payload(decode=True) == str(params["chat_id"]).encode()
+    assert parts[1].get_payload(decode=True) == str(params["caption"]).encode()
+    assert parts[2].get_content_type() == "image/png"
+    assert parts[2].get_payload(decode=True) == photo.content
 
 
 @pytest.mark.parametrize("method", ["getChat", "getMe", "getChatMember"])

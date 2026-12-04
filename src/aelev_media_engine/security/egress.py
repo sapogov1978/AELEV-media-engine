@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import Literal
 from urllib.parse import quote, urljoin, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpcore
 from pydantic import SecretStr
@@ -25,7 +26,7 @@ from aelev_media_engine.security.credentials import (
 )
 
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
-type TelegramMethod = Literal["getChat", "getMe", "getChatMember", "sendMessage"]
+type TelegramMethod = Literal["getChat", "getMe", "getChatMember", "sendMessage", "sendPhoto"]
 type EgressErrorCode = Literal[
     "invalid_url",
     "blocked_address",
@@ -54,7 +55,10 @@ _NATIVE_IPV6 = ipaddress.IPv6Network("2000::/3")
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _MAX_PUBLICATION_BYTES = 262_144
 TELEGRAM_BOT_ORIGIN = "https://api.telegram.org"
-_TELEGRAM_METHODS = frozenset({"getChat", "getMe", "getChatMember", "sendMessage"})
+_TELEGRAM_SEND_METHODS = frozenset({"sendMessage", "sendPhoto"})
+_TELEGRAM_METHODS = _TELEGRAM_SEND_METHODS | {"getChat", "getMe", "getChatMember"}
+_MAX_TELEGRAM_PHOTO_BYTES = 5 * 1024 * 1024
+_TELEGRAM_PHOTO_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg"}
 _TELEGRAM_TOKEN = re.compile(r"[1-9][0-9]{0,18}:[A-Za-z0-9_-]{20,128}")
 _REQUEST_HEADERS = frozenset(
     {"accept", "if-none-match", "if-modified-since", "x-github-api-version"}
@@ -505,6 +509,53 @@ async def request_external(
     raise ExternalRequestError("too_many_redirects")
 
 
+@dataclass(frozen=True, slots=True)
+class TelegramPhoto:
+    media_type: str
+    content: bytes = field(repr=False)
+
+
+def _telegram_photo_body(content: bytes, photo: TelegramPhoto) -> tuple[bytes, str]:
+    try:
+        params = json.loads(content)
+    except ValueError:
+        raise ExternalRequestError("invalid_publication_request") from None
+    extension = _TELEGRAM_PHOTO_EXTENSIONS.get(photo.media_type)
+    if (
+        extension is None
+        or not isinstance(photo.content, bytes)
+        or not 0 < len(photo.content) <= _MAX_TELEGRAM_PHOTO_BYTES
+        or not isinstance(params, dict)
+        or set(params) != {"chat_id", "caption"}
+        or type(params["chat_id"]) is not int
+        or params["chat_id"] >= 0
+        or not isinstance(params["caption"], str)
+    ):
+        raise ExternalRequestError("invalid_publication_request")
+    try:
+        caption = params["caption"].encode("utf-8")
+    except UnicodeEncodeError:
+        raise ExternalRequestError("invalid_publication_request") from None
+    boundary = uuid4().hex
+    body = b"".join(
+        (
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n'
+                f"{params['chat_id']}\r\n"
+                f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n'
+            ).encode("ascii"),
+            caption,
+            (
+                f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                f'filename="image.{extension}"\r\nContent-Type: {photo.media_type}\r\n\r\n'
+            ).encode("ascii"),
+            photo.content,
+            f"\r\n--{boundary}--\r\n".encode("ascii"),
+        )
+    )
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
 async def request_telegram_bot(
     method: TelegramMethod,
     content: bytes,
@@ -515,6 +566,7 @@ async def request_telegram_bot(
     credential_sessions: async_sessionmaker[AsyncSession] | None = None,
     setup_token: SecretStr | None = None,
     attempt_id: UUID | None = None,
+    photo: TelegramPhoto | None = None,
 ) -> ExternalResponse:
     """Запросить разрешённый метод Bot API через закреплённый HTTPS-адрес."""
     if scope.provider != "telegram" or scope.operation != "publish":
@@ -523,8 +575,9 @@ async def request_telegram_bot(
         method not in _TELEGRAM_METHODS
         or not isinstance(content, bytes)
         or not 0 < len(content) <= _MAX_PUBLICATION_BYTES
+        or ((method == "sendPhoto") != (photo is not None))
         or (
-            method == "sendMessage"
+            method in _TELEGRAM_SEND_METHODS
             and (setup_token is not None or not isinstance(attempt_id, UUID))
         )
     ):
@@ -541,15 +594,19 @@ async def request_telegram_bot(
             raise ExternalRequestError("credential_unavailable")
     endpoint = _parse_endpoint(f"{TELEGRAM_BOT_ORIGIN}/{method}")
     types = frozenset({"application/json"})
+    content_type = "application/json"
+    timeout = 12.0 if photo is not None else 5.0
+    if photo is not None:
+        content, content_type = _telegram_photo_body(content, photo)
     request_headers = {
         **_request_headers(None, types),
         "host": endpoint.authority,
-        "content-type": "application/json",
+        "content-type": content_type,
         "content-length": str(len(content)),
     }
     log_context = _EXTERNAL_REQUEST.set(True)
     try:
-        async with asyncio.timeout(5.0):
+        async with asyncio.timeout(timeout):
             addresses = await _addresses(endpoint)
             secret = setup_token
             if credential_ref is not None and credential_sessions is not None:
@@ -571,7 +628,7 @@ async def request_telegram_bot(
                 url=f"{endpoint.origin}/bot{token}{endpoint.target}",
                 headers=request_headers,
                 content=content,
-                timeout_seconds=5.0,
+                timeout_seconds=timeout,
             ) as response:
                 if response.status in _REDIRECTS:
                     raise ExternalRequestError("too_many_redirects")

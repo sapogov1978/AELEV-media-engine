@@ -7,6 +7,7 @@ from typing import Protocol
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdapter,
@@ -120,7 +121,7 @@ def _read_accounts[T](setting: str, schema: TypeAdapter[list[T]]) -> list[T]:
 
 
 def _configured_publishers(
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: async_sessionmaker[AsyncSession], image_storage: ImageStorage | None
 ) -> dict[str, _AccountPublishers]:
     mastodon = _read_accounts(_MASTODON_CONFIGURATION, _MASTODON_ACCOUNTS)
     telegram = _read_accounts(_TELEGRAM_CONFIGURATION, _TELEGRAM_CHANNELS)
@@ -150,7 +151,9 @@ def _configured_publishers(
         adapters[TELEGRAM_ADAPTER_KEY] = _AccountPublishers(
             "Telegram",
             {
-                str(account.credential_id): TelegramPublisher(account, vault, sessions)
+                str(account.credential_id): TelegramPublisher(
+                    account, vault, sessions, image_storage
+                )
                 for account in telegram
             },
         )
@@ -171,9 +174,10 @@ def configure_publication_runtime(
     *,
     control_adapters: Mapping[str, ControlDeliveryAdapter] | None = None,
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
+    image_storage: ImageStorage | None = None,
 ) -> PublicationRuntime:
     providers = (
-        _configured_publishers(sessions)
+        _configured_publishers(sessions, image_storage)
         if control_adapters is None or automatic_adapters is None
         else {}
     )

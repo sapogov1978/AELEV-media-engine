@@ -11,7 +11,8 @@ from pydantic import SecretStr
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_automatic_delivery_app import _TICK_SECRET, _tick
-from test_publication_targets import _platform, _register
+from test_editorial_images import ImageStorageFixture, _png
+from test_publication_targets import _approve_texts, _confirm, _new_draft, _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
@@ -22,6 +23,7 @@ from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import telegram_publisher
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
+from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_transport import ControlDeliveryRequest
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
@@ -173,7 +175,7 @@ async def test_telegram_checks_the_editor_link_without_sending_again(
 
 
 @pytest.mark.postgres
-async def test_telegram_control_activates_the_configured_route_after_a_second_tick(
+async def test_qualified_telegram_route_publishes_and_checks_an_image_with_a_link(
     monkeypatch: pytest.MonkeyPatch,
     migrated_schema: Settings,
     database_sessions: async_sessionmaker[AsyncSession],
@@ -199,9 +201,11 @@ async def test_telegram_control_activates_the_configured_route_after_a_second_ti
     proof = AsyncMock(return_value=TelegramPublicPost(text, datetime.fromtimestamp(date, UTC)))
     monkeypatch.setattr(telegram_publisher, "call_telegram_bot", api)
     monkeypatch.setattr(telegram_publisher, "read_telegram_post", proof)
+    storage = ImageStorageFixture()
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         inbound_settings=InboundSettings(tick_secret=SecretStr(_TICK_SECRET), tick_max_jobs=1),
+        image_storage=storage,
     )
     async with (
         app.router.lifespan_context(app),
@@ -264,3 +268,83 @@ async def test_telegram_control_activates_the_configured_route_after_a_second_ti
             "getChat",
         ]
         proof.assert_awaited_once_with("aelev_channel", 123)
+
+        caption = "Фото для редакции.\n\nhttps://public.example/news"
+        draft_id = await _new_draft(client, caption)
+        draft_path = f"/api/v1/content/{draft_id}"
+        metadata = (await client.get(draft_path)).json()
+        photo = _png("navy", size=(640, 360))
+        attached = await client.put(
+            draft_path + "/image",
+            headers=csrf(client),
+            params={"version": metadata["version"]},
+            files={"image": ("fixture.png", photo, "image/png")},
+        )
+        assert attached.status_code == 200, attached.text
+        await _approve_texts(client, database_sessions, draft_id)
+        preview_path = f"/api/v1/approvals/{draft_id}"
+        preview = (await client.get(preview_path)).json()
+        assert [item["route_id"] for item in preview["available_automatic_routes"]] == [
+            str(route.id)
+        ]
+        chosen = await client.put(
+            preview_path + "/destinations",
+            headers=csrf(client),
+            json={
+                "expected_version": preview["selection_version"],
+                "platform_names": [platform["name"]],
+                "automatic_routes": {target_id: str(route.id)},
+            },
+        )
+        assert chosen.status_code == 200, chosen.text
+        decision = await _confirm(client, draft_id, chosen.json()["preview_token"])
+        distribution = f"/api/v1/distribution/{draft_id}"
+        scheduled = await client.put(
+            distribution + "/schedule",
+            headers=csrf(client),
+            json={
+                "approval_id": decision["id"],
+                "scheduled_at": (utc_now() - timedelta(seconds=1)).isoformat(),
+            },
+        )
+        assert scheduled.status_code == 200, scheduled.text
+        caption = f"Заголовок\n\n{caption}"
+        api.reset_mock()
+        api.side_effect = [
+            _CHAT,
+            {
+                "caption": caption,
+                "photo": [{"file_unique_id": "fixture"}],
+                "message_id": 124,
+                "date": date,
+                "chat": _CHAT,
+            },
+            _CHAT,
+            _CHAT,
+        ]
+        proof.reset_mock()
+        proof.side_effect = [
+            TelegramPublicPost(caption, datetime.fromtimestamp(date, UTC)),
+            TelegramPublicPost(caption, datetime.fromtimestamp(date, UTC), has_photo=True),
+        ]
+        status_path = distribution + "/automatic"
+        for expected in ("accepted", "unknown", "published"):
+            await _tick(client)
+            status = (await client.get(status_path)).json()
+            assert status[0]["attempt_state"] == expected
+            async with database_sessions.begin() as session:
+                await session.execute(
+                    update(Job)
+                    .where(Job.kind == AUTOMATIC_DELIVERY_KIND)
+                    .values(available_at=utc_now() - timedelta(seconds=1))
+                )
+        assert [call.args[0] for call in api.await_args_list] == [
+            "getChat",
+            "sendPhoto",
+            "getChat",
+            "getChat",
+        ]
+        send = api.await_args_list[1]
+        assert send.args[1] == {"chat_id": _CHAT["id"], "caption": caption}
+        assert send.kwargs["photo"].content == photo
+        assert [call.args for call in proof.await_args_list] == [("aelev_channel", 124)] * 2
