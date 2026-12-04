@@ -1,0 +1,158 @@
+import json
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
+
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from aelev_media_engine.publication.control_transport import (
+    ControlDeliveryRequest,
+    ControlObservation,
+)
+from aelev_media_engine.publication.viber_webhook import discover_viber_channel, viber_channel_scope
+from aelev_media_engine.security.credentials import (
+    CredentialScope,
+    CredentialUnavailable,
+    CredentialVault,
+)
+from aelev_media_engine.security.egress import (
+    VIBER_CHANNEL_ORIGIN,
+    CredentialReference,
+    ExternalRequestError,
+    request_viber_control_post,
+)
+from aelev_media_engine.source_adapters.contracts import SourceAdapterError, https_url
+
+VIBER_ADAPTER_KEY = "viber"
+_INVITATION = re.compile(r"[A-Za-z0-9+/=]{8,512}")
+_CHANNEL_ID = re.compile(r"pa:[0-9]{1,40}")
+
+
+def viber_channel_url(value: str) -> str:
+    try:
+        url = urlsplit(https_url(value))
+    except SourceAdapterError:
+        raise ValueError("Укажите HTTPS-ссылку на канал Viber") from None
+    query = parse_qs(url.query, keep_blank_values=True)
+    invitations = query.get("g2", [])
+    if (
+        url.netloc != "invite.viber.com"
+        or url.path not in {"", "/"}
+        or url.fragment
+        or set(query) - {"g2", "lang"}
+        or len(invitations) != 1
+        or not _INVITATION.fullmatch(invitations[0])
+    ):
+        raise ValueError("Укажите ссылку-приглашение на канал Viber")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ViberControlAccount:
+    credential_id: UUID
+    channel_url: str
+    channel_id: str
+
+    def __post_init__(self) -> None:
+        viber_channel_url(self.channel_url)
+        if not _CHANNEL_ID.fullmatch(self.channel_id):
+            raise ValueError("Viber не подтвердил ID канала")
+
+    @property
+    def scope(self) -> CredentialScope:
+        return viber_channel_scope(self.channel_id)
+
+
+def viber_control_text(title: str | None, text: str) -> str:
+    if title is not None:
+        if "*" in title or "\n" in title or "\r" in title:
+            raise ValueError("Укажите заголовок Viber в одной строке без звёздочек")
+        text = f"*{title}*\n\n{text}"
+    if not text.strip() or len(text) > 7000:
+        raise ValueError("Контрольный пост Viber должен содержать от 1 до 7000 символов")
+    return text
+
+
+class ViberControlPublisher:
+    def __init__(
+        self,
+        accounts: Iterable[ViberControlAccount],
+        vault: CredentialVault,
+        sessions: async_sessionmaker[AsyncSession],
+    ) -> None:
+        configured = list(accounts)
+        self._accounts = {str(account.credential_id): account for account in configured}
+        if len(configured) != len(self._accounts) or len(configured) != len(
+            {account.channel_id for account in configured}
+        ):
+            raise ValueError("Обнаружены повторные привязки каналов Viber")
+        self._vault = vault
+        self._sessions = sessions
+
+    def permits_target(self, request: ControlDeliveryRequest) -> bool:
+        account = self._accounts.get(request.credential_ref)
+        return account is not None and account.channel_url == request.destination_url
+
+    async def publish(self, request: ControlDeliveryRequest) -> ControlObservation:
+        outcome = ControlObservation(
+            attempt_id=request.attempt_id, destination_url=request.destination_url, state="unknown"
+        )
+        if not self.permits_target(request):
+            return outcome
+        account = self._accounts[request.credential_ref]
+        try:
+            text = viber_control_text(request.title, request.text)
+            async with self._sessions() as session:
+                revision = await self._vault.revision(session, account.credential_id, account.scope)
+                token = await self._vault.resolve(
+                    session, account.credential_id, account.scope, expected_revision=revision
+                )
+            channel = await discover_viber_channel(token)
+            if channel.id != account.channel_id or len(channel.sender_ids) != 1:
+                return outcome
+            response = await request_viber_control_post(
+                CredentialReference(
+                    account.credential_id, account.scope, VIBER_CHANNEL_ORIGIN, revision
+                ),
+                vault=self._vault,
+                credential_sessions=self._sessions,
+                sender_id=channel.sender_ids[0],
+                text=text,
+            )
+            reply = json.loads(response.body) if response.status_code == 200 else None
+        except (ExternalRequestError, CredentialUnavailable, SQLAlchemyError, ValueError):
+            return outcome
+        if (
+            not isinstance(reply, dict)
+            or type(reply.get("status")) is not int
+            or reply["status"] != 0
+        ):
+            return outcome
+        reference = f"viber:v1:{request.attempt_id}"
+        message_token = reply.get("message_token")
+        if type(message_token) is int and 0 < message_token < 2**64:
+            reference += f":{message_token}"
+        return outcome.model_copy(update={"state": "accepted", "provider_reference": reference})
+
+    async def lookup(
+        self, request: ControlDeliveryRequest, provider_reference: str | None
+    ) -> ControlObservation:
+        prefix = f"viber:v1:{request.attempt_id}"
+        accepted = (
+            self.permits_target(request)
+            and provider_reference is not None
+            and (
+                provider_reference == prefix
+                or re.fullmatch(re.escape(prefix) + r":[1-9][0-9]{0,19}", provider_reference)
+                is not None
+            )
+        )
+        return ControlObservation(
+            attempt_id=request.attempt_id,
+            destination_url=request.destination_url,
+            state="accepted" if accepted else "unknown",
+            provider_reference=provider_reference if accepted else None,
+        )

@@ -31,7 +31,13 @@ from aelev_media_engine.publication.telegram_publisher import (
     discover_telegram_channel,
     telegram_public_channel_username,
 )
+from aelev_media_engine.publication.viber_control import (
+    VIBER_ADAPTER_KEY,
+    ViberControlAccount,
+    viber_channel_url,
+)
 from aelev_media_engine.publication.viber_webhook import (
+    ViberChannel,
     discover_viber_channel,
     register_viber_webhook,
     store_viber_credential,
@@ -273,6 +279,15 @@ async def _connect_mastodon(
     )
 
 
+async def _confirmed_viber_channel(channel_name: str) -> tuple[ViberChannel, SecretStr]:
+    configured = environ.get("AELEV_MEDIA_VIBER_CHANNEL_TOKEN", "").strip()
+    token = SecretStr(configured) if configured else _provider_token("токен канала Viber")
+    channel = await discover_viber_channel(token)
+    if channel.name.casefold() != channel_name.strip().casefold():
+        raise ValueError("Название канала Viber отличается от указанного")
+    return channel, token
+
+
 async def _connect_viber_webhook(
     args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -280,11 +295,7 @@ async def _connect_viber_webhook(
     async with sessions() as session:
         editor = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS)
     vault = CredentialVault.from_environment()
-    configured = environ.get("AELEV_MEDIA_VIBER_CHANNEL_TOKEN", "").strip()
-    token = SecretStr(configured) if configured else _provider_token("токен канала Viber")
-    channel = await discover_viber_channel(token)
-    if channel.name.casefold() != args.channel_name.strip().casefold():
-        raise ValueError("Название канала Viber отличается от указанного")
+    channel, token = await _confirmed_viber_channel(args.channel_name)
     async with sessions.begin() as session:
         current = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS, lock=True)
         if current.actor_id != editor.actor_id:
@@ -294,6 +305,40 @@ async def _connect_viber_webhook(
         )
     await register_viber_webhook(token, credential_id, origin=origin)
     print(json.dumps({"webhook": "registered", "credential_id": str(credential_id)}))
+
+
+async def _prepare_viber_control(
+    args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    channel_url = viber_channel_url(
+        args.channel_url or environ.get("AELEV_MEDIA_VIBER_CHANNEL_URL", "")
+    )
+    async with sessions() as session:
+        editor = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS)
+        destination_id = await _enabled_destination_id(session, channel_url)
+    vault = CredentialVault.from_environment()
+    channel, token = await _confirmed_viber_channel(args.channel_name)
+    if len(channel.sender_ids) != 1:
+        raise ValueError("Для контрольной отправки нужен один суперадминистратор Viber")
+    async with sessions.begin() as session:
+        current = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS, lock=True)
+        if current.actor_id != editor.actor_id:
+            raise AuthorizationError("Редактор изменился во время подготовки маршрута")
+        if await _enabled_destination_id(session, channel_url) != destination_id:
+            raise PublicationConflict("Аккаунт изменился во время подготовки маршрута")
+        credential_id = await store_viber_credential(
+            session, vault, channel, token, actor_id=current.actor_id
+        )
+        account = ViberControlAccount(credential_id, channel_url, channel.id)
+        route = await propose_control_route(
+            session,
+            destination_id,
+            adapter_key=VIBER_ADAPTER_KEY,
+            credential_ref=str(credential_id),
+            expected_destination_url=account.channel_url,
+            now=utc_now(),
+        )
+    print(json.dumps({"route_id": str(route.id), "account": asdict(account)}, default=str))
 
 
 async def _run(args: argparse.Namespace) -> None:
@@ -310,6 +355,8 @@ async def _run(args: argparse.Namespace) -> None:
             await _connect_telegram(args, sessions)
         elif args.command == "connect-viber-webhook":
             await _connect_viber_webhook(args, sessions)
+        elif args.command == "prepare-viber-control":
+            await _prepare_viber_control(args, sessions)
         else:
             async with sessions.begin() as session:
                 enqueued = await enqueue(
@@ -355,6 +402,12 @@ def main() -> None:
     viber.add_argument("--origin", required=True, help="Основной HTTPS-адрес Media Engine")
     viber.add_argument("--channel-name", required=True, help="Название канала из Viber")
     viber.add_argument("--editor", required=True, help="Логин редактора для журнала")
+    viber_control = commands.add_parser(
+        "prepare-viber-control", help="Подготовить контрольную отправку Viber"
+    )
+    viber_control.add_argument("channel_url", nargs="?", help="Ссылка-приглашение на канал")
+    viber_control.add_argument("--channel-name", required=True, help="Название канала из Viber")
+    viber_control.add_argument("--editor", required=True, help="Логин редактора для журнала")
     args = parser.parse_args()
     if args.command == "worker" and (
         args.max_jobs < 1

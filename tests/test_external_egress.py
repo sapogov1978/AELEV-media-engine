@@ -474,3 +474,43 @@ async def test_viber_webhook_registration_delivers_token_only_to_viber(wire: Wir
     with pytest.raises(ExternalRequestError, match="too_many_redirects"):
         await egress.request_viber_setup("set_webhook", SecretStr(token), callback_url=callback_url)
     assert wire.resolutions == [("chatapi.viber.com", 443)] * 2
+
+
+async def test_viber_post_uses_the_pinned_channel_credential(
+    wire: Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = SecretStr("fixture-channel-token-8df")
+    scope = CredentialScope("viber", "fixture-scope", "publish")
+    reference = CredentialReference(
+        uuid4(), scope, egress.VIBER_CHANNEL_ORIGIN, revision=b"viber-revision"
+    )
+    resolve = AsyncMock(return_value=token)
+    monkeypatch.setattr(egress, "_resolve_credential", resolve)
+    wire.responses.append(response(200, b'{"status":0}', b"Content-Type: application/json"))
+    engine = create_engine(Settings(database_url=SecretStr("postgresql://test@localhost/media")))
+    vault = CredentialVault({"test": bytes(32)}, "test")
+    try:
+        result = await egress.request_viber_control_post(
+            reference,
+            vault=vault,
+            credential_sessions=create_sessions(engine),
+            sender_id="test-sender",
+            text="*Title*\n\nText",
+        )
+    finally:
+        await engine.dispose()
+    assert result.status_code == 200
+    assert resolve.await_args is not None and resolve.await_args.args[:3] == (
+        scope,
+        reference,
+        vault,
+    )
+    headers, body = bytes(wire.streams[0].request).split(b"\r\n\r\n", 1)
+    assert headers.startswith(b"POST /pa/post ")
+    assert token.get_secret_value().encode() not in headers
+    assert json.loads(body) == {
+        "auth_token": token.get_secret_value(),
+        "from": "test-sender",
+        "type": "text",
+        "text": "*Title*\n\nText",
+    }
