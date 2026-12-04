@@ -110,9 +110,9 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     assert result.status_code == 200, result.text
 
     expiring = await add_external("expiring", now - timedelta(days=14) + timedelta(hours=1))
-    await schedule(expiring, platform["name"])
+    expires_destination, *_ = await schedule(expiring, platform["name"])
     waiting = await add_external("waiting", now - timedelta(hours=2))
-    await schedule(waiting, other["name"])
+    waiting_destination, *_ = await schedule(waiting, other["name"])
 
     own = await _new_draft(client, "Собственный пост по расписанию.")
     await schedule(own, platform["name"], scheduled_at=now + timedelta(minutes=15))
@@ -160,24 +160,43 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
         await login(reopened, "owner", _OWNER_PASSWORD)
         assert (await reopened.get(_PLAN)).json() == plan
 
-    now += timedelta(hours=3)
-    next_release = await client.post(
-        f"/api/v1/distribution/{published}/destinations/{next_destination_id}/manual",
-        headers=csrf(client),
-    )
-    assert next_release.status_code == 200, next_release.text
-    history = await client.get(_PLAN + "?start_date=2026-03-29")
-    assert history.status_code == 200
-    historical_first, historical_second, *_ = history.json()["days"]
-    assert any(
-        row["publication_url"] == public_url
-        for row in historical_first["entries"][0]["destinations"]
-    )
-    assert historical_second["external"]["used"] == 0
-    recorded_next = historical_second["entries"][0]
-    assert recorded_next["draft_id"] == published and recorded_next["timing"] == "started"
-    assert recorded_next["destinations"][0]["destination_id"] == next_destination_id
-    assert history.json()["unscheduled"][0]["blocker"] == "expired"
+        now += timedelta(hours=3)
+        next_release = await reopened.post(
+            f"/api/v1/distribution/{published}/destinations/{next_destination_id}/manual",
+            headers=csrf(reopened),
+        )
+        assert next_release.status_code == 200, next_release.text
+        history = await reopened.get(_PLAN + "?start_date=2026-03-29")
+        assert history.status_code == 200, history.text
+        historical_first, historical_second, *_ = history.json()["days"]
+        assert any(
+            row["publication_url"] == public_url
+            for row in historical_first["entries"][0]["destinations"]
+        )
+        assert historical_second["external"]["used"] == 0
+        recorded_next = historical_second["entries"][0]
+        assert recorded_next["draft_id"] == published and recorded_next["timing"] == "started"
+        assert recorded_next["destinations"][0]["destination_id"] == next_destination_id
+        assert history.json()["unscheduled"][0]["blocker"] == "expired"
+
+        expired = await reopened.post(
+            f"/api/v1/distribution/{expiring}/destinations/{expires_destination}/manual",
+            headers=csrf(reopened),
+        )
+        assert expired.status_code == 409 and "истёк" in expired.json()["detail"]
+        started = await reopened.post(
+            f"/api/v1/distribution/{waiting}/destinations/{waiting_destination}/manual",
+            headers=csrf(reopened),
+        )
+        assert started.status_code == 200, started.text
+        after_restart = await reopened.get(_PLAN)
+        assert after_restart.status_code == 200, after_restart.text
+        first_day = after_restart.json()["days"][0]
+        assert first_day["date"] == second["date"]
+        assert first_day["external"] == {"limit": 1, "used": 1, "forecast": 0}
+        recorded = next(entry for entry in first_day["entries"] if entry["draft_id"] == waiting)
+        assert recorded["timing"] == "started"
+        assert {target["platform"] for target in recorded["destinations"]} == {other["name"]}
 
     draft_url = f"/api/v1/content/{own_other}"
     draft = (await client.get(draft_url)).json()
@@ -263,6 +282,105 @@ async def test_media_plan_keeps_one_destination_when_an_account_is_added_under_a
     ]
     assert shown["destination_id"] == first["destination_id"]
     assert shown["state"] == "published" and shown["publication_url"] == published_url
+
+
+async def test_media_plan_places_new_destinations_on_the_new_schedule_after_restart(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 4, 9, tzinfo=UTC)
+    planned_time = now + timedelta(days=1)
+
+    def fixed_clock() -> datetime:
+        return now
+
+    for module in (service, review, approval, manual_release, media_plan):
+        monkeypatch.setattr(module, "utc_now", fixed_clock)
+
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    original = await _register(client, _platform("Первая площадка", "original"))
+    alternate = await _register(client, _platform("Вторая площадка", "alternate"))
+    first_draft = await _new_draft(client, "Пост для двух отдельных выпусков.")
+    second_draft = await _new_draft(client, "Второй собственный пост.")
+    for draft_id in (first_draft, second_draft):
+        await _approve_texts(client, database_sessions, draft_id)
+
+    async def schedule(draft_id: str, platform: str, version: int, at: datetime) -> str:
+        preview = await _choose(client, draft_id, version, [platform])
+        confirmed = await _confirm(client, draft_id, preview["preview_token"])
+        distribution = f"/api/v1/distribution/{draft_id}"
+        result = await client.put(
+            f"{distribution}/schedule",
+            headers=csrf(client),
+            json={"approval_id": confirmed["id"], "scheduled_at": at.isoformat()},
+        )
+        assert result.status_code == 200, result.text
+        target = next(
+            target
+            for target in result.json()["destinations"]
+            if target["language"] == "ru" and target["platform"] == platform
+        )
+        return f"{distribution}/destinations/{target['destination_id']}/manual"
+
+    original_path = await schedule(first_draft, original["name"], 0, now)
+    release = await client.post(original_path, headers=csrf(client))
+    assert release.status_code == 200, release.text
+    public_url = "https://original.test/posts/one"
+    confirmed = await client.put(
+        original_path,
+        headers=csrf(client),
+        json={
+            "attempt_id": release.json()["attempt_id"],
+            "outcome": "published",
+            "publication_url": public_url,
+        },
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+    alternate_path = await schedule(first_draft, alternate["name"], 1, planned_time)
+    second_path = await schedule(second_draft, original["name"], 0, planned_time)
+    before_due = await client.post(alternate_path, headers=csrf(client))
+    assert before_due.status_code == 409, before_due.text
+
+    restarted = create_app(migrated_schema)
+    async with (
+        restarted.router.lifespan_context(restarted),
+        AsyncClient(
+            transport=ASGITransport(app=restarted), base_url=str(client.base_url)
+        ) as reopened,
+    ):
+        await login(reopened, "owner", _OWNER_PASSWORD)
+        plan_url = f"{_PLAN}?start_date=2026-12-04"
+        response = await reopened.get(plan_url)
+        assert response.status_code == 200, response.text
+        first_day, second_day, *_ = response.json()["days"]
+        [historic] = first_day["entries"]
+        assert historic["draft_id"] == first_draft and historic["timing"] == "started"
+        assert [
+            (target["platform"], target["state"], target["publication_url"])
+            for target in historic["destinations"]
+        ] == [(original["name"], "published", public_url)]
+        scheduled = {entry["draft_id"]: entry for entry in second_day["entries"]}
+        assert set(scheduled) == {first_draft, second_draft}
+        for draft_id, platform in ((first_draft, alternate), (second_draft, original)):
+            entry = scheduled[draft_id]
+            assert entry["timing"] == "scheduled"
+            assert entry["scheduled_at"] == "2026-12-05T09:00:00Z"
+            assert entry["started_at"] is None
+            assert {target["platform"] for target in entry["destinations"]} == {platform["name"]}
+
+        now = planned_time + timedelta(hours=2)
+        for path in (alternate_path, second_path):
+            started = await reopened.post(path, headers=csrf(reopened))
+            assert started.status_code == 200, started.text
+        first_day, second_day, *_ = (await reopened.get(plan_url)).json()["days"]
+        assert first_day["entries"] == [historic]
+        assert {entry["draft_id"] for entry in second_day["entries"]} == {first_draft, second_draft}
+        assert {entry["timing"] for entry in second_day["entries"]} == {"started"}
 
 
 async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(

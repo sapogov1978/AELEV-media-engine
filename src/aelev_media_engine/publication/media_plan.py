@@ -401,6 +401,23 @@ def _estimate(
     return False
 
 
+def _place_scheduled(
+    entry: PlanEntry,
+    days: dict[date, PlanDay],
+    calendar: _Calendar,
+    unscheduled: list[PlanEntry],
+) -> None:
+    assert entry.scheduled_at is not None
+    entry.timing = "scheduled"
+    scheduled_date = calendar.day_of(entry.scheduled_at)
+    if scheduled_date is not None:
+        days[scheduled_date].entries.append(entry)
+    elif entry.scheduled_at < calendar.boundaries[0] and any(
+        target.state == "pending" for target in entry.destinations
+    ):
+        unscheduled.append(entry)
+
+
 def _place_started(
     entry: PlanEntry,
     days: dict[date, PlanDay],
@@ -411,8 +428,22 @@ def _place_started(
     first_day = calendar.day_of(entry.started_at)
     groups: dict[date, list[PlanDestination]] = defaultdict(list)
     ongoing = []
+    scheduled = []
+    pending_start: datetime | None = entry.started_at
+    if (scheduled_at := entry.scheduled_at) is not None and scheduled_at > entry.started_at:
+        pending_start = min(
+            (
+                target.started_at
+                for target in entry.destinations
+                if target.started_at is not None and target.started_at >= scheduled_at
+            ),
+            default=None,
+        )
     for target in entry.destinations:
-        instant = target.started_at or entry.started_at
+        instant = target.started_at or pending_start
+        if instant is None:
+            scheduled.append(target)
+            continue
         local_date = calendar.day_of(instant)
         if local_date is not None:
             groups[local_date].append(target)
@@ -437,6 +468,13 @@ def _place_started(
         )
     if ongoing:
         unscheduled.append(entry.model_copy(update={"timing": "started", "destinations": ongoing}))
+    if scheduled:
+        _place_scheduled(
+            entry.model_copy(update={"started_at": None, "destinations": scheduled}),
+            days,
+            calendar,
+            unscheduled,
+        )
 
 
 async def _counts(
@@ -500,14 +538,7 @@ async def read_media_plan(
             _place_started(entry, days, calendar, unscheduled)
             continue
         if entry.scheduled_at is not None:
-            entry.timing = "scheduled"
-            scheduled_date = calendar.day_of(entry.scheduled_at)
-            if scheduled_date is not None:
-                days[scheduled_date].entries.append(entry)
-            elif entry.scheduled_at < start and any(
-                target.state == "pending" for target in entry.destinations
-            ):
-                unscheduled.append(entry)
+            _place_scheduled(entry, days, calendar, unscheduled)
             continue
         if not any(target.state == "pending" for target in entry.destinations):
             unscheduled.append(entry)
