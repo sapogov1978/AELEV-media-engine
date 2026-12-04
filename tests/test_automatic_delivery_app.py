@@ -10,12 +10,16 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select, update
 from test_publication_targets import (
+    PUBLICATION_FIXTURE_KEY,
+    PublicationFixturePublisher,
     Sessions,
     _approve_texts,
     _choose,
     _confirm,
+    _legacy_manual_approval,
     _new_draft,
     _platform,
+    _qualify_fixture_routes,
     _register,
 )
 from test_publication_targets import (
@@ -105,7 +109,10 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         inbound_settings=InboundSettings(tick_secret=SecretStr(_TICK_SECRET), tick_max_jobs=1),
         control_adapters={},
-        automatic_adapters={"fixture": publisher},
+        automatic_adapters={
+            "fixture": publisher,
+            PUBLICATION_FIXTURE_KEY: PublicationFixturePublisher(),
+        },
     )
     async with (
         app.router.lifespan_context(app),
@@ -181,8 +188,9 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
                 },
             )
             assert schedule.status_code == 200, schedule.text
-            assert len(schedule.json()["destinations"]) == 2
-            assert schedule.json()["automatic_targets"][0]["destination_id"] == destination
+            assert schedule.json()["destinations"] == []
+            [target] = schedule.json()["automatic_targets"]
+            assert target["destination_id"] == destination
             return draft_id, approval["id"]
 
         draft_id, approval_id = await prepare("first", -timedelta(minutes=1))
@@ -283,6 +291,7 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         assert (await client.get(result_path)).json() == published
 
         alternate = await _register(client, _platform("Другая площадка редакции", "alternate"))
+        await _qualify_fixture_routes(database_sessions, alternate)
         preview = await _choose(client, draft_id, 1, [alternate["name"]])
         next_approval = await _confirm(client, draft_id, preview["preview_token"])
         for delay in (1, 2):
@@ -355,11 +364,13 @@ async def test_automatic_selection_migration_preserves_existing_manual_approval(
     draft_id = await _new_draft(client, "Ручная публикация до появления автоматических маршрутов.")
     await _approve_texts(client, database_sessions, draft_id)
     preview = await _choose(client, draft_id, 0, [platform["name"]])
-    approved = await _confirm(client, draft_id, preview["preview_token"])
+    approved = await _legacy_manual_approval(client, database_sessions, preview)
 
     run_cli(migrated_schema, "alembic", "downgrade", "0026_manual_release_retry")
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     restored = (await client.get(f"/api/v1/approvals/{draft_id}")).json()
     assert restored["preview_token"] == preview["preview_token"]
-    assert restored["approval"] == approved
+    assert restored["approval"]["id"] == str(approved.id)
+    assert restored["approval"]["targets"] == approved.targets
+    assert not restored["approval"]["current"]
     assert not restored["available_automatic_routes"]

@@ -158,12 +158,16 @@ async def cancel_automatic_delivery(
 
 
 async def enqueue_automatic_delivery(
-    session: AsyncSession, intent_id: UUID, *, scheduled_at: datetime | None
+    session: AsyncSession,
+    intent_id: UUID,
+    *,
+    scheduled_at: datetime | None,
+    route_id: UUID | None = None,
 ) -> None:
     await enqueue(
         session,
         kind=AUTOMATIC_DELIVERY_KIND,
-        idempotency_key=str(intent_id),
+        idempotency_key=str(intent_id) if route_id is None else f"{intent_id}:route:{route_id}",
         payload={"intent_id": str(intent_id)},
         now=utc_now(),
         available_at=scheduled_at,

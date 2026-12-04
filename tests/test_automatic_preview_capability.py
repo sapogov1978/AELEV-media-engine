@@ -131,7 +131,7 @@ async def test_preview_selection_and_approval_share_the_adapter_capability(
         assert legacy_preview.blocker is None
         response = await client.get(path)
         assert response.status_code == 200, response.text
-        assert response.json()["preview_token"] == legacy_preview.preview_token
+        assert response.json()["preview_token"] != legacy_preview.preview_token
         assert response.json()["blocker"] == "automatic_route_unavailable"
         response = await client.post(
             path,
@@ -144,4 +144,13 @@ async def test_preview_selection_and_approval_share_the_adapter_capability(
             headers=csrf(client),
             json={**selection, "expected_version": 1, "automatic_routes": {}},
         )
-        assert response.status_code == 200 and response.json()["blocker"] is None, response.text
+        assert response.status_code == 200, response.text
+        assert response.json()["blocker"] == "automatic_route_unavailable"
+        assert response.json()["approval"] is None
+        approved = await client.post(
+            path,
+            headers=csrf(client),
+            json={"expected_preview_token": response.json()["preview_token"]},
+        )
+        assert approved.status_code == 200, approved.text
+        assert all("route_id" not in target for target in approved.json()["targets"])

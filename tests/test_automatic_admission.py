@@ -6,15 +6,18 @@ from uuid import UUID, uuid4
 import pytest
 from conftest import editor_principal
 from httpx import AsyncClient
-from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import (
+    PUBLICATION_FIXTURE_KEY,
     Sessions,
     _approve_texts,
     _choose,
-    _confirm,
+    _legacy_manual_approval,
     _new_draft,
     _platform,
     _register,
+)
+from test_publication_targets import (
+    publication_client as publication_client,
 )
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -23,7 +26,6 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_models import (
-    AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.control_route_schemas import ControlApprovalInput
@@ -45,13 +47,13 @@ from aelev_media_engine.security.models import Actor
 from aelev_media_engine.worker import DeferJob
 
 pytestmark = pytest.mark.postgres
-_ADAPTER_KEYS = frozenset({"stand"})
+_ADAPTER_KEYS = frozenset({PUBLICATION_FIXTURE_KEY})
 
 
 async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current_route(
-    editorial_client: AsyncClient, database_sessions: Sessions
+    publication_client: AsyncClient, database_sessions: Sessions
 ) -> None:
-    client = editorial_client
+    client = publication_client
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     editor = await editor_principal(client, database_sessions)
@@ -65,19 +67,19 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
     unselected_draft_id = UUID(await _new_draft(client, "Заметка без выбранной площадки"))
     await _approve_texts(client, database_sessions, str(draft_id))
     manual_preview = await _choose(client, str(draft_id), 0, [platform["name"]])
-    manual_approval = await _confirm(client, str(draft_id), manual_preview["preview_token"])
-    assert all(
-        "route_id" not in target and "route_version" not in target
-        for target in manual_approval["targets"]
-    )
+    manual_approval = await _legacy_manual_approval(client, database_sessions, manual_preview)
+    assert manual_preview["blocker"] == "automatic_route_unavailable"
     distribution = f"/api/v1/distribution/{draft_id}"
     schedule = f"{distribution}/schedule"
-    manual_url = f"{distribution}/destinations/{russian_id}/manual"
     now = utc_now()
 
     async with database_sessions.begin() as session:
         route = await propose_control_route(
-            session, english_id, adapter_key="stand", credential_ref="publication/en", now=now
+            session,
+            english_id,
+            adapter_key=PUBLICATION_FIXTURE_KEY,
+            credential_ref=f"fixture:{english_id}",
+            now=now,
         )
         ignored = await get_preview(session, editor, draft_id, automatic_adapter_keys=_ADAPTER_KEYS)
         assert not ignored.available_automatic_routes
@@ -111,13 +113,13 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
         )
     async with database_sessions.begin() as session:
         preview = await get_preview(session, editor, draft_id, automatic_adapter_keys=_ADAPTER_KEYS)
-        assert preview.approval is not None and preview.approval.current
-        assert preview.preview_token == manual_preview["preview_token"]
+        assert preview.approval is not None and not preview.approval.current
+        assert preview.approval.id == manual_approval.id
         [option] = preview.available_automatic_routes
         assert option.route_id == route.id and option.destination_id == english_id
         assert option.destination_url == english["url"] and option.language == "en"
-        stored = await session.get_one(PublicationApproval, UUID(manual_approval["id"]))
-        assert stored.targets == manual_approval["targets"]
+        stored = await session.get_one(PublicationApproval, manual_approval.id)
+        assert stored.targets == manual_approval.targets
         before_selection = await get_preview(
             session, editor, unselected_draft_id, automatic_adapter_keys=_ADAPTER_KEYS
         )
@@ -166,7 +168,7 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
         )
         assert chosen.selection_version == 2
         assert chosen.approval is not None and not chosen.approval.current
-        with pytest.raises(PublicationConflict, match="недоступен"):
+        with pytest.raises(PublicationConflict, match="изменились"):
             await approve(session, editor, draft_id, expected_preview_token=chosen.preview_token)
         approval = await approve(
             session,
@@ -177,8 +179,6 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
         )
         assert {target.language: target.mode for target in approval.targets} == {
             "en": "automatic",
-            "ru": "manual",
-            "sr-Latn": "manual",
         }
 
     scheduled = await client.put(
@@ -205,12 +205,12 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
             allowed = await admit_automatic_delivery(
                 session, requested, attempt_id=attempt_id, now=now, automatic_adapter_keys=keys
             )
-            assert allowed.adapter_key == "stand"
+            assert allowed.adapter_key == PUBLICATION_FIXTURE_KEY
             assert allowed.request.attempt_id == attempt_id
             assert allowed.request.route_id == route.id
             assert allowed.request.destination_id == english_id
             assert allowed.request.destination_url == english["url"]
-            assert allowed.request.credential_ref == "publication/en"
+            assert allowed.request.credential_ref == f"fixture:{english_id}"
             assert allowed.request.title == "Headline en"
             assert allowed.request.text == "Editorial text en"
 
@@ -235,10 +235,6 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
     )
     assert moved.status_code == 200, moved.text
     await admit()
-    manual = await client.post(manual_url, headers=csrf(client))
-    assert manual.status_code == 200, manual.text
-    repeated_manual = await client.post(manual_url, headers=csrf(client))
-    assert repeated_manual.json()["attempt_id"] == manual.json()["attempt_id"]
     with pytest.raises(DeferJob):
         await admit(keys=frozenset())
     intent.destination_url = russian["url"]
@@ -255,7 +251,7 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
             ManualDeliveryAttempt(
                 id=uuid4(),
                 draft_id=draft_id,
-                approval_id=UUID(manual_approval["id"]),
+                approval_id=manual_approval.id,
                 destination_id=UUID(aliases["en"]["id"]),
                 destination_url=english["url"],
                 destination_url_digest=english_url_hash,
@@ -353,54 +349,11 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
         actor = await session.get_one(Actor, editor.actor_id)
         actor.enabled = True
         await propose_control_route(
-            session, english_id, adapter_key="stand", credential_ref="publication/en/v2", now=now
+            session,
+            english_id,
+            adapter_key=PUBLICATION_FIXTURE_KEY,
+            credential_ref="publication/en/v2",
+            now=now,
         )
-    with pytest.raises(PublicationConflict, match="действующего согласования"):
+    with pytest.raises(PublicationConflict, match="маршрут изменился"):
         await admit()
-
-    resolved = await client.put(
-        manual_url,
-        headers=csrf(client),
-        json={
-            "attempt_id": manual.json()["attempt_id"],
-            "outcome": "published",
-            "publication_url": "https://publication-stand.test/posted-ru",
-        },
-    )
-    assert resolved.status_code == 200
-    async with database_sessions.begin() as session:
-        session.add(intent)
-        await session.flush()
-        session.add(
-            AutomaticDeliveryAttempt(
-                id=attempt_id,
-                intent_id=intent.id,
-                draft_id=draft_id,
-                destination_id=english_id,
-                destination_url=english["url"],
-                destination_url_digest=english_url_hash,
-                adapter_key="stand",
-                request_snapshot={},
-                state="unknown",
-                send_number=1,
-                reserved_at=now,
-            )
-        )
-    back_to_manual = await _choose(client, str(draft_id), 2, [alias_platform["name"]])
-    manual_approval = await _confirm(client, str(draft_id), back_to_manual["preview_token"])
-    scheduled = await client.put(
-        schedule,
-        headers=csrf(client),
-        json={"approval_id": manual_approval["id"], "scheduled_at": now.isoformat()},
-    )
-    assert scheduled.status_code == 200, scheduled.text
-    blocked = await client.post(
-        f"{distribution}/destinations/{aliases['en']['id']}/manual", headers=csrf(client)
-    )
-    assert blocked.status_code == 409
-    assert "автоматический выпуск" in blocked.json()["detail"]
-    blocked = await client.post(
-        f"{distribution}/destinations/{aliases['ru']['id']}/manual", headers=csrf(client)
-    )
-    assert blocked.status_code == 409
-    assert "ручной выпуск" in blocked.json()["detail"]

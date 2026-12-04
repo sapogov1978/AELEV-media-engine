@@ -9,7 +9,6 @@ from httpx import AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_automatic_worker import _prepare_intent, _Publisher
-from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import (
     Sessions,
     _approve_texts,
@@ -17,8 +16,10 @@ from test_publication_targets import (
     _confirm,
     _new_draft,
     _platform,
+    _qualify_fixture_routes,
     _register,
 )
+from test_publication_targets import publication_client as publication_client
 from test_security_api import csrf
 
 from aelev_media_engine.config import Settings
@@ -40,7 +41,6 @@ from aelev_media_engine.publication.automatic_worker import (
     enqueue_automatic_reconciliation,
     get_automatic_delivery_status,
 )
-from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.registry import PublicationConflict
 from aelev_media_engine.security.models import Actor, SecurityAudit
@@ -128,10 +128,10 @@ async def _submit(
 
 
 async def test_publication_url_checks_original_attempt_under_pause_without_resending(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
 ) -> None:
-    intent_id = await _prepare_intent(editorial_client, database_sessions)
+    intent_id = await _prepare_intent(publication_client, database_sessions)
     adapter = _EvidencePublisher()
     handlers = {
         AUTOMATIC_DELIVERY_KIND: build_automatic_delivery_handler(
@@ -146,8 +146,8 @@ async def test_publication_url_checks_original_attempt_under_pause_without_resen
         reserved_at = attempt.reserved_at
         actor_id = await session.scalar(select(Actor.id).where(Actor.login == "owner"))
     assert actor_id is not None
-    paused = await editorial_client.put(
-        "/api/v1/distribution/pause", headers=csrf(editorial_client), json={"paused": True}
+    paused = await publication_client.put(
+        "/api/v1/distribution/pause", headers=csrf(publication_client), json={"paused": True}
     )
     assert paused.status_code == 200
 
@@ -204,21 +204,22 @@ async def test_publication_url_checks_original_attempt_under_pause_without_resen
 
 
 async def test_one_provider_post_cannot_confirm_two_drafts_on_the_same_account(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
 ) -> None:
-    first_intent_id = await _prepare_intent(editorial_client, database_sessions)
-    platform = await _register(editorial_client, _platform("Другая площадка", "editorial"))
+    first_intent_id = await _prepare_intent(publication_client, database_sessions)
+    platform = await _register(publication_client, _platform("Другая площадка", "editorial"))
+    routes = await _qualify_fixture_routes(database_sessions, platform)
     target = next(item for item in platform["destinations"] if item["language"] == "en")
-    draft_id = await _new_draft(editorial_client, "Второй пост с совпадающим итоговым текстом.")
-    await _approve_texts(editorial_client, database_sessions, draft_id)
-    selected = await _choose(editorial_client, draft_id, 0, [platform["name"]])
-    approval = await _confirm(editorial_client, draft_id, selected["preview_token"])
+    draft_id = await _new_draft(publication_client, "Второй пост с совпадающим итоговым текстом.")
+    await _approve_texts(publication_client, database_sessions, draft_id)
+    selected = await _choose(publication_client, draft_id, 0, [platform["name"]])
+    approval = await _confirm(publication_client, draft_id, selected["preview_token"])
     due_at = utc_now() - timedelta(seconds=1)
-    schedule = await editorial_client.put(
+    schedule = await publication_client.put(
         f"/api/v1/distribution/{draft_id}/schedule",
         json={"approval_id": approval["id"], "scheduled_at": due_at.isoformat()},
-        headers=csrf(editorial_client),
+        headers=csrf(publication_client),
     )
     assert schedule.status_code == 200, schedule.text
     second_intent_id = uuid4()
@@ -227,17 +228,13 @@ async def test_one_provider_post_cannot_confirm_two_drafts_on_the_same_account(
         assert first_intent.draft_id != UUID(draft_id)
         assert first_intent.destination_id != UUID(target["id"])
         assert first_intent.destination_url == target["url"]
-        route = await propose_control_route(
-            session, UUID(target["id"]), adapter_key="fixture", credential_ref="ref:en", now=due_at
-        )
-        await session.flush()
         session.add(
             AutomaticDeliveryIntent(
                 id=second_intent_id,
                 draft_id=UUID(draft_id),
                 approval_id=UUID(approval["id"]),
                 destination_id=UUID(target["id"]),
-                route_id=route.id,
+                route_id=routes[target["id"]],
                 destination_url=target["url"],
                 scheduled_at=due_at,
             )
@@ -277,11 +274,11 @@ async def test_one_provider_post_cannot_confirm_two_drafts_on_the_same_account(
 
 
 async def test_upgrade_recovers_identity_from_existing_mastodon_receipt(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
     migrated_schema: Settings,
 ) -> None:
-    intent_id = await _prepare_intent(editorial_client, database_sessions)
+    intent_id = await _prepare_intent(publication_client, database_sessions)
     adapter = _EvidencePublisher()
     handlers = {
         AUTOMATIC_DELIVERY_KIND: build_automatic_delivery_handler(

@@ -97,10 +97,10 @@ class PublicationApproval(Base):
     __table_args__ = (
         UniqueConstraint("draft_id", "preview_token", name="uq_publication_approval_preview"),
         CheckConstraint(
-            "draft_version > 0 AND selection_version > 0", name="ck_publication_approval_versions"
+            "draft_version > 0 AND selection_version >= 0", name="ck_publication_approval_versions"
         ),
         CheckConstraint(
-            "jsonb_typeof(targets) = 'array' AND targets <> '[]'::jsonb",
+            "jsonb_typeof(targets) = 'array'",
             name="ck_publication_approval_targets",
         ),
         Index("ix_publication_approval_draft_time", "draft_id", "created_at"),

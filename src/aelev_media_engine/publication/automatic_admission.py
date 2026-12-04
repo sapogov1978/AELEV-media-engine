@@ -24,6 +24,7 @@ from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
     PublicationApproval,
     PublicationSchedule,
+    PublicationSelection,
 )
 from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
 from aelev_media_engine.security.access import (
@@ -112,22 +113,34 @@ async def admit_automatic_delivery(
         ),
         None,
     )
+    selection = await session.get(PublicationSelection, intent.draft_id)
+    explicit_route = (
+        selection.automatic_routes.get(str(intent.destination_id))
+        if selection is not None
+        else None
+    )
     if (
         target is None
         or target.mode != "automatic"
-        or target.route_id != intent.route_id
+        or (explicit_route is not None and explicit_route != str(intent.route_id))
         or target.url != intent.destination_url
     ):
         raise PublicationConflict("Автоматический маршрут не совпадает с согласованным назначением")
     route = await session.get(ControlRoute, intent.route_id, populate_existing=True)
+    latest_route_id = await session.scalar(
+        select(ControlRoute.id)
+        .where(ControlRoute.destination_id == intent.destination_id)
+        .order_by(ControlRoute.version.desc())
+        .limit(1)
+    )
     if (
         route is None
+        or route.id != latest_route_id
         or route.qualified_at is None
         or route.destination_id != target.destination_id
         or route.destination_url != target.url
         or route.language != target.language
         or route.platform_version != target.platform_version
-        or route.version != target.route_version
     ):
         raise PublicationConflict("Автоматический маршрут изменился или требует проверки")
     if route.adapter_key not in automatic_adapter_keys:

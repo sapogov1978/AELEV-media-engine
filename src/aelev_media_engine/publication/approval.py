@@ -1,7 +1,7 @@
 import json
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
-from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
@@ -29,6 +29,7 @@ from aelev_media_engine.publication.models import (
     Destination,
     Platform,
     PublicationApproval,
+    PublicationSchedule,
     PublicationSelection,
 )
 from aelev_media_engine.publication.registry import (
@@ -210,15 +211,29 @@ def _targets(
 ) -> list[Target]:
     if not platform.enabled:
         return []
+    explicit_destinations = {
+        destination.id
+        for destination in platform.destinations
+        if str(destination.id) in selected_routes
+    }
     targets = []
     for destination in platform.destinations:
         url = destination.url
-        if not destination.enabled or url is None:
+        if (
+            not destination.enabled
+            or url is None
+            or (explicit_destinations and destination.id not in explicit_destinations)
+        ):
             continue
         language = review.languages[destination.language]
         revision = language.revision if language.state is not LanguageReviewState.STALE else None
         selected_route_id = selected_routes.get(str(destination.id))
         current_route = current_routes.get(destination.id)
+        route_id = (
+            UUID(selected_route_id)
+            if selected_route_id is not None
+            else (current_route.id if current_route is not None else None)
+        )
         targets.append(
             Target(
                 platform_id=platform.id,
@@ -229,33 +244,21 @@ def _targets(
                 url=url,
                 revision_id=revision.id if revision is not None else None,
                 report_id=language.report.id if language.report is not None else None,
-                mode="automatic" if selected_route_id is not None else "manual",
-                route_id=UUID(selected_route_id) if selected_route_id is not None else None,
+                mode="automatic",
+                route_id=route_id,
                 route_version=current_route.version
-                if current_route is not None and str(current_route.id) == selected_route_id
+                if current_route is not None and current_route.id == route_id
                 else None,
             )
         )
     return targets
 
 
-def _block(
+def _editorial_block(
     review: ReviewSnapshot,
     targets: list[Target],
-    unavailable: list[str],
     source: _SourcePolicy,
-    *,
-    stale_automatic_route: bool,
-    duplicate_destinations: bool,
 ) -> ApprovalBlock | None:
-    if unavailable:
-        return "unavailable_platforms"
-    if not targets:
-        return "choose_destinations"
-    if duplicate_destinations:
-        return "duplicate_destinations"
-    if stale_automatic_route:
-        return "automatic_route_unavailable"
     if (
         review.decision is None
         or review.decision.decision is not ReviewDecision.ACCEPTED
@@ -269,6 +272,18 @@ def _block(
     if not source.available:
         return "source_unavailable"
     return None
+
+
+def _delivery_block(
+    targets: list[Target], unavailable: list[str], *, duplicate_destinations: bool
+) -> ApprovalBlock | None:
+    if duplicate_destinations:
+        return "duplicate_destinations"
+    if any(target.route_version is not None for target in targets):
+        return None
+    if unavailable:
+        return "unavailable_platforms"
+    return "automatic_route_unavailable" if targets else "choose_destinations"
 
 
 async def _preview(
@@ -285,25 +300,25 @@ async def _preview(
     selected_routes = selection.automatic_routes if selection is not None else {}
     selection_version = selection.version if selection is not None else 0
     platforms = await selected_platforms(session, platform_ids)
-    current_routes = await _qualified_routes(session, platforms) if selected_routes else {}
+    current_routes = await _qualified_routes(session, platforms)
     targets = [
         target
         for platform in platforms
         for target in _targets(platform, review, selected_routes, current_routes)
     ]
-    stale_automatic_route = selected_routes.keys() != {
-        str(target.destination_id) for target in targets if target.route_version is not None
-    }
     image = await get_draft_image(session, draft.id)
     attachment = image_view(image) if image is not None else None
     source_material = publication_source(draft)
     available_automatic_routes = await _automatic_route_options(
         session, automatic_adapter_keys, review, attachment, automatic_adapters
     )
-    if automatic_adapters is not None:
-        stale_automatic_route |= not set(selected_routes.values()).issubset(
-            {str(option.route_id) for option in available_automatic_routes}
-        )
+    available_ids = {option.route_id for option in available_automatic_routes}
+    targets = [
+        target
+        if target.route_version is not None and target.route_id in available_ids
+        else target.model_copy(update={"route_id": None, "route_version": None})
+        for target in targets
+    ]
     unavailable = {
         str(platform_id) for platform_id in set(platform_ids) - {p.id for p in platforms}
     }
@@ -311,43 +326,74 @@ async def _preview(
         platform.name for platform in platforms if not has_active_destination(platform)
     )
     unavailable_names = sorted(unavailable)
-    blocker = _block(
-        review,
+    editorial_block = _editorial_block(review, targets, source)
+    delivery_block = _delivery_block(
         targets,
         unavailable_names,
-        source,
-        stale_automatic_route=stale_automatic_route,
         duplicate_destinations=_duplicates_destination_url(platforms),
     )
-    snapshot: tuple[object, ...] = (
+    identity: tuple[object, ...] = (
         str(draft.id),
         draft.version,
         review.review_token,
         selection_version,
         [str(platform_id) for platform_id in platform_ids],
         unavailable_names,
-        [target.model_dump(mode="json") for target in targets],
     )
+    evidence: tuple[object, ...] = ()
     if attachment is not None:
-        snapshot += (str(attachment.id),)
+        evidence += (str(attachment.id),)
     if draft.source_revision_id is not None:
-        snapshot += (source.version,)
+        evidence += (source.version,)
     if source_material is not None:
-        snapshot += (source_material.model_dump(mode="json"),)
+        evidence += (source_material.model_dump(mode="json"),)
     if draft.tags:
-        snapshot += (draft.tags,)
-    token = sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        evidence += (draft.tags,)
+
+    def token_for(snapshot_targets: list[Target]) -> str:
+        snapshot = (
+            *identity,
+            [item.model_dump(mode="json") for item in snapshot_targets],
+            *evidence,
+        )
+        return sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
     latest = await session.scalar(
         select(PublicationApproval)
         .where(PublicationApproval.draft_id == draft.id)
         .order_by(PublicationApproval.created_at.desc(), PublicationApproval.id.desc())
         .limit(1)
     )
-    approval = (
-        _approval_view(latest, current=latest.preview_token == token and blocker is None)
-        if latest is not None
-        else None
-    )
+    approval = None
+    if latest is not None:
+        saved_targets = {
+            item.destination_id: item for item in map(Target.model_validate, latest.targets)
+        }
+        # Текущая доступность адаптера не меняет согласование текста и аккаунта.
+        # Сверяем версию маршрута отдельно при допуске конкретной отправки.
+        approved_snapshot = [
+            target.model_copy(
+                update={
+                    "route_id": saved_targets[target.destination_id].route_id,
+                    "route_version": saved_targets[target.destination_id].route_version,
+                }
+            )
+            if target.destination_id in saved_targets
+            else target
+            for target in targets
+        ]
+        approval = _approval_view(
+            latest,
+            current=editorial_block is None
+            and latest.preview_token == token_for(approved_snapshot),
+        )
+        if approval.current:
+            targets = [
+                target if target.route_id is not None else prior
+                for target, prior in zip(targets, approved_snapshot, strict=True)
+            ]
     languages = {}
     for language, item in review.languages.items():
         revision = item.revision if item.state is not LanguageReviewState.STALE else None
@@ -370,8 +416,13 @@ async def _preview(
         image=attachment,
         source=source_material,
         targets=targets,
-        blocker=blocker,
-        preview_token=token,
+        blocker=(
+            delivery_block
+            if delivery_block
+            in {"choose_destinations", "duplicate_destinations", "unavailable_platforms"}
+            else editorial_block or delivery_block
+        ),
+        preview_token=token_for(targets),
         approval=approval,
         available_automatic_routes=available_automatic_routes,
     )
@@ -452,7 +503,23 @@ async def set_selection(
         str(destination_id): str(route_id)
         for destination_id, route_id in data.automatic_routes.items()
     }
+    queued_approval: ApprovalView | None = None
     if requested != current or requested_route_ids != current_route_ids:
+        schedule = await session.get(PublicationSchedule, draft_id)
+        if schedule is not None:
+            previous = await _preview(
+                session,
+                review,
+                source,
+                automatic_adapter_keys=automatic_adapter_keys,
+                automatic_adapters=automatic_adapters,
+            )
+            if (
+                previous.approval is not None
+                and previous.approval.current
+                and previous.approval.id == schedule.approval_id
+            ):
+                queued_approval = previous.approval
         if selection is None:
             session.add(
                 PublicationSelection(
@@ -474,13 +541,19 @@ async def set_selection(
             now=utc_now(),
         )
         await session.flush()
-    return await _preview(
+    preview = await _preview(
         session,
         review,
         source,
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
     )
+    if queued_approval is None:
+        return preview
+    # Сам выбор сохраняет новые точные назначения для прежнего решения по текстам.
+    authorize(principal, Action.APPROVE_PUBLICATION)
+    updated = await _save_approval(session, principal, review, preview, scheduled_at=None)
+    return preview.model_copy(update={"approval": updated})
 
 
 async def approve(
@@ -489,6 +562,7 @@ async def approve(
     draft_id: UUID,
     *,
     expected_preview_token: str,
+    scheduled_at: datetime | None = None,
     automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> ApprovalView:
@@ -507,46 +581,75 @@ async def approve(
         raise PublicationConflict(
             "Тексты, источник или назначения изменились. Перечитайте предпросмотр."
         )
-    if preview.blocker == "source_unavailable":
+    editorial_block = _editorial_block(review, preview.targets, source)
+    if editorial_block == "source_unavailable":
         raise PublicationConflict("Источник недоступен или Telegram ограничивает пересылку")
     if preview.blocker == "duplicate_destinations":
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
-    available_route_ids = {option.route_id for option in preview.available_automatic_routes}
-    if preview.blocker == "automatic_route_unavailable" or any(
-        target.route_id not in available_route_ids
-        for target in preview.targets
-        if target.mode == "automatic"
-    ):
-        raise PublicationConflict("Автоматический маршрут изменился или недоступен")
-    if preview.blocker is not None or review.decision is None:
+    if editorial_block is not None or review.decision is None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
+    return await _save_approval(session, principal, review, preview, scheduled_at=scheduled_at)
+
+
+async def _save_approval(
+    session: AsyncSession,
+    principal: Principal,
+    review: ReviewSnapshot,
+    preview: PublicationPreview,
+    *,
+    scheduled_at: datetime | None,
+) -> ApprovalView:
+    assert review.decision is not None
+    draft = review.draft
+    schedule = await session.get(PublicationSchedule, draft.id)
+    requested_time = as_utc(scheduled_at) if scheduled_at is not None else None
+    if requested_time is not None:
+        if draft.kind is not MaterialKind.OWN:
+            raise PublicationConflict("Дата выпуска задаётся только для собственного поста")
+        if schedule is not None and schedule.scheduled_at != requested_time:
+            raise PublicationConflict("Измените время выпуска через расписание")
     if preview.approval is not None and preview.approval.current:
-        return preview.approval
-    now = utc_now()
-    created_at = (
-        max(now, preview.approval.created_at + timedelta(microseconds=1))
-        if preview.approval is not None
-        else now
-    )
-    approval = PublicationApproval(
-        id=uuid4(),
-        draft_id=draft_id,
-        draft_version=review.draft.version,
-        selection_version=preview.selection_version,
-        review_id=review.decision.id,
-        image_id=preview.image.id if preview.image is not None else None,
-        editor_id=principal.actor_id,
-        preview_token=preview.preview_token,
-        targets=[target.model_dump(mode="json") for target in preview.targets],
-        created_at=created_at,
-    )
-    session.add(approval)
-    record_audit(
-        session,
-        actor_id=principal.actor_id,
-        subject_id=approval.id,
-        action="publication.approved",
-        now=now,
-    )
+        approved = preview.approval
+    else:
+        now = utc_now()
+        created_at = (
+            max(now, preview.approval.created_at + timedelta(microseconds=1))
+            if preview.approval is not None
+            else now
+        )
+        approval = PublicationApproval(
+            id=uuid4(),
+            draft_id=draft.id,
+            draft_version=draft.version,
+            selection_version=preview.selection_version,
+            review_id=review.decision.id,
+            image_id=preview.image.id if preview.image is not None else None,
+            editor_id=principal.actor_id,
+            preview_token=preview.preview_token,
+            targets=[target.model_dump(mode="json") for target in preview.targets],
+            created_at=created_at,
+        )
+        session.add(approval)
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=approval.id,
+            action="publication.approved",
+            now=now,
+        )
+        await session.flush()
+        approved = _approval_view(approval, current=True)
+    if schedule is None:
+        session.add(
+            PublicationSchedule(
+                draft_id=draft.id,
+                approval_id=approved.id,
+                scheduled_at=(requested_time or utc_now())
+                if draft.kind is MaterialKind.OWN
+                else None,
+            )
+        )
+    else:
+        schedule.approval_id = approved.id
     await session.flush()
-    return _approval_view(approval, current=True)
+    return approved
