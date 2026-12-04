@@ -27,6 +27,7 @@ from aelev_media_engine.publication.control_transport import (
 from aelev_media_engine.publication.delivery import require_delivery_active
 from aelev_media_engine.publication.models import Destination, Platform
 from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
+from aelev_media_engine.publication.viber_control import VIBER_ADAPTER_KEY
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -388,6 +389,54 @@ async def get_control_attempt(
     return _reservation(await _route(session, approval.route_id), approval, attempt)
 
 
+def _qualify_route(
+    session: AsyncSession, route: ControlRoute, *, now: datetime, actor_id: UUID | None
+) -> None:
+    route.qualified_at = as_utc(now)
+    record_audit(
+        session,
+        actor_id=actor_id,
+        subject_id=route.id,
+        action="publication.control_qualified",
+        now=route.qualified_at,
+    )
+
+
+async def confirm_viber_control_publication(
+    session: AsyncSession, principal: Principal, route_id: UUID, approval_id: UUID
+) -> ControlApprovalView:
+    authorize(principal, Action.APPROVE_PUBLICATION)
+    route = await _route(session, route_id)
+    platform, target = await _lock_target(session, route.destination_id)
+    approval = await _approval(session, approval_id)
+    if approval.route_id != route_id:
+        raise PlatformNotFound("Контрольное согласование не найдено")
+    if route.adapter_key != VIBER_ADAPTER_KEY:
+        raise PublicationConflict("Подтверждение через редактора доступно для Viber")
+    if approval.revoked_at is not None or not await _is_current(session, route, platform, target):
+        raise PublicationConflict("Контрольное согласование этого маршрута недействительно")
+    _verify_content(route, approval)
+    attempt = await _attempt(session, approval_id)
+    if attempt is not None and attempt.state == "published":
+        return _approval_view(approval, attempt)
+    if attempt is None or attempt.state != "accepted" or attempt.provider_reference is None:
+        raise PublicationConflict("Для подтверждения нужен ответ Viber о приёме поста")
+    if not await _editor_can_approve(session, approval.actor_id):
+        raise PublicationConflict("Доступ согласовавшего редактора отозван")
+    now = utc_now()
+    attempt.state = "published"
+    attempt.observed_at = now
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=attempt.id,
+        action="publication.control_confirmed_by_editor",
+        now=now,
+    )
+    _qualify_route(session, route, now=now, actor_id=principal.actor_id)
+    return _approval_view(approval, attempt)
+
+
 async def record_control_observation(
     session: AsyncSession, approval_id: UUID, observation: ControlObservation, *, now: datetime
 ) -> ControlAttemptReservation:
@@ -408,7 +457,12 @@ async def record_control_observation(
         raise PublicationConflict("Результат относится к другой контрольной операции")
     _verify_content(route, approval)
     if attempt.state in ("published", "absent"):
-        if observation.state != attempt.state:
+        viber_confirmation_recorded = (
+            route.adapter_key == VIBER_ADAPTER_KEY
+            and attempt.state == "published"
+            and observation.state in {"accepted", "unknown"}
+        )
+        if observation.state != attempt.state and not viber_confirmation_recorded:
             raise PublicationConflict("Итог контрольной отправки уже зафиксирован")
         return _reservation(route, approval, attempt)
     if attempt.state != observation.state or (
@@ -429,12 +483,5 @@ async def record_control_observation(
         and await _is_current(session, route, platform, target)
         and await _editor_can_approve(session, approval.actor_id)
     ):
-        route.qualified_at = as_utc(now)
-        record_audit(
-            session,
-            actor_id=None,
-            subject_id=route.id,
-            action="publication.control_qualified",
-            now=route.qualified_at,
-        )
+        _qualify_route(session, route, now=now, actor_id=None)
     return _reservation(route, approval, attempt)

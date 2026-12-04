@@ -19,6 +19,7 @@ from aelev_media_engine.publication.control_transport import (
 )
 from aelev_media_engine.publication.delivery import require_delivery_active
 from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.viber_control import VIBER_ADAPTER_KEY
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.worker import (
     DeferJob,
@@ -78,6 +79,8 @@ async def enqueue_control_reconciliation(
     attempt = await get_control_attempt(session, approval_id)
     if root_job is None or attempt is None or attempt.state in {"absent", "published"}:
         raise PublicationConflict("Для контрольной отправки нет результата, ожидающего сверки")
+    if attempt.adapter_key == VIBER_ADAPTER_KEY:
+        raise PublicationConflict("Контрольный пост Viber сверяет редактор в канале")
     if attempt.adapter_key not in adapter_keys:
         raise PublicationConflict("Для сверки нужен подключённый адаптер")
     current = await _latest_control_job(session, approval_id)
@@ -169,8 +172,10 @@ def build_control_delivery_handler(
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):
                 raise LostLease
-            await record_control_observation(session, approval_id, observation, now=utc_now())
-        if observation.state in {"accepted", "unknown"}:
+            result = await record_control_observation(
+                session, approval_id, observation, now=utc_now()
+            )
+        if result.adapter_key != VIBER_ADAPTER_KEY and result.state in {"accepted", "unknown"}:
             raise RetryJob(utc_now() + _RECONCILE_DELAY)
         return _noop
 
