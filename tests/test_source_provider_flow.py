@@ -4,6 +4,7 @@ import hmac
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -18,15 +19,16 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 from test_security_integration import TICK_SECRET, tick_headers
 
 from aelev_media_engine import source_sync
+from aelev_media_engine.adapters.github.budget import GitHubBudgetState
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.models import Draft
-from aelev_media_engine.github_budget import GitHubBudgetState
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
+from aelev_media_engine.source_adapters.runtime import RepositoryLocation
 from aelev_media_engine.sources import api as source_api
 from aelev_media_engine.sources.models import SourceHistory
 from aelev_media_engine.sources.schemas import (
@@ -303,9 +305,9 @@ async def test_repository_api_returns_retry_after(
     limited = False
 
     async def resolve(
-        owner: str, repository: str, *, sessions: async_sessionmaker[AsyncSession]
+        repository: RepositoryLocation, *, sessions: async_sessionmaker[AsyncSession]
     ) -> SourceDraft:
-        assert (owner, repository) == ("AELEV", "Example")
+        assert (repository.owner, repository.name) == ("AELEV", "Example")
         if limited:
             retry_at = None if retry_seconds is None else now + timedelta(seconds=retry_seconds)
             raise SourceRateLimited(retry_at)
@@ -318,7 +320,7 @@ async def test_repository_api_returns_retry_after(
         )
 
     monkeypatch.setattr(source_api, "utc_now", lambda: now)
-    monkeypatch.setattr(source_api, "resolve_github_source", resolve)
+    monkeypatch.setattr(source_api, "resolve_repository", resolve)
     target = template = INTERNAL_API
     repository = {"url": "https://github.com/AELEV/Example"}
     if method == "PATCH":
@@ -676,6 +678,7 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         headers: Mapping[str, str],
         max_body_bytes: int,
         before_request: Callable[[], Awaitable[None]] | None = None,
+        adapter_headers: tuple[str, ...] = (),
     ) -> ExternalResponse:
         if before_request is not None:
             await before_request()
@@ -683,6 +686,7 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         assert allowed_origins == ("https://api.github.com",)
         assert "application/json" in allowed_content_types
         assert headers["Accept"] == "application/vnd.github+json"
+        assert "X-GitHub-Api-Version" in adapter_headers
         calls.append(endpoint)
         address = urlsplit(endpoint)
         if limited:
@@ -736,7 +740,9 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
 
     monkeypatch.setattr(source_sync, "request_external", transport)
     headers = await _editor(source_client)
-    candidates, next_page = await source_sync.discover_github_sources(database_sessions, "AELEV")
+    candidates, next_page = await source_sync.discover_repositories(
+        database_sessions, "AELEV", adapter="github"
+    )
     (candidate,) = candidates
     assert candidate.status == "candidate" and candidate.external_id == "106" and next_page is None
     source_id = str(candidate.id)
@@ -943,3 +949,54 @@ async def test_legacy_rss_media_type_is_registered_and_polled(
     assert revisions[0].external_id == "news-01"
     assert revisions[0].prepared_at is not None
     assert revisions[0].text is None
+
+
+@pytest.mark.postgres
+async def test_mounted_source_adapter_registers_and_polls_in_running_app(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    headers = await _editor(source_client)
+    module = tmp_path / "mounted_source_fixture"
+    module.mkdir()
+    (module / "__init__.py").write_text("")
+    (module / "sources.py").write_text(
+        """
+from aelev_media_engine.source_adapters.contracts import SourceBatch, SourceRecord
+from aelev_media_engine.source_adapters.runtime import SourceAdapter
+from aelev_media_engine.sources.schemas import SourceDraft
+
+URL = "https://mounted-source.example.test/feed"
+
+def find(address):
+    if address == URL:
+        return SourceDraft(adapter="mounted-feed", external_id="feed", display_name="Feed", url=URL)
+
+async def probe(draft, transport):
+    return True
+
+async def read(source, sessions, transport):
+    record = SourceRecord("first", "one", f"{source.url}/first", published_at=transport.clock())
+    return SourceBatch((record,), "first", advance_cursor=True, initial_complete=True)
+
+SOURCE_ADAPTER = SourceAdapter("mounted-feed", read, find_address=find, probe_address=probe)
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AELEV_MEDIA_ADAPTERS_DIR", str(tmp_path))
+
+    candidate = await source_client.post(
+        SOURCE_API, headers=headers, json={"url": "https://mounted-source.example.test/feed"}
+    )
+    assert candidate.status_code == 201, candidate.text
+    source_id = candidate.json()["id"]
+    await _enable(source_client, source_id, headers)
+    result = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
+    assert result.status_code == 200 and result.json()["succeeded"] == 2, result.text
+    [revision] = await _source_revisions(database_sessions, source_id)
+    assert revision.external_id == "first" and revision.prepared_at is not None
+    async with database_sessions() as session:
+        source = await get_source(session, UUID(source_id))
+        assert source.adapter == "mounted-feed" and source.cursor == "first"

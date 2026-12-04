@@ -13,20 +13,21 @@ from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_publication_targets import _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
-from aelev_media_engine import __main__ as cli
+from aelev_media_engine.adapters.viber import cli
+from aelev_media_engine.adapters.viber import control as viber_control
+from aelev_media_engine.adapters.viber import webhook as viber_webhook
+from aelev_media_engine.adapters.viber.transport import ViberSetupMethod
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication import viber_control, viber_webhook
 from aelev_media_engine.publication.control_route_models import ControlAttempt
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.security.egress import (
     CredentialReference,
     ExternalRequestError,
     ExternalResponse,
-    ViberSetupMethod,
 )
 
 pytestmark = pytest.mark.postgres

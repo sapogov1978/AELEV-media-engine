@@ -12,6 +12,7 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.adapters.viber import transport as viber_transport
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.security import egress
@@ -461,7 +462,7 @@ async def test_viber_webhook_registration_delivers_token_only_to_viber(wire: Wir
     wire.responses.append(response(200, b'{"status":0}', b"Content-Type: application/json"))
     wire.responses.append(response(307, b"", b"Location: https://other.example.net/redirect"))
 
-    result = await egress.request_viber_setup(
+    result = await viber_transport.request_viber_setup(
         "set_webhook", SecretStr(token), callback_url=callback_url
     )
     assert result.status_code == 200 and json.loads(result.body) == {"status": 0}
@@ -472,7 +473,9 @@ async def test_viber_webhook_registration_delivers_token_only_to_viber(wire: Wir
     assert json.loads(body) == {"auth_token": token, "url": callback_url}
 
     with pytest.raises(ExternalRequestError, match="too_many_redirects"):
-        await egress.request_viber_setup("set_webhook", SecretStr(token), callback_url=callback_url)
+        await viber_transport.request_viber_setup(
+            "set_webhook", SecretStr(token), callback_url=callback_url
+        )
     assert wire.resolutions == [("chatapi.viber.com", 443)] * 2
 
 
@@ -482,7 +485,7 @@ async def test_viber_post_uses_the_pinned_channel_credential(
     token = SecretStr("fixture-channel-token-8df")
     scope = CredentialScope("viber", "fixture-scope", "publish")
     reference = CredentialReference(
-        uuid4(), scope, egress.VIBER_CHANNEL_ORIGIN, revision=b"viber-revision"
+        uuid4(), scope, viber_transport.VIBER_CHANNEL_ORIGIN, revision=b"viber-revision"
     )
     resolve = AsyncMock(return_value=token)
     monkeypatch.setattr(egress, "_resolve_credential", resolve)
@@ -490,7 +493,7 @@ async def test_viber_post_uses_the_pinned_channel_credential(
     engine = create_engine(Settings(database_url=SecretStr("postgresql://test@localhost/media")))
     vault = CredentialVault({"test": bytes(32)}, "test")
     try:
-        result = await egress.request_viber_control_post(
+        result = await viber_transport.request_viber_control_post(
             reference,
             vault=vault,
             credential_sessions=create_sessions(engine),

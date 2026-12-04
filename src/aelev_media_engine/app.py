@@ -30,7 +30,6 @@ from aelev_media_engine.publication.automatic_transport import AutomaticDelivery
 from aelev_media_engine.publication.control_transport import ControlDeliveryAdapter
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.security.api import build_security_router
-from aelev_media_engine.source_ingress import import_telegram_webhook, observe_github_webhook
 from aelev_media_engine.sources.api import build_source_router
 from aelev_media_engine.sources.schemas import SourceKind
 
@@ -109,6 +108,8 @@ def create_app(
             control_adapter_keys=publication.control_adapter_keys,
             automatic_adapter_keys=publication.automatic_adapter_keys,
             automatic_adapters=publication.automatic_adapters,
+            control_validators=publication.control_validators,
+            controls_without_lookup=publication.controls_without_lookup,
         )
     )
     app.include_router(build_image_router(sessions, image_storage or configured_storage))
@@ -116,12 +117,9 @@ def create_app(
         build_inbound_router(
             sessions,
             inbound_settings or InboundSettings.from_environment(),
-            webhook_callbacks={
-                "github": observe_github_webhook,
-                "telegram": import_telegram_webhook,
-            },
             job_handlers=publication.handlers,
             automatic_adapter_keys=publication.automatic_adapter_keys,
+            refresh_adapters=publication.refresh,
         )
     )
 

@@ -3,7 +3,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from math import ceil
 from typing import Annotated
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -21,11 +20,12 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceRateLimited,
     SourceUnavailable,
 )
-from aelev_media_engine.source_adapters.github import github_repository_address
+from aelev_media_engine.source_adapters.runtime import RepositoryLocation, source_adapters
 from aelev_media_engine.source_sync import (
     normalize_external_address,
+    repository_location,
     resolve_external_source,
-    resolve_github_source,
+    resolve_repository,
 )
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
@@ -60,37 +60,38 @@ _REPOSITORY_EXAMPLE = "https://github.com/sapogov1978/AELEV-translation-provider
 def source_view(source: Source) -> SourceView:
     url = source.url
     if source.kind == SourceKind.DEVELOPMENT:
-        repository = "/".join(urlsplit(url).path.split("/")[:3])
-        url = f"https://github.com{repository}"
+        adapter = source_adapters().get(source.adapter)
+        if adapter is not None and adapter.repository_url is not None:
+            url = adapter.repository_url(url)
     return SourceView(id=source.id, url=url, enabled=source.status == SourceStatus.ACTIVE)
 
 
-def _repository_coordinates(address: str) -> tuple[str, str]:
+def _repository_coordinates(address: str) -> RepositoryLocation:
     try:
-        return github_repository_address(address)
+        return repository_location(address)
     except SourceAdapterError:
-        raise HTTPException(422, "Введите адрес публичного репозитория GitHub") from None
+        raise HTTPException(422, "Введите адрес публичного репозитория") from None
 
 
 async def _resolve_repository(
-    owner: str, name: str, *, sessions: async_sessionmaker[AsyncSession]
+    repository: RepositoryLocation, *, sessions: async_sessionmaker[AsyncSession]
 ) -> SourceDraft:
     try:
         async with asyncio.timeout(15):
-            return await resolve_github_source(owner, name, sessions=sessions)
+            return await resolve_repository(repository, sessions=sessions)
     except SourceUnavailable as error:
         raise HTTPException(404, str(error)) from None
     except SourceRateLimited as error:
         delay = (error.retry_at - utc_now()).total_seconds() if error.retry_at is not None else 60
         raise HTTPException(
             503,
-            "Лимит запросов к GitHub исчерпан. Попробуйте позже.",
+            "Лимит запросов к источнику исчерпан. Попробуйте позже.",
             headers={"Retry-After": str(max(1, ceil(delay)))},
         ) from None
     except TimeoutError:
-        raise HTTPException(504, "GitHub не ответил вовремя") from None
+        raise HTTPException(504, "Источник не ответил вовремя") from None
     except (SourceAdapterError, ExternalRequestError, ValidationError):
-        raise HTTPException(502, "Не удалось проверить репозиторий через GitHub") from None
+        raise HTTPException(502, "Не удалось проверить репозиторий") from None
 
 
 async def _resolve_external(url: str) -> tuple[str, SourceDraft, bool]:
@@ -103,9 +104,7 @@ async def _resolve_external(url: str) -> tuple[str, SourceDraft, bool]:
     except SourceRateLimited:
         raise HTTPException(503, "Источник ограничил запросы. Попробуйте позже.") from None
     except SourceAdapterError:
-        raise HTTPException(
-            422, "Укажите адрес доступной страницы, ленты или Telegram-канала"
-        ) from None
+        raise HTTPException(422, "Укажите адрес доступной страницы, ленты или канала") from None
     except ExternalRequestError as error:
         if error.code in {"invalid_url", "blocked_address", "unsupported_response"}:
             raise HTTPException(422, "Укажите публичный HTTPS-адрес страницы или ленты") from None
@@ -167,13 +166,12 @@ def build_source_router(
         else {
             "page": {"summary": "Веб-страница", "value": {"url": "https://www.w3.org/blog/"}},
             "feed": {"summary": "Лента RSS", "value": {"url": "https://www.w3.org/blog/feed/"}},
-            "telegram": {"summary": "Telegram-канал", "value": {"url": "https://t.me/telegram"}},
         }
     )
     address_body = json_request_body(SourceAddress, examples=examples)
-    github_responses: dict[int | str, dict[str, JsonValue]] = {
+    rate_limit_responses: dict[int | str, dict[str, JsonValue]] = {
         503: {
-            "description": "Лимит запросов к GitHub исчерпан.",
+            "description": "Лимит запросов к источнику исчерпан.",
             "headers": {
                 "Retry-After": {
                     "description": "Через сколько секунд можно повторить запрос.",
@@ -189,7 +187,7 @@ def build_source_router(
         name="register_repository" if internal else "register",
         summary="Добавить репозиторий" if internal else "Добавить внешний источник",
         openapi_extra=address_body,
-        responses=github_responses if internal else None,
+        responses=rate_limit_responses if internal else None,
     )
     async def register(request: Request, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, _):
@@ -197,12 +195,14 @@ def build_source_router(
                 request, SourceAddress, invalid_detail=_INVALID_REQUEST
             )
             if internal:
-                owner, name = _repository_coordinates(address.url)
-                existing = await find_confirmed_repository(session, owner, name)
+                repository = _repository_coordinates(address.url)
+                existing = await find_confirmed_repository(
+                    session, repository.owner, repository.name
+                )
                 if existing is not None:
                     return source_view(existing)
         if internal:
-            draft = await _resolve_repository(owner, name, sessions=sessions)
+            draft = await _resolve_repository(repository, sessions=sessions)
         else:
             _, draft, publicly_readable = await _resolve_external(address.url)
         async with editor(request, bearer, mutation=True) as (session, principal):
@@ -224,7 +224,7 @@ def build_source_router(
         summary="Обновить адрес источника",
         description="Укажите актуальный адрес этого же источника.",
         openapi_extra=address_body,
-        responses=github_responses if internal else None,
+        responses=rate_limit_responses if internal else None,
     )
     async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, _):
@@ -237,7 +237,7 @@ def build_source_router(
             )
         if internal:
             draft = await _resolve_repository(
-                *_repository_coordinates(address.url), sessions=sessions
+                _repository_coordinates(address.url), sessions=sessions
             )
         else:
             resolved_address, draft, publicly_readable = await _resolve_external(address.url)

@@ -8,22 +8,21 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.viber.transport import (
+    VIBER_CHANNEL_ORIGIN,
+    request_viber_control_post,
+)
+from aelev_media_engine.adapters.viber.webhook import discover_viber_channel, viber_channel_scope
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
 )
-from aelev_media_engine.publication.viber_webhook import discover_viber_channel, viber_channel_scope
 from aelev_media_engine.security.credentials import (
     CredentialScope,
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import (
-    VIBER_CHANNEL_ORIGIN,
-    CredentialReference,
-    ExternalRequestError,
-    request_viber_control_post,
-)
+from aelev_media_engine.security.egress import CredentialReference, ExternalRequestError
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError, https_url
 
 VIBER_ADAPTER_KEY = "viber"

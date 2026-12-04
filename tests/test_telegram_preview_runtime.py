@@ -9,7 +9,7 @@ from test_security_integration import tick_headers
 from test_source_provider_flow import TELEGRAM_KEY, _editor, _source_revisions
 from test_source_provider_flow import source_client as source_client
 
-from aelev_media_engine import source_sync
+from aelev_media_engine.adapters.telegram import sources as telegram_sources
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.source_adapters.contracts import (
@@ -44,7 +44,7 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
             raise SourceUnavailable("Предпросмотр больше недоступен")
         return SourceBatch((post,), checkpoint, advance_cursor=True)
 
-    monkeypatch.setattr(source_sync, "read_telegram_preview", preview)
+    monkeypatch.setattr(telegram_sources, "read_telegram_preview", preview)
     headers = await _editor(source_client)
     registered = await source_client.post(
         "/api/v1/sources/external", headers=headers, json={"url": "https://t.me/mql5ru"}

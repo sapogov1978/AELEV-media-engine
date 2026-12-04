@@ -13,6 +13,14 @@ from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.telegram.bot_api import (
+    TELEGRAM_BOT_ORIGIN,
+    TelegramMethod,
+    call_telegram_bot,
+)
+from aelev_media_engine.adapters.telegram.post import read_telegram_post
+from aelev_media_engine.adapters.telegram.source import canonical_telegram_channel_url
+from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import read_image
@@ -23,19 +31,12 @@ from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
 )
-from aelev_media_engine.publication.telegram_bot_api import (
-    TELEGRAM_BOT_ORIGIN,
-    TelegramMethod,
-    call_telegram_bot,
-)
-from aelev_media_engine.publication.telegram_post import read_telegram_post
 from aelev_media_engine.security.credentials import (
     CredentialScope,
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import CredentialReference, TelegramPhoto
-from aelev_media_engine.source_adapters.telegram import canonical_telegram_channel_url
+from aelev_media_engine.security.egress import CredentialReference
 
 TELEGRAM_ADAPTER_KEY = "telegram"
 _PUBLIC_POST_URL = re.compile(r"https://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/([1-9][0-9]{0,9})")

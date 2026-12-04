@@ -10,7 +10,7 @@ from test_source_provider_flow import INTERNAL_API, _editor
 from test_source_provider_flow import source_client as source_client
 
 from aelev_media_engine import source_sync
-from aelev_media_engine.github_budget import (
+from aelev_media_engine.adapters.github.budget import (
     MAX_PUBLIC_GITHUB_REQUESTS_PER_HOUR,
     GitHubRequestBudget,
 )
@@ -90,7 +90,7 @@ async def test_registration_and_worker_share_github_budget(
     assert [item["id"] for item in listed] == [source_id]
 
     with pytest.raises(SourceRateLimited):
-        await source_sync.discover_github_sources(database_sessions, "aelev")
+        await source_sync.discover_repositories(database_sessions, "aelev", adapter="github")
     result = await run_batch(database_sessions, JOB_HANDLERS, schedule_due=enqueue_due_polls)
     assert result.claimed == result.failed == 1
     assert len(calls) == 3

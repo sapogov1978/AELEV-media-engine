@@ -3,8 +3,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from aelev_media_engine.publication import telegram_post
-from aelev_media_engine.publication.telegram_post import TelegramPublicPost, read_telegram_post
+from aelev_media_engine.adapters.telegram import post as telegram_post
+from aelev_media_engine.adapters.telegram.post import TelegramPublicPost, read_telegram_post
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalRequestError, ExternalResponse
 

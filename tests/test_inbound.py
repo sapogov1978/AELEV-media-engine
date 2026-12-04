@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import hmac
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -65,13 +65,15 @@ def _tick_headers(tick_id: str, *, drift: int = 0) -> dict[str, str]:
 
 
 def _settings() -> InboundSettings:
-    return InboundSettings(
-        github_webhook_secret=SecretStr(GITHUB_SECRET),
-        telegram_webhook_secret=SecretStr(TELEGRAM_SECRET),
-        tick_secret=SecretStr(TICK_SECRET),
-        webhook_max_bytes=128,
-        tick_max_jobs=1,
-        tick_max_seconds=2,
+    return InboundSettings.model_validate(
+        {
+            "github_webhook_secret": GITHUB_SECRET,
+            "telegram_webhook_secret": TELEGRAM_SECRET,
+            "tick_secret": TICK_SECRET,
+            "webhook_max_bytes": 128,
+            "tick_max_jobs": 1,
+            "tick_max_seconds": 2,
+        }
     )
 
 
@@ -83,6 +85,7 @@ async def _client(
     github_callback: WebhookCallback | None = None,
     clock: Clock = lambda: NOW,
     job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
+    refresh_adapters: Callable[[], None] | None = None,
 ) -> AsyncIterator[AsyncClient]:
     configured = database or Settings(
         database_url=SecretStr("postgresql://fixture@127.0.0.1:1/unreachable")
@@ -97,6 +100,7 @@ async def _client(
                 clock=clock,
                 job_handlers=job_handlers,
                 webhook_callbacks={"github": github_callback} if github_callback else None,
+                refresh_adapters=refresh_adapters,
             )
         )
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -116,8 +120,8 @@ async def test_unconfigured_endpoints_fail_closed(
     monkeypatch.setenv("AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET", "")
     monkeypatch.setenv("AELEV_MEDIA_TICK_SECRET", "")
     inbound = InboundSettings.from_environment()
-    assert inbound.github_webhook_secret is None
-    assert inbound.telegram_webhook_secret is None
+    assert inbound.adapter_secret("github_webhook_secret") is None
+    assert inbound.adapter_secret("telegram_webhook_secret") is None
     assert inbound.tick_secret is None
     async with _client(inbound) as client:
         assert (await client.post(url)).status_code == 503
@@ -309,6 +313,12 @@ async def test_webhook_and_callback_roll_back_together(migrated_schema: Settings
 async def test_concurrent_tick_replay_runs_only_one_bounded_batch(
     migrated_schema: Settings,
 ) -> None:
+    refreshes = 0
+
+    def refresh_adapters() -> None:
+        nonlocal refreshes
+        refreshes += 1
+
     engine = create_engine(migrated_schema)
     sessions = create_sessions(engine)
     try:
@@ -316,12 +326,17 @@ async def test_concurrent_tick_replay_runs_only_one_bounded_batch(
             for key in ("probe-first", "probe-second"):
                 await enqueue(session, kind=PROBE_KIND, idempotency_key=key, payload={}, now=NOW)
         headers = _tick_headers(str(uuid4()), drift=-300)
-        async with _client(_settings(), migrated_schema) as client:
+        async with _client(
+            _settings(), migrated_schema, refresh_adapters=refresh_adapters
+        ) as client:
+            assert (await client.post("/internal/tick")).status_code == 401
+            assert refreshes == 0
             first, concurrent = await asyncio.gather(
                 client.post("/internal/tick", headers=headers),
                 client.post("/internal/tick", headers=headers),
             )
         assert first.status_code == concurrent.status_code == 200
+        assert refreshes == 1
         replies = sorted((first.json(), concurrent.json()), key=lambda value: value["status"])
         assert replies == [
             {

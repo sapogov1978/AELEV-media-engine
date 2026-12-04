@@ -38,7 +38,7 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
     https_url,
 )
-from aelev_media_engine.source_adapters.pages import PAGE_CONTENT_TYPES, read_web_page
+from aelev_media_engine.source_adapters.runtime import source_adapters
 from aelev_media_engine.worker import RetryJob
 
 _TRANSLATION_PROMPT = (
@@ -354,15 +354,21 @@ class OpenAIEditorialProvider:
         )
 
     async def _load_evidence(self, url: str) -> OfficialEvidence | None:
+        for adapter in source_adapters().values():
+            if (read := adapter.read_evidence) is not None:
+                break
+        else:
+            return None
         address = urlsplit(url)
         origin = f"{address.scheme}://{address.netloc}"
+        content_types = adapter.content_types
 
         async def fetch(url: str, *, headers: Mapping[str, str], max_bytes: int) -> AdapterResponse:
             response = await request_external(
                 CredentialScope("evidence", address.hostname or "", "read"),
                 url,
                 allowed_origins=(origin,),
-                allowed_content_types=PAGE_CONTENT_TYPES,
+                allowed_content_types=content_types,
                 headers=headers,
                 max_body_bytes=max_bytes,
             )
@@ -372,10 +378,9 @@ class OpenAIEditorialProvider:
 
         try:
             async with asyncio.timeout(5):
-                page = await read_web_page(fetch, url, include_content=True)
+                page = await read(fetch, url)
         except (ExternalRequestError, SourceAdapterError, TimeoutError):
             return None
-        record = page.records[0]
-        if not record.text:
+        if not page.records or not (text := page.records[0].text):
             return None
-        return OfficialEvidence(url=url, acquired_at=utc_now(), excerpt=record.text[:8_000])
+        return OfficialEvidence(url=url, acquired_at=utc_now(), excerpt=text[:8_000])

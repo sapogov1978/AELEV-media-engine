@@ -15,11 +15,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from test_external_egress import PUBLIC, Wire, response
 from test_external_egress import wire as wire
 
-from aelev_media_engine.publication.telegram_bot_api import (
+from aelev_media_engine.adapters.telegram.bot_api import (
     TELEGRAM_BOT_ORIGIN,
     TelegramMethod,
     call_telegram_bot,
 )
+from aelev_media_engine.adapters.telegram.transport import TelegramPhoto, request_telegram_bot
 from aelev_media_engine.security.credentials import (
     CredentialScope,
     CredentialUnavailable,
@@ -28,8 +29,6 @@ from aelev_media_engine.security.credentials import (
 from aelev_media_engine.security.egress import (
     CredentialReference,
     ExternalRequestError,
-    TelegramPhoto,
-    request_telegram_bot,
 )
 
 _SCOPE = CredentialScope("telegram", "fixture-channel", "publish")

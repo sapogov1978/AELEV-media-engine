@@ -5,13 +5,14 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
-from typing import Literal, cast
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.mastodon.transport import request_mastodon_json
 from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
@@ -23,11 +24,7 @@ from aelev_media_engine.security.credentials import (
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import (
-    CredentialReference,
-    ExternalRequestError,
-    request_external,
-)
+from aelev_media_engine.security.egress import CredentialReference
 
 MASTODON_ADAPTER_KEY = "mastodon"
 _ACCOUNT_PATH = re.compile(r"/@[A-Za-z0-9_]{1,64}")
@@ -37,7 +34,6 @@ _STATUS_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.([0-9]{1,6}))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
-_JSON = ("application/json",)
 type MastodonRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
 
 
@@ -204,29 +200,16 @@ class MastodonPublisher:
         publication: dict[str, str] | None = None,
         idempotency_key: UUID | None = None,
     ) -> dict[str, object] | None:
-        try:
-            response = await request_external(
-                self._scope,
-                self._account.origin + path,
-                credential,
-                vault=self._vault,
-                credential_sessions=self._sessions,
-                allowed_origins=(self._account.origin,),
-                allowed_content_types=_JSON,
-                max_body_bytes=131_072,
-                timeout_seconds=5.0,
-                max_redirects=0,
-                publication_json=json.dumps(publication).encode()
-                if publication is not None
-                else None,
-                idempotency_key=idempotency_key,
-            )
-            if not 200 <= response.status_code < 300:
-                return None
-            decoded = json.loads(response.body)
-        except (ExternalRequestError, SQLAlchemyError, ValueError, RecursionError):
-            return None
-        return cast(dict[str, object], decoded) if isinstance(decoded, dict) else None
+        return await request_mastodon_json(
+            self._scope,
+            self._account.origin,
+            path,
+            credential,
+            vault=self._vault,
+            sessions=self._sessions,
+            publication=publication,
+            idempotency_key=idempotency_key,
+        )
 
     async def _verified_credential(self) -> CredentialReference | None:
         try:

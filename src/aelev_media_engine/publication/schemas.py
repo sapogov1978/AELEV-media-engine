@@ -16,11 +16,11 @@ from pydantic import (
     model_validator,
 )
 
+from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
 from aelev_media_engine.publication.models import ManualDeliveryState
-from aelev_media_engine.source_adapters.telegram import canonical_telegram_channel_url
 from aelev_media_engine.sources.schemas import Label, WebURL
 
 
@@ -57,10 +57,10 @@ class DestinationInput(Input):
 
     @field_validator("url")
     @classmethod
-    def normalize_telegram_account(cls, value: str | None) -> str | None:
+    def normalize_account(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        return canonical_telegram_channel_url(value) or value
+        return normalize_destination(value)
 
     @model_validator(mode="after")
     def enabled_destination_has_url(self) -> Self:

@@ -1,8 +1,6 @@
-import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
-from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, Select, and_, case, exists, func, select
@@ -18,9 +16,7 @@ from aelev_media_engine.editorial.selection_models import (
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.models import Credential
-from aelev_media_engine.source_adapters.contracts import SourceAdapterError
-from aelev_media_engine.source_adapters.telegram import TelegramBotChannel, telegram_channel_address
-from aelev_media_engine.source_sync import github_changelog
+from aelev_media_engine.source_adapters.runtime import SourceAdapter, source_adapters
 from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -40,8 +36,6 @@ from aelev_media_engine.sources.service import (
 )
 
 _EXTERNAL_LIFETIME = timedelta(days=14)
-_COMMIT = re.compile(r"[0-9a-f]{40}")
-_MESSAGE_ID = re.compile(r"[1-9][0-9]*")
 _AVAILABLE_ACCESS = (SourceAccess.PUBLIC, SourceAccess.AUTHORIZED, SourceAccess.EDITOR_PROVIDED)
 
 
@@ -171,57 +165,9 @@ def _available_credential_exists(now: datetime) -> Exists:
     )
 
 
-def _github_evidence_matches(source: Source, snapshot: dict[str, object], link: str) -> bool:
-    if (
-        source.adapter != "github"
-        or source.access != SourceAccess.PUBLIC
-        or snapshot.get("access") != SourceAccess.PUBLIC
-    ):
-        return False
-    try:
-        config = github_changelog(source.url, source.external_id)
-        parsed = urlsplit(link)
-    except (SourceAdapterError, ValueError):
-        return False
-    parts = parsed.path.split("/", 5)
-    return (
-        (parsed.scheme, parsed.netloc) == ("https", "github.com")
-        and not parsed.query
-        and len(parts) == 6
-        and parts[1].casefold() == config.owner.casefold()
-        and parts[2].casefold() == config.repository.casefold()
-        and parts[3] == "blob"
-        and _COMMIT.fullmatch(parts[4]) is not None
-        and unquote(parts[5]) == config.path
-    )
-
-
-def _can_forward(source: Source, snapshot: dict[str, object], external_id: str, link: str) -> bool:
-    if (
-        source.adapter != "telegram"
-        or source.access not in {SourceAccess.PUBLIC, SourceAccess.AUTHORIZED}
-        or snapshot.get("access") not in (SourceAccess.PUBLIC, SourceAccess.AUTHORIZED)
-    ):
-        return False
-    channel_id, separator, message_id = external_id.partition(":")
-    if channel_id != source.external_id or not separator or not _MESSAGE_ID.fullmatch(message_id):
-        return False
-    try:
-        channel = TelegramBotChannel(int(channel_id))
-        parsed = urlsplit(link)
-        username = telegram_channel_address(source.url)
-    except (SourceAdapterError, ValueError):
-        return False
-    if (parsed.scheme, parsed.netloc) != ("https", "t.me") or parsed.query or parsed.fragment:
-        return False
-    if username is not None and parsed.path.casefold() == f"/{username}/{message_id}":
-        return True
-    return source.access == SourceAccess.AUTHORIZED and (
-        parsed.path == f"/c/{channel.mtproto_id}/{message_id}"
-    )
-
-
-def _view(metadata: _Metadata) -> EditorialSource | None:
+def _view(
+    metadata: _Metadata, adapters: dict[str, SourceAdapter] | None = None
+) -> EditorialSource | None:
     (
         source,
         revision_id,
@@ -233,7 +179,12 @@ def _view(metadata: _Metadata) -> EditorialSource | None:
         snapshot,
     ) = metadata
     kind = SourceKind(source.kind)
-    if kind == SourceKind.DEVELOPMENT and not _github_evidence_matches(source, snapshot, link):
+    adapter = (source_adapters() if adapters is None else adapters).get(source.adapter)
+    if kind == SourceKind.DEVELOPMENT and (
+        adapter is None
+        or adapter.verify_evidence is None
+        or not adapter.verify_evidence(source, snapshot, link)
+    ):
         return None
     expires_at = None
     if kind == SourceKind.EXTERNAL and published_at is not None:
@@ -250,7 +201,9 @@ def _view(metadata: _Metadata) -> EditorialSource | None:
         expires_at=expires_at,
         can_forward=kind == SourceKind.EXTERNAL
         and telegram_protected_content is False
-        and _can_forward(source, snapshot, external_id, link),
+        and adapter is not None
+        and adapter.verify_forward is not None
+        and adapter.verify_forward(source, snapshot, external_id, link),
     )
 
 
@@ -307,12 +260,13 @@ async def list_editorial_sources(
         )
     if kind is not None:
         query = query.where(Source.kind == kind)
+    adapters = source_adapters()
     rows = (await session.stream(query)).tuples()
     sources: list[EditorialSource] = []
     try:
         async for row in rows:
             *metadata, selection_reason, candidate_status = row
-            item = _view(tuple(metadata))
+            item = _view(tuple(metadata), adapters)
             if item is None:
                 continue
             if offset:
@@ -341,9 +295,10 @@ async def editorial_sources_by_id(
         )
         .order_by(None)
     )
+    adapters = source_adapters()
     sources: dict[UUID, EditorialSource] = {}
     for metadata in rows.tuples():
-        source = _view(metadata)
+        source = _view(metadata, adapters)
         if source is not None:
             sources[source.id] = source
     return sources
@@ -400,7 +355,7 @@ async def require_editorial_photo_access(session: AsyncSession, revision_id: UUI
         select(SourceRevision.telegram_protected_content).where(SourceRevision.id == revision_id)
     )
     if protected:
-        raise SourcePermissionDenied("Telegram защищает фото исходного сообщения")
+        raise SourcePermissionDenied("Источник ограничивает доступ к фото сообщения")
 
 
 async def get_editorial_source_for_publication(

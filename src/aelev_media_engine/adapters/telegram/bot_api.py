@@ -9,15 +9,16 @@ from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
-from aelev_media_engine.security.egress import TELEGRAM_BOT_ORIGIN as TELEGRAM_BOT_ORIGIN
-from aelev_media_engine.security.egress import (
-    CredentialReference,
-    ExternalRequestError,
+from aelev_media_engine.adapters.telegram.transport import (
+    TELEGRAM_BOT_ORIGIN as TELEGRAM_BOT_ORIGIN,
+)
+from aelev_media_engine.adapters.telegram.transport import TelegramMethod as TelegramMethod
+from aelev_media_engine.adapters.telegram.transport import (
     TelegramPhoto,
     request_telegram_bot,
 )
-from aelev_media_engine.security.egress import TelegramMethod as TelegramMethod
+from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
+from aelev_media_engine.security.egress import CredentialReference, ExternalRequestError
 
 
 async def call_telegram_bot(

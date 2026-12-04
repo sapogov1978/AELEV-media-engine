@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Set
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Annotated
@@ -82,7 +82,6 @@ from aelev_media_engine.publication.schemas import (
     ScheduleView,
     SelectionInput,
 )
-from aelev_media_engine.publication.viber_control import VIBER_ADAPTER_KEY, viber_control_text
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 
@@ -112,16 +111,13 @@ class ReconcileAutomaticInput(Input):
 def build_publication_router(
     sessions: async_sessionmaker[AsyncSession],
     *,
-    control_adapter_keys: frozenset[str] = frozenset(),
-    automatic_adapter_keys: frozenset[str] = frozenset(),
+    control_adapter_keys: Set[str] = frozenset(),
+    automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
+    control_validators: Mapping[str, Callable[[str | None, str], str]] | None = None,
+    controls_without_lookup: Set[str] = frozenset(),
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
-    evidence_adapter_keys = frozenset(
-        key
-        for key, adapter in (automatic_adapters or {}).items()
-        if key in automatic_adapter_keys and isinstance(adapter, PublicationURLVerifier)
-    )
 
     @asynccontextmanager
     async def editor(
@@ -250,9 +246,12 @@ def build_publication_router(
                 ControlApprovalInput,
                 invalid_detail="Проверьте маршрут, текст и время выпуска",
             )
-            if route.adapter_key == VIBER_ADAPTER_KEY:
+            validate = (
+                None if control_validators is None else control_validators.get(route.adapter_key)
+            )
+            if validate is not None:
                 try:
-                    viber_control_text(data.title, data.text)
+                    validate(data.title, data.text)
                 except ValueError as error:
                     raise HTTPException(422, str(error)) from None
             approved = await approve_control_route(session, principal, route_id, data)
@@ -305,7 +304,10 @@ def build_publication_router(
         ):
             approval = await read_control_approval(session, principal, route_id, approval_id)
             await enqueue_control_reconciliation(
-                session, approval_id, adapter_keys=control_adapter_keys
+                session,
+                approval_id,
+                adapter_keys=control_adapter_keys,
+                without_lookup=controls_without_lookup,
             )
             return ControlDeliveryView(
                 **approval.model_dump(),
@@ -513,9 +515,13 @@ def build_publication_router(
                 principal,
                 draft_id,
                 intent_id,
-                adapter_keys=automatic_adapter_keys,
+                adapter_keys=frozenset(automatic_adapter_keys),
                 publication_url=data.publication_url,
-                evidence_adapter_keys=evidence_adapter_keys,
+                evidence_adapter_keys=frozenset(
+                    key
+                    for key, adapter in (automatic_adapters or {}).items()
+                    if key in automatic_adapter_keys and isinstance(adapter, PublicationURLVerifier)
+                ),
             )
 
     @router.delete(

@@ -3,7 +3,7 @@ from hashlib import sha256
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, exists, func, select, tuple_
+from sqlalchemy import Select, and_, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
@@ -12,6 +12,7 @@ from sqlalchemy.sql.selectable import Exists
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.models import Credential
+from aelev_media_engine.source_adapters.runtime import source_adapters
 from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
     DevelopmentHistory,
@@ -88,9 +89,13 @@ def _record_policy_change(
 
 
 def _require_development_source(adapter: str, url: str) -> None:
-    parsed = urlsplit(url)
-    if adapter != "github" or parsed.scheme != "https" or parsed.hostname != "github.com":
-        raise SourceConflict("Для разработки нужен публичный репозиторий GitHub")
+    registered = source_adapters().get(adapter)
+    if (
+        registered is None
+        or registered.public_development_address is None
+        or not registered.public_development_address(url)
+    ):
+        raise SourceConflict("Для разработки нужен публичный репозиторий")
 
 
 async def get_source_by_external_id(
@@ -105,15 +110,25 @@ async def get_source_by_external_id(
 async def find_confirmed_repository(
     session: AsyncSession, owner: str, name: str, *, lock: bool = False
 ) -> Source | None:
-    prefix = f"https://github.com/{owner.lower()}/{name.lower()}/blob/"
+    candidates = [
+        and_(
+            Source.adapter == adapter.key,
+            func.lower(Source.url.collate("C")).startswith(
+                adapter.repository_prefix(owner, name), autoescape=True
+            ),
+        )
+        for adapter in source_adapters().values()
+        if adapter.repository_prefix is not None
+    ]
+    if not candidates:
+        return None
     rows = await session.scalars(
         select(Source)
         .where(
             Source.kind == SourceKind.DEVELOPMENT,
-            Source.adapter == "github",
             Source.access == SourceAccess.PUBLIC,
             Source.status != SourceStatus.ARCHIVED,
-            func.lower(Source.url.collate("C")).startswith(prefix, autoescape=True),
+            or_(*candidates),
         )
         .limit(2)
         .with_for_update(read=not lock)
@@ -259,11 +274,12 @@ async def reconfigure_external_source(
         raise SourceNotFound("Источник не найден")
     if source.policy_version != expected_version:
         raise SourceConflict("Источник изменился во время проверки. Повторите запрос.")
-    recheck_telegram = source.adapter == "telegram" and source.access == SourceAccess.REVOKED
-    channel_id = source.external_id.removeprefix("-")
-    readdress_telegram = recheck_telegram and channel_id.isascii() and channel_id.isdecimal()
+    adapter = source_adapters().get(source.adapter)
+    binding_required = adapter.binding_required_after_revoke if adapter is not None else None
+    recheck = binding_required is not None and source.access == SourceAccess.REVOKED
+    readdress = recheck and binding_required is not None and binding_required(source.external_id)
     if source.adapter != draft.adapter or (
-        source.url not in {address, draft.url} and not readdress_telegram
+        source.url not in {address, draft.url} and not readdress
     ):
         raise SourceConflict("Это другой источник. Добавьте его отдельной записью.")
     if source.url != draft.url:
@@ -280,13 +296,13 @@ async def reconfigure_external_source(
         )
         if known is not None:
             raise SourceConflict("Этот адрес уже подключён")
-    if recheck_telegram:
-        # Источник с числовым ID заново подтверждает подписанное событие бота.
+    if recheck:
+        # Адаптер определяет, когда источник снова требует подписанного события.
         source.url = draft.url
         source.status = SourceStatus.CANDIDATE.value
         source.access = (
             SourceAccess.PUBLIC.value
-            if publicly_readable and not readdress_telegram
+            if publicly_readable and not readdress
             else SourceAccess.UNVERIFIED.value
         )
         source.credential_id = None
@@ -307,8 +323,11 @@ async def _record_external_access(
 ) -> Source:
     if not publicly_readable or source.access == SourceAccess.AUTHORIZED:
         return source
-    if source.adapter == "telegram" and (
-        not source.external_id.startswith("@") or source.access != SourceAccess.UNVERIFIED
+    adapter = source_adapters().get(source.adapter)
+    if (
+        adapter is not None
+        and adapter.accepts_public_probe is not None
+        and not adapter.accepts_public_probe(source)
     ):
         return source
     return await update_source(
@@ -320,17 +339,21 @@ async def _record_external_access(
     )
 
 
-async def resolve_telegram_channel(
-    session: AsyncSession, chat_id: int, username: str | None, now: datetime
+async def confirm_provider_source(
+    session: AsyncSession,
+    adapter: str,
+    external_id: str,
+    *,
+    provisional_id: str | None,
+    confirmed_url: str | None,
+    now: datetime,
 ) -> Source | None:
-    source = await get_source_by_external_id(session, "telegram", str(chat_id))
-    if username is None or (source is not None and source.access != SourceAccess.UNVERIFIED):
+    source = await get_source_by_external_id(session, adapter, external_id)
+    if provisional_id is None or (source is not None and source.access != SourceAccess.UNVERIFIED):
         return source
-    # Сопрягаем ссылку с неизменяемым ID только по подтверждённому событию Telegram.
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
-    name = username.lower()
-    source = await get_source_by_external_id(session, "telegram", str(chat_id))
-    pending = source or await get_source_by_external_id(session, "telegram", f"@{name}")
+    source = await get_source_by_external_id(session, adapter, external_id)
+    pending = source or await get_source_by_external_id(session, adapter, provisional_id)
     if pending is None:
         return None
     source = await get_source(session, pending.id, lock=True)
@@ -338,10 +361,10 @@ async def resolve_telegram_channel(
         source.status != SourceStatus.CANDIDATE
         or source.access not in {SourceAccess.UNVERIFIED, SourceAccess.PUBLIC}
         or (source.access == SourceAccess.PUBLIC and source.observation_number != 0)
-        or source.url != f"https://t.me/{name}"
+        or source.url != confirmed_url
     ):
-        return source if source.external_id == str(chat_id) else None
-    source.external_id = str(chat_id)
+        return source if source.external_id == external_id else None
+    source.external_id = external_id
     source.access = SourceAccess.PUBLIC.value
     _record_policy_change(session, source, "confirmed", None, now)
     return source
@@ -445,10 +468,10 @@ async def set_source_enabled(
         return source
     now = _now(now)
     if enabled:
-        if source.adapter == "telegram" and source.access == SourceAccess.UNVERIFIED:
-            raise SourceConflict(
-                "Проверьте адрес канала или дождитесь события от подключённого бота"
-            )
+        if source.access == SourceAccess.UNVERIFIED:
+            adapter = source_adapters().get(source.adapter)
+            if adapter is not None and adapter.unverified_message is not None:
+                raise SourceConflict(adapter.unverified_message)
         if source.access in {SourceAccess.UNVERIFIED, SourceAccess.REVOKED}:
             raise SourceConflict("Подтвердите доступ к источнику перед включением")
         await _validate_source_access(

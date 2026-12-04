@@ -5,13 +5,13 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.config import Settings
-from aelev_media_engine.db import create_engine, create_sessions
-from aelev_media_engine.github_budget import (
+from aelev_media_engine.adapters.github.budget import (
     MAX_PUBLIC_GITHUB_REQUESTS_PER_HOUR,
     GitHubBudgetState,
     GitHubRequestBudget,
 )
+from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
 
 pytestmark = pytest.mark.postgres

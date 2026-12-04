@@ -9,17 +9,17 @@ from test_editorial_images import ImageStorageFixture, _png, _upload
 from test_publication_targets import Sessions, _approve_texts, _new_draft, _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.adapters.mastodon.publisher import (
+    MASTODON_ADAPTER_KEY,
+    MastodonAccount,
+    MastodonPublisher,
+)
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import set_selection
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.control_routes import propose_control_route
-from aelev_media_engine.publication.mastodon import (
-    MASTODON_ADAPTER_KEY,
-    MastodonAccount,
-    MastodonPublisher,
-)
 from aelev_media_engine.publication.schemas import SelectionInput
 from aelev_media_engine.security.credentials import CredentialVault
 

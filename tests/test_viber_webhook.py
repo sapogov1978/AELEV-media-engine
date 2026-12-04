@@ -11,14 +11,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, create_owner
 
-from aelev_media_engine import __main__ as cli
+from aelev_media_engine.adapters.viber import cli
+from aelev_media_engine.adapters.viber import webhook as viber_webhook
+from aelev_media_engine.adapters.viber.transport import ViberSetupMethod
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound_models import InboundEvent
-from aelev_media_engine.publication import viber_webhook
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
-from aelev_media_engine.security.egress import ExternalResponse, ViberSetupMethod
+from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.security.models import Credential
 
 pytestmark = pytest.mark.postgres

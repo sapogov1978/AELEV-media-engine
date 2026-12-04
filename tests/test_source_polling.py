@@ -25,10 +25,10 @@ from aelev_media_engine.jobs import Failure, Lease, claim_next, fail, succeed, u
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceBatch, SourceRateLimited
+from aelev_media_engine.source_adapters.runtime import SourceSnapshot
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.source_sync import (
     SOURCE_REFRESH_KIND,
-    SourceSnapshot,
     prepare_source_refresh,
 )
 from aelev_media_engine.sources.models import Source
@@ -331,14 +331,17 @@ async def test_final_successful_github_request_pauses_discovery_registration_and
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
-    candidates, _ = await source_sync.discover_github_sources(
-        database_sessions, "AELEV", principal=principal
+    candidates, _ = await source_sync.discover_repositories(
+        database_sessions, "AELEV", adapter="github", principal=principal
     )
     assert len(candidates) == 1
     source_id = candidates[0].id
 
     with pytest.raises(SourceRateLimited) as queued:
-        await source_sync.resolve_github_source("AELEV", "Example", sessions=database_sessions)
+        await source_sync.resolve_repository(
+            source_sync.repository_location("https://github.com/AELEV/Example"),
+            sessions=database_sessions,
+        )
     assert queued.value.retry_at == reset_at
 
     async with database_sessions.begin() as session:
@@ -394,11 +397,14 @@ async def test_github_retry_hints_and_fallback_are_durable_for_all_callers(
 
     monkeypatch.setattr(source_sync, "request_external", transport)
     with pytest.raises(SourceRateLimited) as first:
-        await source_sync.discover_github_sources(database_sessions, "AELEV")
+        await source_sync.discover_repositories(database_sessions, "AELEV", adapter="github")
     retry_at = now + timedelta(seconds=delay)
     assert first.value.retry_at == retry_at
 
     with pytest.raises(SourceRateLimited) as second:
-        await source_sync.resolve_github_source("AELEV", "Example", sessions=database_sessions)
+        await source_sync.resolve_repository(
+            source_sync.repository_location("https://github.com/AELEV/Example"),
+            sessions=database_sessions,
+        )
     assert second.value.retry_at == retry_at
     assert len(wire_calls) == 1

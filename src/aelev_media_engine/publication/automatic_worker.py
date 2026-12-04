@@ -494,10 +494,9 @@ async def _verify_evidence(
 def build_automatic_delivery_handler(
     adapters: Mapping[str, AutomaticDeliveryAdapter], *, admit: _Admission
 ) -> PreparedHandler:
-    trusted = dict(adapters)
-
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         intent_id = _intent_id(lease)
+        trusted = dict(adapters)
         if "publication_url" in lease.payload:
             return await _verify_evidence(sessions, lease, intent_id, trusted)
         try:

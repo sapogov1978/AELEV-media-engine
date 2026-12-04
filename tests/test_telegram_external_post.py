@@ -18,17 +18,18 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 from test_telegram_post import _reply, _widget
 from test_telegram_publisher import _CHANNEL, _CHAT, _TOKEN
 
+from aelev_media_engine.adapters.telegram import post as telegram_post
+from aelev_media_engine.adapters.telegram import publisher as telegram_publisher
+from aelev_media_engine.adapters.telegram import source_photo as original_photo
+from aelev_media_engine.adapters.telegram.publisher import TelegramAccount
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.editorial import original_photo
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication import telegram_post, telegram_publisher
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
-from aelev_media_engine.publication.telegram_publisher import TelegramAccount
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
 

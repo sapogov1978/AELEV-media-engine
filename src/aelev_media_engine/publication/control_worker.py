@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -68,7 +68,11 @@ async def enqueue_control_delivery(
 
 
 async def enqueue_control_reconciliation(
-    session: AsyncSession, approval_id: UUID, *, adapter_keys: frozenset[str]
+    session: AsyncSession,
+    approval_id: UUID,
+    *,
+    adapter_keys: Set[str],
+    without_lookup: Set[str] = frozenset(),
 ) -> None:
     root_job = await session.scalar(
         select(Job)
@@ -80,6 +84,8 @@ async def enqueue_control_reconciliation(
         raise PublicationConflict("Для контрольной отправки нет результата, ожидающего сверки")
     if attempt.adapter_key not in adapter_keys:
         raise PublicationConflict("Для сверки нужен подключённый адаптер")
+    if attempt.adapter_key in without_lookup:
+        raise PublicationConflict("Результат контрольной отправки сверяет редактор")
     current = await _latest_control_job(session, approval_id)
     if current is None or current.state in {JobState.QUEUED, JobState.RUNNING}:
         return
@@ -109,9 +115,9 @@ async def _noop(_session: AsyncSession, _lease: Lease) -> None:
 
 def build_control_delivery_handler(
     adapters: Mapping[str, ControlDeliveryAdapter],
+    *,
+    without_lookup: Set[str] = frozenset(),
 ) -> PreparedHandler:
-    trusted = dict(adapters)
-
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         approval_id = _approval_id(lease)
         try:
@@ -128,11 +134,14 @@ def build_control_delivery_handler(
                     operation = await reserve_control_attempt(session, approval_id, now=utc_now())
                 if operation.state in {"published", "absent"}:
                     return _noop
-                adapter = trusted.get(operation.adapter_key)
+                adapter = adapters.get(operation.adapter_key)
                 if adapter is None:
                     raise DeferJob(utc_now() + _RECONCILE_DELAY)
                 if not adapter.permits_target(operation.request):
                     raise InvalidJobPayload("Адаптер не подтверждает привязку аккаунта")
+                lookup_supported = operation.adapter_key not in without_lookup
+                if not publish and not lookup_supported and operation.state != "reserved":
+                    return _noop
         except (AuthorizationError, PublicationConflict):
             raise InvalidJobPayload("Согласование контрольной отправки недоступно") from None
 
@@ -143,25 +152,30 @@ def build_control_delivery_handler(
         remaining = (as_utc(lease.expires_at) - utc_now()).total_seconds()
         if remaining <= 0:
             raise LostLease
-        try:
-            async with asyncio.timeout(min(20.0, remaining)):
-                observation = (
-                    await adapter.publish(request)
-                    if publish
-                    else await adapter.lookup(request, operation.provider_reference)
-                )
-        except (TimeoutError, OSError):
-            observation = ControlObservation(
-                attempt_id=request.attempt_id,
-                destination_url=request.destination_url,
-                state="unknown",
-            )
+        unknown = ControlObservation(
+            attempt_id=request.attempt_id,
+            destination_url=request.destination_url,
+            state="unknown",
+        )
+        observation = unknown
+        if publish or lookup_supported:
+            try:
+                async with asyncio.timeout(min(20.0, remaining)):
+                    observation = (
+                        await adapter.publish(request)
+                        if publish
+                        else await adapter.lookup(request, operation.provider_reference)
+                    )
+            except (TimeoutError, OSError):
+                pass
         if (
             not isinstance(observation, ControlObservation)
             or observation.attempt_id != request.attempt_id
             or observation.destination_url != request.destination_url
         ):
-            raise RetryJob(utc_now() + _RECONCILE_DELAY)
+            if lookup_supported:
+                raise RetryJob(utc_now() + _RECONCILE_DELAY)
+            observation = unknown
         if publish and observation.state in {"published", "absent"}:
             state = "accepted" if observation.state == "published" else "unknown"
             observation = observation.model_copy(update={"state": state, "provider_post_id": None})
@@ -170,7 +184,7 @@ def build_control_delivery_handler(
             if not await lock_current_lease(session, lease, now=utc_now()):
                 raise LostLease
             await record_control_observation(session, approval_id, observation, now=utc_now())
-        if observation.state in {"accepted", "unknown"}:
+        if lookup_supported and observation.state in {"accepted", "unknown"}:
             raise RetryJob(utc_now() + _RECONCILE_DELAY)
         return _noop
 

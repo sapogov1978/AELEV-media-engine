@@ -16,7 +16,9 @@ from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import Sessions, _register
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
-from aelev_media_engine import __main__ as cli
+from aelev_media_engine import cli_support
+from aelev_media_engine.adapters.telegram import cli
+from aelev_media_engine.adapters.telegram.publisher import TelegramAccount
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.automatic_transport import (
@@ -30,7 +32,6 @@ from aelev_media_engine.publication.models import Destination
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.registry import PlatformNotFound
 from aelev_media_engine.publication.schemas import PlatformView
-from aelev_media_engine.publication.telegram_publisher import TelegramAccount
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.security.credentials import CredentialUnavailable, CredentialVault
 from aelev_media_engine.security.models import Credential, SecurityAudit
@@ -174,7 +175,7 @@ async def test_connect_telegram_discovers_id_and_saves_encrypted_proposed_route(
         requested.append(url)
         return _CHAT_ID
 
-    monkeypatch.setattr(cli, "getpass", hidden_input)
+    monkeypatch.setattr(cli_support, "getpass", hidden_input)
     monkeypatch.setattr(cli, "discover_telegram_channel", discover)
     with pytest.raises(AuthorizationError):
         await cli._connect_telegram(
@@ -226,7 +227,7 @@ async def test_connect_telegram_refuses_changed_registry_after_discovery(
 ) -> None:
     _, platform = await _registered_channel(editorial_client)
     target = next(item.id for item in platform.destinations if item.language is Language.EN)
-    monkeypatch.setattr(cli, "getpass", lambda _prompt: token_urlsafe(24))
+    monkeypatch.setattr(cli_support, "getpass", lambda _prompt: token_urlsafe(24))
 
     async def discover(_url: str, _token: SecretStr) -> int:
         async with database_sessions.begin() as session:

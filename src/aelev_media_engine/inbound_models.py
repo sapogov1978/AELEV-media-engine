@@ -1,5 +1,4 @@
 from datetime import datetime
-from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, UniqueConstraint
@@ -7,20 +6,18 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
 
-type InboundProvider = Literal["github", "telegram", "tick"]
+type InboundProvider = str
 
 
 class InboundEvent(Base):
     __tablename__ = "inbound_events"
     __table_args__ = (
         UniqueConstraint("provider", "external_id", name="uq_inbound_events_provider_id"),
-        CheckConstraint(
-            "provider IN ('github', 'telegram', 'tick')", name="ck_inbound_events_provider"
-        ),
+        CheckConstraint("provider ~ '^[a-z][a-z0-9_.-]{0,63}$'", name="ck_inbound_events_provider"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
-    provider: Mapped[InboundProvider] = mapped_column(String(16))
+    provider: Mapped[InboundProvider] = mapped_column(String(64))
     external_id: Mapped[str] = mapped_column(String(36))
     event_name: Mapped[str] = mapped_column(String(64))
     body_sha256: Mapped[str] = mapped_column(String(64))

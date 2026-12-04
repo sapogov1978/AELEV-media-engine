@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
+from aelev_media_engine.adapters.telegram.source import telegram_channel_address
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     Fetch,
@@ -16,7 +17,6 @@ from aelev_media_engine.source_adapters.contracts import (
     revision_digest,
 )
 from aelev_media_engine.source_adapters.markup import published_time
-from aelev_media_engine.source_adapters.telegram import telegram_channel_address
 
 TELEGRAM_PREVIEW_ORIGIN = "https://t.me"
 _MAX_PAGE_BYTES = 512 * 1024

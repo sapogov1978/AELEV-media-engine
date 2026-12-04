@@ -31,7 +31,7 @@ class Source(Base):
             name="ck_sources_access",
         ),
         CheckConstraint(
-            "kind <> 'development' OR (adapter = 'github' AND access <> 'authorized')",
+            "kind <> 'development' OR access <> 'authorized'",
             name="ck_sources_development",
         ),
         CheckConstraint(

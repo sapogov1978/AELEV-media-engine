@@ -6,12 +6,11 @@ from sqlalchemy.orm import aliased
 
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import as_utc, enqueue
+from aelev_media_engine.source_adapters.runtime import DEFAULT_POLL_SECONDS, source_adapters
 from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceStatus
 
-DEFAULT_POLL_SECONDS = 3600
-DEFAULT_GITHUB_POLL_SECONDS = 86_400
 _TERMINAL_STATES = (JobState.SUCCEEDED, JobState.DEAD_LETTER)
 
 
@@ -19,9 +18,23 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
     """Поставить просроченные опросы, сохранив связь с задачей в одной транзакции."""
     now = as_utc(now)
     previous = aliased(Job)
+    adapters = source_adapters()
+    if not adapters:
+        return
     default_interval = case(
-        (Source.adapter == "github", DEFAULT_GITHUB_POLL_SECONDS), else_=DEFAULT_POLL_SECONDS
+        {key: adapter.poll_seconds for key, adapter in adapters.items()},
+        value=Source.adapter,
+        else_=DEFAULT_POLL_SECONDS,
     )
+    pollable = [
+        and_(
+            Source.adapter == key,
+            Source.external_id.startswith(adapter.poll_id_prefix, autoescape=True),
+        )
+        if adapter.poll_id_prefix is not None
+        else Source.adapter == key
+        for key, adapter in adapters.items()
+    ]
     interval = func.coalesce(Source.poll_interval_seconds, default_interval)
     last_activity = func.greatest(Source.last_read_at, previous.created_at)
     due_at = last_activity + interval * literal_column("INTERVAL '1 second'")
@@ -29,10 +42,7 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
         select(Source)
         .outerjoin(previous, previous.id == Source.poll_job_id)
         .where(
-            or_(
-                Source.adapter.in_(("github", "rss", "web")),
-                and_(Source.adapter == "telegram", Source.external_id.startswith("@")),
-            ),
+            or_(*pollable),
             Source.status == SourceStatus.ACTIVE,
             Source.access == SourceAccess.PUBLIC,
             or_(due_at.is_(None), due_at <= now),
@@ -53,10 +63,7 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
             continue
         timestamps = [source.last_read_at, last_poll.created_at if last_poll else None]
         observed_at = max((value for value in timestamps if value is not None), default=None)
-        default_seconds = (
-            DEFAULT_GITHUB_POLL_SECONDS if source.adapter == "github" else DEFAULT_POLL_SECONDS
-        )
-        seconds = source.poll_interval_seconds or default_seconds
+        seconds = source.poll_interval_seconds or adapters[source.adapter].poll_seconds
         if observed_at is not None and observed_at + timedelta(seconds=seconds) > now:
             continue
 

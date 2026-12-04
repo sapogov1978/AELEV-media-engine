@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from html.parser import HTMLParser
 
+from aelev_media_engine.adapters.telegram.source import telegram_channel_address
+from aelev_media_engine.adapters.telegram.source_preview import TELEGRAM_PREVIEW_ORIGIN
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalRequestError, request_external
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_adapters.markup import published_time
-from aelev_media_engine.source_adapters.telegram import telegram_channel_address
-from aelev_media_engine.source_adapters.telegram_preview import TELEGRAM_PREVIEW_ORIGIN
 
 _CARD = "tgme_widget_message"
 _BUBBLE = "tgme_widget_message_bubble"

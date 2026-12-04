@@ -1,11 +1,10 @@
 import asyncio
 import hashlib
 import hmac
-import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -14,26 +13,20 @@ from typing import Literal, Self, cast
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
+from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
-from aelev_media_engine.publication.viber_webhook import resolve_viber_webhook_token
 from aelev_media_engine.scheduling import schedule_for
-from aelev_media_engine.security.credentials import (
-    CredentialConfigurationError,
-    CredentialUnavailable,
-)
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
-TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
-GITHUB_EVENT = re.compile(r"[a-z][a-z0-9_]{0,63}")
 TICK_TIMESTAMP = re.compile(r"[0-9]{1,12}")
 TICK_WINDOW_SECONDS = 300
 BODY_TIMEOUT_SECONDS = 10.0
@@ -49,36 +42,34 @@ type WebhookCallback = Callable[[AsyncSession, str, bytes, datetime], Awaitable[
 
 
 class InboundSettings(BaseModel):
-    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True, extra="allow")
 
-    github_webhook_secret: SecretStr | None = None
-    telegram_webhook_secret: SecretStr | None = None
+    __pydantic_extra__: dict[str, SecretStr | None] = Field(init=False)
     tick_secret: SecretStr | None = None
     webhook_max_bytes: int = Field(default=1_048_576, ge=1, le=25_000_000)
     tick_max_jobs: int = Field(default=20, ge=1, le=100)
     tick_max_seconds: float = Field(default=30, gt=0, le=60)
 
-    @field_validator("telegram_webhook_secret")
-    @classmethod
-    def validate_telegram_secret(cls, value: SecretStr | None) -> SecretStr | None:
-        if (
-            value
-            and value.get_secret_value()
-            and not TELEGRAM_TOKEN.fullmatch(value.get_secret_value())
-        ):
-            raise ValueError("Недопустимый формат секрета вебхука Telegram")
-        return value
+    def adapter_secret(self, name: str) -> SecretStr | None:
+        return self.__pydantic_extra__.get(name)
+
+    @model_validator(mode="after")
+    def validate_adapter_settings(self) -> Self:
+        for module in adapter_modules("inbound"):
+            if validate := getattr(module, "validate_inbound_settings", None):
+                validate(self)
+        return self
 
     @classmethod
     def from_environment(cls) -> Self:
         names = {
-            "github_webhook_secret": "AELEV_MEDIA_GITHUB_WEBHOOK_SECRET",
-            "telegram_webhook_secret": "AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET",
             "tick_secret": "AELEV_MEDIA_TICK_SECRET",
             "webhook_max_bytes": "AELEV_MEDIA_WEBHOOK_MAX_BYTES",
             "tick_max_jobs": "AELEV_MEDIA_TICK_MAX_JOBS",
             "tick_max_seconds": "AELEV_MEDIA_TICK_MAX_SECONDS",
         }
+        for module in adapter_modules("inbound"):
+            names.update(getattr(module, "INBOUND_ENVIRONMENT", {}))
         return cls.model_validate(
             {name: value for name, key in names.items() if (value := os.environ.get(key))}
         )
@@ -125,83 +116,15 @@ def build_inbound_router(
     clock: Clock = utc_now,
     webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
     job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
-    automatic_adapter_keys: frozenset[str] = frozenset(),
+    automatic_adapter_keys: Set[str] = frozenset(),
+    refresh_adapters: Callable[[], None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
     schedule_due = schedule_for(job_handlers, automatic_adapter_keys=automatic_adapter_keys)
 
-    @router.post(
-        "/webhooks/github",
-        tags=["webhooks"],
-        status_code=202,
-        responses={200: {"model": WebhookResponse}},
-    )
-    async def github(request: Request, response: Response) -> WebhookResponse:
-        secret = _configured_secret(settings.github_webhook_secret)
-        signature = _auth_header(request, "X-Hub-Signature-256")
-        body = await _read_body(request, settings.webhook_max_bytes)
-        _verify_hmac(secret, signature, body)
-
-        delivery = _uuid_header(request, "X-GitHub-Delivery")
-        event_name = _single_header(request, "X-GitHub-Event")
-        if delivery is None or event_name is None or not GITHUB_EVENT.fullmatch(event_name):
-            raise HTTPException(400, "Некорректные заголовки доставки GitHub")
-
-        accepted = await _store_event(
-            sessions, "github", delivery, event_name, body, clock(), callbacks.get("github")
-        )
-        return _webhook_response(accepted, response)
-
-    @router.post(
-        "/webhooks/telegram",
-        tags=["webhooks"],
-        status_code=202,
-        responses={200: {"model": WebhookResponse}},
-    )
-    async def telegram(request: Request, response: Response) -> WebhookResponse:
-        secret = _configured_secret(settings.telegram_webhook_secret)
-        supplied = _auth_header(request, "X-Telegram-Bot-Api-Secret-Token")
-        if not hmac.compare_digest(supplied.encode("utf-8"), secret):
-            raise HTTPException(401, "Подлинность запроса не подтверждена")
-
-        body = await _read_body(request, settings.webhook_max_bytes)
-        update_id = _telegram_update_id(body)
-        accepted = await _store_event(
-            sessions, "telegram", update_id, "update", body, clock(), callbacks.get("telegram")
-        )
-        return _webhook_response(accepted, response)
-
-    @router.post(
-        "/webhooks/viber/{credential_id:uuid}",
-        tags=["webhooks"],
-        summary="Подтвердить доступность webhook Viber",
-    )
-    async def viber(credential_id: UUID, request: Request) -> Response:
-        signature = _auth_header(request, "X-Viber-Content-Signature")
-        body = await _read_body(request, min(settings.webhook_max_bytes, 16_384))
-        try:
-            async with sessions() as session:
-                token = await resolve_viber_webhook_token(session, credential_id)
-        except CredentialUnavailable:
-            raise HTTPException(401, "Подлинность запроса не подтверждена") from None
-        except (CredentialConfigurationError, SQLAlchemyError):
-            raise HTTPException(503, "Входящий маршрут Viber недоступен") from None
-        expected = hmac.digest(token.get_secret_value().encode(), body, "sha256").hex()
-        if not hmac.compare_digest(signature.encode(), expected.encode()):
-            raise HTTPException(401, "Подлинность запроса не подтверждена")
-        try:
-            data = json.loads(body)
-        except ValueError:
-            raise HTTPException(400, "Некорректное событие Viber") from None
-        if (
-            not isinstance(data, dict)
-            or not isinstance(data.get("event"), str)
-            or not data["event"]
-        ):
-            raise HTTPException(400, "Некорректное событие Viber")
-        # Подтверждение доступности не меняет статус публикации.
-        return Response(status_code=200)
+    for module in adapter_modules("inbound"):
+        module.register_inbound(router, sessions, settings, clock=clock, callbacks=callbacks)
 
     @router.post("/internal/tick", include_in_schema=False)
     async def tick(request: Request) -> TickResponse:
@@ -229,6 +152,8 @@ def build_inbound_router(
             await _checkpoint_tick(session, lease, progress, as_utc(clock()))
 
         try:
+            if refresh_adapters is not None:
+                refresh_adapters()
             result = await run_batch(
                 sessions,
                 job_handlers,
@@ -310,18 +235,6 @@ def _uuid_header(request: Request, name: str) -> str | None:
     except ValueError:
         return None
     return parsed if parsed == value.lower() else None
-
-
-def _telegram_update_id(body: bytes) -> str:
-    try:
-        update = json.loads(body.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise HTTPException(400, "Некорректное событие Telegram") from None
-
-    update_id = update.get("update_id") if isinstance(update, dict) else None
-    if type(update_id) is not int or not 1 <= update_id <= 2**63 - 1:
-        raise HTTPException(400, "Некорректный идентификатор события Telegram")
-    return str(update_id)
 
 
 def _verify_tick(request: Request, secret: bytes, now: datetime) -> str:

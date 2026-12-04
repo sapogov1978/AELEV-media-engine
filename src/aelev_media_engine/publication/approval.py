@@ -508,7 +508,7 @@ async def approve(
             "Тексты, источник или назначения изменились. Перечитайте предпросмотр."
         )
     if preview.blocker == "source_unavailable":
-        raise PublicationConflict("Источник недоступен или Telegram ограничивает пересылку")
+        raise PublicationConflict("Источник недоступен или ограничивает пересылку")
     if preview.blocker == "duplicate_destinations":
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     available_route_ids = {option.route_id for option in preview.available_automatic_routes}

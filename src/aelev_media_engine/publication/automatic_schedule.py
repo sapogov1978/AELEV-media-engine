@@ -1,3 +1,4 @@
+from collections.abc import Set
 from datetime import datetime
 
 from sqlalchemy import String, Uuid, case, cast, column, func, or_, select, true
@@ -72,7 +73,7 @@ async def _wake_due_deferred_deliveries(session: AsyncSession, now: datetime, li
 
 
 async def enqueue_due_automatic_deliveries(
-    session: AsyncSession, now: datetime, limit: int, *, adapter_keys: frozenset[str]
+    session: AsyncSession, now: datetime, limit: int, *, adapter_keys: Set[str]
 ) -> None:
     await _wake_due_deferred_deliveries(session, now, limit)
     targets = (

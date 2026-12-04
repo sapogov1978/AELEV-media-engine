@@ -187,7 +187,7 @@ def build_image_router(
             )
             return DraftImageChange(version=draft.version, image=image_view(attachment))
 
-    @router.post("/original", summary="Получить фото исходного сообщения Telegram")
+    @router.post("/original", summary="Получить фото исходного сообщения")
     async def import_original_image(
         draft_id: UUID, version: Version, request: Request, bearer: BearerCredentials
     ) -> DraftImageChange:

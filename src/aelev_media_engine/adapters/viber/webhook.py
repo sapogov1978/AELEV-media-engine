@@ -9,16 +9,13 @@ from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.adapters.viber.transport import ViberSetupMethod, request_viber_setup
 from aelev_media_engine.security.credentials import (
     CredentialScope,
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import (
-    ExternalRequestError,
-    ViberSetupMethod,
-    request_viber_setup,
-)
+from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.security.models import Credential
 from aelev_media_engine.source_adapters.contracts import https_url
 

@@ -5,25 +5,25 @@ from datetime import UTC, datetime
 
 import pytest
 
-from aelev_media_engine.source_adapters.contracts import (
-    AdapterResponse,
-    SourceAdapterError,
-    SourceRateLimited,
-    SourceUnavailable,
-)
-from aelev_media_engine.source_adapters.feeds import read_feed
-from aelev_media_engine.source_adapters.github import (
+from aelev_media_engine.adapters.feeds.source import read_feed
+from aelev_media_engine.adapters.github.source import (
     API_ORIGIN,
     GitHubAdapter,
     GitHubSource,
     github_changelog_push,
     github_push_identity,
 )
-from aelev_media_engine.source_adapters.pages import read_web_page
-from aelev_media_engine.source_adapters.telegram import (
+from aelev_media_engine.adapters.pages.source import read_web_page
+from aelev_media_engine.adapters.telegram.source import (
     TelegramBotChannel,
     normalize_telegram_update,
     telegram_channel_id,
+)
+from aelev_media_engine.source_adapters.contracts import (
+    AdapterResponse,
+    SourceAdapterError,
+    SourceRateLimited,
+    SourceUnavailable,
 )
 
 SHA_A = "a" * 40
