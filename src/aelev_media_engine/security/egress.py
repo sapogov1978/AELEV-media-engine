@@ -27,6 +27,7 @@ from aelev_media_engine.security.credentials import (
 
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 type TelegramMethod = Literal["getChat", "getMe", "getChatMember", "sendMessage", "sendPhoto"]
+type ViberSetupMethod = Literal["get_account_info", "set_webhook"]
 type EgressErrorCode = Literal[
     "invalid_url",
     "blocked_address",
@@ -54,6 +55,8 @@ _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _NATIVE_IPV6 = ipaddress.IPv6Network("2000::/3")
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _MAX_PUBLICATION_BYTES = 262_144
+VIBER_CHANNEL_ORIGIN = "https://chatapi.viber.com"
+_VIBER_TOKEN = re.compile(r"[A-Za-z0-9_+=/-]{20,512}")
 TELEGRAM_BOT_ORIGIN = "https://api.telegram.org"
 _TELEGRAM_SEND_METHODS = frozenset({"sendMessage", "sendPhoto"})
 _TELEGRAM_METHODS = _TELEGRAM_SEND_METHODS | {"getChat", "getMe", "getChatMember"}
@@ -665,6 +668,61 @@ async def request_telegram_bot(
         OSError,
         ValueError,
     ):
+        raise ExternalRequestError("network_failed") from None
+    finally:
+        _EXTERNAL_REQUEST.reset(log_context)
+
+
+async def request_viber_setup(
+    method: ViberSetupMethod, token: SecretStr, *, callback_url: str | None = None
+) -> ExternalResponse:
+    """Выполнить настройку канала через фиксированный адрес Viber."""
+    if method not in {"get_account_info", "set_webhook"} or (method == "set_webhook") != (
+        callback_url is not None
+    ):
+        raise ExternalRequestError("invalid_publication_request")
+    secret = token.get_secret_value()
+    if not _VIBER_TOKEN.fullmatch(secret):
+        raise ExternalRequestError("credential_unavailable")
+    endpoint = _parse_endpoint(f"{VIBER_CHANNEL_ORIGIN}/pa/{method}")
+    payload = {"auth_token": secret}
+    if callback_url is not None:
+        payload["url"] = callback_url
+    content = json.dumps(payload, separators=(",", ":")).encode()
+    if len(content) > _MAX_PUBLICATION_BYTES:
+        raise ExternalRequestError("invalid_publication_request")
+    types = frozenset({"application/json"})
+    headers = {
+        **_request_headers(None, types),
+        "host": endpoint.authority,
+        "content-type": "application/json",
+        "content-length": str(len(content)),
+    }
+    log_context = _EXTERNAL_REQUEST.set(True)
+    try:
+        async with asyncio.timeout(10):
+            addresses = await _addresses(endpoint)
+            async with _pinned_exchange(
+                endpoint,
+                addresses,
+                ssl_context=httpcore.default_ssl_context(),
+                method="POST",
+                url=endpoint.url,
+                headers=headers,
+                content=content,
+                timeout_seconds=10,
+            ) as response:
+                if response.status in _REDIRECTS:
+                    raise ExternalRequestError("too_many_redirects")
+                result = await _read_response(response, endpoint, types, 131_072)
+                if secret.encode("ascii") in result.body:
+                    raise ExternalRequestError("unsupported_response")
+                return ExternalResponse(
+                    result.status_code, result.content_type, {}, result.body, result.url
+                )
+    except (TimeoutError, httpcore.TimeoutException):
+        raise ExternalRequestError("timeout") from None
+    except (httpcore.NetworkError, httpcore.ProtocolError, OSError, ValueError):
         raise ExternalRequestError("network_failed") from None
     finally:
         _EXTERNAL_REQUEST.reset(log_context)

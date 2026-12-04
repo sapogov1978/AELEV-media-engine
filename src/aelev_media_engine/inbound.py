@@ -24,7 +24,12 @@ from starlette.requests import ClientDisconnect
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
+from aelev_media_engine.publication.viber_webhook import resolve_viber_webhook_token
 from aelev_media_engine.scheduling import schedule_for
+from aelev_media_engine.security.credentials import (
+    CredentialConfigurationError,
+    CredentialUnavailable,
+)
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
 TELEGRAM_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -166,6 +171,37 @@ def build_inbound_router(
             sessions, "telegram", update_id, "update", body, clock(), callbacks.get("telegram")
         )
         return _webhook_response(accepted, response)
+
+    @router.post(
+        "/webhooks/viber/{credential_id:uuid}",
+        tags=["webhooks"],
+        summary="Подтвердить доступность webhook Viber",
+    )
+    async def viber(credential_id: UUID, request: Request) -> Response:
+        signature = _auth_header(request, "X-Viber-Content-Signature")
+        body = await _read_body(request, min(settings.webhook_max_bytes, 16_384))
+        try:
+            async with sessions() as session:
+                token = await resolve_viber_webhook_token(session, credential_id)
+        except CredentialUnavailable:
+            raise HTTPException(401, "Подлинность запроса не подтверждена") from None
+        except (CredentialConfigurationError, SQLAlchemyError):
+            raise HTTPException(503, "Входящий маршрут Viber недоступен") from None
+        expected = hmac.digest(token.get_secret_value().encode(), body, "sha256").hex()
+        if not hmac.compare_digest(signature.encode(), expected.encode()):
+            raise HTTPException(401, "Подлинность запроса не подтверждена")
+        try:
+            data = json.loads(body)
+        except ValueError:
+            raise HTTPException(400, "Некорректное событие Viber") from None
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("event"), str)
+            or not data["event"]
+        ):
+            raise HTTPException(400, "Некорректное событие Viber")
+        # Подтверждение доступности не меняет статус публикации.
+        return Response(status_code=200)
 
     @router.post("/internal/tick", include_in_schema=False)
     async def tick(request: Request) -> TickResponse:

@@ -51,6 +51,7 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
     assert paths["/readyz"]["get"]["tags"] == ["default"]
     assert paths["/webhooks/github"]["post"]["tags"] == ["webhooks"]
     assert paths["/webhooks/telegram"]["post"]["tags"] == ["webhooks"]
+    assert paths["/webhooks/viber/{credential_id}"]["post"]["tags"] == ["webhooks"]
     for path, methods in paths.items():
         for operation in methods.values():
             tags = operation["tags"]

@@ -100,6 +100,23 @@ uv run --locked python -m aelev_media_engine connect-telegram https://t.me/aelev
 
 Ручной выпуск использует тот же формат одного поста. Бот редакции принимает пересылки для подготовки материала. [Формат выпуска](adr/20261204-0020-telegram-external-post-with-link.md)
 
+### Настройка webhook Viber
+
+Команда `connect-viber-webhook` проверяет название канала и роль отправителя через `get_account_info`. Она сохраняет токен канала в хранилище секретов и регистрирует webhook на HTTPS-адресе Media Engine. Повтор команды с тем же токеном использует прежнюю запись. [Viber Channels Post API](https://developers.viber.com/docs/tools/channels-post-api/)
+
+Включите в окружение команды подключение к базе и ключи хранилища приложения. Укажите имя канала из Viber. Укажите логин редактора, который может управлять площадками.
+
+При запуске команда запросит токен в скрытом приглашении. Если токен уже есть в игнорируемом файле `.env.viber-test`, передайте файл через `uv run --env-file .env.viber-test`. Переменная для команды имеет имя `AELEV_MEDIA_VIBER_CHANNEL_TOKEN`. [Ключи хранилища](development.md#учётные-записи-и-входящие-события-sec-02)
+
+```sh
+uv run --locked python -m aelev_media_engine connect-viber-webhook \
+  --origin https://aelev-media-engine.onrender.com \
+  --channel-name 'Aelev test channel' \
+  --editor editor
+```
+
+Запустите команду после выкладки обработчика `POST /webhooks/viber/{credential_id}`. Обработчик проверяет HMAC подпись по телу запроса и токену канала. Он отвечает HTTP `200` на достоверный запрос. Этот ответ подтверждает доступность webhook. Перед приёмкой отправки отдельно согласуйте контрольный пост. [Подпись Viber](https://developers.viber.com/docs/api/rest-bot-api/#callbacks), [проверка канала](integration-qualification.md#канал-viber-для-int-04)
+
 ## Развёртывание и бесплатные лимиты
 
 Обязательное приложение размещается на бесплатном Render Web Service. Render останавливает бесплатный веб-сервис через 15 минут без входящего трафика, а бесплатные базы Render Postgres истекают через 30 дней. Данные и таймеры поэтому выносятся за пределы этого экземпляра. Плановое обращение к защищённой точке входа запускает обработку реальных задач. В приёмке измеряется холодный старт и учитываются лимиты сети, процесса и бюджета. [Условия бесплатного Render](https://render.com/docs/free), [описание Blueprint](https://render.com/docs/blueprint-spec)
