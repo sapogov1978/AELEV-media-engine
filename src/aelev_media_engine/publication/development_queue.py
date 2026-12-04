@@ -23,7 +23,6 @@ from aelev_media_engine.sources.schemas import SourceOperation
 from aelev_media_engine.sources.service import (
     active_development_sources,
     current_development_revisions,
-    development_history_ready,
     lock_development_selection,
 )
 
@@ -127,14 +126,16 @@ async def reserve_development_release(
         if existing.draft_id != draft.id:
             raise PublicationConflict("Эта запись ченджлога уже вошла в другой выпуск")
         return utc_now()
-    if not development_history_ready(sources):
-        raise PublicationDeferred("Дождитесь завершения первичного импорта всех пяти репозиториев")
-
     revision = await session.get(SourceRevision, draft.source_revision_id)
     if revision is None or revision.published_at is None:
         raise PublicationConflict("Для новости требуется датированная запись ченджлога")
-    if revision.source_id not in {source.id for source in sources}:
+    source = next((source for source in sources if source.id == revision.source_id), None)
+    if source is None:
         raise PublicationConflict("Источник новости отсутствует в очереди разработки")
+    if source.initial_completed_at is None:
+        raise PublicationDeferred(
+            "Дождитесь завершения первичного импорта репозитория этой новости"
+        )
     now = utc_now()
     if revision.published_at > now:
         raise PublicationDeferred("Время события ченджлога ещё не наступило")
