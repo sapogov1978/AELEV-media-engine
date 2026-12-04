@@ -30,6 +30,7 @@ from aelev_media_engine.publication.control_route_schemas import (
 )
 from aelev_media_engine.publication.control_routes import (
     approve_control_route,
+    list_current_control_routes,
     read_control_approval,
     read_control_route,
     revoke_control_approval,
@@ -60,6 +61,10 @@ from aelev_media_engine.publication.registry import (
     create_platform,
     list_platforms,
     update_platform,
+)
+from aelev_media_engine.publication.route_preparation import (
+    ConfiguredRoute,
+    prepare_configured_routes,
 )
 from aelev_media_engine.publication.schemas import (
     AccountURL,
@@ -114,8 +119,10 @@ def build_publication_router(
     control_adapter_keys: frozenset[str] = frozenset(),
     automatic_adapter_keys: frozenset[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
+    configured_routes: Mapping[str, ConfiguredRoute] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
+    routes = configured_routes or {}
     evidence_adapter_keys = frozenset(
         key
         for key, adapter in (automatic_adapters or {}).items()
@@ -190,7 +197,9 @@ def build_publication_router(
             data = await read_json_request(
                 request, PlatformInput, invalid_detail="Проверьте адреса и языки назначений"
             )
-            return PlatformView.model_validate(await create_platform(session, principal, data))
+            platform = await create_platform(session, principal, data)
+            await prepare_configured_routes(session, platform, routes)
+            return PlatformView.model_validate(platform)
 
     @router.put(
         "/channels/{platform_id:uuid}",
@@ -212,9 +221,21 @@ def build_publication_router(
             data = await read_json_request(
                 request, PlatformUpdate, invalid_detail="Проверьте настройки площадки"
             )
-            return PlatformView.model_validate(
-                await update_platform(session, principal, platform_id, data)
-            )
+            platform = await update_platform(session, principal, platform_id, data)
+            await prepare_configured_routes(session, platform, routes)
+            return PlatformView.model_validate(platform)
+
+    @router.get(
+        "/channels/{platform_id:uuid}/control-routes",
+        tags=["channels"],
+        summary="Маршруты площадки для контрольной публикации",
+        description="Показывает текущие маршруты по языкам и результат проверки.",
+    )
+    async def platform_routes(
+        request: Request, bearer: BearerCredentials, platform_id: UUID
+    ) -> list[ControlRouteView]:
+        async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (session, principal):
+            return await list_current_control_routes(session, principal, platform_id)
 
     @router.get(
         "/channels/control-routes/{route_id:uuid}",

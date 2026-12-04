@@ -109,6 +109,7 @@ def create_app(
             control_adapter_keys=publication.control_adapter_keys,
             automatic_adapter_keys=publication.automatic_adapter_keys,
             automatic_adapters=publication.automatic_adapters,
+            configured_routes=publication.configured_routes,
         )
     )
     app.include_router(build_image_router(sessions, image_storage or configured_storage))

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import escape
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -26,7 +26,6 @@ from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import telegram_post, telegram_publisher
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
-from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.publication.telegram_publisher import TelegramAccount
 from aelev_media_engine.security.credentials import CredentialVault
@@ -137,7 +136,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         data = _platform("Тестовый Telegram", "telegram")
         for destination in data["destinations"]:
             if destination["language"] == "ru":
-                destination["url"] = _CHANNEL
+                destination["url"] = "https://t.me/AELEV_Channel"
             else:
                 destination["enabled"] = False
                 del destination["url"]
@@ -145,16 +144,21 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         target_id = next(
             target["id"] for target in platform["destinations"] if target["language"] == "ru"
         )
-        async with database_sessions.begin() as session:
-            route = await propose_control_route(
-                session,
-                UUID(target_id),
-                adapter_key="telegram",
-                credential_ref=str(credential_id),
-                now=utc_now(),
-                expected_destination_url=_CHANNEL,
-            )
-        route_path = f"/api/v1/channels/control-routes/{route.id}"
+        unmatched = await _register(client, _platform("Ручной выпуск", "manual-only"))
+        assert (await client.get(f"/api/v1/channels/{unmatched['id']}/control-routes")).json() == []
+        platform_path = f"/api/v1/channels/{platform['id']}"
+        routes_path = f"{platform_path}/control-routes"
+        [route] = (await client.get(routes_path)).json()
+        assert route["destination_id"] == target_id and route["qualified_at"] is None
+        saved = await client.put(
+            platform_path,
+            headers=csrf(client),
+            json={**data, "expected_version": platform["version"]},
+        )
+        assert saved.status_code == 200, saved.text
+        assert (await client.get(routes_path)).json() == [route]
+        assert bot.await_count == 0
+        route_path = f"/api/v1/channels/control-routes/{route['id']}"
         preview = (await client.get(route_path)).json()
         approved = await client.post(
             route_path + "/approvals",
@@ -223,7 +227,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
             json={
                 "expected_version": 0,
                 "platform_names": [platform["name"]],
-                "automatic_routes": {target_id: str(route.id)},
+                "automatic_routes": {target_id: route["id"]},
             },
         )
         assert selection.status_code == 200, selection.text
