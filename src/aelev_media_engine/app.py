@@ -22,6 +22,7 @@ from aelev_media_engine.editorial.image_storage import (
     S3ImageStorage,
 )
 from aelev_media_engine.editorial.review_api import build_review_router
+from aelev_media_engine.editorial.tags import build_tags_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
 from aelev_media_engine.publication.api import build_publication_router
@@ -86,6 +87,7 @@ def create_app(
                 "name": "content",
                 "description": "Приём материалов, языковые версии и редакторская проверка.",
             },
+            {"name": "tags", "description": "Реестр хештегов публикаций."},
             {"name": "channels", "description": "Площадки и адреса на трёх языках."},
             {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
             {
@@ -99,6 +101,7 @@ def create_app(
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_development_news_router(sessions))
     app.include_router(build_editorial_router(sessions))
+    app.include_router(build_tags_router(sessions))
     app.include_router(build_review_router(sessions))
     app.include_router(
         build_publication_router(

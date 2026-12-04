@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import get_preview
+from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.models import DELIVERY_CONTROL_ID, PublicationDeliveryControl
 from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
 from aelev_media_engine.publication.schemas import (
@@ -92,7 +93,7 @@ def manual_material(
         destination_url=target.url,
         language=target.language,
         title=localized.title,
-        text=localized.text,
+        text=append_publication_tags(localized.text, preview.tags),
         image=preview.image,
         source_url=source_url,
     )

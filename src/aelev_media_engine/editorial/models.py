@@ -15,6 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy import text as sql_text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
@@ -46,11 +47,23 @@ _KIND_TYPE = Enum(
 )
 
 
+class EditorialTag(Base):
+    __tablename__ = "editorial_tags"
+    __table_args__ = (UniqueConstraint("name_key", name="uq_editorial_tags_name_key"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(65))
+    name_key: Mapped[str] = mapped_column(String(192))
+
+
 class Draft(Base):
     __tablename__ = "editorial_drafts"
     __table_args__ = (
         UniqueConstraint("owner_id", "request_id", name="uq_editorial_drafts_request"),
         CheckConstraint("version > 0", name="ck_editorial_drafts_version"),
+        CheckConstraint(
+            "jsonb_array_length(tags) IN (0, 2, 3)", name="ck_editorial_drafts_tag_count"
+        ),
         CheckConstraint(
             "octet_length(request_fingerprint) = 32", name="ck_editorial_drafts_fingerprint"
         ),
@@ -79,6 +92,7 @@ class Draft(Base):
     kind: Mapped[MaterialKind] = mapped_column(_KIND_TYPE)
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
     version: Mapped[int]
+    tags: Mapped[list[str]] = mapped_column(JSONB, server_default=sql_text("'[]'::jsonb"))
     source_revision_id: Mapped[UUID | None] = mapped_column(ForeignKey("source_revisions.id"))
     source_url: Mapped[str | None] = mapped_column(String(2048))
     source_name: Mapped[str | None] = mapped_column(String(300))

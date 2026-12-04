@@ -17,6 +17,7 @@ from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import read_image
 from aelev_media_engine.editorial.models import DraftImage
+from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
@@ -121,7 +122,9 @@ def _publication_text(request: TelegramRequest) -> str | None:
         return None
     parts = [value for value in (request.title, request.text) if value is not None]
     limit = 4096
+    tags: tuple[str, ...] = ()
     if isinstance(request, AutomaticDeliveryRequest):
+        tags = request.tags
         if request.source_attribution == "forward":
             return None
         if request.image is not None:
@@ -130,7 +133,7 @@ def _publication_text(request: TelegramRequest) -> str | None:
             parts.append(request.source_url)
         if request.editorial_tag is not None:
             parts.append(request.editorial_tag)
-    text = "\n\n".join(parts)
+    text = append_publication_tags("\n\n".join(parts), tags)
     if any(char in text for char in ("\r", "\x00")) or text != text.strip():
         return None
     try:

@@ -12,6 +12,7 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
@@ -84,14 +85,16 @@ def _public_text(request: MastodonRequest) -> str | None:
     if not request.text.strip():
         return None
     parts = [part for part in (request.title, request.text) if part is not None]
+    tags: tuple[str, ...] = ()
     if not isinstance(request, ControlDeliveryRequest):
+        tags = request.tags
         if request.image is not None or request.editorial_tag is not None:
             return None
         if request.source_attribution == "link" and request.source_url:
             parts.append(request.source_url)
         elif request.source_attribution is not None or request.source_url is not None:
             return None
-    value = "\n\n".join(parts)
+    value = append_publication_tags("\n\n".join(parts), tags)
     if "\x00" in value or "\r" in value or value != value.strip():
         return None
     return value

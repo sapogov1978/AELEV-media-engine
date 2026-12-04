@@ -22,6 +22,7 @@ class AutomaticDeliveryRequest:
     source_url: str | None = None
     source_attribution: Literal["link", "forward"] | None = None
     editorial_tag: str | None = None
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
