@@ -284,14 +284,17 @@ async def test_media_plan_keeps_one_destination_when_an_account_is_added_under_a
     assert shown["state"] == "published" and shown["publication_url"] == published_url
 
 
+@pytest.mark.parametrize("overdue", [False, True], ids=["future", "overdue"])
 async def test_media_plan_places_new_destinations_on_the_new_schedule_after_restart(
     editorial_client: AsyncClient,
     database_sessions: Sessions,
     migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    overdue: bool,
 ) -> None:
-    now = datetime(2026, 12, 4, 9, tzinfo=UTC)
-    planned_time = now + timedelta(days=1)
+    first_release_time = datetime(2026, 12, 4, 9, tzinfo=UTC)
+    now = first_release_time
+    planned_time = first_release_time + timedelta(days=-1 if overdue else 1)
 
     def fixed_clock() -> datetime:
         return now
@@ -343,8 +346,9 @@ async def test_media_plan_places_new_destinations_on_the_new_schedule_after_rest
 
     alternate_path = await schedule(first_draft, alternate["name"], 1, planned_time)
     second_path = await schedule(second_draft, original["name"], 0, planned_time)
-    before_due = await client.post(alternate_path, headers=csrf(client))
-    assert before_due.status_code == 409, before_due.text
+    if not overdue:
+        before_due = await client.post(alternate_path, headers=csrf(client))
+        assert before_due.status_code == 409, before_due.text
 
     restarted = create_app(migrated_schema)
     async with (
@@ -354,33 +358,42 @@ async def test_media_plan_places_new_destinations_on_the_new_schedule_after_rest
         ) as reopened,
     ):
         await login(reopened, "owner", _OWNER_PASSWORD)
-        plan_url = f"{_PLAN}?start_date=2026-12-04"
+        plan_url = f"{_PLAN}?start_date=2026-12-03"
         response = await reopened.get(plan_url)
         assert response.status_code == 200, response.text
-        first_day, second_day, *_ = response.json()["days"]
-        [historic] = first_day["entries"]
+        days = {day["date"]: day["entries"] for day in response.json()["days"]}
+        [historic] = days["2026-12-04"]
         assert historic["draft_id"] == first_draft and historic["timing"] == "started"
         assert [
             (target["platform"], target["state"], target["publication_url"])
             for target in historic["destinations"]
         ] == [(original["name"], "published", public_url)]
-        scheduled = {entry["draft_id"]: entry for entry in second_day["entries"]}
+        assert historic["destinations"][0]["title"] == "Заголовок"
+        scheduled = {entry["draft_id"]: entry for entry in days[planned_time.date().isoformat()]}
         assert set(scheduled) == {first_draft, second_draft}
         for draft_id, platform in ((first_draft, alternate), (second_draft, original)):
             entry = scheduled[draft_id]
             assert entry["timing"] == "scheduled"
-            assert entry["scheduled_at"] == "2026-12-05T09:00:00Z"
+            assert entry["scheduled_at"] == planned_time.isoformat().replace("+00:00", "Z")
             assert entry["started_at"] is None
             assert {target["platform"] for target in entry["destinations"]} == {platform["name"]}
 
-        now = planned_time + timedelta(hours=2)
+        now = first_release_time + timedelta(days=1, hours=2)
         for path in (alternate_path, second_path):
             started = await reopened.post(path, headers=csrf(reopened))
             assert started.status_code == 200, started.text
-        first_day, second_day, *_ = (await reopened.get(plan_url)).json()["days"]
-        assert first_day["entries"] == [historic]
-        assert {entry["draft_id"] for entry in second_day["entries"]} == {first_draft, second_draft}
-        assert {entry["timing"] for entry in second_day["entries"]} == {"started"}
+        days = {
+            day["date"]: day["entries"] for day in (await reopened.get(plan_url)).json()["days"]
+        }
+        assert days["2026-12-04"] == [historic]
+        released = days["2026-12-05"]
+        assert len(released) == 2
+        assert {entry["draft_id"] for entry in released} == {first_draft, second_draft}
+        assert {entry["timing"] for entry in released} == {"started"}
+        for entry in released:
+            platform = alternate if entry["draft_id"] == first_draft else original
+            assert {target["platform"] for target in entry["destinations"]} == {platform["name"]}
+            assert {target["state"] for target in entry["destinations"]} == {"started", "pending"}
 
 
 async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(

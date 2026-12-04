@@ -257,7 +257,7 @@ async def _entries(
     paused: bool,
     automatic_adapter_keys: Set[str],
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
-) -> list[PlanEntry]:
+) -> list[tuple[PlanEntry, datetime | None]]:
     rows = (
         await session.execute(
             select(
@@ -316,9 +316,8 @@ async def _entries(
     titles = {revision_id: title for revision_id, title in revisions}
     entries = []
     for draft, schedule, development_start, external_start in rows:
-        targets = _destinations(
-            approvals[schedule.approval_id], results[draft.id], approvals, titles
-        )
+        deliveries = results[draft.id]
+        targets = _destinations(approvals[schedule.approval_id], deliveries, approvals, titles)
         started_at = _instant(development_start or external_start)
         if started_at is None:
             started_at = min(
@@ -357,20 +356,27 @@ async def _entries(
                 blocker = "approval_stale"
             if blocker is None and paused:
                 blocker = "paused"
-        entries.append(
-            PlanEntry(
-                draft_id=draft.id,
-                kind=draft.kind,
-                approval_id=schedule.approval_id,
-                started_at=started_at,
-                scheduled_at=_instant(schedule.scheduled_at),
-                source_revision_id=draft.source_revision_id,
-                source_published_at=_instant(draft.published_at),
-                expires_at=external_expires_at(draft.kind, draft.published_at),
-                blocker=blocker,
-                destinations=targets,
-            )
+        scheduled_start = min(
+            (
+                delivery.started_at
+                for (approval_id, _, _), delivery in deliveries.items()
+                if approval_id == schedule.approval_id and delivery.started_at is not None
+            ),
+            default=None,
         )
+        entry = PlanEntry(
+            draft_id=draft.id,
+            kind=draft.kind,
+            approval_id=schedule.approval_id,
+            started_at=started_at,
+            scheduled_at=_instant(schedule.scheduled_at),
+            source_revision_id=draft.source_revision_id,
+            source_published_at=_instant(draft.published_at),
+            expires_at=external_expires_at(draft.kind, draft.published_at),
+            blocker=blocker,
+            destinations=targets,
+        )
+        entries.append((entry, scheduled_start))
     return entries
 
 
@@ -423,22 +429,15 @@ def _place_started(
     days: dict[date, PlanDay],
     calendar: _Calendar,
     unscheduled: list[PlanEntry],
+    *,
+    scheduled_start: datetime | None,
 ) -> None:
     assert entry.started_at is not None
     first_day = calendar.day_of(entry.started_at)
     groups: dict[date, list[PlanDestination]] = defaultdict(list)
     ongoing = []
     scheduled = []
-    pending_start: datetime | None = entry.started_at
-    if (scheduled_at := entry.scheduled_at) is not None and scheduled_at > entry.started_at:
-        pending_start = min(
-            (
-                target.started_at
-                for target in entry.destinations
-                if target.started_at is not None and target.started_at >= scheduled_at
-            ),
-            default=None,
-        )
+    pending_start = entry.started_at if entry.scheduled_at is None else scheduled_start
     for target in entry.destinations:
         instant = target.started_at or pending_start
         if instant is None:
@@ -533,9 +532,9 @@ async def read_media_plan(
     unscheduled: list[PlanEntry] = []
     development: dict[UUID, PlanEntry] = {}
     external = []
-    for entry in entries:
+    for entry, scheduled_start in entries:
         if entry.started_at is not None:
-            _place_started(entry, days, calendar, unscheduled)
+            _place_started(entry, days, calendar, unscheduled, scheduled_start=scheduled_start)
             continue
         if entry.scheduled_at is not None:
             _place_scheduled(entry, days, calendar, unscheduled)
