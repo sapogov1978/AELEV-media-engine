@@ -1,16 +1,22 @@
-"""Выпуск и независимая сверка текстового поста в публичном канале Telegram."""
+"""Выпуск и независимая сверка поста в публичном канале Telegram."""
 
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from io import BytesIO
 from uuid import UUID
 
+from PIL import Image
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.image_api import DraftImageView, image_view
+from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
+from aelev_media_engine.editorial.images import read_image
+from aelev_media_engine.editorial.models import DraftImage
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
@@ -27,7 +33,7 @@ from aelev_media_engine.security.credentials import (
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import CredentialReference
+from aelev_media_engine.security.egress import CredentialReference, TelegramPhoto
 from aelev_media_engine.source_adapters.telegram import canonical_telegram_channel_url
 
 TELEGRAM_ADAPTER_KEY = "telegram"
@@ -114,9 +120,12 @@ def _publication_text(request: TelegramRequest) -> str | None:
     if not request.text.strip():
         return None
     parts = [value for value in (request.title, request.text) if value is not None]
+    limit = 4096
     if isinstance(request, AutomaticDeliveryRequest):
-        if request.image is not None or request.source_attribution == "forward":
+        if request.source_attribution == "forward":
             return None
+        if request.image is not None:
+            limit = 1024
         if request.source_url is not None:
             parts.append(request.source_url)
         if request.editorial_tag is not None:
@@ -128,7 +137,7 @@ def _publication_text(request: TelegramRequest) -> str | None:
         size = len(text.encode("utf-16-le"))
     except UnicodeEncodeError:
         return None
-    if size > 2 * 4096:
+    if size > 2 * limit:
         return None
     return text
 
@@ -164,7 +173,9 @@ class TelegramPublisher:
         account: TelegramAccount,
         vault: CredentialVault,
         sessions: async_sessionmaker[AsyncSession],
+        image_storage: ImageStorage | None = None,
     ) -> None:
+        self._image_storage = image_storage
         self._account = account
         self._vault = vault
         self._sessions = sessions
@@ -177,7 +188,11 @@ class TelegramPublisher:
         )
 
     def supports_content(self, request: TelegramRequest) -> bool:
-        return _publication_text(request) is not None
+        return _publication_text(request) is not None and (
+            not isinstance(request, AutomaticDeliveryRequest)
+            or request.image is None
+            or self._image_storage is not None
+        )
 
     async def _call(
         self,
@@ -186,6 +201,7 @@ class TelegramPublisher:
         parameters: Mapping[str, object],
         *,
         attempt_id: UUID | None = None,
+        photo: TelegramPhoto | None = None,
     ) -> dict[str, object] | None:
         return await call_telegram_bot(
             method,
@@ -195,6 +211,7 @@ class TelegramPublisher:
             vault=self._vault,
             sessions=self._sessions,
             attempt_id=attempt_id,
+            photo=photo,
         )
 
     async def _verified_credential(self) -> CredentialReference | None:
@@ -213,6 +230,23 @@ class TelegramPublisher:
             return None
         return credential
 
+    async def _read_photo(self, image: DraftImageView) -> TelegramPhoto | None:
+        if self._image_storage is None:
+            return None
+        try:
+            async with self._sessions() as session:
+                attachment = await session.get(DraftImage, image.id)
+            if attachment is None or image_view(attachment) != image:
+                return None
+            content = await read_image(self._image_storage, attachment)
+            with Image.open(BytesIO(content), formats=("PNG", "JPEG")) as photo:
+                width, height = photo.size
+        except (SQLAlchemyError, ImageStorageUnavailable, OSError, Image.DecompressionBombError):
+            return None
+        if width + height > 10_000 or max(width, height) > 20 * min(width, height):
+            return None
+        return TelegramPhoto(image.media_type, content)
+
     async def publish(self, request: TelegramRequest) -> ControlObservation:
         text = _publication_text(request)
         if text is None or not self.permits_target(request):
@@ -220,22 +254,46 @@ class TelegramPublisher:
         credential = await self._verified_credential()
         if credential is None:
             return _unknown(request)
-        result = await self._call(
-            credential,
-            "sendMessage",
-            {
-                "chat_id": self._account.chat_id,
-                "text": text,
-                "link_preview_options": {"is_disabled": True},
-            },
-            attempt_id=request.attempt_id,
-        )
+        image = request.image if isinstance(request, AutomaticDeliveryRequest) else None
+        if image is None:
+            result = await self._call(
+                credential,
+                "sendMessage",
+                {
+                    "chat_id": self._account.chat_id,
+                    "text": text,
+                    "link_preview_options": {"is_disabled": True},
+                },
+                attempt_id=request.attempt_id,
+            )
+            content_key = "text"
+        else:
+            photo = await self._read_photo(image)
+            if photo is None:
+                return _unknown(request)
+            result = await self._call(
+                credential,
+                "sendPhoto",
+                {"chat_id": self._account.chat_id, "caption": text},
+                attempt_id=request.attempt_id,
+                photo=photo,
+            )
+            content_key = "caption"
         if (
             result is None
-            or result.get("text") != text
+            or result.get(content_key) != text
             or _channel(result.get("chat"), self._account.username) != self._account.chat_id
         ):
             return _unknown(request)
+        if image is not None:
+            variants = result.get("photo")
+            if not isinstance(variants, list) or not any(
+                isinstance(variant, dict)
+                and isinstance(variant.get("file_unique_id"), str)
+                and variant["file_unique_id"]
+                for variant in variants
+            ):
+                return _unknown(request)
         message_id, date = _message_id(result.get("message_id")), result.get("date")
         if message_id is None or type(date) is not int or not 0 < date <= _MAX_DATE:
             return _unknown(request)
@@ -260,6 +318,9 @@ class TelegramPublisher:
     async def verify_publication_url(
         self, request: AutomaticDeliveryRequest, publication_url: str, *, reserved_at: datetime
     ) -> ControlObservation:
+        if request.image is not None:
+            # Публичная ссылка без квитанции Bot API не подтверждает согласованный файл.
+            return _unknown(request)
         match = _PUBLIC_POST_URL.fullmatch(publication_url)
         if (
             match is None
@@ -286,7 +347,13 @@ class TelegramPublisher:
         if await self._verified_credential() is None:
             return _unknown(request)
         post = await read_telegram_post(self._account.username, message_id)
-        if post is None or post.text != text or not from_time <= post.published_at <= to_time:
+        expects_photo = isinstance(request, AutomaticDeliveryRequest) and request.image is not None
+        if (
+            post is None
+            or post.text != text
+            or post.has_photo != expects_photo
+            or not from_time <= post.published_at <= to_time
+        ):
             return _unknown(request)
         return ControlObservation(
             attempt_id=request.attempt_id,

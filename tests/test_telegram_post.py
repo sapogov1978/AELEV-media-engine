@@ -78,6 +78,30 @@ async def test_reads_exact_widget_text_without_fetching_embedded_links(
     )
 
 
+async def test_reads_photo_caption_with_link_in_the_expected_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    photo = (
+        f'<a class="tgme_widget_message_photo_wrap" href="{_URL}">'
+        '<div class="tgme_widget_message_photo"></div></a>'
+    )
+    html = _widget(
+        'Подпись<br><br><a href="https://public.example/">https://public.example/</a>',
+        additional=photo,
+    )
+    request = AsyncMock(
+        side_effect=[_reply(html), _reply(html.replace(f'href="{_URL}"', 'href="/wrong"'))]
+    )
+    monkeypatch.setattr(telegram_post, "request_external", request)
+    post = await read_telegram_post("aelev_news", 42)
+    assert post == TelegramPublicPost(
+        "Подпись\n\nhttps://public.example/",
+        datetime(2026, 12, 4, 9, 5, 9, tzinfo=UTC),
+        has_photo=True,
+    )
+    assert await read_telegram_post("aelev_news", 42) is None
+
+
 @pytest.mark.parametrize(
     "html",
     [

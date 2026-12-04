@@ -14,6 +14,7 @@ from aelev_media_engine.security.egress import TELEGRAM_BOT_ORIGIN as TELEGRAM_B
 from aelev_media_engine.security.egress import (
     CredentialReference,
     ExternalRequestError,
+    TelegramPhoto,
     request_telegram_bot,
 )
 from aelev_media_engine.security.egress import TelegramMethod as TelegramMethod
@@ -29,6 +30,7 @@ async def call_telegram_bot(
     sessions: async_sessionmaker[AsyncSession] | None = None,
     setup_token: SecretStr | None = None,
     attempt_id: UUID | None = None,
+    photo: TelegramPhoto | None = None,
 ) -> dict[str, object] | None:
     try:
         content = json.dumps(dict(parameters), ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -41,6 +43,7 @@ async def call_telegram_bot(
             credential_sessions=sessions,
             setup_token=setup_token,
             attempt_id=attempt_id,
+            photo=photo,
         )
         if not 200 <= response.status_code < 300:
             return None
