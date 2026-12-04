@@ -12,6 +12,12 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.editorial.queues import (
+    DevelopmentQueue,
+    ExternalQueue,
+    read_development_queue,
+    read_external_queue,
+)
 from aelev_media_engine.editorial.selection_models import CandidateDecision
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TITLE,
@@ -289,6 +295,34 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 ),
             )
             return await _draft_view(session, draft)
+
+    @router.get(
+        "/development",
+        summary="Очередь новостей разработки",
+        description="Показывает ход подготовки, порядок выпуска и первую запись в очереди.",
+    )
+    async def development_queue(
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> DevelopmentQueue:
+        async with actor(request, bearer) as (session, principal):
+            return await read_development_queue(session, principal, limit=limit, offset=offset)
+
+    @router.get(
+        "/external",
+        summary="Очередь внешних материалов",
+        description="Показывает кандидатов, черновики, срок актуальности и суточный лимит.",
+    )
+    async def external_queue(
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> ExternalQueue:
+        async with actor(request, bearer) as (session, principal):
+            return await read_external_queue(session, principal, limit=limit, offset=offset)
 
     @router.get("/inbox", summary="Кандидаты из источников")
     async def inbox(

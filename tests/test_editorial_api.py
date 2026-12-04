@@ -319,6 +319,17 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     )
     assert reused.status_code == 409
     assert (await client.get(_CONTENT + "/inbox")).json()[0]["id"] == development_id
+    queue = await client.get(_CONTENT + "/external")
+    assert queue.status_code == 200
+    [unavailable] = queue.json()["items"]
+    assert (unavailable["draft_id"], unavailable["state"]) == (
+        from_external.json()["id"],
+        "source_unavailable",
+    )
+    assert all(
+        unavailable[field] is None
+        for field in ("source_revision_id", "url", "source_name", "published_at")
+    )
     retained = await client.get(f"{_CONTENT}/{UUID(from_external.json()['id'])}")
     assert (
         retained.status_code == 200 and retained.json()["revisions"][0]["text"] == editorial["text"]
