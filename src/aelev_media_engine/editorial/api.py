@@ -82,6 +82,7 @@ class TextInput(BaseModel):
 
 
 class ExternalInput(TextInput):
+    text: DraftText = Field(description="Комментарий о том, что в материале стоит внимания.")
     url: WebURL
     source_name: Label | None = None
     published_at: AwareDatetime | None = None
@@ -150,7 +151,7 @@ class InboxItem(BaseModel):
     expires_at: datetime | None
     can_forward: bool
     selection_reason: str | None = Field(
-        description="Почему автоматический отбор показал материал в редакционной очереди."
+        description="Причина рекомендации. Показывает, что читатель может узнать из материала."
     )
     candidate_status: Literal["pending", "accepted"] | None = Field(
         description="Ожидается решение редактора или подготовка разрешена."
@@ -274,7 +275,23 @@ def build_editorial_router(
         "/external",
         status_code=201,
         summary="Добавить ссылку с комментарием",
-        openapi_extra=json_request_body(ExternalInput),
+        openapi_extra=json_request_body(
+            ExternalInput,
+            examples={
+                "recommendation": {
+                    "summary": "Рекомендация по теме редакции",
+                    "value": {
+                        "url": "https://example.org/order-book-replay",
+                        "language": "ru",
+                        "title": "Как проверить симулятор биржевого стакана",
+                        "text": (
+                            "Разбор пригодится тем, кто проверяет стратегии на истории. "
+                            "Автор показывает, как порядок заявок влияет на результат теста."
+                        ),
+                    },
+                }
+            },
+        ),
     )
     async def editor_link(
         request: Request, bearer: BearerCredentials, request_key: RequestKey = None
@@ -374,7 +391,8 @@ def build_editorial_router(
         summary="Подготовить черновик по материалу из источника",
         description=(
             "Редактор утверждает отобранный материал перед подготовкой. "
-            "Пост по внешнему материалу содержит комментарий редактора и ссылку на оригинал."
+            "Для внешнего материала объясните, что в нём стоит внимания читателя. "
+            "Приложение добавляет ссылку на оригинал."
         ),
         openapi_extra=json_request_body(FromSourceInput),
     )
