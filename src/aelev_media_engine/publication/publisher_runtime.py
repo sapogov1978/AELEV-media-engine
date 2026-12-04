@@ -1,12 +1,17 @@
+import asyncio
 import logging
-from collections.abc import Callable, Mapping, Set
+from collections import defaultdict
+from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass
-from typing import cast
+from typing import Protocol, cast
 
+from pydantic import JsonValue
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.discovery import adapter_modules
-from aelev_media_engine.adapters.publication import PublicationIntegration
+from aelev_media_engine.adapters.publication import PublicationAccountSetup, PublicationIntegration
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
@@ -19,26 +24,50 @@ from aelev_media_engine.publication.control_worker import (
     CONTROL_DELIVERY_KIND,
     build_control_delivery_handler,
 )
+from aelev_media_engine.publication.models import PublicationAccountBinding
 from aelev_media_engine.worker import JobHandler
 
 type ControlValidator = Callable[[str | None, str], str]
 type _LoadPublication = Callable[
     [async_sessionmaker[AsyncSession], ImageStorage | None], PublicationIntegration | None
 ]
+type _StoredAccount = dict[str, JsonValue]
+
+
+class _LoadStoredPublication(Protocol):
+    def __call__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        image_storage: ImageStorage | None,
+        *,
+        stored_accounts: tuple[_StoredAccount, ...],
+    ) -> PublicationIntegration | None: ...
+
+
 logger = logging.getLogger(__name__)
 
 
 def _configured_integrations(
-    sessions: async_sessionmaker[AsyncSession], image_storage: ImageStorage | None
+    sessions: async_sessionmaker[AsyncSession],
+    image_storage: ImageStorage | None,
+    stored: Mapping[str, list[_StoredAccount]],
 ) -> dict[str, PublicationIntegration]:
     integrations: dict[str, PublicationIntegration] = {}
     for module in adapter_modules("integration"):
         factory = getattr(module, "load_publication", None)
         if not callable(factory):
             continue
-        integration = cast(_LoadPublication, factory)(sessions, image_storage)
+        setup = getattr(module, "PUBLICATION_ACCOUNT_SETUP", None)
+        if isinstance(setup, PublicationAccountSetup) and (accounts := stored.get(setup.key)):
+            integration = cast(_LoadStoredPublication, factory)(
+                sessions, image_storage, stored_accounts=tuple(accounts)
+            )
+        else:
+            integration = cast(_LoadPublication, factory)(sessions, image_storage)
         if integration is None:
             continue
+        if isinstance(setup, PublicationAccountSetup) and integration.key != setup.key:
+            raise ValueError("Ключ интеграции отличается от ключа настройки доступа")
         if integration.key in integrations:
             raise ValueError("Ключ интеграции публикации указан несколько раз")
         integrations[integration.key] = integration
@@ -53,7 +82,7 @@ class PublicationRuntime:
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter]
     control_validators: Mapping[str, ControlValidator]
     controls_without_lookup: Set[str]
-    refresh: Callable[[], None]
+    refresh: Callable[[], Awaitable[None]]
 
 
 def configure_publication_runtime(
@@ -69,14 +98,15 @@ def configure_publication_runtime(
     validators: dict[str, ControlValidator] = {}
     controls_without_lookup: set[str] = set()
     configured = dict(handlers)
+    refresh_lock = asyncio.Lock()
     control_handler = build_control_delivery_handler(
         control, without_lookup=controls_without_lookup
     )
     automatic_handler = build_automatic_delivery_handler(automatic, admit=admit_automatic_delivery)
 
-    def load() -> None:
+    def load(stored: Mapping[str, list[_StoredAccount]]) -> None:
         integrations = (
-            _configured_integrations(sessions, image_storage)
+            _configured_integrations(sessions, image_storage, stored)
             if control_adapters is None or automatic_adapters is None
             else {}
         )
@@ -118,13 +148,23 @@ def configure_publication_runtime(
         else:
             configured.pop(AUTOMATIC_DELIVERY_KIND, None)
 
-    def refresh() -> None:
-        try:
-            load()
-        except (ImportError, OSError, ValueError) as error:
-            logger.warning("Настройки адаптеров не приняли обновление (%s)", type(error).__name__)
+    async def refresh() -> None:
+        if control_adapters is not None and automatic_adapters is not None:
+            return
+        async with refresh_lock:
+            try:
+                stored: dict[str, list[_StoredAccount]] = defaultdict(list)
+                async with sessions() as session:
+                    rows = await session.scalars(select(PublicationAccountBinding))
+                    for binding in rows:
+                        stored[binding.adapter_key].append(
+                            {**binding.options, "credential_id": str(binding.credential_id)}
+                        )
+                load(stored)
+            except (ImportError, OSError, TypeError, ValueError, SQLAlchemyError) as error:
+                logger.warning("Не удалось обновить настройки адаптеров (%s)", type(error).__name__)
 
-    load()
+    load({})
     return PublicationRuntime(
         configured,
         control.keys(),

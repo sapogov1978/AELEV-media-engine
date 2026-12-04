@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
@@ -50,6 +51,7 @@ class Platform(Base):
     name: Mapped[str] = mapped_column(String(300))
     enabled: Mapped[bool]
     version: Mapped[int]
+    adapter_key: Mapped[str | None] = mapped_column(String(64))
     destinations: Mapped[list[Destination]] = relationship(
         lazy="selectin", order_by="Destination.language"
     )
@@ -72,6 +74,26 @@ class Destination(Base):
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
     url: Mapped[str | None] = mapped_column(String(2048))
     enabled: Mapped[bool]
+
+
+class PublicationAccountBinding(Base):
+    __tablename__ = "publication_account_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "destination_id", "version", name="uq_publication_account_binding_version"
+        ),
+        CheckConstraint("version > 0", name="ck_publication_account_binding_version"),
+        CheckConstraint(
+            "jsonb_typeof(options) = 'object'", name="ck_publication_account_binding_options"
+        ),
+    )
+
+    credential_id: Mapped[UUID] = mapped_column(ForeignKey("credentials.id"), primary_key=True)
+    destination_id: Mapped[UUID] = mapped_column(ForeignKey("publication_destinations.id"))
+    adapter_key: Mapped[str] = mapped_column(String(64))
+    destination_url: Mapped[str] = mapped_column(String(2048))
+    version: Mapped[int]
+    options: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
 
 
 class PublicationSelection(Base):

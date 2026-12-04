@@ -1,12 +1,15 @@
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
+from uuid import UUID
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdapter,
     AutomaticDeliveryRequest,
@@ -16,6 +19,43 @@ from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
 )
+from aelev_media_engine.security.credentials import CredentialVault
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialField:
+    name: str
+    label: str
+    required: bool = True
+    secret: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAccount:
+    credential_id: UUID
+    options: dict[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationAccountSetup:
+    key: str
+    fields: tuple[CredentialField, ...]
+    prepare: Callable[
+        [AsyncSession, CredentialVault, UUID, str, Mapping[str, SecretStr]],
+        Awaitable[PreparedAccount],
+    ]
+
+
+def account_setups() -> dict[str, PublicationAccountSetup]:
+    setups: dict[str, PublicationAccountSetup] = {}
+    for module in adapter_modules("integration"):
+        setup = getattr(module, "PUBLICATION_ACCOUNT_SETUP", None)
+        if setup is None:
+            continue
+        if not isinstance(setup, PublicationAccountSetup) or setup.key in setups:
+            raise ValueError("Проверьте описание подключения учётных данных адаптера")
+        setups[setup.key] = setup
+    return setups
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,3 +150,25 @@ def read_accounts[T](setting: str, schema: TypeAdapter[list[T]]) -> list[T]:
         return schema.validate_json(raw)
     except ValidationError:
         raise ValueError(f"Некорректная настройка {setting}") from None
+
+
+class _CredentialAccount(Protocol):
+    @property
+    def credential_id(self) -> UUID: ...
+
+
+def merge_stored_accounts[T: _CredentialAccount](
+    setting: str,
+    schema: TypeAdapter[list[T]],
+    configured: list[T],
+    stored: tuple[dict[str, JsonValue], ...],
+) -> list[T]:
+    try:
+        validated = schema.validate_python(list(stored))
+    except ValidationError:
+        raise ValueError(f"Некорректная привязка в настройке {setting}") from None
+    accounts = {account.credential_id: account for account in configured}
+    for account in validated:
+        if accounts.setdefault(account.credential_id, account) != account:
+            raise ValueError(f"Учётные данные относятся к разным аккаунтам в настройке {setting}")
+    return list(accounts.values())

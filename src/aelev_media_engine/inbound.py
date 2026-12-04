@@ -117,7 +117,7 @@ def build_inbound_router(
     webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
     job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
     automatic_adapter_keys: Set[str] = frozenset(),
-    refresh_adapters: Callable[[], None] | None = None,
+    refresh_adapters: Callable[[], Awaitable[None] | None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
@@ -153,7 +153,9 @@ def build_inbound_router(
 
         try:
             if refresh_adapters is not None:
-                refresh_adapters()
+                refresh = refresh_adapters()
+                if refresh is not None:
+                    await refresh
             result = await run_batch(
                 sessions,
                 job_handlers,

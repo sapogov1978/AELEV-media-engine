@@ -84,9 +84,7 @@ class ViberControlPublisher:
     ) -> None:
         configured = list(accounts)
         self._accounts = {str(account.credential_id): account for account in configured}
-        if len(configured) != len(self._accounts) or len(configured) != len(
-            {account.channel_id for account in configured}
-        ):
+        if len(configured) != len(self._accounts):
             raise ValueError("Обнаружены повторные привязки каналов Viber")
         self._vault = vault
         self._sessions = sessions

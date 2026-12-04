@@ -76,6 +76,13 @@ class MastodonAccount:
             MASTODON_ADAPTER_KEY, f"v1:{sha256(identity).hexdigest()}", "publish"
         )
 
+    def matches(self, value: object) -> bool:
+        return (
+            isinstance(value, dict)
+            and value.get("id") == self.account_id
+            and value.get("url") == self.account_url
+        )
+
 
 def _public_text(request: MastodonRequest) -> str | None:
     if not request.text.strip():
@@ -165,19 +172,12 @@ class MastodonPublisher:
         text = _public_text(request)
         return text is not None and len(text) <= self._account.max_characters
 
-    def _is_account(self, value: object) -> bool:
-        return (
-            isinstance(value, dict)
-            and value.get("id") == self._account.account_id
-            and value.get("url") == self._account.account_url
-        )
-
     def _status_id(self, payload: dict[str, object], request: MastodonRequest) -> str | None:
         status_id = payload.get("id")
         if (
             not isinstance(status_id, str)
             or not _ENTITY_ID.fullmatch(status_id)
-            or not self._is_account(payload.get("account"))
+            or not self._account.matches(payload.get("account"))
             or payload.get("visibility") != "public"
             or payload.get("language") != _language(request)
             or payload.get("spoiler_text") != ""
@@ -223,7 +223,7 @@ class MastodonPublisher:
             self._account.credential_id, self._scope, self._account.origin, revision=version
         )
         verified = await self._json(credential, "/api/v1/accounts/verify_credentials")
-        return credential if self._is_account(verified) else None
+        return credential if self._account.matches(verified) else None
 
     async def publish(self, request: MastodonRequest) -> ControlObservation:
         text = _public_text(request)

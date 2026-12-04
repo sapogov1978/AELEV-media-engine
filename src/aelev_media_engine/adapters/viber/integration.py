@@ -1,13 +1,25 @@
-from pydantic import TypeAdapter
+from collections.abc import Mapping
+from uuid import UUID, uuid4
+
+from pydantic import JsonValue, SecretStr, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.adapters.publication import PublicationIntegration, read_accounts
+from aelev_media_engine.adapters.publication import (
+    CredentialField,
+    PreparedAccount,
+    PublicationAccountSetup,
+    PublicationIntegration,
+    merge_stored_accounts,
+    read_accounts,
+)
 from aelev_media_engine.adapters.viber.control import (
     VIBER_ADAPTER_KEY,
     ViberControlAccount,
     ViberControlPublisher,
+    viber_channel_url,
     viber_control_text,
 )
+from aelev_media_engine.adapters.viber.webhook import discover_viber_channel
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.security.credentials import CredentialVault
 
@@ -15,10 +27,49 @@ _CONFIGURATION = "AELEV_MEDIA_VIBER_CHANNELS_JSON"
 _CHANNELS = TypeAdapter(list[ViberControlAccount])
 
 
+async def _prepare_account(
+    session: AsyncSession,
+    vault: CredentialVault,
+    actor_id: UUID,
+    destination_url: str,
+    fields: Mapping[str, SecretStr],
+) -> PreparedAccount:
+    channel_url = viber_channel_url(destination_url)
+    token = fields["token"]
+    channel = await discover_viber_channel(token)
+    if channel.name.casefold() != fields["channel_name"].get_secret_value().strip().casefold():
+        raise ValueError("Название канала Viber отличается от указанного")
+    if len(channel.sender_ids) != 1:
+        raise ValueError("Для контрольной отправки нужен один суперадминистратор Viber")
+    account = ViberControlAccount(uuid4(), channel_url, channel.id)
+    credential_id = await vault.store(session, account.scope, token, actor_id=actor_id)
+    return PreparedAccount(
+        credential_id, {"channel_url": account.channel_url, "channel_id": account.channel_id}
+    )
+
+
+PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
+    key=VIBER_ADAPTER_KEY,
+    fields=(
+        CredentialField("token", "Токен канала Viber"),
+        CredentialField("channel_name", "Название канала Viber", secret=False),
+    ),
+    prepare=_prepare_account,
+)
+
+
 def load_publication(
-    sessions: async_sessionmaker[AsyncSession], image_storage: ImageStorage | None
+    sessions: async_sessionmaker[AsyncSession],
+    image_storage: ImageStorage | None,
+    *,
+    stored_accounts: tuple[dict[str, JsonValue], ...] = (),
 ) -> PublicationIntegration | None:
     channels = read_accounts(_CONFIGURATION, _CHANNELS)
+    if len({channel.channel_id for channel in channels}) != len(channels) or len(
+        {channel.credential_id for channel in channels}
+    ) != len(channels):
+        raise ValueError("Каналы Viber и ссылки на их секреты должны быть различными")
+    channels = merge_stored_accounts(_CONFIGURATION, _CHANNELS, channels, stored_accounts)
     if not channels:
         return None
     return PublicationIntegration(

@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SecretStr,
     StrictBool,
     StrictInt,
     StringConstraints,
@@ -31,6 +32,8 @@ def _https_account(value: str) -> str:
 
 
 type AccountURL = Annotated[WebURL, AfterValidator(_https_account)]
+type AdapterKey = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")]
+type AccountCredentials = dict[str, SecretStr]
 type PreviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 type ApprovalBlock = Literal[
     "choose_destinations",
@@ -54,6 +57,9 @@ class DestinationInput(Input):
         description="HTTPS-адрес аккаунта. Для отключённого назначения можно опустить.",
     )
     enabled: bool = True
+    credentials: AccountCredentials | None = Field(
+        default=None, repr=False, description="Полный набор полей доступа для этого назначения."
+    )
 
     @field_validator("url")
     @classmethod
@@ -73,6 +79,12 @@ class PlatformInput(Input):
     name: Label
     destinations: tuple[DestinationInput, DestinationInput, DestinationInput]
     enabled: bool = True
+    adapter: AdapterKey | None = Field(
+        default=None, description="Ключ из GET /api/v1/channels/adapters."
+    )
+    credentials: AccountCredentials | None = Field(
+        default=None, repr=False, description="Общий доступ для активных языковых назначений."
+    )
 
     @model_validator(mode="after")
     def distinct_destinations(self) -> Self:
@@ -96,6 +108,22 @@ class DestinationView(BaseModel):
     url: str | None
     enabled: bool
     mode: Literal["manual"] = "manual"
+    credentials_configured: bool = False
+    control_route_id: UUID | None = None
+
+
+class AdapterFieldView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+    label: str
+    required: bool
+    secret: bool
+
+
+class PlatformAdapterView(BaseModel):
+    key: str
+    fields: list[AdapterFieldView]
 
 
 class PlatformView(BaseModel):
@@ -105,6 +133,7 @@ class PlatformView(BaseModel):
     name: str
     enabled: bool
     version: int
+    adapter: str | None = None
     destinations: list[DestinationView]
 
 

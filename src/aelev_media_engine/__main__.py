@@ -53,7 +53,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
             publication.handlers, automatic_adapter_keys=publication.automatic_adapter_keys
         )
         while True:
-            publication.refresh()
+            await publication.refresh()
             result = await run_batch(
                 sessions,
                 publication.handlers,

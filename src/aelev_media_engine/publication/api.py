@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Callable, Mapping, Set
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Set
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Annotated
@@ -55,10 +55,14 @@ from aelev_media_engine.publication.manual_release import (
 )
 from aelev_media_engine.publication.media_plan import InvalidPlanWindow, MediaPlan, read_media_plan
 from aelev_media_engine.publication.registry import (
+    InvalidPlatformAccount,
+    PlatformAccountUnavailable,
     PlatformNotFound,
     PublicationConflict,
     create_platform,
+    list_platform_adapters,
     list_platforms,
+    platform_views,
     update_platform,
 )
 from aelev_media_engine.publication.schemas import (
@@ -73,6 +77,7 @@ from aelev_media_engine.publication.schemas import (
     ManualRelease,
     ManualResult,
     ManualRetry,
+    PlatformAdapterView,
     PlatformInput,
     PlatformUpdate,
     PlatformView,
@@ -116,6 +121,7 @@ def build_publication_router(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
     control_validators: Mapping[str, Callable[[str | None, str], str]] | None = None,
     controls_without_lookup: Set[str] = frozenset(),
+    refresh_adapters: Callable[[], Awaitable[None]] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
@@ -132,8 +138,10 @@ def build_publication_router(
                 yield session, principal
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
-        except UnknownEditorialTimezone as error:
+        except (UnknownEditorialTimezone, InvalidPlatformAccount) as error:
             raise HTTPException(422, str(error)) from None
+        except PlatformAccountUnavailable as error:
+            raise HTTPException(503, str(error)) from None
         except (PlatformNotFound, DraftNotFound, ScheduleNotFound) as error:
             raise HTTPException(404, str(error)) from None
         except PublicationConflict as error:
@@ -165,10 +173,12 @@ def build_publication_router(
     @router.get("/channels", tags=["channels"], summary="Площадки и их языковые назначения")
     async def channels(request: Request, bearer: BearerCredentials) -> list[PlatformView]:
         async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (session, principal):
-            return [
-                PlatformView.model_validate(platform)
-                for platform in await list_platforms(session, principal)
-            ]
+            return await platform_views(session, await list_platforms(session, principal))
+
+    @router.get("/channels/adapters", tags=["channels"], summary="Адаптеры и поля доступа")
+    async def adapters(request: Request, bearer: BearerCredentials) -> list[PlatformAdapterView]:
+        async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (_, principal):
+            return list_platform_adapters(principal)
 
     @router.post(
         "/channels",
@@ -187,7 +197,11 @@ def build_publication_router(
             data = await read_json_request(
                 request, PlatformInput, invalid_detail="Проверьте адреса и языки назначений"
             )
-            return PlatformView.model_validate(await create_platform(session, principal, data))
+            platform = await create_platform(session, principal, data)
+            result = (await platform_views(session, [platform]))[0]
+        if refresh_adapters is not None:
+            await refresh_adapters()
+        return result
 
     @router.put(
         "/channels/{platform_id:uuid}",
@@ -209,9 +223,11 @@ def build_publication_router(
             data = await read_json_request(
                 request, PlatformUpdate, invalid_detail="Проверьте настройки площадки"
             )
-            return PlatformView.model_validate(
-                await update_platform(session, principal, platform_id, data)
-            )
+            platform = await update_platform(session, principal, platform_id, data)
+            result = (await platform_views(session, [platform]))[0]
+        if refresh_adapters is not None:
+            await refresh_adapters()
+        return result
 
     @router.get(
         "/channels/control-routes/{route_id:uuid}",

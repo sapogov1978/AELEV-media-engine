@@ -66,6 +66,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
+            await publication.refresh()
             yield
         finally:
             if configured_storage is not None:
@@ -110,6 +111,7 @@ def create_app(
             automatic_adapters=publication.automatic_adapters,
             control_validators=publication.control_validators,
             controls_without_lookup=publication.controls_without_lookup,
+            refresh_adapters=publication.refresh,
         )
     )
     app.include_router(build_image_router(sessions, image_storage or configured_storage))

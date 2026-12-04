@@ -1,15 +1,23 @@
-from pydantic import TypeAdapter
+from collections.abc import Mapping
+from uuid import UUID, uuid4
+
+from pydantic import JsonValue, SecretStr, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.publication import (
     AccountPublishers,
+    CredentialField,
+    PreparedAccount,
+    PublicationAccountSetup,
     PublicationIntegration,
+    merge_stored_accounts,
     read_accounts,
 )
 from aelev_media_engine.adapters.telegram.publisher import (
     TELEGRAM_ADAPTER_KEY,
     TelegramAccount,
     TelegramPublisher,
+    discover_telegram_channel,
 )
 from aelev_media_engine.adapters.telegram.source import canonical_telegram_channel_url
 from aelev_media_engine.editorial.image_storage import ImageStorage
@@ -23,18 +31,45 @@ def normalize_destination(url: str) -> str | None:
     return canonical_telegram_channel_url(url)
 
 
+async def _prepare_account(
+    session: AsyncSession,
+    vault: CredentialVault,
+    actor_id: UUID,
+    destination_url: str,
+    fields: Mapping[str, SecretStr],
+) -> PreparedAccount:
+    if canonical_telegram_channel_url(destination_url) != destination_url:
+        raise ValueError("Укажите канонический адрес публичного Telegram-канала")
+    token = fields["token"]
+    chat_id = await discover_telegram_channel(destination_url, token)
+    account = TelegramAccount(uuid4(), destination_url, chat_id)
+    credential_id = await vault.store(session, account.scope, token, actor_id=actor_id)
+    return PreparedAccount(credential_id, {"channel_url": account.channel_url, "chat_id": chat_id})
+
+
+PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
+    key=TELEGRAM_ADAPTER_KEY,
+    fields=(CredentialField("token", "Токен бота Telegram"),),
+    prepare=_prepare_account,
+)
+
+
 def load_publication(
-    sessions: async_sessionmaker[AsyncSession], image_storage: ImageStorage | None
+    sessions: async_sessionmaker[AsyncSession],
+    image_storage: ImageStorage | None,
+    *,
+    stored_accounts: tuple[dict[str, JsonValue], ...] = (),
 ) -> PublicationIntegration | None:
     channels = read_accounts(_CONFIGURATION, _CHANNELS)
-    if not channels:
-        return None
     if (
         len({channel.username for channel in channels}) != len(channels)
         or len({channel.chat_id for channel in channels}) != len(channels)
         or len({channel.credential_id for channel in channels}) != len(channels)
     ):
         raise ValueError("Каналы Telegram и ссылки на их секреты должны быть различными")
+    channels = merge_stored_accounts(_CONFIGURATION, _CHANNELS, channels, stored_accounts)
+    if not channels:
+        return None
     vault = CredentialVault.from_environment()
     adapters = AccountPublishers(
         "Telegram",

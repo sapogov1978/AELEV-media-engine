@@ -10,7 +10,7 @@ import pytest
 from conftest import run_cli
 from httpx import AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import Sessions, _register
@@ -31,7 +31,7 @@ from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.publication.models import Destination
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.registry import PlatformNotFound
-from aelev_media_engine.publication.schemas import PlatformView
+from aelev_media_engine.publication.schemas import DestinationView, PlatformView
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.security.credentials import CredentialUnavailable, CredentialVault
 from aelev_media_engine.security.models import Credential, SecurityAudit
@@ -251,23 +251,53 @@ async def test_connect_telegram_refuses_changed_registry_after_discovery(
 
 @pytest.mark.postgres
 async def test_telegram_lane_migration_preserves_existing_destination_ids(
-    editorial_client: AsyncClient, migrated_schema: Settings
+    editorial_client: AsyncClient, migrated_schema: Settings, database_sessions: Sessions
 ) -> None:
     await asyncio.to_thread(
         run_cli, migrated_schema, "alembic", "downgrade", "0029_provider_post_identity"
     )
+    before = PlatformView(
+        id=uuid4(),
+        name="Telegram",
+        enabled=True,
+        version=1,
+        destinations=[
+            DestinationView(id=uuid4(), language=Language.EN, url=_CHANNEL, enabled=True),
+            DestinationView(
+                id=uuid4(), language=Language.RU, url="https://t.me/fixture_russian", enabled=False
+            ),
+            DestinationView(
+                id=uuid4(),
+                language=Language.SR_LATN,
+                url="https://t.me/fixture_serbian",
+                enabled=False,
+            ),
+        ],
+    )
+    async with database_sessions.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO publication_platforms (id, name, enabled, version) "
+                "VALUES (:id, :name, true, 1)"
+            ),
+            {"id": before.id, "name": before.name},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO publication_destinations (id, platform_id, language, url, enabled) "
+                "VALUES (:id, :platform_id, :language, :url, :enabled)"
+            ),
+            [
+                {
+                    "platform_id": before.id,
+                    **item.model_dump(include={"id", "language", "url", "enabled"}),
+                }
+                for item in before.destinations
+            ],
+        )
+    await asyncio.to_thread(run_cli, migrated_schema, "alembic", "upgrade", "head")
     await create_owner(editorial_client)
     await login(editorial_client, "owner", _OWNER_PASSWORD)
-    payload = {
-        "name": "Telegram",
-        "destinations": [
-            {"language": "en", "url": _CHANNEL},
-            {"language": "ru", "url": "https://t.me/fixture_russian", "enabled": False},
-            {"language": "sr-Latn", "url": "https://t.me/fixture_serbian", "enabled": False},
-        ],
-    }
-    before = PlatformView.model_validate(await _register(editorial_client, payload))
-    await asyncio.to_thread(run_cli, migrated_schema, "alembic", "upgrade", "head")
     records = await editorial_client.get("/api/v1/channels")
     assert records.status_code == 200
     assert PlatformView.model_validate(records.json()[0]) == before
