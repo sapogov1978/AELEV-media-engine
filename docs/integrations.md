@@ -88,7 +88,9 @@ uv run --locked python -m aelev_media_engine connect-telegram https://t.me/aelev
 
 Адаптер выделяет заголовок жирным шрифтом в начале текста или подписи к фото. Telegram получает формат заголовка через `entities` или `caption_entities`. Для подписи действует лимит в 1024 кодовые единицы UTF-16. [Отправка текста](https://core.telegram.org/bots/api#sendmessage), [отправка фото](https://core.telegram.org/bots/api#sendphoto)
 
-Для поста с изображением адаптер загружает один файл PNG или JPEG из приватного хранилища. Перед загрузкой он сверяет контрольную сумму файла.
+Для поста с изображением адаптер загружает один файл PNG или JPEG из приватного хранилища через `sendPhoto`. Перед загрузкой он сверяет контрольную сумму файла. Подпись к фото содержит заголовок, текст, ссылку и теги из согласования. [Telegram Bot API](https://core.telegram.org/bots/api#sendphoto)
+
+Для внешнего черновика приложение получает фото из карточки точного сообщения Telegram. Приложение принимает фото по HTTPS с CDN Telegram. Обработчик проверяет адрес карточки, тип и размер файла. После проверки сервис сохраняет файл в приватном S3. [Telegram Post Widget](https://core.telegram.org/widgets/post)
 
 После ответа Bot API адаптер отдельно читает публичный пост. Он сверяет адрес канала, номер сообщения, время и текст. Для поста с изображением адаптер также проверяет наличие фото. При потере ответа на отправку текста редактор может передать ссылку для сверки. Для фото без ответа Bot API результат остаётся неопределённым. [Telegram Post Widget](https://core.telegram.org/widgets/post)
 
@@ -106,6 +108,10 @@ uv run --locked python -m aelev_media_engine connect-telegram https://t.me/aelev
 
 ### Приватный S3 для изображений
 
-Web Service принимает одно изображение PNG или JPEG к собственному посту. Для работы заполните пять переменных `AELEV_MEDIA_IMAGE_S3_*` из [шаблона окружения](../.env.example). В Render задайте их в Environment сервиса, в локальном Compose используйте игнорируемый `.env`. Для Neon Object Storage значения `ENDPOINT`, `REGION`, `ACCESS_KEY` и `SECRET_KEY` соответствуют `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `AWS_ACCESS_KEY_ID` и `AWS_SECRET_ACCESS_KEY` из защищённой конфигурации той же ветки. В `BUCKET` укажите выделенный приватный бакет для изображений. Приложение использует HTTPS, SigV4 и path-style с операциями PutObject и GetObject. [Контракт Neon S3](https://neon.com/docs/storage/s3-compatibility), [AWS Boto3 PutObject](https://docs.aws.amazon.com/boto3/latest/reference/services/s3/client/put_object.html)
+Web Service хранит по одному изображению PNG или JPEG для постов редакции и внешних материалов из Telegram.
+
+Для работы заполните пять переменных `AELEV_MEDIA_IMAGE_S3_*` из [шаблона окружения](../.env.example). В Render задайте их в Environment сервиса. Для локального Compose используйте файл `.env`.
+
+Для Neon Object Storage возьмите значения из конфигурации той же ветки. Переменные `ENDPOINT` и `REGION` соответствуют `AWS_ENDPOINT_URL_S3` и `AWS_REGION`. Переменные `ACCESS_KEY` и `SECRET_KEY` соответствуют `AWS_ACCESS_KEY_ID` и `AWS_SECRET_ACCESS_KEY`. В `BUCKET` укажите отдельный приватный бакет для изображений. Приложение использует HTTPS, SigV4 и path-style с операциями PutObject и GetObject. [Контракт Neon S3](https://neon.com/docs/storage/s3-compatibility), [AWS Boto3 PutObject](https://docs.aws.amazon.com/boto3/latest/reference/services/s3/client/put_object.html)
 
 При пустых переменных сервис продолжает работу с текстами, а загрузка изображения возвращает `503`. При частичной конфигурации запуск требует исправить окружение. Приложение проверяет доступ к черновику перед выдачей файла, хранит SHA-256 и проверяет его при чтении. Замена и открепление сохраняют байты прежнего изображения для проверки согласованных версий. После неопределённого результата записи повтор кладёт те же байты по тому же ключу. Перед подключением боевого бакета выполните загрузку и скачивание через API на изолированном стенде.

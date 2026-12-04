@@ -2,6 +2,7 @@ import json
 from base64 import b64encode
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from html import escape
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -11,6 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import update
 from test_automatic_delivery_app import _TICK_SECRET, _tick
+from test_editorial_images import ImageStorageFixture, _png
 from test_publication_targets import Sessions, _approve_texts, _confirm, _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 from test_telegram_post import _reply, _widget
@@ -18,6 +20,7 @@ from test_telegram_publisher import _CHANNEL, _CHAT, _TOKEN
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial import original_photo
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
@@ -27,12 +30,17 @@ from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.publication.telegram_publisher import TelegramAccount
 from aelev_media_engine.security.credentials import CredentialVault
+from aelev_media_engine.security.egress import ExternalResponse
 
 pytestmark = pytest.mark.postgres
 
 
+@pytest.mark.parametrize("original", ["text", "photo", "wrong-post"])
 async def test_external_telegram_release_sends_one_post_with_its_approved_original(
-    monkeypatch: pytest.MonkeyPatch, migrated_schema: Settings, database_sessions: Sessions
+    monkeypatch: pytest.MonkeyPatch,
+    migrated_schema: Settings,
+    database_sessions: Sessions,
+    original: str,
 ) -> None:
     key = b"e" * 32
     vault = CredentialVault({"test": key}, "test")
@@ -62,7 +70,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
     monkeypatch.setattr(telegram_publisher, "call_telegram_bot", bot)
     monkeypatch.setattr(telegram_post, "request_external", proof)
 
-    def widget(message_id: int, rendered_text: str) -> None:
+    def widget(message_id: int, rendered_text: str, *, has_photo: bool = False) -> None:
         url = f"{_CHANNEL}/{message_id}"
         proof.return_value = _reply(
             _widget(
@@ -71,6 +79,11 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
                 data_post_id=str(message_id),
                 date=datetime.fromtimestamp(date, UTC).isoformat(),
                 permalink=url,
+                additional=(
+                    f'<a class="tgme_widget_message_photo_wrap" href="{url}"></a>'
+                    if has_photo
+                    else ""
+                ),
             ),
             url=f"{url}?embed=1",
         )
@@ -83,9 +96,36 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
                 .values(available_at=utc_now() - timedelta(seconds=1))
             )
 
+    source = "https://t.me/example_market_news/219"
+    cdn_url = "https://cdn4.telesco.pe/file/example_photo"
+    photo = _png("blue")
+    wrong_post = original == "wrong-post"
+    with_photo = original != "text"
+    source_requests: list[str] = []
+
+    async def fetch_original(_scope: object, url: str, **_options: object) -> ExternalResponse:
+        source_requests.append(url)
+        if url == f"{source}?embed=1":
+            post_id = 220 if wrong_post else 219
+            photo_markup = (
+                f'<a class="tgme_widget_message_photo_wrap" href="{source}" '
+                f"""style="background-image:url('{cdn_url}')"></a>"""
+                if with_photo
+                else ""
+            )
+            return _reply(
+                _widget(data_post=f"example_market_news/{post_id}", additional=photo_markup),
+                url=url,
+            )
+        assert url == cdn_url
+        return ExternalResponse(200, "image/png", {}, photo, url)
+
+    storage = ImageStorageFixture()
+    monkeypatch.setattr(original_photo, "request_external", fetch_original)
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         inbound_settings=InboundSettings(tick_secret=SecretStr(_TICK_SECRET), tick_max_jobs=1),
+        image_storage=storage,
     )
     async with (
         app.router.lifespan_context(app),
@@ -135,7 +175,6 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
 
         title = "Ликвидность & сигнал"
         comment = "Сопоставим выводы автора с нашими наблюдениями."
-        source = "https://t.me/example_market_news/219"
         tags = ["#MarketIntelligence", "#SignalDetection"]
         created = await client.post(
             "/api/v1/content/external",
@@ -150,10 +189,29 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         )
         assert created.status_code == 201, created.text
         draft_id = created.json()["id"]
+        draft = created.json()
+        if wrong_post:
+            assert source_requests == [f"{source}?embed=1"]
+            assert draft["image"] is None
+            assert storage.puts == 0
+            wrong_post = False
+            retry_url = f"/api/v1/content/{draft_id}/image/original?version={draft['version']}"
+            retry = await client.post(retry_url, headers=csrf(client))
+            assert retry.status_code == 200, retry.text
+            assert (await client.post(retry_url, headers=csrf(client))).json() == retry.json()
+            draft.update(retry.json())
+        if with_photo:
+            assert source_requests[-2:] == [f"{source}?embed=1", cdn_url]
+            assert storage.puts == 1
+            assert draft["image"]["sha256"] == sha256(photo).hexdigest()
+            assert (await client.get(draft["image"]["url"])).content == photo
+        else:
+            assert source_requests == [f"{source}?embed=1"]
+            assert draft["image"] is None
         selected = await client.put(
             f"/api/v1/content/{draft_id}/tags",
             headers=csrf(client),
-            json={"version": created.json()["version"], "tags": tags},
+            json={"version": draft["version"], "tags": tags},
         )
         assert selected.status_code == 200, selected.text
         await _approve_texts(client, database_sessions, draft_id)
@@ -171,6 +229,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         preview = selection.json()
         assert preview["source"] == {"url": source, "attribution": "link"}
         assert preview["tags"] == tags and preview["languages"]["ru"]["title"] == title
+        assert preview["image"] == draft["image"]
         approval = await _confirm(client, draft_id, preview["preview_token"])
         distribution = f"/api/v1/distribution/{draft_id}"
         scheduled = await client.put(
@@ -179,21 +238,22 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         assert scheduled.status_code == 200, scheduled.text
         expected_text = f"{title}\n\n{comment}\n\n{source}\n\n{' '.join(tags)}"
         entities = [{"type": "bold", "offset": 0, "length": len(title)}]
-        bot.side_effect = [
-            _CHAT,
-            {
-                "text": expected_text,
-                "entities": entities,
-                "message_id": 52,
-                "date": date,
-                "chat": _CHAT,
-            },
-            _CHAT,
-        ]
+        payload: dict[str, object] = (
+            {"caption": expected_text, "caption_entities": entities}
+            if with_photo
+            else {"text": expected_text, "entities": entities}
+        )
+        result = dict(payload, message_id=52, date=date, chat=_CHAT)
+        if with_photo:
+            result["photo"] = [{"file_unique_id": "fixture"}]
+        else:
+            payload["link_preview_options"] = {"is_disabled": True}
+        bot.side_effect = [_CHAT, result, _CHAT]
         widget(
             52,
             f"<b>{escape(title)}</b><br><br>{escape(comment)}<br><br>"
             f'<a href="{source}">{source}</a><br><br>{" ".join(tags)}',
+            has_photo=with_photo,
         )
         await _tick(client)
         statuses = (await client.get(distribution + "/automatic")).json()
@@ -206,15 +266,13 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         assert statuses[0]["send_number"] == 1
         assert [call.args[0] for call in bot.await_args_list] == [
             "getChat",
-            "sendMessage",
+            "sendPhoto" if with_photo else "sendMessage",
             "getChat",
         ]
-        assert bot.await_args_list[1].args[1] == {
-            "chat_id": chat_id,
-            "text": expected_text,
-            "entities": entities,
-            "link_preview_options": {"is_disabled": True},
-        }
+        send = bot.await_args_list[1]
+        assert send.args[1] == {"chat_id": chat_id, **payload}
+        if with_photo:
+            assert send.kwargs["photo"].content == photo
         assert proof.await_count == 1
         assert proof.await_args is not None
         assert proof.await_args.args[1] == f"{_CHANNEL}/52?embed=1"
