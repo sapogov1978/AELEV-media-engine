@@ -100,7 +100,7 @@ async def _qualified_routes(
         for platform in platforms
         if platform.enabled
         for target in platform.destinations
-        if target.enabled
+        if target.enabled and target.url is not None
     }
     if not destinations:
         return {}
@@ -196,7 +196,7 @@ def _duplicates_destination_url(platforms: list[Platform]) -> bool:
         for platform in platforms
         if platform.enabled
         for target in platform.destinations
-        if target.enabled
+        if target.enabled and target.url is not None
     ]
     return len(urls) != len(set(urls))
 
@@ -211,7 +211,8 @@ def _targets(
         return []
     targets = []
     for destination in platform.destinations:
-        if not destination.enabled:
+        url = destination.url
+        if not destination.enabled or url is None:
             continue
         language = review.languages[destination.language]
         revision = language.revision if language.state is not LanguageReviewState.STALE else None
@@ -224,7 +225,7 @@ def _targets(
                 platform_version=platform.version,
                 destination_id=destination.id,
                 language=destination.language,
-                url=destination.url,
+                url=url,
                 revision_id=revision.id if revision is not None else None,
                 report_id=language.report.id if language.report is not None else None,
                 mode="automatic" if selected_route_id is not None else "manual",

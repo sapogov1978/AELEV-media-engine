@@ -229,10 +229,11 @@ async def propose_control_route(
     ):
         raise PublicationConflict("Проверьте локальную конфигурацию маршрута")
     platform, target = await _lock_target(session, destination_id)
-    if expected_destination_url is not None and target.url != expected_destination_url:
+    url = target.url
+    if expected_destination_url is not None and url != expected_destination_url:
         raise PublicationConflict("Адрес аккаунта изменился во время подготовки маршрута")
-    if not platform.enabled or not target.enabled:
-        raise PublicationConflict("Назначение выключено")
+    if not platform.enabled or not target.enabled or url is None:
+        raise PublicationConflict("Назначение выключено или адрес аккаунта не указан")
     latest = await _latest(session, destination_id)
     if (
         latest is not None
@@ -253,7 +254,7 @@ async def propose_control_route(
         destination_id=destination_id,
         version=1 if latest is None else latest.version + 1,
         platform_version=platform.version,
-        destination_url=target.url,
+        destination_url=url,
         language=target.language,
         adapter_key=adapter_key,
         credential_ref=credential_ref,

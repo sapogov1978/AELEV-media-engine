@@ -17,6 +17,14 @@ _USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}\Z")
 _UPDATE_KINDS = ("channel_post", "edited_channel_post")
 
 
+def canonical_telegram_channel_url(url: str) -> str | None:
+    prefix = "https://t.me/"
+    username = url.removeprefix(prefix)
+    if username == url or not _USERNAME.fullmatch(username):
+        return None
+    return prefix + username.lower()
+
+
 @dataclass(frozen=True, slots=True)
 class TelegramBotChannel:
     chat_id: int

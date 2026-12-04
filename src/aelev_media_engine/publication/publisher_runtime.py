@@ -2,6 +2,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Protocol
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,6 +18,7 @@ from aelev_media_engine.publication.automatic_worker import (
 )
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryAdapter,
+    ControlDeliveryRequest,
     ControlObservation,
 )
 from aelev_media_engine.publication.control_worker import (
@@ -27,43 +29,57 @@ from aelev_media_engine.publication.mastodon import (
     MASTODON_ADAPTER_KEY,
     MastodonAccount,
     MastodonPublisher,
-    MastodonRequest,
+)
+from aelev_media_engine.publication.telegram_publisher import (
+    TELEGRAM_ADAPTER_KEY,
+    TelegramAccount,
+    TelegramPublisher,
 )
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.worker import JobHandler
 
 _MASTODON_CONFIGURATION = "AELEV_MEDIA_MASTODON_ACCOUNTS_JSON"
-_ACCOUNT_LIST = TypeAdapter(list[MastodonAccount])
+_TELEGRAM_CONFIGURATION = "AELEV_MEDIA_TELEGRAM_CHANNELS_JSON"
+_MASTODON_ACCOUNTS = TypeAdapter(list[MastodonAccount])
+_TELEGRAM_CHANNELS = TypeAdapter(list[TelegramAccount])
+type _DeliveryRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
 
 
-class _MastodonAccounts:
-    def __init__(
-        self, accounts: list[MastodonAccount], sessions: async_sessionmaker[AsyncSession]
-    ) -> None:
-        if len({account.account_url for account in accounts}) != len(accounts) or len(
-            {account.credential_id for account in accounts}
-        ) != len(accounts):
-            raise ValueError("Аккаунты Mastodon и ссылки на их секреты должны быть различными")
-        vault = CredentialVault.from_environment()
-        self._publishers = {
-            str(account.credential_id): MastodonPublisher(account, vault, sessions)
-            for account in accounts
-        }
+class _Publisher(Protocol):
+    def permits_target(self, request: _DeliveryRequest) -> bool: ...
 
-    def permits_target(self, request: MastodonRequest) -> bool:
+    def supports_content(self, request: _DeliveryRequest) -> bool: ...
+
+    async def publish(self, request: _DeliveryRequest) -> ControlObservation: ...
+
+    async def lookup(
+        self, request: _DeliveryRequest, provider_reference: str | None
+    ) -> ControlObservation: ...
+
+    async def verify_publication_url(
+        self, request: AutomaticDeliveryRequest, publication_url: str, *, reserved_at: datetime
+    ) -> ControlObservation: ...
+
+
+class _AccountPublishers:
+    def __init__(self, provider: str, publishers: Mapping[str, _Publisher]) -> None:
+        self._provider = provider
+        self._publishers = publishers
+
+    def permits_target(self, request: _DeliveryRequest) -> bool:
         publisher = self._publishers.get(request.credential_ref)
         return publisher is not None and publisher.permits_target(request)
 
-    def supports_content(self, request: MastodonRequest) -> bool:
+    def supports_content(self, request: _DeliveryRequest) -> bool:
         publisher = self._publishers.get(request.credential_ref)
         return publisher is not None and publisher.supports_content(request)
 
-    async def publish(self, request: MastodonRequest) -> ControlObservation:
+    async def publish(self, request: _DeliveryRequest) -> ControlObservation:
         publisher = self._publisher(request)
         return await publisher.publish(request)
 
     async def lookup(
-        self, request: MastodonRequest, provider_reference: str | None
+        self, request: _DeliveryRequest, provider_reference: str | None
     ) -> ControlObservation:
         publisher = self._publisher(request)
         return await publisher.lookup(request, provider_reference)
@@ -86,11 +102,59 @@ class _MastodonAccounts:
             request, publication_url, reserved_at=reserved_at
         )
 
-    def _publisher(self, request: MastodonRequest) -> MastodonPublisher:
+    def _publisher(self, request: _DeliveryRequest) -> _Publisher:
         publisher = self._publishers.get(request.credential_ref)
         if publisher is None or not publisher.permits_target(request):
-            raise ValueError("Аккаунт Mastodon отсутствует в настройках сервиса")
+            raise ValueError(f"Аккаунт {self._provider} отсутствует в настройках сервиса")
         return publisher
+
+
+def _read_accounts[T](setting: str, schema: TypeAdapter[list[T]]) -> list[T]:
+    raw = os.environ.get(setting)
+    if not raw:
+        return []
+    try:
+        return schema.validate_json(raw)
+    except ValidationError:
+        raise ValueError(f"Некорректная настройка {setting}") from None
+
+
+def _configured_publishers(
+    sessions: async_sessionmaker[AsyncSession],
+) -> dict[str, _AccountPublishers]:
+    mastodon = _read_accounts(_MASTODON_CONFIGURATION, _MASTODON_ACCOUNTS)
+    telegram = _read_accounts(_TELEGRAM_CONFIGURATION, _TELEGRAM_CHANNELS)
+    if not mastodon and not telegram:
+        return {}
+    if len({account.account_url for account in mastodon}) != len(mastodon) or len(
+        {account.credential_id for account in mastodon}
+    ) != len(mastodon):
+        raise ValueError("Аккаунты Mastodon и ссылки на их секреты должны быть различными")
+    if (
+        len({account.username for account in telegram}) != len(telegram)
+        or len({account.chat_id for account in telegram}) != len(telegram)
+        or len({account.credential_id for account in telegram}) != len(telegram)
+    ):
+        raise ValueError("Каналы Telegram и ссылки на их секреты должны быть различными")
+    vault = CredentialVault.from_environment()
+    adapters = {}
+    if mastodon:
+        adapters[MASTODON_ADAPTER_KEY] = _AccountPublishers(
+            "Mastodon",
+            {
+                str(account.credential_id): MastodonPublisher(account, vault, sessions)
+                for account in mastodon
+            },
+        )
+    if telegram:
+        adapters[TELEGRAM_ADAPTER_KEY] = _AccountPublishers(
+            "Telegram",
+            {
+                str(account.credential_id): TelegramPublisher(account, vault, sessions)
+                for account in telegram
+            },
+        )
+    return adapters
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,22 +172,17 @@ def configure_publication_runtime(
     control_adapters: Mapping[str, ControlDeliveryAdapter] | None = None,
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationRuntime:
-    mastodon = None
-    config = os.environ.get(_MASTODON_CONFIGURATION)
-    if config and (control_adapters is None or automatic_adapters is None):
-        try:
-            accounts = _ACCOUNT_LIST.validate_json(config)
-        except ValidationError:
-            raise ValueError(f"Некорректная настройка {_MASTODON_CONFIGURATION}") from None
-        if accounts:
-            mastodon = _MastodonAccounts(accounts, sessions)
-    control = dict(control_adapters or {})
-    automatic = dict(automatic_adapters or {})
-    if mastodon is not None:
-        if control_adapters is None:
-            control[MASTODON_ADAPTER_KEY] = mastodon
-        if automatic_adapters is None:
-            automatic[MASTODON_ADAPTER_KEY] = mastodon
+    providers = (
+        _configured_publishers(sessions)
+        if control_adapters is None or automatic_adapters is None
+        else {}
+    )
+    control: dict[str, ControlDeliveryAdapter] = dict(
+        providers if control_adapters is None else control_adapters
+    )
+    automatic: dict[str, AutomaticDeliveryAdapter] = dict(
+        providers if automatic_adapters is None else automatic_adapters
+    )
     configured = dict(handlers)
     if control:
         configured[CONTROL_DELIVERY_KIND] = build_control_delivery_handler(control)

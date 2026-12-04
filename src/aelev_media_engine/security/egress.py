@@ -3,7 +3,9 @@ import ipaddress
 import logging
 import re
 import socket
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+import ssl
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from math import isfinite
@@ -12,6 +14,7 @@ from urllib.parse import quote, urljoin, urlsplit
 from uuid import UUID
 
 import httpcore
+from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -22,6 +25,7 @@ from aelev_media_engine.security.credentials import (
 )
 
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+type TelegramMethod = Literal["getChat", "getMe", "getChatMember", "sendMessage"]
 type EgressErrorCode = Literal[
     "invalid_url",
     "blocked_address",
@@ -49,6 +53,9 @@ _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _NATIVE_IPV6 = ipaddress.IPv6Network("2000::/3")
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _MAX_PUBLICATION_BYTES = 262_144
+TELEGRAM_BOT_ORIGIN = "https://api.telegram.org"
+_TELEGRAM_METHODS = frozenset({"getChat", "getMe", "getChatMember", "sendMessage"})
+_TELEGRAM_TOKEN = re.compile(r"[1-9][0-9]{0,18}:[A-Za-z0-9_-]{20,128}")
 _REQUEST_HEADERS = frozenset(
     {"accept", "if-none-match", "if-modified-since", "x-github-api-version"}
 )
@@ -263,25 +270,34 @@ def _valid_header(value: str) -> bool:
     return bool(value and len(value) <= 4096 and all(32 <= ord(char) < 127 for char in value))
 
 
-async def _authorization(
+async def _resolve_credential(
     operation: CredentialScope,
     credential_ref: CredentialReference,
     vault: CredentialVault | None,
     session: AsyncSession | None,
-) -> str:
+) -> SecretStr:
     if vault is None or session is None:
         raise ExternalRequestError("credential_unavailable")
     try:
-        secret = (
+        return (
             await vault.resolve(session, credential_ref.id, operation)
             if credential_ref.revision is None
             else await vault.resolve(
                 session, credential_ref.id, operation, expected_revision=credential_ref.revision
             )
         )
-        token = secret.get_secret_value()
     except (CredentialUnavailable, SQLAlchemyError):
         raise ExternalRequestError("credential_unavailable") from None
+
+
+async def _authorization(
+    operation: CredentialScope,
+    credential_ref: CredentialReference,
+    vault: CredentialVault | None,
+    session: AsyncSession | None,
+) -> str:
+    secret = await _resolve_credential(operation, credential_ref, vault, session)
+    token = secret.get_secret_value()
     if not _valid_header(token) or any(char.isspace() for char in token):
         raise ExternalRequestError("credential_unavailable")
     return f"Bearer {token}"
@@ -336,6 +352,36 @@ def _redirect(endpoint: _Endpoint, response: httpcore.Response) -> _Endpoint:
         return _parse_endpoint(urljoin(endpoint.url, location))
     except (ExternalRequestError, ValueError, UnicodeError):
         raise ExternalRequestError("invalid_redirect") from None
+
+
+@asynccontextmanager
+async def _pinned_exchange(
+    endpoint: _Endpoint,
+    addresses: tuple[IPAddress, ...],
+    *,
+    ssl_context: ssl.SSLContext,
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    content: bytes | None,
+    timeout_seconds: float,
+) -> AsyncIterator[httpcore.Response]:
+    async with (
+        httpcore.AsyncConnectionPool(
+            network_backend=_PinnedBackend(endpoint, addresses),
+            ssl_context=ssl_context,
+            max_connections=1,
+            max_keepalive_connections=0,
+        ) as client,
+        client.stream(
+            method,
+            url,
+            headers=list(headers.items()),
+            content=content,
+            extensions={"timeout": {"connect": min(3.0, timeout_seconds)}},
+        ) as response,
+    ):
+        yield response
 
 
 async def request_external(
@@ -435,21 +481,16 @@ async def request_external(
                         wire_headers["authorization"] = await _authorization(
                             operation, credential_ref, vault, session
                         )
-                async with (
-                    httpcore.AsyncConnectionPool(
-                        network_backend=_PinnedBackend(current, addresses),
-                        ssl_context=ssl_context,
-                        max_connections=1,
-                        max_keepalive_connections=0,
-                    ) as client,
-                    client.stream(
-                        method,
-                        current.url,
-                        headers=list(wire_headers.items()),
-                        content=publication_json,
-                        extensions={"timeout": {"connect": min(3.0, timeout_seconds)}},
-                    ) as response,
-                ):
+                async with _pinned_exchange(
+                    current,
+                    addresses,
+                    ssl_context=ssl_context,
+                    method=method,
+                    url=current.url,
+                    headers=wire_headers,
+                    content=publication_json,
+                    timeout_seconds=timeout_seconds,
+                ) as response:
                     if response.status not in _REDIRECTS:
                         return await _read_response(response, current, types, max_body_bytes)
                     if hop == max_redirects:
@@ -462,3 +503,93 @@ async def request_external(
     finally:
         _EXTERNAL_REQUEST.reset(log_context)
     raise ExternalRequestError("too_many_redirects")
+
+
+async def request_telegram_bot(
+    method: TelegramMethod,
+    content: bytes,
+    *,
+    scope: CredentialScope,
+    credential_ref: CredentialReference | None = None,
+    vault: CredentialVault | None = None,
+    credential_sessions: async_sessionmaker[AsyncSession] | None = None,
+    setup_token: SecretStr | None = None,
+    attempt_id: UUID | None = None,
+) -> ExternalResponse:
+    """Запросить разрешённый метод Bot API через закреплённый HTTPS-адрес."""
+    if scope.provider != "telegram" or scope.operation != "publish":
+        raise ExternalRequestError("credential_scope")
+    if (
+        method not in _TELEGRAM_METHODS
+        or not isinstance(content, bytes)
+        or not 0 < len(content) <= _MAX_PUBLICATION_BYTES
+        or (
+            method == "sendMessage"
+            and (setup_token is not None or not isinstance(attempt_id, UUID))
+        )
+    ):
+        raise ExternalRequestError("invalid_publication_request")
+    if credential_ref is None:
+        if not isinstance(setup_token, SecretStr):
+            raise ExternalRequestError("credential_unavailable")
+    else:
+        if credential_ref.scope != scope:
+            raise ExternalRequestError("credential_scope")
+        if credential_ref.origin != TELEGRAM_BOT_ORIGIN:
+            raise ExternalRequestError("credential_origin")
+        if setup_token is not None or vault is None or credential_sessions is None:
+            raise ExternalRequestError("credential_unavailable")
+    endpoint = _parse_endpoint(f"{TELEGRAM_BOT_ORIGIN}/{method}")
+    types = frozenset({"application/json"})
+    request_headers = {
+        **_request_headers(None, types),
+        "host": endpoint.authority,
+        "content-type": "application/json",
+        "content-length": str(len(content)),
+    }
+    log_context = _EXTERNAL_REQUEST.set(True)
+    try:
+        async with asyncio.timeout(5.0):
+            addresses = await _addresses(endpoint)
+            secret = setup_token
+            if credential_ref is not None and credential_sessions is not None:
+                async with credential_sessions() as session:
+                    secret = await _resolve_credential(scope, credential_ref, vault, session)
+            if secret is None:
+                raise ExternalRequestError("credential_unavailable")
+            token = secret.get_secret_value()
+            if _TELEGRAM_TOKEN.fullmatch(token) is None:
+                raise ExternalRequestError("credential_unavailable")
+            token_bytes = token.encode("ascii")
+            if token_bytes in content:
+                raise ExternalRequestError("invalid_publication_request")
+            async with _pinned_exchange(
+                endpoint,
+                addresses,
+                ssl_context=httpcore.default_ssl_context(),
+                method="POST",
+                url=f"{endpoint.origin}/bot{token}{endpoint.target}",
+                headers=request_headers,
+                content=content,
+                timeout_seconds=5.0,
+            ) as response:
+                if response.status in _REDIRECTS:
+                    raise ExternalRequestError("too_many_redirects")
+                result = await _read_response(response, endpoint, types, 131_072)
+                if token_bytes in result.body:
+                    raise ExternalRequestError("unsupported_response")
+                return ExternalResponse(
+                    result.status_code, result.content_type, {}, result.body, result.url
+                )
+    except (TimeoutError, httpcore.TimeoutException):
+        raise ExternalRequestError("timeout") from None
+    except (
+        httpcore.NetworkError,
+        httpcore.ProtocolError,
+        httpcore.UnsupportedProtocol,
+        OSError,
+        ValueError,
+    ):
+        raise ExternalRequestError("network_failed") from None
+    finally:
+        _EXTERNAL_REQUEST.reset(log_context)
