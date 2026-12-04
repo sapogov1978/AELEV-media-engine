@@ -12,6 +12,7 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.editorial import material_probe
 from aelev_media_engine.editorial.selection_models import EditorialSelection
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Principal, principal_for_actor
@@ -19,6 +20,14 @@ from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
 from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
+
+
+@pytest.fixture(autouse=True)
+def isolated_material_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def unavailable(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr(material_probe, "fetch_material_page", unavailable)
 
 
 @pytest.fixture

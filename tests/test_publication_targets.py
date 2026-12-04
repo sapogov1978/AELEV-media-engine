@@ -90,7 +90,9 @@ async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str)
     url = f"{_CONTENT}/{draft_id}"
     await _accept_original(client, sessions, url)
     current = (await client.get(url)).json()
-    for language in ("en", "sr-Latn"):
+    for language in current["release_languages"]:
+        if language == current["language"]:
+            continue
         result = await client.patch(
             url,
             headers=csrf(client),
@@ -159,6 +161,7 @@ async def test_replacing_original_blocks_release_until_approved_again(
         headers=csrf(client),
         json={
             "language": "ru",
+            "material_language": "en",
             "text": "Почему имеет смысл сохранять результаты проверки гипотез.",
             "url": original_url,
         },
@@ -817,6 +820,7 @@ async def _external_draft_for_publication(
         headers=csrf(client),
         json={
             "language": "ru",
+            "material_language": "en",
             "text": "Сравниваем методы измерения ликвидности.",
             "source_revision_id": str(result.records[0].revision_id),
         },

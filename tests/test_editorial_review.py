@@ -135,6 +135,7 @@ async def test_required_reviews_check_each_current_language(
     path = _CONTENT
     if kind == "external":
         path += "/external"
+        material["material_language"] = "en"
         material["url"] = "https://research.example.test/new"
         material["published_at"] = original_date.isoformat()
     created = await client.post(path, headers=csrf(client), json=material)

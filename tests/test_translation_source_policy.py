@@ -160,7 +160,12 @@ async def _sourced_draft(
     created = await client.post(
         _CONTENT + "/from-source",
         headers=csrf(client),
-        json={"language": "ru", "text": _COMMENT, "source_revision_id": str(revision_id)},
+        json={
+            "language": "ru",
+            "text": _COMMENT,
+            "source_revision_id": str(revision_id),
+            "material_language": "en",
+        },
     )
     assert created.status_code == 201, created.text
     url = f"{_CONTENT}/{created.json()['id']}"
@@ -313,7 +318,13 @@ async def test_translation_of_manual_link_contains_only_editorial_comment(
     created = await editorial_client.post(
         _CONTENT + "/external",
         headers=csrf(editorial_client),
-        json={"url": _SOURCE_URL, "language": "ru", "text": _COMMENT, "source_name": _SOURCE_TITLE},
+        json={
+            "url": _SOURCE_URL,
+            "language": "ru",
+            "text": _COMMENT,
+            "source_name": _SOURCE_TITLE,
+            "material_language": "en",
+        },
     )
     assert created.status_code == 201, created.text
     await _accept_original(

@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.material_policy import release_languages
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.review import current_translation_approval
 from aelev_media_engine.editorial.service import (
@@ -70,6 +71,7 @@ async def translation_input(
         draft is None
         or draft.source_revision_id != source_revision_id
         or draft.language == job.target_language
+        or job.target_language not in release_languages(draft)
         or not await current_translation_approval(session, draft, approval_id)
     ):
         return None

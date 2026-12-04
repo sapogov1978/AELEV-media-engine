@@ -4,6 +4,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.material_policy import release_languages
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language
 from aelev_media_engine.job_models import JobPayload
 from aelev_media_engine.jobs import EnqueuedJob, Lease, enqueue
@@ -96,7 +97,7 @@ async def enqueue_translations(
 
     by_language = {revision.language: revision for revision in current}
     enqueued: list[EnqueuedJob] = []
-    for language in Language:
+    for language in release_languages(draft):
         if language == original.language:
             continue
         target = by_language.get(language)

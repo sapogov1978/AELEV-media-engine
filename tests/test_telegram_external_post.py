@@ -183,6 +183,7 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
             headers=csrf(client),
             json={
                 "language": "ru",
+                "material_language": "en",
                 "title": title,
                 "text": comment,
                 "url": source,

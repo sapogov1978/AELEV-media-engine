@@ -84,6 +84,7 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
             headers=csrf(client),
             json={
                 "language": "ru",
+                "material_language": "en",
                 "text": f"Разбор материала {label}.",
                 "url": f"https://original.example/{label}",
                 "published_at": published_at.isoformat(),
@@ -425,6 +426,7 @@ async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(
             headers=csrf(client),
             json={
                 "language": "ru",
+                "material_language": "en",
                 "text": f"Разбор материала {label}.",
                 "url": f"https://original.example/{label}",
                 "published_at": published_at.isoformat(),

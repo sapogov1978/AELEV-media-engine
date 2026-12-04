@@ -76,6 +76,12 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     ).status_code == 422
     default = (await client.get(_QUOTA)).json()
     assert default["daily_limit"] == 2 and default["timezone"] == "Europe/Belgrade"
+    changed = await client.put(
+        _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 1}
+    )
+    assert changed.status_code == 200, changed.text
+    with pytest.raises(AssertionError, match="Нельзя удалить действующие настройки"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0022_manual_publication")
     configured = await client.put(_QUOTA, headers=csrf(client), json=initial_quota)
     assert configured.status_code == 200, configured.text
     assert configured.json() == {**initial_quota, "used": 0, "resets_at": reset_at}
@@ -92,6 +98,7 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
                 headers=csrf(client),
                 json={
                     "language": "ru",
+                    "material_language": "en",
                     "text": f"Комментарий к внешней публикации {name}.",
                     "url": f"https://original.test/{name}",
                     "published_at": published_at.isoformat() if published_at is not None else None,
@@ -150,8 +157,8 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     assert stopped.status_code == 200 and stopped.json()["daily_limit"] == 0
     assert stopped.json()["used"] == 2
     assert (await client.post(candidates[rejected]["en"], headers=csrf(client))).status_code == 409
-    with pytest.raises(AssertionError, match="Нельзя удалить действующие настройки"):
-        run_cli(migrated_schema, "alembic", "downgrade", "0022_manual_publication")
+    with pytest.raises(AssertionError, match="Предыдущая схема не поддерживает языки"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0033_publication_accounts")
     started_url = candidates[accepted]["en"]
     started_id = results[accepted].json()["attempt_id"]
     absence = await client.put(

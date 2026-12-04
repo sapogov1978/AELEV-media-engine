@@ -36,6 +36,7 @@ type AdapterKey = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{0
 type AccountCredentials = dict[str, SecretStr]
 type PreviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 type ApprovalBlock = Literal[
+    "material_language_required",
     "choose_destinations",
     "unavailable_platforms",
     "duplicate_destinations",
@@ -214,6 +215,7 @@ class PublicationPreview(BaseModel):
     selected_platform_names: list[str]
     unavailable_platform_names: list[str]
     languages: dict[Language, PublicationText]
+    release_languages: tuple[Language, ...] = ()
     image: DraftImageView | None
     source: PublicationSource | None
     targets: list[Target]

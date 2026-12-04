@@ -188,6 +188,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
         return {
             "source_revision_id": revision_id,
             "language": "ru",
+            "material_language": "en",
             "title": "Исходный заголовок",
             "text": "Сравнение полезно для исследования рынка.",
         }

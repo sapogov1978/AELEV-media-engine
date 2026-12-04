@@ -292,6 +292,7 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
         headers=csrf(client),
         json={
             "language": "ru",
+            "material_language": "en",
             "text": "Редакционный комментарий.",
             "url": original_url,
             "published_at": now.isoformat(),

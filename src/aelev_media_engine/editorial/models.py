@@ -15,7 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy import text as sql_text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
@@ -31,6 +31,12 @@ class Language(StrEnum):
     RU = "ru"
     SR_LATN = "sr-Latn"
     EN = "en"
+
+
+class MaterialLanguage(StrEnum):
+    EN = "en"
+    RU = "ru"
+    SR = "sr"
 
 
 _LANGUAGE_TYPE = Enum(
@@ -69,6 +75,14 @@ class Draft(Base):
         ),
         CheckConstraint("language IN ('ru', 'sr-Latn', 'en')", name="ck_editorial_drafts_language"),
         CheckConstraint(
+            "material_language IN ('en', 'ru', 'sr')", name="ck_editorial_drafts_material_language"
+        ),
+        CheckConstraint(
+            "kind = 'external' OR (material_language IS NULL AND article_url IS NULL "
+            "AND release_languages IS NULL)",
+            name="ck_editorial_drafts_external_language",
+        ),
+        CheckConstraint(
             "attribution IS NULL OR attribution IN ('link', 'forward')",
             name="ck_editorial_drafts_attribution",
         ),
@@ -95,6 +109,16 @@ class Draft(Base):
     tags: Mapped[list[str]] = mapped_column(JSONB, server_default=sql_text("'[]'::jsonb"))
     source_revision_id: Mapped[UUID | None] = mapped_column(ForeignKey("source_revisions.id"))
     source_url: Mapped[str | None] = mapped_column(String(2048))
+    article_url: Mapped[str | None] = mapped_column(String(2048))
+    material_language: Mapped[MaterialLanguage | None] = mapped_column(
+        Enum(
+            MaterialLanguage,
+            values_callable=lambda enum: [item.value for item in enum],
+            native_enum=False,
+            length=2,
+        )
+    )
+    release_languages: Mapped[list[str] | None] = mapped_column(ARRAY(String(8)))
     source_name: Mapped[str | None] = mapped_column(String(300))
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reader_impact: Mapped[str | None] = mapped_column(Text)

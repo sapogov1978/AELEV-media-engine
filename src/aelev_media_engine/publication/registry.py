@@ -187,13 +187,21 @@ async def platforms_by_name(session: AsyncSession, names: Collection[str]) -> li
     return await _locked_platforms(session, Platform.name.in_(names))
 
 
-async def available_platform_names(session: AsyncSession) -> list[str]:
+async def available_platform_names(
+    session: AsyncSession, languages: tuple[Language, ...]
+) -> list[str]:
     return list(
         await session.scalars(
             select(Platform.name)
             .where(
                 Platform.enabled,
-                Platform.destinations.any(and_(Destination.enabled, Destination.url.is_not(None))),
+                Platform.destinations.any(
+                    and_(
+                        Destination.enabled,
+                        Destination.url.is_not(None),
+                        Destination.language.in_(languages),
+                    )
+                ),
             )
             .order_by(Platform.name)
         )
@@ -212,9 +220,10 @@ async def _locked_platforms(session: AsyncSession, matches: ColumnElement[bool])
     )
 
 
-def has_active_destination(platform: Platform) -> bool:
+def has_active_destination(platform: Platform, languages: tuple[Language, ...]) -> bool:
     return platform.enabled and any(
-        destination.enabled and destination.url is not None for destination in platform.destinations
+        destination.enabled and destination.url is not None and destination.language in languages
+        for destination in platform.destinations
     )
 
 

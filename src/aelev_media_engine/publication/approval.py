@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
-from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.editorial.material_policy import release_languages
+from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
@@ -125,6 +126,8 @@ def _supports_automatic_route(
     image: DraftImageView | None,
     adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
 ) -> bool:
+    if route.language not in release_languages(review.draft):
+        return False
     if adapters is None:
         return True
     adapter = adapters.get(route.adapter_key)
@@ -169,6 +172,7 @@ async def _automatic_route_options(
         .where(
             Platform.enabled,
             Destination.enabled,
+            Destination.language.in_(release_languages(review.draft)),
             ControlRoute.qualified_at.is_not(None),
             ControlRoute.adapter_key.in_(adapter_keys),
             ControlRoute.platform_version == Platform.version,
@@ -191,13 +195,13 @@ async def _automatic_route_options(
     ]
 
 
-def _duplicates_destination_url(platforms: list[Platform]) -> bool:
+def _duplicates_destination_url(platforms: list[Platform], languages: tuple[Language, ...]) -> bool:
     urls = [
         target.url
         for platform in platforms
         if platform.enabled
         for target in platform.destinations
-        if target.enabled and target.url is not None
+        if target.enabled and target.url is not None and target.language in languages
     ]
     return len(urls) != len(set(urls))
 
@@ -210,10 +214,11 @@ def _targets(
 ) -> list[Target]:
     if not platform.enabled:
         return []
+    selected_languages = release_languages(review.draft)
     targets = []
     for destination in platform.destinations:
         url = destination.url
-        if not destination.enabled or url is None:
+        if not destination.enabled or url is None or destination.language not in selected_languages:
             continue
         language = review.languages[destination.language]
         revision = language.revision if language.state is not LanguageReviewState.STALE else None
@@ -248,6 +253,8 @@ def _block(
     stale_automatic_route: bool,
     duplicate_destinations: bool,
 ) -> ApprovalBlock | None:
+    if review.draft.kind is MaterialKind.EXTERNAL and review.draft.material_language is None:
+        return "material_language_required"
     if unavailable:
         return "unavailable_platforms"
     if not targets:
@@ -280,6 +287,7 @@ async def _preview(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
     draft = review.draft
+    selected_languages = release_languages(draft)
     selection = await session.get(PublicationSelection, draft.id)
     platform_ids = selection.platform_ids if selection is not None else []
     selected_routes = selection.automatic_routes if selection is not None else {}
@@ -308,7 +316,9 @@ async def _preview(
         str(platform_id) for platform_id in set(platform_ids) - {p.id for p in platforms}
     }
     unavailable.update(
-        platform.name for platform in platforms if not has_active_destination(platform)
+        platform.name
+        for platform in platforms
+        if not has_active_destination(platform, selected_languages)
     )
     unavailable_names = sorted(unavailable)
     blocker = _block(
@@ -317,7 +327,7 @@ async def _preview(
         unavailable_names,
         source,
         stale_automatic_route=stale_automatic_route,
-        duplicate_destinations=_duplicates_destination_url(platforms),
+        duplicate_destinations=_duplicates_destination_url(platforms, selected_languages),
     )
     snapshot: tuple[object, ...] = (
         str(draft.id),
@@ -363,10 +373,11 @@ async def _preview(
         draft_version=draft.version,
         selection_version=selection_version,
         tags=draft.tags,
-        available_platform_names=await available_platform_names(session),
+        available_platform_names=await available_platform_names(session, selected_languages),
         selected_platform_names=sorted(platform.name for platform in platforms),
         unavailable_platform_names=unavailable_names,
         languages=languages,
+        release_languages=selected_languages,
         image=attachment,
         source=source_material,
         targets=targets,
@@ -413,7 +424,8 @@ async def set_selection(
 ) -> PublicationPreview:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     source = await _publication_source_policy(session, draft_id)
-    await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    draft = await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    selected_languages = release_languages(draft)
     selection = await session.get(PublicationSelection, draft_id)
     version = selection.version if selection is not None else 0
     if data.expected_version != version:
@@ -422,16 +434,16 @@ async def set_selection(
     missing = data.platform_names - {platform.name for platform in platforms}
     if missing:
         raise PublicationConflict(f"Площадки не найдены в реестре: {', '.join(sorted(missing))}")
-    if _duplicates_destination_url(platforms):
+    if _duplicates_destination_url(platforms, selected_languages):
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     requested = [platform.id for platform in platforms]
     current = selection.platform_ids if selection is not None else []
     current_route_ids = selection.automatic_routes if selection is not None else {}
     if any(
-        not has_active_destination(platform) and platform.id not in current
+        not has_active_destination(platform, selected_languages) and platform.id not in current
         for platform in platforms
     ):
-        raise PublicationConflict("У новой выбранной площадки нет активных языковых назначений")
+        raise PublicationConflict("На площадке нет активного назначения на языках выпуска")
     review = await get_review(session, principal, draft_id)
     if data.automatic_routes:
         available = await _qualified_routes(session, platforms)

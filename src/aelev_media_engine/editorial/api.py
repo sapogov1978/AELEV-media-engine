@@ -5,14 +5,21 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import get_draft_image
-from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.editorial.material_policy import release_languages
+from aelev_media_engine.editorial.models import (
+    Draft,
+    DraftRevision,
+    Language,
+    MaterialKind,
+    MaterialLanguage,
+)
 from aelev_media_engine.editorial.queues import (
     DevelopmentQueue,
     ExternalQueue,
@@ -25,6 +32,8 @@ from aelev_media_engine.editorial.service import (
     DraftConflict,
     DraftNotFound,
     DraftOrigin,
+    ExternalMaterial,
+    configure_material,
     create_draft,
     current_revisions,
     edit_draft,
@@ -81,14 +90,39 @@ class TextInput(BaseModel):
     text: DraftText
 
 
-class ExternalInput(TextInput):
+class MaterialInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    article_url: WebURL | None = Field(
+        default=None, description="Прямая ссылка на статью, если исходное сообщение её рекомендует."
+    )
+    material_language: MaterialLanguage | None = Field(
+        default=None,
+        description="Язык статьи или исходного сообщения. Приложение определяет его при пропуске.",
+    )
+    release_languages: tuple[Language, ...] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=3,
+        description="Языки выпуска. По умолчанию приложение использует все допустимые языки.",
+    )
+
+    def material(self) -> ExternalMaterial:
+        return ExternalMaterial(self.article_url, self.material_language, self.release_languages)
+
+
+class MaterialUpdate(MaterialInput):
+    version: Annotated[int, Field(ge=1)]
+
+
+class ExternalInput(TextInput, MaterialInput):
     text: DraftText = Field(description="Комментарий о том, что в материале стоит внимания.")
     url: WebURL
     source_name: Label | None = None
     published_at: AwareDatetime | None = None
 
 
-class FromSourceInput(TextInput):
+class FromSourceInput(TextInput, MaterialInput):
     source_revision_id: UUID
     reader_impact: ReaderImpact | None = Field(
         default=None, description="Что стало возможным и почему это важно для разработки AELEV."
@@ -116,11 +150,19 @@ class DraftSummary(BaseModel):
     tags: list[str]
     source_revision_id: UUID | None
     source_url: str | None
+    article_url: str | None
+    material_language: MaterialLanguage | None
+    release_languages: tuple[Language, ...] = ()
     source_name: str | None
     published_at: datetime | None
     reader_impact: str | None
     attribution: Attribution | None
     created_at: datetime
+
+    @field_validator("release_languages", mode="before")
+    @classmethod
+    def default_release_languages(cls, value: object) -> object:
+        return () if value is None else value
 
 
 class RevisionView(BaseModel):
@@ -194,7 +236,7 @@ async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
     return DraftView(
         image=image_view(image) if image is not None else None,
         **DraftSummary.model_validate(draft)
-        .model_copy(update={"title": original.title})
+        .model_copy(update={"title": original.title, "release_languages": release_languages(draft)})
         .model_dump(),
         revisions=[
             _revision_view(item, original.id)
@@ -233,7 +275,9 @@ def build_editorial_router(
         async with actor(request, bearer) as (session, principal):
             drafts = await list_drafts(session, principal, limit=limit, offset=offset)
             return [
-                DraftSummary.model_validate(draft).model_copy(update={"title": title})
+                DraftSummary.model_validate(draft).model_copy(
+                    update={"title": title, "release_languages": release_languages(draft)}
+                )
                 for draft, title in drafts
             ]
 
@@ -313,6 +357,7 @@ def build_editorial_router(
                     source_name=data.source_name,
                     published_at=data.published_at,
                     attribution="link",
+                    material=data.material(),
                 ),
             )
             return await _draft_view(session, draft)
@@ -417,6 +462,7 @@ def build_editorial_router(
                     revision_id=data.source_revision_id,
                     reader_impact=data.reader_impact,
                     attribution=data.attribution,
+                    material=data.material(),
                 )
                 if previous is not None:
                     return await _draft_view(session, previous)
@@ -444,7 +490,30 @@ def build_editorial_router(
                     published_at=item.published_at,
                     reader_impact=data.reader_impact,
                     attribution=None if development else data.attribution,
+                    material=data.material(),
                 ),
+            )
+            return await _draft_view(session, draft)
+
+    @router.put(
+        "/{draft_id:uuid}/material",
+        summary="Подтвердить язык материала и выбрать языки выпуска",
+        openapi_extra=json_request_body(
+            MaterialUpdate,
+            examples={"russian_article": {"value": {"version": 1, "material_language": "ru"}}},
+        ),
+    )
+    async def set_material(
+        request: Request, bearer: BearerCredentials, draft_id: UUID
+    ) -> DraftView:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            data = await read_json_request(request, MaterialUpdate, invalid_detail=_INVALID_REQUEST)
+            draft = await configure_material(
+                session,
+                principal,
+                draft_id,
+                expected_version=data.version,
+                material=data.material(),
             )
             return await _draft_view(session, draft)
 

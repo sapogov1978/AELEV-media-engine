@@ -62,6 +62,7 @@ async def test_preview_selection_and_approval_share_the_adapter_capability(
             headers=csrf(client),
             json={
                 "language": "ru",
+                "material_language": "en",
                 "title": "Глубина рынка",
                 "text": "Результат интересен редакции.",
                 "url": "https://papers.example.test/liquidity",

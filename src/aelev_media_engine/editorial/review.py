@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.material_policy import release_languages
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.review_models import (
     CheckVerdict,
@@ -294,7 +295,10 @@ async def _snapshot(
     by_language = {revision.language: revision for revision in revisions}
     original = by_language.get(draft.language)
     languages: dict[Language, LanguageReview] = {}
+    selected = set(release_languages(draft)) | {draft.language}
     for language in Language:
+        if language not in selected:
+            continue
         revision = by_language.get(language)
         report = reports.get(revision.id) if revision is not None else None
         languages[language] = _language_review(
@@ -332,6 +336,8 @@ def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: 
             raise DraftConflict("Укажите причину отклонения")
         return
 
+    if snapshot.draft.kind is MaterialKind.EXTERNAL and snapshot.draft.material_language is None:
+        raise DraftConflict("Укажите язык внешнего материала перед согласованием")
     original = snapshot.languages[snapshot.draft.language]
     if snapshot.stage is ReviewStage.ORIGINAL and original.revision is None:
         raise DraftConflict("Подготовьте исходный текст")
@@ -341,7 +347,7 @@ def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: 
         else {item.state for item in snapshot.languages.values()}
     )
     if states & {LanguageReviewState.MISSING, LanguageReviewState.STALE}:
-        raise DraftConflict("Подготовьте актуальные тексты на всех трёх языках")
+        raise DraftConflict("Подготовьте актуальные тексты на языках выпуска")
     if (
         snapshot.stage is ReviewStage.LOCALIZED
         and original.revision is not None
@@ -351,7 +357,7 @@ def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: 
             for item in snapshot.languages.values()
         )
     ):
-        raise DraftConflict("Подготовьте заголовки на всех трёх языках")
+        raise DraftConflict("Подготовьте заголовки на языках выпуска")
     if states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}:
         raise DraftConflict("Устраните ошибки и дождитесь завершения проверки фактов")
     if LanguageReviewState.WARNING in states and reason is None:

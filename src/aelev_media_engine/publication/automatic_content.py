@@ -13,7 +13,7 @@ def publication_source(draft: Draft) -> PublicationSource | None:
     if draft.source_url is None:
         return None
     return PublicationSource(
-        url=draft.source_url,
+        url=draft.article_url or draft.source_url,
         attribution="link" if draft.kind is MaterialKind.EXTERNAL else None,
     )
 

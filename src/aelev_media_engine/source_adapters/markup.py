@@ -16,8 +16,11 @@ class DocumentParser(HTMLParser):
         self._in_title = False
         self._title: list[str] = []
         self._text: list[str] = []
+        self._articles = 0
+        self._article_text: list[str] = []
         self.canonical: str | None = None
         self.published: str | None = None
+        self.language: str | None = None
 
     @property
     def title(self) -> str | None:
@@ -26,6 +29,10 @@ class DocumentParser(HTMLParser):
     @property
     def text(self) -> str | None:
         return text_value(" ".join("".join(self._text).split()), max_length=100_000)
+
+    @property
+    def article_text(self) -> str | None:
+        return text_value(" ".join("".join(self._article_text).split()), max_length=100_000)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _SKIP:
@@ -36,6 +43,8 @@ class DocumentParser(HTMLParser):
             self._in_head = True
         if tag == "title":
             self._in_title = True
+        if tag == "html":
+            self.language = dict(attrs).get("lang") or self.language
         if tag == "link":
             attrs_by_name = dict(attrs)
             rel = (attrs_by_name.get("rel") or "").lower().split()
@@ -46,8 +55,11 @@ class DocumentParser(HTMLParser):
             key = attrs_by_name.get("property") or attrs_by_name.get("name") or ""
             if key.lower() == "article:published_time" and self.published is None:
                 self.published = attrs_by_name.get("content")
-        if self._include_text and tag in _BLOCK:
-            self._text.append(" ")
+        if self._include_text:
+            if tag == "article":
+                self._articles += 1
+            if tag in _BLOCK:
+                self._append_text(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if self._blocked:
@@ -58,8 +70,11 @@ class DocumentParser(HTMLParser):
             self._in_head = False
         if tag == "title":
             self._in_title = False
-        if self._include_text and tag in _BLOCK:
-            self._text.append(" ")
+        if self._include_text:
+            if tag in _BLOCK:
+                self._append_text(" ")
+            if tag == "article" and self._articles:
+                self._articles -= 1
 
     def handle_data(self, data: str) -> None:
         if self._blocked:
@@ -67,7 +82,12 @@ class DocumentParser(HTMLParser):
         if self._in_title:
             self._title.append(data)
         elif self._include_text and not self._in_head:
-            self._text.append(data)
+            self._append_text(data)
+
+    def _append_text(self, text: str) -> None:
+        self._text.append(text)
+        if self._articles:
+            self._article_text.append(text)
 
 
 def parse_html(value: str, *, include_text: bool) -> DocumentParser:

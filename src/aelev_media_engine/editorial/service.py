@@ -12,7 +12,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.fact_check_jobs import enqueue_fact_check
 from aelev_media_engine.editorial.image_storage import ImageStorage
-from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.editorial.material_policy import material_audiences, release_languages
+from aelev_media_engine.editorial.material_probe import inspect_material
+from aelev_media_engine.editorial.models import (
+    Draft,
+    DraftRevision,
+    Language,
+    MaterialKind,
+    MaterialLanguage,
+)
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.security.access import (
@@ -32,6 +40,13 @@ _SOURCE_URL = TypeAdapter(cast(type[str], WebURL))
 
 
 @dataclass(frozen=True)
+class ExternalMaterial:
+    article_url: str | None = None
+    language: MaterialLanguage | None = None
+    release_languages: tuple[Language, ...] | None = None
+
+
+@dataclass(frozen=True)
 class DraftOrigin:
     kind: MaterialKind
     source_revision_id: UUID | None = None
@@ -40,6 +55,7 @@ class DraftOrigin:
     published_at: datetime | None = None
     reader_impact: str | None = None
     attribution: str | None = None
+    material: ExternalMaterial = ExternalMaterial()
 
 
 class DraftConflict(ValueError):
@@ -96,6 +112,9 @@ def _normal_origin(origin: DraftOrigin) -> DraftOrigin:
     )
     if origin.attribution not in {None, "link", "forward"}:
         raise DraftConflict("Неизвестный способ атрибуции источника")
+    material = _normal_material(origin.material)
+    if kind is not MaterialKind.EXTERNAL and material != ExternalMaterial():
+        raise DraftConflict("Язык статьи и ссылка на неё относятся к внешнему материалу")
     if kind is MaterialKind.OWN and any(
         item is not None
         for item in (
@@ -132,7 +151,36 @@ def _normal_origin(origin: DraftOrigin) -> DraftOrigin:
         source_name=source_name,
         published_at=published,
         reader_impact=impact,
+        material=material,
     )
+
+
+def _normal_material(material: ExternalMaterial) -> ExternalMaterial:
+    url = material.article_url
+    if url is not None:
+        try:
+            url = _SOURCE_URL.validate_python(url, strict=True)
+        except ValidationError:
+            raise DraftConflict("Укажите корректную ссылку на статью") from None
+        if not url.startswith("https://"):
+            raise DraftConflict("Укажите HTTPS-ссылку на статью")
+    selected = material.release_languages
+    if selected is not None:
+        if not selected or len(set(selected)) != len(selected):
+            raise DraftConflict("Укажите языки выпуска без повторов")
+        selected = tuple(language for language in Language if language in selected)
+    return replace(material, article_url=url, release_languages=selected)
+
+
+async def _resolve_material(source_url: str, material: ExternalMaterial) -> ExternalMaterial:
+    article_url, language = await inspect_material(
+        source_url, material.article_url, language=material.language
+    )
+    if material.release_languages is not None and not set(material.release_languages).issubset(
+        material_audiences(language)
+    ):
+        raise DraftConflict("Языки выпуска должны соответствовать языку внешнего материала")
+    return replace(material, article_url=article_url, language=language)
 
 
 def external_expires_at(kind: MaterialKind, published_at: datetime | None) -> datetime | None:
@@ -188,6 +236,7 @@ def _fingerprint(language: Language, text: str, origin: DraftOrigin, title: str 
             origin.reader_impact,
             origin.attribution,
             title,
+            origin.material,
         )
     request = [
         language.value,
@@ -199,7 +248,7 @@ def _fingerprint(language: Language, text: str, origin: DraftOrigin, title: str 
         origin.reader_impact,
         origin.attribution,
     ]
-    return _hash_request(request, title)
+    return _hash_request(request, title, origin.material)
 
 
 def _source_fingerprint(
@@ -209,18 +258,25 @@ def _source_fingerprint(
     reader_impact: str | None,
     attribution: str | None,
     title: str | None,
+    material: ExternalMaterial = ExternalMaterial(),
 ) -> bytes:
     return _hash_request(
         ["source", language.value, text, str(revision_id), reader_impact, attribution or "link"],
         title,
+        material,
     )
 
 
-def _hash_request(request: list[str | None], title: str | None) -> bytes:
+def _hash_request(
+    request: list[str | None], title: str | None, material: ExternalMaterial
+) -> bytes:
     # Запросы без заголовка сохраняют отпечаток прежней версии API.
+    payload: list[object] = list(request)
     if title is not None:
-        request.append(title)
-    return sha256(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()).digest()
+        payload.append(title)
+    if material != ExternalMaterial():
+        payload.append((material.article_url, material.language, material.release_languages))
+    return sha256(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()).digest()
 
 
 def _draft_title(title: str | None) -> str | None:
@@ -263,6 +319,7 @@ async def replay_sourced_draft(
     reader_impact: str | None,
     attribution: str,
     title: str | None = None,
+    material: ExternalMaterial = ExternalMaterial(),
 ) -> Draft | None:
     authorize(principal, Action.CREATE_CONTENT)
     authorize(principal, Action.MANAGE_SOURCES)
@@ -276,7 +333,15 @@ async def replay_sourced_draft(
         session,
         principal.actor_id,
         request_id,
-        _source_fingerprint(language, text, revision_id, impact, attribution, _draft_title(title)),
+        _source_fingerprint(
+            language,
+            text,
+            revision_id,
+            impact,
+            attribution,
+            _draft_title(title),
+            _normal_material(material),
+        ),
     )
 
 
@@ -305,6 +370,9 @@ async def create_draft(
 
     now = utc_now()
     origin = await _resolve_origin(session, origin, now=now)
+    material = origin.material
+    if origin.kind is MaterialKind.EXTERNAL and origin.source_url is not None:
+        material = await _resolve_material(origin.source_url, material)
     original = _draft_text(text, origin.reader_impact)
     records = await session.scalars(
         insert(Draft)
@@ -316,6 +384,13 @@ async def create_draft(
             version=1,
             source_revision_id=origin.source_revision_id,
             source_url=origin.source_url,
+            article_url=material.article_url,
+            material_language=material.language,
+            release_languages=(
+                [language.value for language in material.release_languages]
+                if material.release_languages is not None
+                else None
+            ),
             source_name=origin.source_name,
             published_at=origin.published_at,
             reader_impact=origin.reader_impact,
@@ -462,6 +537,8 @@ async def edit_draft(
     if original is None:
         raise DraftConflict("Отсутствует исходная ревизия черновика")
     is_original = language is draft.language
+    if not is_original and language not in release_languages(draft):
+        raise DraftConflict("Этот язык не входит в выпуск материала")
     previous = original if is_original else await _current_revision(session, draft_id, language)
     updated_text = _draft_text(text, draft.reader_impact if is_original else None)
     if title is not None or replace_title:
@@ -486,6 +563,50 @@ async def edit_draft(
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
     return draft
+
+
+async def configure_material(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    *,
+    expected_version: int,
+    material: ExternalMaterial,
+) -> Draft:
+    authorize(principal, Action.MANAGE_SOURCES)
+    draft = await get_draft_for_edit(session, principal, draft_id)
+    if draft.version != expected_version:
+        raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
+    if draft.kind is not MaterialKind.EXTERNAL or draft.source_url is None:
+        raise DraftConflict("Языки материала задаются для внешнего черновика")
+    material = await _resolve_material(draft.source_url, _normal_material(material))
+    selected = (
+        [language.value for language in material.release_languages]
+        if material.release_languages is not None
+        else None
+    )
+    if (draft.article_url, draft.material_language, draft.release_languages) == (
+        material.article_url,
+        material.language,
+        selected,
+    ):
+        return draft
+    original = await _current_revision(session, draft.id, draft.language)
+    if original is None:
+        raise DraftConflict("Отсутствует исходная ревизия черновика")
+    draft.article_url = material.article_url
+    draft.material_language = material.language
+    draft.release_languages = selected
+    await session.flush()
+    return await edit_draft(
+        session,
+        principal,
+        draft.id,
+        expected_version=expected_version,
+        language=draft.language,
+        text=original.text,
+        title=original.title,
+    )
 
 
 async def save_generated_translation(
