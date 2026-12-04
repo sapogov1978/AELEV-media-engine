@@ -12,6 +12,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -19,6 +20,7 @@ from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
 from aelev_media_engine.publication.models import ManualDeliveryState
+from aelev_media_engine.source_adapters.telegram import canonical_telegram_channel_url
 from aelev_media_engine.sources.schemas import Label, WebURL
 
 
@@ -49,6 +51,11 @@ class DestinationInput(Input):
     language: Language
     url: AccountURL
     enabled: bool = True
+
+    @field_validator("url")
+    @classmethod
+    def normalize_telegram_account(cls, value: str) -> str:
+        return canonical_telegram_channel_url(value) or value
 
 
 class PlatformInput(Input):

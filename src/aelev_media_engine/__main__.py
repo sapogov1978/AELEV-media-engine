@@ -7,7 +7,7 @@ from datetime import timedelta
 from getpass import GetPassWarning, getpass
 from math import isfinite
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -20,9 +20,15 @@ from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.mastodon import MASTODON_ADAPTER_KEY, MastodonAccount
-from aelev_media_engine.publication.models import Destination
+from aelev_media_engine.publication.models import Destination, Platform
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
+from aelev_media_engine.publication.telegram_publisher import (
+    TELEGRAM_ADAPTER_KEY,
+    TelegramAccount,
+    discover_telegram_channel,
+    telegram_public_channel_username,
+)
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.security.access import (
     Action,
@@ -74,10 +80,13 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
         await asyncio.sleep(1)
 
 
-async def _command_editor(session: AsyncSession, login: str, action: Action) -> Principal:
-    actor = await session.scalar(
-        select(Actor).where(Actor.login == login.lower(), Actor.enabled.is_(True))
-    )
+async def _command_editor(
+    session: AsyncSession, login: str, action: Action, *, lock: bool = False
+) -> Principal:
+    query = select(Actor).where(Actor.login == login.lower(), Actor.enabled.is_(True))
+    if lock:
+        query = query.with_for_update(read=True)
+    actor = await session.scalar(query)
     if actor is None:
         raise AuthorizationError("Укажите логин действующего редактора")
     principal = await principal_for_actor(session, actor)
@@ -128,6 +137,79 @@ async def _source_analysis(
     print(json.dumps({"url": url, "analysis_allowed": args.allow}))
 
 
+def _provider_token(label: str) -> SecretStr:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        token = getpass(f"Введите {label}: ")
+    if not token or any(char.isspace() for char in token):
+        raise ValueError(f"Укажите действующий {label}")
+    return SecretStr(token)
+
+
+async def _enabled_destination_id(session: AsyncSession, url: str) -> UUID:
+    matches = (
+        (
+            await session.execute(
+                select(Destination.id, Destination.enabled, Platform.enabled)
+                .join(Platform)
+                .where(Destination.url == url)
+                .limit(2)
+            )
+        )
+        .tuples()
+        .all()
+    )
+    if len(matches) != 1:
+        raise PlatformNotFound("В реестре нужен один языковой аккаунт с этим адресом")
+    destination_id, destination_enabled, platform_enabled = matches[0]
+    if not destination_enabled or not platform_enabled:
+        raise PublicationConflict("Назначение выключено")
+    return destination_id
+
+
+async def _connect_telegram(
+    args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    username = telegram_public_channel_username(args.channel_url)
+    channel_url = f"https://t.me/{username}"
+    async with sessions() as session:
+        editor = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS)
+        destination_id = await _enabled_destination_id(session, channel_url)
+
+    vault = CredentialVault.from_environment()
+    token = _provider_token("токен бота Telegram")
+    chat_id = await discover_telegram_channel(channel_url, token)
+    account = TelegramAccount(credential_id=uuid4(), channel_url=channel_url, chat_id=chat_id)
+    async with sessions.begin() as session:
+        current_editor = await _command_editor(
+            session, args.editor, Action.MANAGE_DESTINATIONS, lock=True
+        )
+        if current_editor.actor_id != editor.actor_id:
+            raise AuthorizationError("Редактор изменился во время подключения канала")
+        if await _enabled_destination_id(session, account.channel_url) != destination_id:
+            raise PublicationConflict("Аккаунт изменился во время подключения канала")
+        credential_id = await vault.store(
+            session, account.scope, token, actor_id=current_editor.actor_id
+        )
+        route = await propose_control_route(
+            session,
+            destination_id,
+            adapter_key=TELEGRAM_ADAPTER_KEY,
+            credential_ref=str(credential_id),
+            expected_destination_url=account.channel_url,
+            now=utc_now(),
+        )
+    print(
+        json.dumps(
+            {
+                "route_id": str(route.id),
+                "account": asdict(replace(account, credential_id=credential_id)),
+            },
+            default=str,
+        )
+    )
+
+
 async def _connect_mastodon(
     args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -140,11 +222,7 @@ async def _connect_mastodon(
         max_characters=args.max_characters,
     )
     vault = CredentialVault.from_environment()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", GetPassWarning)
-        token = getpass("Введите OAuth-токен Mastodon: ")
-    if not token or token != token.strip() or any(char.isspace() for char in token):
-        raise ValueError("Укажите действующий OAuth-токен Mastodon")
+    token = _provider_token("OAuth-токен Mastodon")
     async with sessions.begin() as session:
         editor = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS)
         matches = (
@@ -157,7 +235,7 @@ async def _connect_mastodon(
         credential_id = await vault.store(
             session,
             account.scope,
-            SecretStr(token),
+            token,
             actor_id=editor.actor_id,
         )
         route = await propose_control_route(
@@ -189,6 +267,8 @@ async def _run(args: argparse.Namespace) -> None:
             await _source_analysis(args, sessions)
         elif args.command == "connect-mastodon":
             await _connect_mastodon(args, sessions)
+        elif args.command == "connect-telegram":
+            await _connect_telegram(args, sessions)
         else:
             async with sessions.begin() as session:
                 enqueued = await enqueue(
@@ -227,6 +307,9 @@ def main() -> None:
     mastodon.add_argument("--account-id", required=True, help="ID владельца из Mastodon")
     mastodon.add_argument("--editor", required=True, help="Логин редактора для журнала")
     mastodon.add_argument("--max-characters", type=int, default=500)
+    telegram = commands.add_parser("connect-telegram", help="Подготовить маршрут канала Telegram")
+    telegram.add_argument("channel_url", help="Публичный адрес языкового канала из реестра")
+    telegram.add_argument("--editor", required=True, help="Логин редактора для журнала")
     args = parser.parse_args()
     if args.command == "worker" and (
         args.max_jobs < 1

@@ -1,0 +1,222 @@
+import argparse
+import base64
+import json
+from dataclasses import replace
+from secrets import token_bytes, token_urlsafe
+from uuid import UUID, uuid4
+
+import pytest
+from httpx import AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from test_editorial_api import editorial_client as editorial_client
+from test_publication_targets import Sessions, _register
+from test_security_api import _OWNER_PASSWORD, create_owner, login
+
+from aelev_media_engine import __main__ as cli
+from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.publication.automatic_transport import (
+    AutomaticDeliveryRequest,
+    PublicationURLVerifier,
+)
+from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
+from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
+from aelev_media_engine.publication.models import Destination
+from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
+from aelev_media_engine.publication.registry import PlatformNotFound
+from aelev_media_engine.publication.telegram_publisher import TelegramAccount
+from aelev_media_engine.security.access import AuthorizationError
+from aelev_media_engine.security.credentials import CredentialUnavailable, CredentialVault
+from aelev_media_engine.security.models import Credential, SecurityAudit
+
+_CHANNEL = "https://t.me/fixtureeditor"
+_MIXED_CASE_CHANNEL = "https://t.me/FixtureEditor"
+_CHAT_ID = -1_001_234_567_890
+_CHANNELS_ENV = "AELEV_MEDIA_TELEGRAM_CHANNELS_JSON"
+_MASTODON_ENV = "AELEV_MEDIA_MASTODON_ACCOUNTS_JSON"
+
+
+@pytest.fixture
+def vault_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = base64.b64encode(token_bytes(32)).decode()
+    monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_KEYS_JSON", json.dumps({"fixture": key}))
+    monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "fixture")
+    monkeypatch.delenv(_CHANNELS_ENV, raising=False)
+    monkeypatch.delenv(_MASTODON_ENV, raising=False)
+
+
+def test_runtime_loads_both_providers_and_checks_exact_telegram_target(
+    monkeypatch: pytest.MonkeyPatch, vault_settings: None
+) -> None:
+    sessions = async_sessionmaker[AsyncSession]()
+    empty = configure_publication_runtime(sessions, {})
+    assert not empty.automatic_adapter_keys and not empty.handlers
+    credential_id = uuid4()
+    telegram_configuration = {
+        "credential_id": str(credential_id),
+        "channel_url": _CHANNEL,
+        "chat_id": _CHAT_ID,
+    }
+    monkeypatch.setenv(_CHANNELS_ENV, json.dumps([telegram_configuration]))
+    monkeypatch.setenv(
+        _MASTODON_ENV,
+        json.dumps(
+            [
+                {
+                    "credential_id": str(uuid4()),
+                    "origin": "https://mastodon.test",
+                    "account_url": "https://mastodon.test/@editor",
+                    "account_id": "1",
+                }
+            ]
+        ),
+    )
+    configured = configure_publication_runtime(sessions, {})
+    assert (
+        configured.control_adapter_keys
+        == configured.automatic_adapter_keys
+        == {"telegram", "mastodon"}
+    )
+    assert set(configured.handlers) == {CONTROL_DELIVERY_KIND, AUTOMATIC_DELIVERY_KIND}
+    adapter = configured.automatic_adapters["telegram"]
+    assert isinstance(adapter, PublicationURLVerifier)
+    request = AutomaticDeliveryRequest(
+        attempt_id=uuid4(),
+        route_id=uuid4(),
+        destination_id=uuid4(),
+        destination_url=_CHANNEL,
+        language=Language.EN,
+        credential_ref=str(credential_id),
+        title=None,
+        text="Текст.",
+    )
+    assert adapter.permits_target(request)
+    assert not adapter.permits_target(replace(request, destination_url=_CHANNEL.lower()))
+    assert not adapter.permits_target(replace(request, credential_ref=str(uuid4())))
+    assert adapter.supports_content(request)
+    same_username = {
+        **telegram_configuration,
+        "credential_id": str(uuid4()),
+        "channel_url": _CHANNEL.lower(),
+        "chat_id": _CHAT_ID - 1,
+    }
+    monkeypatch.setenv(_CHANNELS_ENV, json.dumps([telegram_configuration, same_username]))
+    with pytest.raises(ValueError, match="Каналы Telegram"):
+        configure_publication_runtime(sessions, {})
+
+
+async def _registered_channel(client: AsyncClient) -> tuple[UUID, UUID]:
+    owner = UUID(await create_owner(client))
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = await _register(
+        client,
+        {
+            "name": "Telegram",
+            "destinations": [
+                {"language": "en", "url": _MIXED_CASE_CHANNEL},
+                {"language": "ru", "url": "https://t.me/fixture_russian"},
+                {"language": "sr-Latn", "url": "https://t.me/fixture_serbian"},
+            ],
+        },
+    )
+    for destination in platform["destinations"]:
+        if destination["url"] == _CHANNEL:
+            return owner, UUID(destination["id"])
+    raise AssertionError("Тестовый Telegram-канал отсутствует в реестре")
+
+
+@pytest.mark.postgres
+async def test_connect_telegram_discovers_id_and_saves_encrypted_proposed_route(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    vault_settings: None,
+) -> None:
+    owner, target = await _registered_channel(editorial_client)
+    token = token_urlsafe(24)
+    requested: list[str] = []
+    prompts: list[str] = []
+
+    def hidden_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return token
+
+    async def discover(url: str, candidate: SecretStr) -> int:
+        assert candidate.get_secret_value() == token
+        requested.append(url)
+        return _CHAT_ID
+
+    monkeypatch.setattr(cli, "getpass", hidden_input)
+    monkeypatch.setattr(cli, "discover_telegram_channel", discover)
+    with pytest.raises(AuthorizationError):
+        await cli._connect_telegram(
+            argparse.Namespace(channel_url=_CHANNEL, editor="missing"), database_sessions
+        )
+    assert not prompts and not requested
+    await cli._connect_telegram(
+        argparse.Namespace(channel_url=_MIXED_CASE_CHANNEL, editor="owner"), database_sessions
+    )
+    assert len(prompts) == 1 and requested == [_CHANNEL]
+    output = capsys.readouterr()
+    assert token not in output.out + output.err
+    result = json.loads(output.out)
+    account = TelegramAccount(
+        credential_id=UUID(result["account"]["credential_id"]),
+        channel_url=result["account"]["channel_url"],
+        chat_id=result["account"]["chat_id"],
+    )
+    assert set(result) == {"route_id", "account"}
+    assert (account.channel_url, account.chat_id) == (_CHANNEL, _CHAT_ID)
+    async with database_sessions() as session:
+        route = await session.get_one(ControlRoute, UUID(result["route_id"]))
+        assert route.destination_id == target and route.destination_url == _CHANNEL
+        assert route.adapter_key == "telegram" and route.qualified_at is None
+        assert route.credential_ref == str(account.credential_id)
+        credential = await session.get_one(Credential, account.credential_id)
+        assert credential.ciphertext is not None and token.encode() not in credential.ciphertext
+        vault = CredentialVault.from_environment()
+        assert (
+            await vault.resolve(session, account.credential_id, account.scope)
+        ).get_secret_value() == token
+        with pytest.raises(CredentialUnavailable):
+            await vault.resolve(
+                session, account.credential_id, replace(account, chat_id=_CHAT_ID - 1).scope
+            )
+        audit = await session.scalar(
+            select(SecurityAudit).where(SecurityAudit.subject_id == account.credential_id)
+        )
+        assert audit is not None and (audit.actor_id, audit.action) == (owner, "credential.stored")
+
+
+@pytest.mark.postgres
+async def test_connect_telegram_refuses_changed_registry_after_discovery(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    vault_settings: None,
+) -> None:
+    _, target = await _registered_channel(editorial_client)
+    monkeypatch.setattr(cli, "getpass", lambda _prompt: token_urlsafe(24))
+
+    async def discover(_url: str, _token: SecretStr) -> int:
+        async with database_sessions.begin() as session:
+            await session.execute(
+                update(Destination)
+                .where(Destination.id == target)
+                .values(url="https://t.me/fixture_changed")
+            )
+        return _CHAT_ID
+
+    monkeypatch.setattr(cli, "discover_telegram_channel", discover)
+    with pytest.raises(PlatformNotFound, match="языковой аккаунт"):
+        await cli._connect_telegram(
+            argparse.Namespace(channel_url=_CHANNEL, editor="owner"), database_sessions
+        )
+    assert not capsys.readouterr().out
+    async with database_sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Credential)) == 0
+        assert await session.scalar(select(func.count()).select_from(ControlRoute)) == 0

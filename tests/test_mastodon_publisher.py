@@ -1,5 +1,5 @@
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -12,13 +12,16 @@ from test_external_egress import wire as wire
 
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
-from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
+from aelev_media_engine.publication.automatic_transport import (
+    AutomaticDeliveryRequest,
+    PublicationURLVerifier,
+)
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
 )
 from aelev_media_engine.publication.mastodon import MastodonAccount, MastodonPublisher
-from aelev_media_engine.publication.publisher_runtime import _MastodonAccounts
+from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.security.credentials import (
     CredentialUnavailable,
     CredentialVault,
@@ -259,13 +262,17 @@ async def test_mastodon_validates_operator_link_through_the_configured_account_a
 ) -> None:
     monkeypatch.setattr(CredentialVault, "from_environment", lambda: vault)
     other_ref = uuid4()
-    adapter = _MastodonAccounts(
-        [
-            MastodonAccount(other_ref, _ORIGIN, f"{_ORIGIN}/@other", "7"),
-            MastodonAccount(_REF, _ORIGIN, _PROFILE, _ACCOUNT_ID),
-        ],
-        async_sessionmaker(),
+    accounts = [
+        MastodonAccount(other_ref, _ORIGIN, f"{_ORIGIN}/@other", "7"),
+        MastodonAccount(_REF, _ORIGIN, _PROFILE, _ACCOUNT_ID),
+    ]
+    monkeypatch.setenv(
+        "AELEV_MEDIA_MASTODON_ACCOUNTS_JSON",
+        json.dumps([asdict(account) for account in accounts], default=str),
     )
+    monkeypatch.delenv("AELEV_MEDIA_TELEGRAM_CHANNELS_JSON", raising=False)
+    adapter = configure_publication_runtime(async_sessionmaker(), {}).automatic_adapters["mastodon"]
+    assert isinstance(adapter, PublicationURLVerifier)
     for unbound in (
         replace(ordinary_request, credential_ref=str(other_ref)),
         replace(ordinary_request, credential_ref=str(uuid4())),
