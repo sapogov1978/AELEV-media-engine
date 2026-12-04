@@ -1,8 +1,10 @@
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import date
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -51,6 +53,7 @@ from aelev_media_engine.publication.manual_release import (
     set_schedule,
     start_manual_release,
 )
+from aelev_media_engine.publication.media_plan import InvalidPlanWindow, MediaPlan, read_media_plan
 from aelev_media_engine.publication.registry import (
     PlatformNotFound,
     PublicationConflict,
@@ -138,6 +141,29 @@ def build_publication_router(
             raise HTTPException(404, str(error)) from None
         except PublicationConflict as error:
             raise HTTPException(409, str(error)) from None
+
+    @router.get("/content/media-plan", tags=["content"], summary="Медиаплан на 14 дней")
+    async def media_plan(
+        request: Request,
+        bearer: BearerCredentials,
+        start_date: Annotated[
+            date | None,
+            Query(
+                description="Первый день плана. По умолчанию текущая дата редакции.",
+            ),
+        ] = None,
+    ) -> MediaPlan:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            try:
+                return await read_media_plan(
+                    session,
+                    principal,
+                    start_date=start_date,
+                    automatic_adapter_keys=automatic_adapter_keys,
+                    automatic_adapters=automatic_adapters,
+                )
+            except InvalidPlanWindow as error:
+                raise HTTPException(422, str(error)) from None
 
     @router.get("/channels", tags=["channels"], summary="Площадки и их языковые назначения")
     async def channels(request: Request, bearer: BearerCredentials) -> list[PlatformView]:

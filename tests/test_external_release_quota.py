@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from conftest import run_cli
@@ -19,7 +19,7 @@ from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.editorial import review, service
+from aelev_media_engine.editorial import queues, review, service
 from aelev_media_engine.publication import approval, external_quota, manual_release
 
 pytestmark = pytest.mark.postgres
@@ -27,27 +27,41 @@ _QUOTA = "/api/v1/distribution/external-quota"
 _DISTRIBUTION = "/api/v1/distribution"
 
 
+@pytest.mark.parametrize(
+    ("timezone", "reset_at", "next_reset_at"),
+    [
+        ("Europe/Belgrade", "2026-03-29T22:00:00Z", "2026-03-30T22:00:00Z"),
+        ("America/Havana", "2025-11-02T04:00:00Z", "2025-11-03T05:00:00Z"),
+        ("America/Havana", "2025-03-09T05:00:00Z", "2025-03-10T04:00:00Z"),
+    ],
+    ids=["after-spring-forward", "repeated-midnight", "skipped-midnight"],
+)
 async def test_external_quota_is_atomic_per_material_and_keeps_the_original_deadline(
     editorial_client: AsyncClient,
     database_sessions: Sessions,
     migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    timezone: str,
+    reset_at: str,
+    next_reset_at: str,
 ) -> None:
     client = editorial_client
-    # Midnight in Belgrade on the first day after the switch to summer time.
-    now = datetime(2026, 3, 29, 21, 59, tzinfo=UTC)
+    now = datetime.fromisoformat(reset_at) - timedelta(minutes=1)
 
     def current_time() -> datetime:
         return now
 
-    for module in (service, review, approval, external_quota, manual_release):
+    for module in (service, review, queues, approval, external_quota, manual_release):
         monkeypatch.setattr(module, "utc_now", current_time)
     assert (await client.get(_QUOTA)).status_code == 401
+    queue_url = "/api/v1/content/external"
+    assert (await client.get(queue_url)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     author = await _author(client, "quota-author")
     assert (await client.get(_QUOTA, headers=author)).status_code == 403
-    initial_quota = {"daily_limit": 2, "timezone": "Europe/Belgrade"}
+    assert (await client.get(queue_url, headers=author)).status_code == 403
+    initial_quota = {"daily_limit": 2, "timezone": timezone}
     assert (await client.put(_QUOTA, headers=author, json=initial_quota)).status_code == 403
     for invalid_limit in (-1, 1.5, True, 2_147_483_648):
         assert (
@@ -60,8 +74,11 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
             _QUOTA, headers=csrf(client), json={**initial_quota, "timezone": "Belgrade"}
         )
     ).status_code == 422
-    quota = (await client.get(_QUOTA)).json()
-    assert quota == {**initial_quota, "used": 0, "resets_at": "2026-03-29T22:00:00Z"}
+    default = (await client.get(_QUOTA)).json()
+    assert default["daily_limit"] == 2 and default["timezone"] == "Europe/Belgrade"
+    configured = await client.put(_QUOTA, headers=csrf(client), json=initial_quota)
+    assert configured.status_code == 200, configured.text
+    assert configured.json() == {**initial_quota, "used": 0, "resets_at": reset_at}
     platform = await _register(client, _platform("Редакционная площадка", "editorial"))
 
     async def prepare(
@@ -109,9 +126,13 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     candidates = [(await prepare(name, origin))[1] for name in ("first", "second", "third")]
     _, fourth = await prepare("fourth", origin)
     _, next_day = await prepare("next-day", origin)
+    _, delayed = await prepare("delayed", origin)
     expiring_at = now + timedelta(seconds=30)
     _, expiring = await prepare("expiring", expiring_at - timedelta(days=14))
     _, own_urls = await prepare("own", None, own=True)
+    own_after_restart = [
+        (await prepare(name, None, own=True))[1] for name in ("own-first", "own-second")
+    ]
     assert (await client.get(_QUOTA)).json()["used"] == 0
     results = await asyncio.gather(
         *(client.post(candidate["en"], headers=csrf(client)) for candidate in candidates)
@@ -164,6 +185,15 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     now += timedelta(seconds=30)
     expired = await client.post(expiring["en"], headers=csrf(client))
     assert expired.status_code == 409 and "Срок актуальности" in expired.json()["detail"]
+    queue = (await client.get(queue_url)).json()
+    assert queue["quota"] == (await client.get(_QUOTA)).json()
+    assert queue["candidates"] == []
+    state_by_url = {item["url"]: item["state"] for item in queue["items"]}
+    assert state_by_url["https://original.test/expiring"] == "expired"
+    assert state_by_url["https://original.test/undated"] == "date_unknown"
+    assert state_by_url["https://original.test/next-day"] == "reviewed"
+    assert state_by_url["https://original.test/fourth"] == "release_started"
+    assert "https://original.test/own" not in state_by_url
     now += timedelta(minutes=1)
 
     restarted_app = create_app(migrated_schema)
@@ -176,13 +206,22 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         await login(restarted, "owner", _OWNER_PASSWORD)
         assert (await restarted.get(_QUOTA)).json() == {
             "daily_limit": 1,
-            "timezone": "Europe/Belgrade",
+            "timezone": timezone,
             "used": 0,
-            "resets_at": "2026-03-30T22:00:00Z",
+            "resets_at": next_reset_at,
         }
         assert (
             await restarted.post(candidates[accepted]["sr-Latn"], headers=csrf(restarted))
         ).status_code == 200
         assert (await restarted.get(_QUOTA)).json()["used"] == 0
         assert (await restarted.post(next_day["en"], headers=csrf(restarted))).status_code == 200
+        blocked = await restarted.post(delayed["en"], headers=csrf(restarted))
+        assert blocked.status_code == 409 and "Суточный лимит" in blocked.json()["detail"]
+        expired = await restarted.post(expiring["en"], headers=csrf(restarted))
+        assert expired.status_code == 409 and "Срок актуальности" in expired.json()["detail"]
+        own_results = await asyncio.gather(
+            *(restarted.post(urls["en"], headers=csrf(restarted)) for urls in own_after_restart)
+        )
+        assert [result.status_code for result in own_results] == [200, 200]
+        now += timedelta(hours=1)
         assert (await restarted.get(_QUOTA)).json()["used"] == 1

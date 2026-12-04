@@ -1,7 +1,7 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, DateTime, Interval, cast, func, literal, select, text
+from sqlalchemy import ColumnElement, DateTime, Interval, case, cast, func, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -35,11 +35,26 @@ def editorial_day_bounds(
 ) -> tuple[ColumnElement[datetime], ColumnElement[datetime]]:
     zoned_type = DateTime(timezone=True)
     local_start = func.date_trunc("day", func.timezone(zone, cast(now, zoned_type)))
-    start = func.timezone(zone, local_start, type_=zoned_type)
-    end = func.timezone(
-        zone, local_start + literal(timedelta(days=1), Interval()), type_=zoned_type
+    local_end = local_start + literal(timedelta(days=1), Interval())
+    return _editorial_boundary(zone, local_start), _editorial_boundary(zone, local_end)
+
+
+def _editorial_boundary(zone: str, local_time: ColumnElement[datetime]) -> ColumnElement[datetime]:
+    zoned_type = DateTime(timezone=True)
+    day = literal(timedelta(days=1), Interval())
+    boundary = func.timezone(zone, local_time, type_=zoned_type)
+    previous = func.timezone(zone, local_time - day, type_=zoned_type)
+    utc_previous = func.timezone("UTC", previous, type_=DateTime())
+    alternative = func.timezone("UTC", utc_previous + day, type_=zoned_type)
+    # При повторе полуночи берём её первый момент.
+    return case(
+        (func.timezone(zone, alternative) == local_time, func.least(boundary, alternative)),
+        else_=boundary,
     )
-    return start, end
+
+
+def editorial_midnight(zone: str, day: date) -> ColumnElement[datetime]:
+    return _editorial_boundary(zone, literal(datetime.combine(day, time.min), DateTime()))
 
 
 async def _quota(

@@ -395,22 +395,27 @@ async def list_drafts(
         .execution_options(populate_existing=True)
     )
     drafts = list(results)
-    if not drafts:
-        return []
-
     # Прочитать заголовки после захвата замков страницы черновиков.
+    by_draft_id = await current_original_titles(session, {draft.id for draft in drafts})
+    return [(draft, by_draft_id.get(draft.id)) for draft in drafts]
+
+
+async def current_original_titles(
+    session: AsyncSession, draft_ids: set[UUID]
+) -> dict[UUID, str | None]:
+    if not draft_ids:
+        return {}
     titles = await session.execute(
         select(DraftRevision.draft_id, DraftRevision.title)
         .join(Draft, Draft.id == DraftRevision.draft_id)
         .where(
-            DraftRevision.draft_id.in_(draft.id for draft in drafts),
+            DraftRevision.draft_id.in_(draft_ids),
             DraftRevision.language == Draft.language,
         )
         .distinct(DraftRevision.draft_id)
         .order_by(DraftRevision.draft_id, DraftRevision.number.desc())
     )
-    by_draft_id = {draft_id: title for draft_id, title in titles}
-    return [(draft, by_draft_id.get(draft.id)) for draft in drafts]
+    return {draft_id: title for draft_id, title in titles}
 
 
 async def _current_revision(

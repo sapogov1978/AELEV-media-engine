@@ -12,6 +12,12 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
+from aelev_media_engine.editorial.queues import (
+    DevelopmentQueue,
+    ExternalQueue,
+    read_development_queue,
+    read_external_queue,
+)
 from aelev_media_engine.editorial.selection_models import CandidateDecision
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TITLE,
@@ -85,7 +91,7 @@ class FromSourceInput(TextInput):
     reader_impact: ReaderImpact | None = Field(
         default=None, description="Что стало возможным и почему это важно для разработки AELEV."
     )
-    attribution: Attribution = "link"
+    attribution: Literal["link"] = Field(default="link", description="Ссылка на оригинал.")
 
 
 class EditInput(TextInput):
@@ -290,6 +296,34 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
             )
             return await _draft_view(session, draft)
 
+    @router.get(
+        "/development",
+        summary="Очередь новостей разработки",
+        description="Показывает ход подготовки, порядок выпуска и первую запись в очереди.",
+    )
+    async def development_queue(
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> DevelopmentQueue:
+        async with actor(request, bearer) as (session, principal):
+            return await read_development_queue(session, principal, limit=limit, offset=offset)
+
+    @router.get(
+        "/external",
+        summary="Очередь внешних материалов",
+        description="Показывает кандидатов, черновики, срок актуальности и суточный лимит.",
+    )
+    async def external_queue(
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> ExternalQueue:
+        async with actor(request, bearer) as (session, principal):
+            return await read_external_queue(session, principal, limit=limit, offset=offset)
+
     @router.get("/inbox", summary="Кандидаты из источников")
     async def inbox(
         request: Request,
@@ -334,7 +368,10 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
         "/from-source",
         status_code=201,
         summary="Подготовить черновик по материалу из источника",
-        description="Отобранный по темам внешний материал сначала утверждает редактор.",
+        description=(
+            "Редактор утверждает отобранный материал перед подготовкой. "
+            "Пост по внешнему материалу содержит комментарий редактора и ссылку на оригинал."
+        ),
         openapi_extra=json_request_body(FromSourceInput),
     )
     async def from_source(
@@ -343,7 +380,9 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
         async with actor(request, bearer, mutation=True) as (session, principal):
             authorize(principal, Action.MANAGE_SOURCES)
             data = await read_json_request(
-                request, FromSourceInput, invalid_detail=_INVALID_REQUEST
+                request,
+                FromSourceInput,
+                invalid_detail="Проверьте запрос. Допустимое значение поля attribution — link.",
             )
             if request_key is not None:
                 previous = await replay_sourced_draft(
@@ -365,8 +404,6 @@ def build_editorial_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 raise HTTPException(
                     422, "Опишите, что изменилось для пользователя или команды AELEV"
                 )
-            if data.attribution == "forward" and not item.can_forward:
-                raise HTTPException(422, "Для этого материала выберите ссылку на оригинал")
             if not development and data.reader_impact is not None:
                 raise HTTPException(422, "Для внешнего материала напишите комментарий в text")
             draft = await create_draft(

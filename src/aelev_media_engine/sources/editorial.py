@@ -82,12 +82,12 @@ def _original_publication_date() -> ColumnElement[datetime | None]:
     )
 
 
-def _eligible_metadata(now: datetime) -> Select[_Metadata]:
+def _eligible_metadata(now: datetime, *, include_expired: bool = False) -> Select[_Metadata]:
     date = case(
         (Source.kind == SourceKind.EXTERNAL, _original_publication_date()),
         else_=SourceRevision.published_at,
     )
-    return (
+    query = (
         select(
             Source,
             SourceRevision.id,
@@ -114,11 +114,16 @@ def _eligible_metadata(now: datetime) -> Select[_Metadata]:
             SourceRevision.prepared_at.is_not(None),
             SourceRevision.deleted.is_(False),
             ~_newer_revision_exists(),
+        )
+    )
+    if not include_expired:
+        query = query.where(
             (Source.kind == SourceKind.DEVELOPMENT)
             | date.is_(None)
-            | (date > now - _EXTERNAL_LIFETIME),
+            | (date > now - _EXTERNAL_LIFETIME)
         )
-        .order_by(date.desc().nulls_last(), SourceRevision.received_at.desc(), SourceRevision.id)
+    return query.order_by(
+        date.desc().nulls_last(), SourceRevision.received_at.desc(), SourceRevision.id
     )
 
 
@@ -255,6 +260,7 @@ async def list_editorial_sources(
     limit: int,
     offset: int = 0,
     view: Literal["editorial", "manual"] = "editorial",
+    kind: SourceKind | None = None,
 ) -> list[EditorialSource]:
     """Прочитать подходящие редакционные метаданные в одном снимке БД."""
     if limit <= 0 or offset < 0:
@@ -299,6 +305,8 @@ async def list_editorial_sources(
                 & EditorialCandidateDecision.decision.is_distinct_from("rejected")
             )
         )
+    if kind is not None:
+        query = query.where(Source.kind == kind)
     rows = (await session.stream(query)).tuples()
     sources: list[EditorialSource] = []
     try:
@@ -317,6 +325,27 @@ async def list_editorial_sources(
                 break
     finally:
         await rows.close()
+    return sources
+
+
+async def editorial_sources_by_id(
+    session: AsyncSession, revision_ids: set[UUID], *, now: datetime
+) -> dict[UUID, EditorialSource]:
+    if not revision_ids:
+        return {}
+    rows = await session.execute(
+        _eligible_metadata(now, include_expired=True)
+        .where(
+            SourceRevision.id.in_(revision_ids),
+            (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
+        )
+        .order_by(None)
+    )
+    sources: dict[UUID, EditorialSource] = {}
+    for metadata in rows.tuples():
+        source = _view(metadata)
+        if source is not None:
+            sources[source.id] = source
     return sources
 
 
@@ -366,10 +395,36 @@ async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> Edit
 
 
 async def get_editorial_source_for_publication(
-    session: AsyncSession, revision_id: UUID
+    session: AsyncSession, revision_id: UUID, *, lock: bool = True
 ) -> EditorialSourceAccess:
-    """Проверить происхождение и закрепить версию политики перед согласованием выпуска."""
-    return await _locked_editorial_source(session, revision_id)
+    """Проверить происхождение. Для команд закрепить версию политики."""
+    if lock:
+        return await _locked_editorial_source(session, revision_id)
+    now = utc_now()
+    expires_at = (
+        select(Credential.expires_at).where(Credential.id == Source.credential_id).scalar_subquery()
+    )
+    row = (
+        (
+            await session.execute(
+                _eligible_metadata(now)
+                .where(
+                    SourceRevision.id == revision_id,
+                    (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
+                )
+                .add_columns(expires_at)
+                .execution_options(populate_existing=True)
+            )
+        )
+        .tuples()
+        .one_or_none()
+    )
+    if row is not None:
+        *metadata, credential_expires_at = row
+        view = _view(tuple(metadata))
+        if view is not None:
+            return EditorialSourceAccess(view, metadata[0].policy_version, credential_expires_at)
+    raise SourceConflict("Ревизия источника недоступна для редакционной работы")
 
 
 async def get_editorial_source_for_model(

@@ -1,21 +1,80 @@
 from datetime import datetime
 
-from sqlalchemy import Uuid, case, cast, column, func, or_, select, true
+from sqlalchemy import String, Uuid, case, cast, column, func, or_, select, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
-from aelev_media_engine.publication.automatic_models import AutomaticDeliveryIntent
+from aelev_media_engine.job_models import Job, JobAttempt, JobState
+from aelev_media_engine.jobs import Failure
+from aelev_media_engine.publication.automatic_models import (
+    OCCUPIED_AUTOMATIC_STATES,
+    AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
+)
 from aelev_media_engine.publication.automatic_operator import ensure_automatic_intent
-from aelev_media_engine.publication.automatic_worker import enqueue_automatic_delivery
+from aelev_media_engine.publication.automatic_worker import (
+    AUTOMATIC_DELIVERY_KIND,
+    enqueue_automatic_delivery,
+)
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
 from aelev_media_engine.publication.schemas import Target
+from aelev_media_engine.security.models import SecurityAudit
+
+
+async def _wake_due_deferred_deliveries(session: AsyncSession, now: datetime, limit: int) -> None:
+    # Используем текущее время выпуска вместо срока ожидания из прежнего расписания.
+    has_started_attempt = (
+        select(AutomaticDeliveryAttempt.id)
+        .where(
+            AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
+            AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+        )
+        .exists()
+    )
+    rescheduled = (
+        select(SecurityAudit.id)
+        .where(
+            SecurityAudit.subject_id == AutomaticDeliveryIntent.draft_id,
+            SecurityAudit.action == "publication.scheduled",
+            SecurityAudit.occurred_at > JobAttempt.started_at,
+        )
+        .exists()
+    )
+    jobs = await session.scalars(
+        select(Job)
+        .join(
+            AutomaticDeliveryIntent,
+            Job.payload["intent_id"].as_string() == cast(AutomaticDeliveryIntent.id, String),
+        )
+        .join(PublicationSchedule, PublicationSchedule.draft_id == AutomaticDeliveryIntent.draft_id)
+        .join(JobAttempt, (JobAttempt.job_id == Job.id) & (JobAttempt.number == Job.attempts))
+        .where(
+            Job.kind == AUTOMATIC_DELIVERY_KIND,
+            Job.state == JobState.QUEUED,
+            Job.available_at > now,
+            Job.payload["publication_url"].as_string().is_(None),
+            JobAttempt.error_code == Failure.DEFERRED,
+            AutomaticDeliveryIntent.cancelled_at.is_(None),
+            PublicationSchedule.approval_id == AutomaticDeliveryIntent.approval_id,
+            PublicationSchedule.scheduled_at <= now,
+            ~has_started_attempt,
+            rescheduled,
+        )
+        .order_by(PublicationSchedule.scheduled_at, Job.id)
+        .limit(limit)
+        .with_for_update(of=Job, skip_locked=True)
+    )
+    for job in jobs:
+        job.available_at = now
+        job.updated_at = now
 
 
 async def enqueue_due_automatic_deliveries(
     session: AsyncSession, now: datetime, limit: int, *, adapter_keys: frozenset[str]
 ) -> None:
+    await _wake_due_deferred_deliveries(session, now, limit)
     targets = (
         func.jsonb_array_elements(PublicationApproval.targets)
         .table_valued(column("value", JSONB))

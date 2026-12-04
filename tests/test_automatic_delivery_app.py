@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 from datetime import timedelta
@@ -7,7 +8,7 @@ import pytest
 from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import update
+from sqlalchemy import select, update
 from test_publication_targets import (
     Sessions,
     _approve_texts,
@@ -186,6 +187,36 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
 
         draft_id, approval_id = await prepare("first", -timedelta(minutes=1))
         waiting_id, waiting_approval = await prepare("waiting", timedelta(hours=1))
+
+        async def plan_blocker(reader: AsyncClient) -> str | None:
+            response = await reader.get("/api/v1/content/media-plan")
+            assert response.status_code == 200, response.text
+            [planned] = [
+                entry
+                for day in response.json()["days"]
+                for entry in day["entries"]
+                if entry["draft_id"] == waiting_id
+            ]
+            blocker = planned["blocker"]
+            assert blocker is None or isinstance(blocker, str)
+            return blocker
+
+        assert await plan_blocker(client) is None
+        unconfigured = create_app(migrated_schema, control_adapters={}, automatic_adapters={})
+        async with (
+            unconfigured.router.lifespan_context(unconfigured),
+            AsyncClient(
+                transport=ASGITransport(app=unconfigured), base_url=str(client.base_url)
+            ) as observer,
+        ):
+            await login(observer, "owner", _OWNER_PASSWORD)
+            offline_preview = await observer.get(f"/api/v1/approvals/{waiting_id}")
+            assert offline_preview.status_code == 200
+            assert offline_preview.json()["blocker"] == "automatic_route_unavailable"
+            assert await plan_blocker(observer) == "automatic_route_unavailable"
+        assert await plan_blocker(client) is None
+        assert publisher.sent == []
+
         waiting = f"/api/v1/distribution/{waiting_id}"
         cancelled = await client.delete(
             f"{waiting}/destinations/{destination}/automatic", headers=csrf(client)
@@ -206,6 +237,21 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         started = (await client.get(result_path)).json()
         assert len(started) == 1 and started[0]["attempt_state"] == "accepted"
         sent_id = started[0]["attempt_id"]
+
+        async def recorded_automatic_state() -> str:
+            plan = (await client.get("/api/v1/content/media-plan")).json()
+            return str(
+                next(
+                    target["state"]
+                    for day in plan["days"]
+                    for entry in day["entries"]
+                    if entry["draft_id"] == draft_id
+                    for target in entry["destinations"]
+                    if target["attempt_id"] == sent_id
+                )
+            )
+
+        assert await recorded_automatic_state() == "accepted"
         move_started = {
             "approval_id": approval_id,
             "scheduled_at": (utc_now() + timedelta(hours=2)).isoformat(),
@@ -224,6 +270,7 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         published = (await client.get(result_path)).json()
         assert len(published) == 1 and published[0]["attempt_state"] == "published"
         assert published[0]["attempt_id"] == sent_id
+        assert await recorded_automatic_state() == "published"
         assert len(publisher.checked) == 1 and len(publisher.sent) == 1
         response = await client.put(schedule_path, headers=csrf(client), json=move_started)
         assert response.status_code == 409 and "уже начался" in response.json()["detail"]
@@ -248,6 +295,54 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
                 },
             )
             assert response.status_code == 200, response.text
+
+        moved_id, moved_approval = await prepare("moved", -timedelta(minutes=1))
+        pause_path = "/api/v1/distribution/pause"
+        response = await client.put(pause_path, headers=csrf(client), json={"paused": True})
+        assert response.status_code == 200, response.text
+        await _tick(client)
+        moved = f"/api/v1/distribution/{moved_id}"
+        pending = (await client.get(f"{moved}/automatic")).json()
+        assert len(pending) == 1 and pending[0]["attempt_id"] is None
+        assert pending[0]["job_state"] == "queued"
+        paused_until = utc_now() + timedelta(minutes=5)
+        async with database_sessions.begin() as session:
+            job = await session.scalar(
+                select(Job).where(
+                    Job.kind == AUTOMATIC_DELIVERY_KIND,
+                    Job.idempotency_key == pending[0]["intent_id"],
+                )
+            )
+            assert job is not None
+            job_id, paused_attempts = job.id, job.attempts
+            job.available_at = paused_until
+        await _tick(client)
+        async with database_sessions() as session:
+            job = await session.get_one(Job, job_id)
+            assert job.attempts == paused_attempts and job.available_at == paused_until
+
+        response = await client.put(pause_path, headers=csrf(client), json={"paused": False})
+        assert response.status_code == 200, response.text
+        delayed_at = utc_now() + timedelta(hours=2)
+        moved_schedule = {"approval_id": moved_approval, "scheduled_at": delayed_at.isoformat()}
+        response = await client.put(f"{moved}/schedule", headers=csrf(client), json=moved_schedule)
+        assert response.status_code == 200, response.text
+        async with database_sessions.begin() as session:
+            job = await session.get_one(Job, job_id)
+            job.available_at = utc_now() - timedelta(seconds=1)
+        await _tick(client)
+        async with database_sessions() as session:
+            job = await session.get_one(Job, job_id)
+            assert job.available_at == delayed_at
+
+        moved_schedule["scheduled_at"] = pending[0]["scheduled_at"]
+        response = await client.put(f"{moved}/schedule", headers=csrf(client), json=moved_schedule)
+        assert response.status_code == 200, response.text
+        await asyncio.gather(_tick(client), _tick(client))
+        assert len(publisher.sent) == 2 and publisher.sent[-1].destination_id == UUID(destination)
+        moved_status = (await client.get(f"{moved}/automatic")).json()
+        assert moved_status[0]["intent_id"] == pending[0]["intent_id"]
+        assert moved_status[0]["attempt_state"] == "accepted"
 
 
 async def test_automatic_selection_migration_preserves_existing_manual_approval(

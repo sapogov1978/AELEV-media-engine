@@ -273,6 +273,10 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     assert "Тело источника" not in listed.text
 
     endpoints = _CONTENT + "/from-source"
+    openapi = (await client.get("/openapi.json")).json()
+    content = openapi["paths"][endpoints]["post"]["requestBody"]["content"]
+    attribution = content["application/json"]["schema"]["properties"]["attribution"]
+    assert attribution["const"] == attribution["default"] == "link"
     technical_only = {
         "language": "ru",
         "text": "Обновилась версия.",
@@ -302,23 +306,38 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
         endpoints, headers=csrf(client), json={**editorial, "attribution": "forward"}
     )
     assert wrong_delivery.status_code == 422
+    assert "Допустимое значение поля attribution — link" in wrong_delivery.json()["detail"]
     retry_headers = {**csrf(client), "Idempotency-Key": str(uuid4())}
     from_external = await client.post(endpoints, headers=retry_headers, json=editorial)
     assert from_external.status_code == 201, from_external.text
     assert from_external.json()["source_revision_id"] == external_id
+    assert from_external.json()["attribution"] == "link"
     assert from_external.json()["revisions"][0]["title"] == editorial["title"]
     assert "Тело источника" not in from_external.text
     async with database_sessions.begin() as session:
         await revoke_source_access(session, external.id)
     denied = await client.post(endpoints, headers=csrf(client), json=editorial)
     assert denied.status_code in {403, 404, 409}
-    replay = await client.post(endpoints, headers=retry_headers, json=editorial)
+    replay = await client.post(
+        endpoints, headers=retry_headers, json={**editorial, "attribution": "link"}
+    )
     assert replay.status_code == 201 and replay.json() == from_external.json()
     reused = await client.post(
         endpoints, headers=retry_headers, json={**editorial, "title": "A different title"}
     )
     assert reused.status_code == 409
     assert (await client.get(_CONTENT + "/inbox")).json()[0]["id"] == development_id
+    queue = await client.get(_CONTENT + "/external")
+    assert queue.status_code == 200
+    [unavailable] = queue.json()["items"]
+    assert (unavailable["draft_id"], unavailable["state"]) == (
+        from_external.json()["id"],
+        "source_unavailable",
+    )
+    assert all(
+        unavailable[field] is None
+        for field in ("source_revision_id", "url", "source_name", "published_at")
+    )
     retained = await client.get(f"{_CONTENT}/{UUID(from_external.json()['id'])}")
     assert (
         retained.status_code == 200 and retained.json()["revisions"][0]["text"] == editorial["text"]

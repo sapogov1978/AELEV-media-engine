@@ -1,10 +1,12 @@
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import literal, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.development_news import DevelopmentProposal
+from aelev_media_engine.editorial.development_news import Decision, DevelopmentProposal
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
@@ -29,6 +31,16 @@ from aelev_media_engine.sources.service import (
 DEFAULT_DEVELOPMENT_TAG = "AELEV-development"
 
 
+@dataclass(frozen=True, slots=True)
+class PendingDevelopmentNews:
+    draft_id: UUID | None
+    revision_id: UUID
+    url: str
+    published_at: datetime
+    preparation: Decision | None
+    job_state: JobState | None
+
+
 async def lock_development_queue(session: AsyncSession, revision_id: UUID | None) -> list[Source]:
     """Блокировать состав источников и их состояние до блокировки отдельного черновика."""
     await lock_development_selection(session)
@@ -42,32 +54,22 @@ async def lock_development_queue(session: AsyncSession, revision_id: UUID | None
     return sources
 
 
-async def _require_earliest(
+async def pending_development_news(
     session: AsyncSession,
     principal: Principal,
     sources: list[Source],
-    revision: SourceRevision,
-    published_at: datetime,
-) -> None:
-    order = tuple_(
-        SourceRevision.published_at,
-        SourceRevision.source_external_id,
-        SourceRevision.external_id,
-        SourceRevision.id,
-    )
-    requested = tuple_(
-        literal(published_at),
-        literal(revision.source_external_id),
-        literal(revision.external_id),
-        literal(revision.id),
-    )
+    *,
+    before: SourceRevision | None = None,
+) -> AsyncIterator[PendingDevelopmentNews]:
+    """Прочитать события, которые ещё могут занять место в очереди."""
     operations = [SourceOperation.STORE.value, SourceOperation.MODEL.value]
-    rows = await session.execute(
+    query = (
         current_development_revisions(sources)
         .with_only_columns(
             Draft.id,
             SourceRevision.id,
             SourceRevision.url,
+            SourceRevision.published_at,
             DevelopmentProposal.decision,
             Job.state,
             maintain_column_froms=True,
@@ -82,7 +84,6 @@ async def _require_earliest(
         .outerjoin(DevelopmentRelease, DevelopmentRelease.source_revision_id == SourceRevision.id)
         .where(
             SourceRevision.published_at.is_not(None),
-            order < requested,
             DevelopmentRelease.source_revision_id.is_(None),
             Draft.id.is_not(None)
             | (
@@ -96,22 +97,52 @@ async def _require_earliest(
             ),
         )
     )
-    for draft_id, source_revision_id, source_url, preparation, job_state in rows:
+    if before is not None:
+        order = tuple_(
+            SourceRevision.published_at,
+            SourceRevision.source_external_id,
+            SourceRevision.external_id,
+            SourceRevision.id,
+        )
+        requested = tuple_(
+            literal(before.published_at),
+            literal(before.source_external_id),
+            literal(before.external_id),
+            literal(before.id),
+        )
+        query = query.where(order < requested)
+    rows = await session.execute(query)
+    for draft_id, revision_id, url, published_at, preparation, job_state in rows:
+        assert published_at is not None
         if draft_id is not None:
             review = await get_review(session, principal, draft_id)
             decision = review.decision or review.original_decision
             if decision is not None and decision.decision is ReviewDecision.REJECTED:
                 continue
-        if draft_id is None and (job_state is JobState.DEAD_LETTER or preparation == "unavailable"):
+        yield PendingDevelopmentNews(
+            draft_id, revision_id, url, published_at, preparation, job_state
+        )
+
+
+async def _require_earliest(
+    session: AsyncSession,
+    principal: Principal,
+    sources: list[Source],
+    revision: SourceRevision,
+) -> None:
+    async for news in pending_development_news(session, principal, sources, before=revision):
+        if news.draft_id is None and (
+            news.job_state is JobState.DEAD_LETTER or news.preparation == "unavailable"
+        ):
             raise PublicationDeferred(
                 "Автоматическая подготовка более ранней новости не завершилась. "
-                f"Создайте черновик по записи {source_revision_id} через "
+                f"Создайте черновик по записи {news.revision_id} через "
                 "/api/v1/content/from-source. "
-                f"Ченджлог {source_url}"
+                f"Ченджлог {news.url}"
             )
         raise PublicationDeferred(
             "Сначала завершите разбор или начните выпуск более ранней новости. "
-            f"Запись {source_revision_id} в ченджлоге {source_url}"
+            f"Запись {news.revision_id} в ченджлоге {news.url}"
         )
 
 
@@ -139,7 +170,7 @@ async def reserve_development_release(
     now = utc_now()
     if revision.published_at > now:
         raise PublicationDeferred("Время события ченджлога ещё не наступило")
-    await _require_earliest(session, principal, sources, revision, revision.published_at)
+    await _require_earliest(session, principal, sources, revision)
 
     timezone = (
         await session.scalars(

@@ -20,6 +20,7 @@ from test_security_integration import TICK_SECRET, tick_headers
 from aelev_media_engine import source_sync
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.github_budget import GitHubBudgetState
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
@@ -431,6 +432,7 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
 async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     source_client: AsyncClient,
     migrated_schema: Settings,
+    database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     headers = await _editor(source_client)
     source_url = "https://t.me/testchan"
@@ -488,13 +490,14 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     request = {
         "source_revision_id": protected["id"],
         "language": "ru",
+        "title": "Проверка метода",
         "text": "Комментарий редактора",
         "attribution": "forward",
     }
     draft_url = f"{content_url}/from-source"
     denied = await source_client.post(draft_url, headers=headers, json=request)
     assert denied.status_code == 422
-    assert denied.json()["detail"] == "Для этого материала выберите ссылку на оригинал"
+    assert "Допустимое значение поля attribution — link" in denied.json()["detail"]
     accepted = await source_client.post(
         draft_url, headers=headers, json={**request, "attribution": "link"}
     )
@@ -503,7 +506,21 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     forward = await source_client.post(
         draft_url, headers=headers, json={**request, "source_revision_id": unprotected["id"]}
     )
-    assert forward.status_code == 201, forward.text
+    assert forward.status_code == 422, forward.text
+
+    draft_id = accepted.json()["id"]
+    async with database_sessions.begin() as session:
+        legacy = await session.get_one(Draft, UUID(draft_id))
+        legacy.attribution = "forward"
+    response = await source_client.get(f"{content_url}/external")
+    assert response.status_code == 200, response.text
+    [item] = response.json()["items"]
+    assert item["draft_id"] == draft_id
+    assert item["state"] != "source_unavailable"
+    assert item["title"] == request["title"] and item["url"] == protected["url"]
+    detail = await source_client.get(f"{content_url}/{draft_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["attribution"] == "forward"
 
     await receive(405, {**post, "edit_date": date + 1}, kind="edited_channel_post")
     await tick(1)
