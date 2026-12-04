@@ -19,7 +19,7 @@ from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.editorial import review, service
+from aelev_media_engine.editorial import queues, review, service
 from aelev_media_engine.publication import approval, external_quota, manual_release
 
 pytestmark = pytest.mark.postgres
@@ -40,13 +40,16 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     def current_time() -> datetime:
         return now
 
-    for module in (service, review, approval, external_quota, manual_release):
+    for module in (service, review, queues, approval, external_quota, manual_release):
         monkeypatch.setattr(module, "utc_now", current_time)
     assert (await client.get(_QUOTA)).status_code == 401
+    queue_url = "/api/v1/content/external"
+    assert (await client.get(queue_url)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     author = await _author(client, "quota-author")
     assert (await client.get(_QUOTA, headers=author)).status_code == 403
+    assert (await client.get(queue_url, headers=author)).status_code == 403
     initial_quota = {"daily_limit": 2, "timezone": "Europe/Belgrade"}
     assert (await client.put(_QUOTA, headers=author, json=initial_quota)).status_code == 403
     for invalid_limit in (-1, 1.5, True, 2_147_483_648):
@@ -164,6 +167,15 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     now += timedelta(seconds=30)
     expired = await client.post(expiring["en"], headers=csrf(client))
     assert expired.status_code == 409 and "Срок актуальности" in expired.json()["detail"]
+    queue = (await client.get(queue_url)).json()
+    assert queue["quota"] == (await client.get(_QUOTA)).json()
+    assert queue["candidates"] == []
+    state_by_url = {item["url"]: item["state"] for item in queue["items"]}
+    assert state_by_url["https://original.test/expiring"] == "expired"
+    assert state_by_url["https://original.test/undated"] == "date_unknown"
+    assert state_by_url["https://original.test/next-day"] == "reviewed"
+    assert state_by_url["https://original.test/fourth"] == "release_started"
+    assert "https://original.test/own" not in state_by_url
     now += timedelta(minutes=1)
 
     restarted_app = create_app(migrated_schema)

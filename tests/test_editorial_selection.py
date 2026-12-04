@@ -203,6 +203,10 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
         private_result[0]: f"Материал относится к теме «{_TOPIC}».",
     }
     assert all(item["candidate_status"] == "pending" for item in visible.json())
+    queue_url = "/api/v1/content/external"
+    collected = (await selection_client.get(queue_url)).json()
+    assert collected["candidates"] == visible.json()
+    assert collected["items"] == []
     manual = (await selection_client.get(_INBOX, params={"view": "manual"})).json()
     assert {item["id"] for item in manual} == {inbox[2], metadata[0], previous[0]}
     assert all(item["candidate_status"] is None for item in manual)
@@ -240,6 +244,11 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     assert [(item["id"], item["candidate_status"]) for item in listed] == [(inbox[0], "accepted")]
     prepared_draft = await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
     assert prepared_draft.status_code == 201, prepared_draft.text
+    selected_queue = (await selection_client.get(queue_url)).json()
+    assert selected_queue["candidates"] == listed
+    [item] = selected_queue["items"]
+    assert item["draft_id"] == prepared_draft.json()["id"]
+    assert (item["state"], item["source_revision_id"]) == ("review_pending", inbox[0])
 
     async with database_sessions.begin() as session:
         await update_source(session, source_id, SourceUpdate(permissions=_STORE), editor)

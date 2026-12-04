@@ -70,6 +70,7 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, provider = editorial
+    queue_url = "/api/v1/content/development"
     editor = await editor_principal(client, database_sessions)
     platform = await _register(client, _platform("Редакционная площадка", "editorial"))
     async with database_sessions.begin() as session:
@@ -105,6 +106,8 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     incomplete = await client.post(first["en"], headers=csrf(client))
     assert incomplete.status_code == 409
     assert "пяти репозиториев" in incomplete.json()["detail"]
+    incomplete_queue = (await client.get(queue_url)).json()
+    assert not incomplete_queue["history_ready"] and incomplete_queue["blocked_by"] is None
 
     async with database_sessions.begin() as session:
         await import_source_batch(
@@ -121,11 +124,19 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     unclassified = await client.post(first["en"], headers=csrf(client))
     assert unclassified.status_code == 409
     assert "более ранней новости" in unclassified.json()["detail"]
+    before_screening = (await client.get(queue_url)).json()
+    assert before_screening["history_ready"]
+    assert before_screening["blocked_by"]["source_revision_id"] == str(revisions[0])
+    assert before_screening["blocked_by"]["state"] == "preparation_pending"
     await _tick(client)
     proposals_url = "/api/v1/content/development-proposals"
     proposals = (await client.get(proposals_url)).json()
     assert [proposal["status"] for proposal in proposals] == ["technical_only"]
     assert len(provider.calls) == 1
+    first_page = (await client.get(queue_url, params={"limit": 1})).json()
+    assert [item["source_revision_id"] for item in first_page["items"]] == [str(revisions[0])]
+    assert first_page["items"][0]["state"] == "filtered_out"
+    assert first_page["blocked_by"]["source_revision_id"] == str(revisions[1])
     prepared = await client.post(
         proposals_url, headers=csrf(client), json={"source_revision_id": str(revisions[1])}
     )
@@ -138,6 +149,9 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     failed = await client.post(first["en"], headers=csrf(client))
     assert failed.status_code == 409
     assert f"{revisions[1]} через /api/v1/content/from-source" in failed.json()["detail"]
+    failure = (await client.get(queue_url, params={"limit": 1, "offset": 1})).json()
+    assert [failure["blocked_by"]] == failure["items"]
+    assert failure["blocked_by"]["state"] == "preparation_failed"
 
     older_draft_id = await _draft_news(client, revisions[1])
 
@@ -158,6 +172,9 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     )
     assert rejected.status_code == 200, rejected.text
     assert rejected.json()["original_decision"]["decision"] == "rejected"
+    reviewed = (await client.get(queue_url)).json()
+    assert reviewed["items"][1]["state"] == "rejected"
+    assert reviewed["blocked_by"]["source_revision_id"] == str(revisions[2])
 
     started_at = utc_now()
     monkeypatch.setattr(development_queue, "utc_now", lambda: started_at)
@@ -173,6 +190,9 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     daily_limit = await client.post(second["en"], headers=csrf(client))
     assert daily_limit.status_code == 409
     assert "Сегодня уже начат" in daily_limit.json()["detail"]
+    release_queue = (await client.get(queue_url)).json()
+    assert release_queue["items"][2]["state"] == "release_started"
+    assert release_queue["blocked_by"]["source_revision_id"] == str(revisions[3])
 
     monkeypatch.setattr(development_queue, "utc_now", lambda: started_at + timedelta(days=1))
     assert (await client.post(first["sr-Latn"], headers=csrf(client))).status_code == 200
