@@ -185,9 +185,10 @@ class TelegramPublisher:
         self._scope = account.scope
 
     def permits_target(self, request: TelegramRequest) -> bool:
-        return (
-            request.destination_url == self._account.channel_url
-            and request.credential_ref == str(self._account.credential_id)
+        return canonical_telegram_channel_url(
+            request.destination_url
+        ) == self._account.channel_url and request.credential_ref == str(
+            self._account.credential_id
         )
 
     def supports_content(self, request: TelegramRequest) -> bool:

@@ -31,6 +31,7 @@ from aelev_media_engine.publication.mastodon import (
     MastodonAccount,
     MastodonPublisher,
 )
+from aelev_media_engine.publication.route_preparation import ConfiguredRoute
 from aelev_media_engine.publication.telegram_publisher import (
     TELEGRAM_ADAPTER_KEY,
     TelegramAccount,
@@ -63,9 +64,15 @@ class _Publisher(Protocol):
 
 
 class _AccountPublishers:
-    def __init__(self, provider: str, publishers: Mapping[str, _Publisher]) -> None:
+    def __init__(
+        self,
+        provider: str,
+        publishers: Mapping[str, _Publisher],
+        routes: Mapping[str, ConfiguredRoute],
+    ) -> None:
         self._provider = provider
         self._publishers = publishers
+        self.routes = routes
 
     def permits_target(self, request: _DeliveryRequest) -> bool:
         publisher = self._publishers.get(request.credential_ref)
@@ -146,6 +153,12 @@ def _configured_publishers(
                 str(account.credential_id): MastodonPublisher(account, vault, sessions)
                 for account in mastodon
             },
+            {
+                account.account_url: ConfiguredRoute(
+                    MASTODON_ADAPTER_KEY, account.credential_id, account.scope, vault
+                )
+                for account in mastodon
+            },
         )
     if telegram:
         adapters[TELEGRAM_ADAPTER_KEY] = _AccountPublishers(
@@ -153,6 +166,12 @@ def _configured_publishers(
             {
                 str(account.credential_id): TelegramPublisher(
                     account, vault, sessions, image_storage
+                )
+                for account in telegram
+            },
+            {
+                account.channel_url: ConfiguredRoute(
+                    TELEGRAM_ADAPTER_KEY, account.credential_id, account.scope, vault
                 )
                 for account in telegram
             },
@@ -166,6 +185,7 @@ class PublicationRuntime:
     control_adapter_keys: frozenset[str]
     automatic_adapter_keys: frozenset[str]
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter]
+    configured_routes: Mapping[str, ConfiguredRoute]
 
 
 def configure_publication_runtime(
@@ -194,4 +214,12 @@ def configure_publication_runtime(
         configured[AUTOMATIC_DELIVERY_KIND] = build_automatic_delivery_handler(
             automatic, admit=admit_automatic_delivery
         )
-    return PublicationRuntime(configured, frozenset(control), frozenset(automatic), automatic)
+    routes = {
+        url: route
+        for key, provider in providers.items()
+        if control.get(key) is provider and automatic.get(key) is provider
+        for url, route in provider.routes.items()
+    }
+    return PublicationRuntime(
+        configured, frozenset(control), frozenset(automatic), automatic, routes
+    )

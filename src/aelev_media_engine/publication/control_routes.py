@@ -264,6 +264,27 @@ async def propose_control_route(
     return _route_view(route, True)
 
 
+async def list_current_control_routes(
+    session: AsyncSession, principal: Principal, platform_id: UUID
+) -> list[ControlRouteView]:
+    authorize(principal, Action.MANAGE_DESTINATIONS)
+    platform = await session.scalar(
+        select(Platform).where(Platform.id == platform_id).with_for_update(read=True)
+    )
+    if platform is None:
+        raise PlatformNotFound("Площадка не найдена")
+    if not platform.enabled:
+        return []
+    views = []
+    for target in platform.destinations:
+        if not target.enabled:
+            continue
+        route = await _latest(session, target.id)
+        if route is not None and _matches_target(route, platform, target):
+            views.append(_route_view(route, True))
+    return views
+
+
 async def read_control_route(
     session: AsyncSession, principal: Principal, route_id: UUID
 ) -> ControlRouteView:
