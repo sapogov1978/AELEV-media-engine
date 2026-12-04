@@ -1,7 +1,7 @@
 from collections.abc import Collection
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, select
+from sqlalchemy import ColumnElement, and_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,7 +46,10 @@ async def available_platform_names(session: AsyncSession) -> list[str]:
     return list(
         await session.scalars(
             select(Platform.name)
-            .where(Platform.enabled, Platform.destinations.any(Destination.enabled))
+            .where(
+                Platform.enabled,
+                Platform.destinations.any(and_(Destination.enabled, Destination.url.is_not(None))),
+            )
             .order_by(Platform.name)
         )
     )
@@ -65,7 +68,9 @@ async def _locked_platforms(session: AsyncSession, matches: ColumnElement[bool])
 
 
 def has_active_destination(platform: Platform) -> bool:
-    return platform.enabled and any(destination.enabled for destination in platform.destinations)
+    return platform.enabled and any(
+        destination.enabled and destination.url is not None for destination in platform.destinations
+    )
 
 
 async def _save_platform(

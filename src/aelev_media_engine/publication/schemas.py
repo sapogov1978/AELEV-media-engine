@@ -49,13 +49,24 @@ class Input(BaseModel):
 
 class DestinationInput(Input):
     language: Language
-    url: AccountURL
+    url: AccountURL | None = Field(
+        default=None,
+        description="HTTPS-адрес аккаунта. Для отключённого назначения можно опустить.",
+    )
     enabled: bool = True
 
     @field_validator("url")
     @classmethod
-    def normalize_telegram_account(cls, value: str) -> str:
+    def normalize_telegram_account(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return canonical_telegram_channel_url(value) or value
+
+    @model_validator(mode="after")
+    def enabled_destination_has_url(self) -> Self:
+        if self.enabled and self.url is None:
+            raise ValueError("Укажите адрес активного языкового назначения")
+        return self
 
 
 class PlatformInput(Input):
@@ -67,7 +78,8 @@ class PlatformInput(Input):
     def distinct_destinations(self) -> Self:
         if {destination.language for destination in self.destinations} != set(Language):
             raise ValueError("Укажите три назначения, по одному для каждого языка")
-        if len({destination.url for destination in self.destinations}) != len(Language):
+        urls = [destination.url for destination in self.destinations if destination.url is not None]
+        if len(set(urls)) != len(urls):
             raise ValueError("Укажите разные адреса для языковых назначений")
         return self
 
@@ -81,7 +93,7 @@ class DestinationView(BaseModel):
 
     id: UUID
     language: Language
-    url: str
+    url: str | None
     enabled: bool
     mode: Literal["manual"] = "manual"
 

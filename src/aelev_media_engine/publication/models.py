@@ -62,12 +62,15 @@ class Destination(Base):
         CheckConstraint(
             "language IN ('ru', 'sr-Latn', 'en')", name="ck_publication_destination_language"
         ),
+        CheckConstraint(
+            "NOT enabled OR url IS NOT NULL", name="ck_publication_destination_enabled_url"
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     platform_id: Mapped[UUID] = mapped_column(ForeignKey("publication_platforms.id"))
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
-    url: Mapped[str] = mapped_column(String(2048))
+    url: Mapped[str | None] = mapped_column(String(2048))
     enabled: Mapped[bool]
 
 

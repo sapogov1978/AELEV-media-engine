@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import base64
 import json
 from dataclasses import replace
@@ -6,15 +7,17 @@ from secrets import token_bytes, token_urlsafe
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import run_cli
 from httpx import AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import Sessions, _register
-from test_security_api import _OWNER_PASSWORD, create_owner, login
+from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine import __main__ as cli
+from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryRequest,
@@ -26,6 +29,7 @@ from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.publication.models import Destination
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.registry import PlatformNotFound
+from aelev_media_engine.publication.schemas import PlatformView
 from aelev_media_engine.publication.telegram_publisher import TelegramAccount
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.security.credentials import CredentialUnavailable, CredentialVault
@@ -93,13 +97,13 @@ def test_runtime_loads_both_providers_and_checks_exact_telegram_target(
         text="Текст.",
     )
     assert adapter.permits_target(request)
-    assert not adapter.permits_target(replace(request, destination_url=_CHANNEL.lower()))
+    assert not adapter.permits_target(replace(request, destination_url=_MIXED_CASE_CHANNEL))
     assert not adapter.permits_target(replace(request, credential_ref=str(uuid4())))
     assert adapter.supports_content(request)
     same_username = {
         **telegram_configuration,
         "credential_id": str(uuid4()),
-        "channel_url": _CHANNEL.lower(),
+        "channel_url": _CHANNEL,
         "chat_id": _CHAT_ID - 1,
     }
     monkeypatch.setenv(_CHANNELS_ENV, json.dumps([telegram_configuration, same_username]))
@@ -107,7 +111,7 @@ def test_runtime_loads_both_providers_and_checks_exact_telegram_target(
         configure_publication_runtime(sessions, {})
 
 
-async def _registered_channel(client: AsyncClient) -> tuple[UUID, UUID]:
+async def _registered_channel(client: AsyncClient) -> tuple[UUID, PlatformView]:
     owner = UUID(await create_owner(client))
     await login(client, "owner", _OWNER_PASSWORD)
     platform = await _register(
@@ -116,15 +120,18 @@ async def _registered_channel(client: AsyncClient) -> tuple[UUID, UUID]:
             "name": "Telegram",
             "destinations": [
                 {"language": "en", "url": _MIXED_CASE_CHANNEL},
-                {"language": "ru", "url": "https://t.me/fixture_russian"},
-                {"language": "sr-Latn", "url": "https://t.me/fixture_serbian"},
+                {"language": "ru", "url": None, "enabled": False},
+                {"language": "sr-Latn", "url": None, "enabled": False},
             ],
         },
     )
-    for destination in platform["destinations"]:
-        if destination["url"] == _CHANNEL:
-            return owner, UUID(destination["id"])
-    raise AssertionError("Тестовый Telegram-канал отсутствует в реестре")
+    view = PlatformView.model_validate(platform)
+    assert {item.language: (item.url, item.enabled) for item in view.destinations} == {
+        Language.EN: (_CHANNEL, True),
+        Language.RU: (None, False),
+        Language.SR_LATN: (None, False),
+    }
+    return owner, view
 
 
 @pytest.mark.postgres
@@ -135,7 +142,25 @@ async def test_connect_telegram_discovers_id_and_saves_encrypted_proposed_route(
     capsys: pytest.CaptureFixture[str],
     vault_settings: None,
 ) -> None:
-    owner, target = await _registered_channel(editorial_client)
+    owner, platform = await _registered_channel(editorial_client)
+    target = next(item.id for item in platform.destinations if item.language is Language.EN)
+    unconfigured_activation = await editorial_client.put(
+        f"/api/v1/channels/{platform.id}",
+        headers=csrf(editorial_client),
+        json={
+            "name": platform.name,
+            "expected_version": platform.version,
+            "destinations": [
+                {
+                    "language": item.language,
+                    "url": item.url,
+                    "enabled": item.enabled or item.language is Language.RU,
+                }
+                for item in platform.destinations
+            ],
+        },
+    )
+    assert unconfigured_activation.status_code == 422
     token = token_urlsafe(24)
     requested: list[str] = []
     prompts: list[str] = []
@@ -199,7 +224,8 @@ async def test_connect_telegram_refuses_changed_registry_after_discovery(
     capsys: pytest.CaptureFixture[str],
     vault_settings: None,
 ) -> None:
-    _, target = await _registered_channel(editorial_client)
+    _, platform = await _registered_channel(editorial_client)
+    target = next(item.id for item in platform.destinations if item.language is Language.EN)
     monkeypatch.setattr(cli, "getpass", lambda _prompt: token_urlsafe(24))
 
     async def discover(_url: str, _token: SecretStr) -> int:
@@ -220,3 +246,54 @@ async def test_connect_telegram_refuses_changed_registry_after_discovery(
     async with database_sessions() as session:
         assert await session.scalar(select(func.count()).select_from(Credential)) == 0
         assert await session.scalar(select(func.count()).select_from(ControlRoute)) == 0
+
+
+@pytest.mark.postgres
+async def test_telegram_lane_migration_preserves_existing_destination_ids(
+    editorial_client: AsyncClient, migrated_schema: Settings
+) -> None:
+    await asyncio.to_thread(
+        run_cli, migrated_schema, "alembic", "downgrade", "0029_provider_post_identity"
+    )
+    await create_owner(editorial_client)
+    await login(editorial_client, "owner", _OWNER_PASSWORD)
+    payload = {
+        "name": "Telegram",
+        "destinations": [
+            {"language": "en", "url": _CHANNEL},
+            {"language": "ru", "url": "https://t.me/fixture_russian", "enabled": False},
+            {"language": "sr-Latn", "url": "https://t.me/fixture_serbian", "enabled": False},
+        ],
+    }
+    before = PlatformView.model_validate(await _register(editorial_client, payload))
+    await asyncio.to_thread(run_cli, migrated_schema, "alembic", "upgrade", "head")
+    records = await editorial_client.get("/api/v1/channels")
+    assert records.status_code == 200
+    assert PlatformView.model_validate(records.json()[0]) == before
+
+    updated = await editorial_client.put(
+        f"/api/v1/channels/{before.id}",
+        headers=csrf(editorial_client),
+        json={
+            "name": before.name,
+            "expected_version": before.version,
+            "destinations": [
+                {
+                    "language": item.language,
+                    "url": item.url if item.enabled else None,
+                    "enabled": item.enabled,
+                }
+                for item in before.destinations
+            ],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    after = PlatformView.model_validate(updated.json())
+    assert {item.language: item.id for item in after.destinations} == {
+        item.language: item.id for item in before.destinations
+    }
+    assert {item.language: item.url for item in after.destinations} == {
+        Language.EN: _CHANNEL,
+        Language.RU: None,
+        Language.SR_LATN: None,
+    }

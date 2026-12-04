@@ -213,6 +213,9 @@ async def test_telegram_control_activates_the_configured_route_after_a_second_ti
         for target in data["destinations"]:
             if target["language"] == "ru":
                 target["url"] = _CHANNEL
+            else:
+                target["enabled"] = False
+                del target["url"]
         platform = await _register(client, data)
         target_id = next(
             item["id"] for item in platform["destinations"] if item["language"] == "ru"

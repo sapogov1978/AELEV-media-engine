@@ -71,7 +71,7 @@ uv run --locked python -m aelev_media_engine connect-mastodon https://mastodon.e
 
 ### Автоматические публикации Telegram
 
-Для первого подключения используется публичный Telegram-канал. Администратор канала добавляет бота с правом публиковать сообщения, а редактор указывает адрес канала в реестре площадок. Подписание редакционного webhook и подключение бота для публикации настраиваются для своих задач. [Права бота](https://core.telegram.org/bots/api#chatmemberadministrator), [публичные ссылки](https://core.telegram.org/widgets/post)
+Для первого подключения подходит отдельный публичный канал, созданный в приложении Telegram. Администратор добавляет бота с правом публиковать сообщения, а редактор указывает адрес выбранного языкового канала в реестре площадок. Два других назначения можно пока выключить и оставить без адресов. [Создание канала](https://telegram.org/faq_channels#q-how-do-i-create-a-channel), [права бота](https://core.telegram.org/bots/api#chatmemberadministrator)
 
 Оператор запускает команду в терминале с `AELEV_MEDIA_DATABASE_URL`, `AELEV_MEDIA_CREDENTIAL_KEYS_JSON` и `AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY` целевого окружения. Команда принимает адрес канала и логин редактора, определяет ID канала через Telegram и проверяет полномочия бота.
 
