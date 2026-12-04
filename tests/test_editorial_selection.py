@@ -44,7 +44,8 @@ from aelev_media_engine.worker import run_batch
 
 pytestmark = pytest.mark.postgres
 _TOPIC = "Исследования ликвидности"
-_REASON = "Сравнивает измеримые показатели глубины и ликвидности."
+_METHOD = "Автор сравнивает спред и глубину стакана в спокойные часы и после открытия."
+_REASON = "Показывает, как сравнить ликвидность в разные часы."
 _STORE = frozenset({SourceOperation.STORE, SourceOperation.VIEW})
 _PERMISSIONS = _STORE | {SourceOperation.MODEL}
 _INBOX = "/api/v1/content/inbox"
@@ -134,6 +135,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
         *,
         model: str,
         input_text: str,
+        instructions: str,
         schema_name: str,
         schema: dict[str, object],
         web_search: bool,
@@ -141,6 +143,8 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     ) -> ResponsesResult:
         assert schema_name == "aelev_editorial_selection_v1" and not web_search
         assert schema["required"] == ["topic", "reason"]
+        assert "A connection to AELEV development is optional." in instructions
+        assert "what readers can learn from the material" in instructions
         payload = json.loads(input_text)
         assert payload["topics"] == [_TOPIC]
         calls.append(payload["text"])
@@ -154,7 +158,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
             editor,
             "allowed",
             (
-                _event("relevant"),
+                _event("relevant").model_copy(update={"text": _METHOD}),
                 _event("routine"),
                 _event("undated", days_old=None),
                 _event("expired", days_old=15),
@@ -194,7 +198,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     ).status_code == 409
     selected = await _tick(selection_client)
     assert selected["succeeded"] == 3 and selected["failed"] == 0
-    assert set(calls) == {"relevant", "routine", "restricted-view"}
+    assert set(calls) == {_METHOD, "routine", "restricted-view"}
     run_cli(migrated_schema, "alembic", "downgrade", "0019_editorial_selection")
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     visible = await selection_client.get(_INBOX)
@@ -245,6 +249,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     assert [(item["id"], item["candidate_status"]) for item in listed] == [(inbox[0], "accepted")]
     prepared_draft = await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
     assert prepared_draft.status_code == 201, prepared_draft.text
+    assert prepared_draft.json()["revisions"][0]["text"] == draft(inbox[0])["text"]
     selected_queue = (await selection_client.get(queue_url)).json()
     assert selected_queue["candidates"] == listed
     [item] = selected_queue["items"]
@@ -360,7 +365,7 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
             select(SecurityAudit.id).where(SecurityAudit.action == "selection.model_admitted")
         )
         usage = await session.scalar(select(AiUsage).where(AiUsage.task == "selection"))
-        assert usage is not None
+        assert usage is not None and usage.prompt_version == "v2"
         if phase == "before_request":
             assert audit is None and usage.status == AiUsageState.CANCELLED
         else:
