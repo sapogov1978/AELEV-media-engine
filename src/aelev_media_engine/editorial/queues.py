@@ -1,5 +1,5 @@
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
@@ -11,7 +11,7 @@ from aelev_media_engine.editorial.development_news import Decision, DevelopmentP
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
-from aelev_media_engine.editorial.service import external_expires_at
+from aelev_media_engine.editorial.service import current_original_titles, external_expires_at
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.external_quota import read_external_quota
@@ -57,6 +57,7 @@ class QueueEntry:
     published_at: datetime | None = None
     expires_at: datetime | None = None
     started_at: datetime | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +99,20 @@ async def _review_state(session: AsyncSession, principal: Principal, draft_id: U
     if current is not None and current.decision is ReviewDecision.REJECTED:
         return QueueState.REJECTED
     return QueueState.REVIEWED if review.decision is not None else QueueState.REVIEW_PENDING
+
+
+async def _with_queue_titles(session: AsyncSession, entries: list[QueueEntry]) -> list[QueueEntry]:
+    # Очередь скрывает адрес и заголовок, когда источник недоступен.
+    visible_ids = {
+        item.draft_id for item in entries if item.draft_id is not None and item.url is not None
+    }
+    titles = await current_original_titles(session, visible_ids)
+    return [
+        replace(item, title=titles.get(item.draft_id))
+        if item.draft_id is not None and item.url is not None
+        else item
+        for item in entries
+    ]
 
 
 def _can_prepare() -> ColumnElement[bool]:
@@ -229,7 +244,10 @@ async def read_development_queue(
     items = [
         await _development_item(session, principal, row, drafts.get(row[0], [])) for row in rows
     ]
-    return DevelopmentQueue(ready, blocked_by, items)
+    if blocked_by is None:
+        return DevelopmentQueue(ready, None, await _with_queue_titles(session, items))
+    blocker, *titled_items = await _with_queue_titles(session, [blocked_by, *items])
+    return DevelopmentQueue(ready, blocker, titled_items)
 
 
 async def _external_item(
@@ -315,4 +333,5 @@ async def read_external_queue(
         )
         for draft, started_at in rows
     ]
-    return ExternalQueue(await read_external_quota(session, principal), candidates, items)
+    titled_items = await _with_queue_titles(session, items)
+    return ExternalQueue(await read_external_quota(session, principal), candidates, titled_items)

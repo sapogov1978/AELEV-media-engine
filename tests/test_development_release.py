@@ -164,8 +164,14 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     failure = (await client.get(queue_url, params={"limit": 1, "offset": 1})).json()
     assert [failure["blocked_by"]] == failure["items"]
     assert failure["blocked_by"]["state"] == "preparation_failed"
+    assert failure["blocked_by"]["title"] is None
 
     older_draft_id = await _draft_news(client, revisions[1])
+
+    waiting = (await client.get(queue_url, params={"limit": 1})).json()
+    assert waiting["items"][0]["draft_id"] is None
+    assert waiting["blocked_by"]["draft_id"] == older_draft_id
+    assert waiting["blocked_by"]["title"] == "Очередь выдерживает перезапуск"
 
     needs_review = await client.post(first["en"], headers=csrf(client))
     assert needs_review.status_code == 409
@@ -210,6 +216,7 @@ async def test_news_release_requires_all_sources_and_reserves_one_material_per_d
     assert "Сегодня уже начат" in daily_limit.json()["detail"]
     release_queue = (await client.get(queue_url)).json()
     assert release_queue["items"][2]["state"] == "release_started"
+    assert release_queue["items"][2]["title"] == "Очередь выдерживает перезапуск"
     assert release_queue["blocked_by"]["source_revision_id"] == str(revisions[3])
     first_day, second_day, *_ = (await client.get(plan_url)).json()["days"]
     assert first_day["development"] == {"limit": 1, "used": 1, "forecast": 0}

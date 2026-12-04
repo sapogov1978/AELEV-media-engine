@@ -184,6 +184,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
         return {
             "source_revision_id": revision_id,
             "language": "ru",
+            "title": "Исходный заголовок",
             "text": "Сравнение полезно для исследования рынка.",
         }
 
@@ -249,6 +250,25 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     [item] = selected_queue["items"]
     assert item["draft_id"] == prepared_draft.json()["id"]
     assert (item["state"], item["source_revision_id"]) == ("review_pending", inbox[0])
+    assert item["title"] == "Исходный заголовок"
+
+    draft_url = f"/api/v1/content/{item['draft_id']}"
+    version = prepared_draft.json()["version"]
+    for language, title in (
+        ("ru", "Заголовок новой редакции"),
+        ("en", "Liquidity"),
+        ("en", "Market liquidity"),
+        ("en", "Market depth and liquidity"),
+    ):
+        revised = await selection_client.patch(
+            draft_url,
+            headers=headers,
+            json={"version": version, "language": language, "title": title, "text": "Research"},
+        )
+        assert revised.status_code == 200, revised.text
+        version = revised.json()["version"]
+    [item] = (await selection_client.get(queue_url)).json()["items"]
+    assert item["title"] == "Заголовок новой редакции"
 
     async with database_sessions.begin() as session:
         await update_source(session, source_id, SourceUpdate(permissions=_STORE), editor)
@@ -258,6 +278,11 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     assert (
         await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
     ).status_code == 409
+    async with database_sessions.begin() as session:
+        await set_source_enabled(session, source_id, False, editor, kind=SourceKind.EXTERNAL)
+    [hidden] = (await selection_client.get(queue_url)).json()["items"]
+    assert hidden["state"] == "source_unavailable"
+    assert hidden["title"] is None and hidden["url"] is None
 
 
 @pytest.mark.parametrize("phase", ["before_request", "after_request"])
