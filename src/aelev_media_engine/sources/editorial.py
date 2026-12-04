@@ -394,6 +394,15 @@ async def get_editorial_source(session: AsyncSession, revision_id: UUID) -> Edit
     return (await _locked_editorial_source(session, revision_id)).source
 
 
+async def require_editorial_photo_access(session: AsyncSession, revision_id: UUID) -> None:
+    await _locked_editorial_source(session, revision_id, operations=(SourceOperation.STORE,))
+    protected = await session.scalar(
+        select(SourceRevision.telegram_protected_content).where(SourceRevision.id == revision_id)
+    )
+    if protected:
+        raise SourcePermissionDenied("Telegram защищает фото исходного сообщения")
+
+
 async def get_editorial_source_for_publication(
     session: AsyncSession, revision_id: UUID, *, lock: bool = True
 ) -> EditorialSourceAccess:
