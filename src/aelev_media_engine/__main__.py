@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from datetime import timedelta
 from getpass import GetPassWarning, getpass
 from math import isfinite
+from os import environ
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -29,6 +30,12 @@ from aelev_media_engine.publication.telegram_publisher import (
     TelegramAccount,
     discover_telegram_channel,
     telegram_public_channel_username,
+)
+from aelev_media_engine.publication.viber_webhook import (
+    discover_viber_channel,
+    register_viber_webhook,
+    store_viber_credential,
+    viber_callback_origin,
 )
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.security.access import (
@@ -266,6 +273,29 @@ async def _connect_mastodon(
     )
 
 
+async def _connect_viber_webhook(
+    args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    origin = viber_callback_origin(args.origin)
+    async with sessions() as session:
+        editor = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS)
+    vault = CredentialVault.from_environment()
+    configured = environ.get("AELEV_MEDIA_VIBER_CHANNEL_TOKEN", "").strip()
+    token = SecretStr(configured) if configured else _provider_token("токен канала Viber")
+    channel = await discover_viber_channel(token)
+    if channel.name.casefold() != args.channel_name.strip().casefold():
+        raise ValueError("Название канала Viber отличается от указанного")
+    async with sessions.begin() as session:
+        current = await _command_editor(session, args.editor, Action.MANAGE_DESTINATIONS, lock=True)
+        if current.actor_id != editor.actor_id:
+            raise AuthorizationError("Редактор изменился во время подключения канала")
+        credential_id = await store_viber_credential(
+            session, vault, channel, token, actor_id=current.actor_id
+        )
+    await register_viber_webhook(token, credential_id, origin=origin)
+    print(json.dumps({"webhook": "registered", "credential_id": str(credential_id)}))
+
+
 async def _run(args: argparse.Namespace) -> None:
     engine = create_engine(Settings.from_environment())
     try:
@@ -278,6 +308,8 @@ async def _run(args: argparse.Namespace) -> None:
             await _connect_mastodon(args, sessions)
         elif args.command == "connect-telegram":
             await _connect_telegram(args, sessions)
+        elif args.command == "connect-viber-webhook":
+            await _connect_viber_webhook(args, sessions)
         else:
             async with sessions.begin() as session:
                 enqueued = await enqueue(
@@ -319,6 +351,10 @@ def main() -> None:
     telegram = commands.add_parser("connect-telegram", help="Подготовить маршрут канала Telegram")
     telegram.add_argument("channel_url", help="Публичный адрес языкового канала из реестра")
     telegram.add_argument("--editor", required=True, help="Логин редактора для журнала")
+    viber = commands.add_parser("connect-viber-webhook", help="Подключить webhook канала Viber")
+    viber.add_argument("--origin", required=True, help="Основной HTTPS-адрес Media Engine")
+    viber.add_argument("--channel-name", required=True, help="Название канала из Viber")
+    viber.add_argument("--editor", required=True, help="Логин редактора для журнала")
     args = parser.parse_args()
     if args.command == "worker" and (
         args.max_jobs < 1

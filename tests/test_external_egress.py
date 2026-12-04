@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import ssl
 from collections.abc import Iterable
@@ -452,3 +453,24 @@ async def test_deadline_covers_resolution(monkeypatch: pytest.MonkeyPatch, wire:
             SCOPE, URL, allowed_content_types=TYPES, timeout_seconds=0.005
         )
     assert not wire.dials
+
+
+async def test_viber_webhook_registration_delivers_token_only_to_viber(wire: Wire) -> None:
+    token = "fixture-viber-token-81abc342"
+    callback_url = "https://editorial.example.net/webhooks/viber/fixture"
+    wire.responses.append(response(200, b'{"status":0}', b"Content-Type: application/json"))
+    wire.responses.append(response(307, b"", b"Location: https://other.example.net/redirect"))
+
+    result = await egress.request_viber_setup(
+        "set_webhook", SecretStr(token), callback_url=callback_url
+    )
+    assert result.status_code == 200 and json.loads(result.body) == {"status": 0}
+    headers, body = bytes(wire.streams[0].request).split(b"\r\n\r\n", 1)
+    assert wire.streams[0].tls_hostname == "chatapi.viber.com"
+    assert headers.startswith(b"POST /pa/set_webhook ")
+    assert token.encode() not in headers
+    assert json.loads(body) == {"auth_token": token, "url": callback_url}
+
+    with pytest.raises(ExternalRequestError, match="too_many_redirects"):
+        await egress.request_viber_setup("set_webhook", SecretStr(token), callback_url=callback_url)
+    assert wire.resolutions == [("chatapi.viber.com", 443)] * 2
