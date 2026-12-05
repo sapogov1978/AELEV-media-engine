@@ -108,7 +108,6 @@ class DestinationView(BaseModel):
     language: Language
     url: str | None
     enabled: bool
-    mode: Literal["manual"] = "manual"
     credentials_configured: bool = False
     control_route_id: UUID | None = None
 
@@ -159,13 +158,16 @@ class SelectionInput(Input):
         default_factory=dict,
         description=(
             "ID назначения и ID маршрута из available_automatic_routes. "
-            "Остальные выбранные назначения выпускаются вручную."
+            "Без явного выбора площадка использует активные назначения на языках выпуска."
         ),
     )
 
 
 class ApproveInput(Input):
     expected_preview_token: PreviewToken
+    scheduled_at: Annotated[
+        AwareDatetime | None, Field(description="Плановое время выпуска собственного поста")
+    ] = None
 
 
 class Target(BaseModel):
@@ -241,16 +243,6 @@ class DeliveryPause(Input):
     paused: StrictBool
 
 
-class ManualPublication(BaseModel):
-    platform: str
-    destination_url: str
-    language: Language
-    title: str | None
-    text: str
-    image: DraftImageView | None
-    source_url: str | None
-
-
 class ScheduleInput(Input):
     approval_id: Annotated[UUID, Field(description="ID подтверждения из поля approval.id")]
     scheduled_at: Annotated[
@@ -279,13 +271,6 @@ class ScheduleView(BaseModel):
     automatic_targets: list[Target] = Field(default_factory=list)
 
 
-class ManualRelease(BaseModel):
-    attempt_id: UUID
-    publication: ManualPublication
-    source_attribution: Literal["link", "forward"] | None = None
-    editorial_tag: str | None = None
-
-
 class ExternalQuotaInput(Input):
     daily_limit: Annotated[
         StrictInt,
@@ -297,23 +282,3 @@ class ExternalQuotaInput(Input):
 class ExternalQuotaView(ExternalQuotaInput):
     used: int
     resets_at: datetime
-
-
-class ManualRetry(Input):
-    attempt_id: Annotated[
-        UUID, Field(description="ID последней попытки с подтверждённым отсутствием поста")
-    ]
-
-
-class ManualResult(Input):
-    attempt_id: Annotated[
-        UUID, Field(description="ID попытки из расписания или ответа о начале выпуска")
-    ]
-    outcome: Literal["published", "not_published"]
-    publication_url: AccountURL | None = None
-
-    @model_validator(mode="after")
-    def validate_result(self) -> Self:
-        if (self.outcome == "published") != (self.publication_url is not None):
-            raise ValueError("Укажите ссылку только для подтверждённой публикации")
-        return self

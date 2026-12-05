@@ -7,16 +7,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.service import DraftNotFound, _authorized_draft
-from aelev_media_engine.publication.automatic_models import AutomaticDeliveryIntent
+from aelev_media_engine.publication.automatic_models import (
+    AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
+)
 from aelev_media_engine.publication.automatic_worker import (
     AutomaticDeliveryStatus,
     cancel_automatic_delivery,
     enqueue_automatic_reconciliation,
     get_automatic_delivery_status,
 )
-from aelev_media_engine.publication.manual_release import ScheduleNotFound
 from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
 from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.schedule import ScheduleNotFound
 from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.access import Action, Principal, authorize
 
@@ -157,15 +160,20 @@ async def ensure_automatic_intent(
             AutomaticDeliveryIntent.approval_id == schedule.approval_id,
             AutomaticDeliveryIntent.destination_id == target.destination_id,
         )
+        .with_for_update()
         .execution_options(populate_existing=True)
     )
     intent = rows.one()
-    if (
-        intent.draft_id != schedule.draft_id
-        or intent.route_id != target.route_id
-        or intent.destination_url != target.url
-    ):
+    if intent.draft_id != schedule.draft_id or intent.destination_url != target.url:
         raise PublicationConflict("Запись автоматической отправки относится к другому назначению")
+    if intent.route_id != target.route_id and intent.cancelled_at is None:
+        attempt = await session.scalar(
+            select(AutomaticDeliveryAttempt.id).where(
+                AutomaticDeliveryAttempt.intent_id == intent.id
+            )
+        )
+        if attempt is None:
+            intent.route_id = target.route_id
     return intent
 
 
@@ -184,6 +192,13 @@ async def cancel_scheduled_automatic_destination(
     target = next((item for item in targets if item.destination_id == destination_id), None)
     if target is None:
         raise PublicationConflict("Этот аккаунт отсутствует в согласованном выпуске")
-    intent = await ensure_automatic_intent(session, schedule, target)
+    intent = await session.scalar(
+        select(AutomaticDeliveryIntent).where(
+            AutomaticDeliveryIntent.approval_id == schedule.approval_id,
+            AutomaticDeliveryIntent.destination_id == destination_id,
+        )
+    )
+    if intent is None:
+        intent = await ensure_automatic_intent(session, schedule, target)
     await cancel_automatic_delivery(session, intent.id, actor_id=principal.actor_id)
     return await _entry(session, intent)

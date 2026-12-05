@@ -8,7 +8,6 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import (
     Sessions,
     _approve_texts,
@@ -16,8 +15,10 @@ from test_publication_targets import (
     _confirm,
     _new_draft,
     _platform,
+    _qualify_fixture_routes,
     _register,
 )
+from test_publication_targets import publication_client as publication_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial.models import Language
@@ -110,6 +111,7 @@ async def _prepare_intent(client: AsyncClient, sessions: Sessions) -> UUID:
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     platform = await _register(client, _platform("Контрольная площадка", "editorial"))
+    routes = await _qualify_fixture_routes(sessions, platform)
     target = next(item for item in platform["destinations"] if item["language"] == "en")
     draft_id = await _new_draft(client, "Проверяем доставку поста.")
     await _approve_texts(client, sessions, draft_id)
@@ -123,16 +125,12 @@ async def _prepare_intent(client: AsyncClient, sessions: Sessions) -> UUID:
     )
     assert scheduled.status_code == 200, scheduled.text
     async with sessions.begin() as session:
-        route = await propose_control_route(
-            session, UUID(target["id"]), adapter_key="fixture", credential_ref="ref:en", now=now
-        )
-        await session.flush()
         intent = AutomaticDeliveryIntent(
             id=uuid4(),
             draft_id=UUID(draft_id),
             approval_id=UUID(approval["id"]),
             destination_id=UUID(target["id"]),
-            route_id=route.id,
+            route_id=routes[target["id"]],
             destination_url=target["url"],
             scheduled_at=now,
         )
@@ -151,10 +149,10 @@ async def _make_ready(sessions: Sessions) -> None:
 
 
 async def test_ordinary_delivery_requires_exact_absence_before_reusing_its_key(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
 ) -> None:
-    intent_id = await _prepare_intent(editorial_client, database_sessions)
+    intent_id = await _prepare_intent(publication_client, database_sessions)
     adapter = _Publisher()
     admitted: list[UUID] = []
 
@@ -191,7 +189,7 @@ async def test_ordinary_delivery_requires_exact_absence_before_reusing_its_key(
     assert (await step()).failed == 1
     assert len(adapter.sent) == len(admitted) == 1
     attempt_id = adapter.sent[0].attempt_id
-    await editorial_client.put(_PAUSE, headers=csrf(editorial_client), json={"paused": True})
+    await publication_client.put(_PAUSE, headers=csrf(publication_client), json={"paused": True})
     assert (await step()).failed == 1  # Ошибочная привязка результата.
     async with database_sessions() as session:
         status = await get_automatic_delivery_status(session, intent_id)
@@ -203,11 +201,11 @@ async def test_ordinary_delivery_requires_exact_absence_before_reusing_its_key(
     async with database_sessions() as session:
         status = await get_automatic_delivery_status(session, intent_id)
         assert status.attempt_state == "absent" and status.job_state == JobState.QUEUED
-    await editorial_client.put(_PAUSE, headers=csrf(editorial_client), json={"paused": False})
+    await publication_client.put(_PAUSE, headers=csrf(publication_client), json={"paused": False})
     assert (await step()).failed == 1  # POST ещё не подтверждает опубликованный результат.
     assert adapter.sent == [adapter.sent[0], adapter.sent[0]]
     assert admitted == [attempt_id, attempt_id]
-    await editorial_client.put(_PAUSE, headers=csrf(editorial_client), json={"paused": True})
+    await publication_client.put(_PAUSE, headers=csrf(publication_client), json={"paused": True})
     assert (await step()).succeeded == 1
     async with database_sessions() as session:
         status = await get_automatic_delivery_status(session, intent_id)
@@ -226,11 +224,11 @@ async def test_ordinary_delivery_requires_exact_absence_before_reusing_its_key(
 
 
 async def test_automatic_delivery_rejects_same_account_under_another_destination(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
 ) -> None:
-    first_id = await _prepare_intent(editorial_client, database_sessions)
-    platform = await _register(editorial_client, _platform("Другая площадка", "editorial"))
+    first_id = await _prepare_intent(publication_client, database_sessions)
+    platform = await _register(publication_client, _platform("Другая площадка", "editorial"))
     target = next(item for item in platform["destinations"] if item["language"] == "en")
     alias_id = uuid4()
     adapter = _Publisher()
@@ -309,10 +307,10 @@ async def test_automatic_delivery_rejects_same_account_under_another_destination
 
 
 async def test_expired_lease_preserves_one_send_for_operator_reconciliation(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
 ) -> None:
-    intent_id = await _prepare_intent(editorial_client, database_sessions)
+    intent_id = await _prepare_intent(publication_client, database_sessions)
     adapter = _Publisher(expire_lease=database_sessions)
     adapter.observations = deque(["published"])
 
@@ -379,10 +377,10 @@ async def test_expired_lease_preserves_one_send_for_operator_reconciliation(
 
 
 async def test_cancelled_intent_never_reaches_admission_or_provider(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
 ) -> None:
-    intent_id = await _prepare_intent(editorial_client, database_sessions)
+    intent_id = await _prepare_intent(publication_client, database_sessions)
     adapter = _Publisher()
 
     async def unexpected_admission(

@@ -1,9 +1,12 @@
 from collections.abc import Set
 from datetime import datetime
+from typing import Literal
+from uuid import UUID
 
 from sqlalchemy import String, Uuid, case, cast, column, func, or_, select, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.job_models import Job, JobAttempt, JobState
@@ -19,7 +22,13 @@ from aelev_media_engine.publication.automatic_worker import (
     enqueue_automatic_delivery,
 )
 from aelev_media_engine.publication.control_route_models import ControlRoute
-from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
+from aelev_media_engine.publication.models import (
+    Destination,
+    Platform,
+    PublicationApproval,
+    PublicationSchedule,
+    PublicationSelection,
+)
 from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.models import SecurityAudit
 
@@ -72,6 +81,34 @@ async def _wake_due_deferred_deliveries(session: AsyncSession, now: datetime, li
         job.updated_at = now
 
 
+async def _rebind_job_action(
+    session: AsyncSession, intent_id: UUID
+) -> Literal["enqueue", "reuse", "wait"]:
+    active = (
+        await session.execute(
+            select(Job.id, Job.state)
+            .where(
+                Job.kind == AUTOMATIC_DELIVERY_KIND,
+                Job.payload["intent_id"].as_string() == str(intent_id),
+                Job.payload["publication_url"].as_string().is_(None),
+                Job.state.in_((JobState.QUEUED, JobState.RUNNING)),
+            )
+            .limit(2)
+        )
+    ).all()
+    if not active:
+        return "enqueue"
+    if len(active) != 1 or active[0].state is not JobState.QUEUED:
+        return "wait"
+    # Обработчик берёт блокировку задания перед черновиком. Пропускаем занятое задание.
+    queued = await session.scalar(
+        select(Job.id)
+        .where(Job.id == active[0].id, Job.state == JobState.QUEUED)
+        .with_for_update(skip_locked=True)
+    )
+    return "reuse" if queued is not None else "wait"
+
+
 async def enqueue_due_automatic_deliveries(
     session: AsyncSession, now: datetime, limit: int, *, adapter_keys: Set[str]
 ) -> None:
@@ -82,32 +119,82 @@ async def enqueue_due_automatic_deliveries(
         .lateral("scheduled_targets")
     )
     target = targets.c.value
-    destination_id = cast(target["destination_id"].as_string(), Uuid)
-    route_id = cast(target["route_id"].as_string(), Uuid)
-    has_intent = (
-        select(AutomaticDeliveryIntent.id)
+    destination_key = target["destination_id"].as_string()
+    destination_id = cast(destination_key, Uuid)
+    selected_route = PublicationSelection.automatic_routes[destination_key].as_string()
+    newer_route = aliased(ControlRoute)
+    has_newer_route = (
+        select(newer_route.id)
         .where(
-            AutomaticDeliveryIntent.approval_id == PublicationSchedule.approval_id,
-            AutomaticDeliveryIntent.destination_id == destination_id,
+            newer_route.destination_id == ControlRoute.destination_id,
+            newer_route.version > ControlRoute.version,
         )
         .exists()
     )
+    has_attempt = (
+        select(AutomaticDeliveryAttempt.id)
+        .where(AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id)
+        .exists()
+    )
     rows = await session.execute(
-        select(PublicationSchedule, target)
-        .join(PublicationApproval, PublicationApproval.id == PublicationSchedule.approval_id)
+        select(
+            PublicationSchedule.draft_id,
+            PublicationApproval.id,
+            target,
+            ControlRoute.id,
+            ControlRoute.version,
+            AutomaticDeliveryIntent.id,
+        )
+        .select_from(PublicationSchedule)
+        .join(
+            PublicationApproval,
+            (PublicationApproval.id == PublicationSchedule.approval_id)
+            & (PublicationApproval.draft_id == PublicationSchedule.draft_id),
+        )
         .join(Draft, Draft.id == PublicationSchedule.draft_id)
+        .outerjoin(PublicationSelection, PublicationSelection.draft_id == Draft.id)
         .join(targets, true())
-        .join(ControlRoute, ControlRoute.id == route_id)
+        .join(Destination, Destination.id == destination_id)
+        .join(ControlRoute, ControlRoute.destination_id == Destination.id)
+        .join(Platform, Platform.id == Destination.platform_id)
+        .outerjoin(
+            AutomaticDeliveryIntent,
+            (AutomaticDeliveryIntent.approval_id == PublicationApproval.id)
+            & (AutomaticDeliveryIntent.destination_id == Destination.id),
+        )
         .where(
             target["mode"].as_string() == "automatic",
-            ControlRoute.destination_id == destination_id,
+            target["revision_id"].as_string().is_not(None),
+            Draft.version == PublicationApproval.draft_version,
+            func.coalesce(PublicationSelection.version, 0) == PublicationApproval.selection_version,
+            Platform.id == cast(target["platform_id"].as_string(), Uuid),
+            Platform.enabled,
+            Destination.enabled,
             ControlRoute.qualified_at.is_not(None),
             ControlRoute.adapter_key.in_(adapter_keys),
+            ~has_newer_route,
+            ControlRoute.platform_version == Platform.version,
+            or_(
+                target["route_id"].as_string().is_(None),
+                cast(Platform.version, String) == target["platform_version"].as_string(),
+            ),
+            or_(selected_route.is_(None), selected_route == cast(ControlRoute.id, String)),
+            ControlRoute.destination_url == Destination.url,
+            ControlRoute.destination_url == target["url"].as_string(),
+            ControlRoute.language == Destination.language,
+            ControlRoute.language == target["language"].as_string(),
             or_(
                 PublicationSchedule.scheduled_at <= now,
                 PublicationSchedule.scheduled_at.is_(None),
             ),
-            ~has_intent,
+            or_(Draft.kind == MaterialKind.OWN, Draft.published_at.is_not(None)),
+            or_(Draft.kind != MaterialKind.EXTERNAL, Draft.material_language.is_not(None)),
+            or_(
+                AutomaticDeliveryIntent.id.is_(None),
+                (AutomaticDeliveryIntent.route_id != ControlRoute.id)
+                & AutomaticDeliveryIntent.cancelled_at.is_(None)
+                & ~has_attempt,
+            ),
         )
         .order_by(
             case(
@@ -123,15 +210,27 @@ async def enqueue_due_automatic_deliveries(
         .limit(limit)
         .with_for_update(of=Draft, skip_locked=True)
     )
-    for schedule, values in rows:
-        approval_id = schedule.approval_id
-        current = await session.get(PublicationSchedule, schedule.draft_id, populate_existing=True)
+    for draft_id, approval_id, values, route_id, route_version, prior_intent_id in rows:
+        current = await session.get(PublicationSchedule, draft_id, populate_existing=True)
         if current is None or current.approval_id != approval_id:
             continue
         if current.scheduled_at is not None and current.scheduled_at > now:
             continue
-        intent = await ensure_automatic_intent(session, current, Target.model_validate(values))
-        if intent.cancelled_at is None:
+        job_action = (
+            "enqueue"
+            if prior_intent_id is None
+            else await _rebind_job_action(session, prior_intent_id)
+        )
+        if job_action == "wait":
+            continue
+        resolved = Target.model_validate(
+            {**values, "route_id": route_id, "route_version": route_version}
+        )
+        intent = await ensure_automatic_intent(session, current, resolved)
+        if job_action == "enqueue" and intent.cancelled_at is None and intent.route_id == route_id:
             await enqueue_automatic_delivery(
-                session, intent.id, scheduled_at=current.scheduled_at or now
+                session,
+                intent.id,
+                scheduled_at=current.scheduled_at or now,
+                route_id=route_id if prior_intent_id is not None else None,
             )

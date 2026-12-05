@@ -1,6 +1,6 @@
 # ADR-0012. Выбор площадок для отдельной публикации
 
-Статус принят 3 декабря 2026 года. Уточняет применение реестра из [ADR-0009](20261201-0009-configurable-publication-platforms.md) и согласование доставки из [ADR-0004](20261201-0004-publication-approval-and-delivery.md).
+Статус принят 3 декабря 2026 года. Уточняет применение реестра из [ADR-0009](20261201-0009-configurable-publication-platforms.md) и согласование доставки из [ADR-0004](20261201-0004-publication-approval-and-delivery.md). Выбор назначений и маршрутов уточняет [ADR-0025](20261204-0025-automatic-only-publication.md).
 
 ## Контекст
 

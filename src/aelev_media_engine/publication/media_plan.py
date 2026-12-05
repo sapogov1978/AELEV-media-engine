@@ -35,7 +35,7 @@ from aelev_media_engine.publication.models import (
     PublicationDeliveryControl,
     PublicationSchedule,
 )
-from aelev_media_engine.publication.schemas import ApprovalBlock, Target
+from aelev_media_engine.publication.schemas import ApprovalBlock, PublicationPreview, Target
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.service import active_development_sources, development_history_ready
@@ -222,30 +222,66 @@ def _destinations(
     approvals: dict[UUID, PublicationApproval],
     titles: dict[UUID, str | None],
 ) -> list[PlanDestination]:
-    targets: dict[tuple[UUID, str], PlanDestination] = {}
+    targets: list[PlanDestination] = []
     occupied_urls: set[str] = set()
     for (approval_id, destination_id, url), delivery in deliveries.items():
-        if approval_id == current.id or delivery.state not in {
+        if approval_id == current.id or delivery.started_at is None:
+            continue
+        occupied = delivery.state in {
             "started",
             "reserved",
             "accepted",
             "unknown",
             "published",
-        }:
-            continue
+        }
         for item in approvals[approval_id].targets:
             target = Target.model_validate(item)
-            if target.destination_id == destination_id and target.url == url:
-                targets[destination_id, url] = _destination(target, delivery, titles)
+            if target.destination_id != destination_id or target.url != url:
+                continue
+            if occupied or target.mode == "manual":
+                targets.append(_destination(target, delivery, titles))
+            if occupied:
                 occupied_urls.add(url)
-                break
+            break
     for item in current.targets:
         target = Target.model_validate(item)
         key = (target.destination_id, target.url)
         if target.url not in occupied_urls:
             delivery = deliveries.get((current.id, *key), _Delivery("pending"))
-            targets[key] = _destination(target, delivery, titles)
-    return list(targets.values())
+            if target.mode == "automatic" or delivery.started_at is not None:
+                targets.append(_destination(target, delivery, titles))
+    return targets
+
+
+def _ready_destinations(
+    approval: PublicationApproval, preview: PublicationPreview
+) -> set[tuple[UUID, str]]:
+    routes = {
+        (option.destination_id, option.destination_url, option.route_id, option.route_version)
+        for option in preview.available_automatic_routes
+    }
+    available = {
+        (
+            target.platform_id,
+            target.destination_id,
+            target.language,
+            target.url,
+        )
+        for target in preview.targets
+        if (target.destination_id, target.url, target.route_id, target.route_version) in routes
+    }
+    return {
+        (target.destination_id, target.url)
+        for item in approval.targets
+        if (target := Target.model_validate(item)).mode == "automatic"
+        and (
+            target.platform_id,
+            target.destination_id,
+            target.language,
+            target.url,
+        )
+        in available
+    }
 
 
 async def _entries(
@@ -276,8 +312,11 @@ async def _entries(
                     select(ManualDeliveryAttempt.id)
                     .where(
                         ManualDeliveryAttempt.draft_id == Draft.id,
-                        ManualDeliveryAttempt.started_at >= start,
                         ManualDeliveryAttempt.started_at < end,
+                        or_(
+                            ManualDeliveryAttempt.started_at >= start,
+                            ManualDeliveryAttempt.state == "started",
+                        ),
                     )
                     .exists(),
                     select(AutomaticDeliveryAttempt.id)
@@ -314,10 +353,13 @@ async def _entries(
         select(DraftRevision.id, DraftRevision.title).where(DraftRevision.id.in_(revision_ids))
     )
     titles = {revision_id: title for revision_id, title in revisions}
-    entries = []
+    entries: list[tuple[PlanEntry, datetime | None]] = []
     for draft, schedule, development_start, external_start in rows:
         deliveries = results[draft.id]
-        targets = _destinations(approvals[schedule.approval_id], deliveries, approvals, titles)
+        approval = approvals[schedule.approval_id]
+        targets = _destinations(approval, deliveries, approvals, titles)
+        if not targets and approval.targets:
+            continue
         started_at = _instant(development_start or external_start)
         if started_at is None:
             started_at = min(
@@ -334,10 +376,11 @@ async def _entries(
         if (
             started_at is not None
             and started_at < start
+            and approval.targets
             and not (pending or open_attempt or recent_attempt)
         ):
             continue
-        blocker: PlanBlock | None = None
+        blocker: PlanBlock | None = None if approval.targets else "choose_destinations"
         if pending:
             preview = await get_preview(
                 session,
@@ -348,12 +391,21 @@ async def _entries(
                 automatic_adapters=automatic_adapters,
             )
             blocker = preview.blocker
+            ready = _ready_destinations(approval, preview)
+            if blocker in (None, "automatic_route_unavailable"):
+                targets = [
+                    target
+                    for target in targets
+                    if target.state != "pending" or (target.destination_id, target.url) in ready
+                ]
             if blocker is None and (
                 preview.approval is None
                 or not preview.approval.current
                 or preview.approval.id != schedule.approval_id
             ):
                 blocker = "approval_stale"
+            if blocker is None and not ready:
+                blocker = "automatic_route_unavailable"
             if blocker is None and paused:
                 blocker = "paused"
         scheduled_start = min(
@@ -376,6 +428,16 @@ async def _entries(
             blocker=blocker,
             destinations=targets,
         )
+        if started_at is not None and (
+            blocker == "choose_destinations"
+            or (pending and blocker == "automatic_route_unavailable")
+        ):
+            entries.append(
+                (entry.model_copy(update={"started_at": None, "destinations": []}), None)
+            )
+            if not entry.destinations:
+                continue
+            entry.blocker = None
         entries.append((entry, scheduled_start))
     return entries
 
@@ -418,8 +480,9 @@ def _place_scheduled(
     scheduled_date = calendar.day_of(entry.scheduled_at)
     if scheduled_date is not None:
         days[scheduled_date].entries.append(entry)
-    elif entry.scheduled_at < calendar.boundaries[0] and any(
-        target.state == "pending" for target in entry.destinations
+    elif entry.scheduled_at < calendar.boundaries[0] and (
+        entry.blocker == "automatic_route_unavailable"
+        or any(target.state == "pending" for target in entry.destinations)
     ):
         unscheduled.append(entry)
 
@@ -533,6 +596,9 @@ async def read_media_plan(
     development: dict[UUID, PlanEntry] = {}
     external = []
     for entry, scheduled_start in entries:
+        if entry.blocker == "choose_destinations" and not entry.destinations:
+            unscheduled.append(entry)
+            continue
         if entry.started_at is not None:
             _place_started(entry, days, calendar, unscheduled, scheduled_start=scheduled_start)
             continue

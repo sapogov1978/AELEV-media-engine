@@ -2,8 +2,15 @@ from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
-from test_publication_targets import Sessions, _approve_texts, _choose, _confirm, _new_draft
-from test_publication_targets import editorial_client as editorial_client
+from test_publication_targets import (
+    Sessions,
+    _approve_texts,
+    _choose,
+    _confirm,
+    _new_draft,
+    _qualify_fixture_routes,
+)
+from test_publication_targets import publication_client as publication_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.jobs import utc_now
@@ -13,9 +20,9 @@ from aelev_media_engine.publication.registry import PublicationConflict
 
 @pytest.mark.postgres
 async def test_only_the_configured_language_can_enter_release(
-    editorial_client: AsyncClient, database_sessions: Sessions
+    publication_client: AsyncClient, database_sessions: Sessions
 ) -> None:
-    client = editorial_client
+    client = publication_client
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     account = "https://t.me/aelev_review_fixture"
@@ -30,6 +37,7 @@ async def test_only_the_configured_language_can_enter_release(
     created = await client.post("/api/v1/channels", headers=csrf(client), json=channel)
     assert created.status_code == 201, created.text
     platform = created.json()
+    await _qualify_fixture_routes(database_sessions, platform)
     lanes = {item["language"]: item for item in platform["destinations"]}
     assert lanes.keys() == {"ru", "sr-Latn", "en"}
     assert all(lanes[language]["url"] is None for language in ("sr-Latn", "en"))
