@@ -568,6 +568,7 @@ INT-05 принят по живым проверкам и расчёту на 31
 | 16:43:07 | `e4c2c14` | Telegram сохранил вебхук для сообщений и callback. Запрос без `X-Telegram-Bot-Api-Secret-Token` получил `401`. Панель открылась под учётной записью владельца. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca31k8u01pc73bpbusg) |
 | 17:11:21 | `c358174` | Панель и API показали две доставки в истории и в отчётах за неделю и месяц. PostgreSQL сохранила два снимка со статусом `unsupported` для показателей Telegram. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca3eotg1s2s73aeff10) |
 | 17:23:51 | `4f9e5ce` | Подписанный сигнал запустил резервное копирование. `/metrics` показал одну успешную задачу копирования. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca3khd9el5s7383shmg) |
+| 18:24:58 | `f32dee77` | Render запустил версию с промптом отбора `v3`. `/healthz`, `/readyz` и `/manage/login` вернули `200`. После входа API показал две доставки в истории. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca4hbdg1s2s73ahmtd0), [протокол отбора](release-acceptance.md#проверки-источника-и-доступа-к-боту) |
 
 Контрольный сигнал `c2802824-299f-4a1b-acea-bbca7bd1cd82` вернул `processed`. Повтор сигнала с тем же ID вернул `duplicate`. Копия от 16:24:50 UTC содержит схему с ревизией `0038_analytics` и одно вложение. Оператор проверил шифрование архива, размер и SHA-256 вложения. [Протокол приёмки](release-acceptance.md#восстановление-и-наблюдение)
 
