@@ -145,6 +145,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
         assert schema["required"] == ["topic", "reason"]
         assert "A connection to AELEV development is optional." in instructions
         assert "what readers can learn from the material" in instructions
+        assert "one complete sentence of at most 160 characters" in instructions
         payload = json.loads(input_text)
         assert payload["topics"] == [_TOPIC]
         calls.append(payload["text"])
@@ -366,7 +367,7 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
             select(SecurityAudit.id).where(SecurityAudit.action == "selection.model_admitted")
         )
         usage = await session.scalar(select(AiUsage).where(AiUsage.task == "selection"))
-        assert usage is not None and usage.prompt_version == "v2"
+        assert usage is not None and usage.prompt_version == "v3"
         if phase == "before_request":
             assert audit is None and usage.status == AiUsageState.CANCELLED
         else:
