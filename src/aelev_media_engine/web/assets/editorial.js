@@ -238,12 +238,12 @@ function reviewPanel(draft, review, refresh) {
 function releasePanel(draft, review, preview, refresh, timeZone) {
   const area = card("Предпросмотр выпуска");
   const path = `/approvals/${encodeURIComponent(draft.id)}`;
+  const photo = image(preview);
+  if (photo) area.append(photo);
   for (const [lang, item] of Object.entries(preview.languages)) {
     if (!item.text) continue;
     area.append(element("h3", languages[lang]));
     if (item.title) area.append(element("strong", item.title));
-    const photo = image(preview);
-    if (photo) area.append(photo);
     area.append(copy(item.text));
     if (preview.source) area.append(externalLink(preview.source.url));
     if (preview.tags.length) area.append(copy(preview.tags.join(" ")));
@@ -298,14 +298,29 @@ function releasePanel(draft, review, preview, refresh, timeZone) {
   if (canQueue) {
     const time = draft.kind === "own" ? fieldInput("time", "", { type: "datetime-local" }) : null;
     if (time) area.append(label(`Дата и время выпуска · ${timeZone}`, time));
-    area.append(actions(button("Согласовать выпуск", async () => {
+    const confirm = button("Согласовать выпуск", async () => {
       await api(path, "POST", {
         expected_preview_token: preview.preview_token,
         scheduled_at: editorialInstant(time?.value, timeZone),
       });
       await refresh();
       showStatus("Пост в очереди.");
-    }, "primary")));
+    }, "primary");
+    if (preview.image) {
+      const state = copy("Загружаем фото выпуска.");
+      state.setAttribute("role", "status");
+      const updatePhoto = () => {
+        confirm.disabled = !photo?.complete || !photo.naturalWidth;
+        state.hidden = !confirm.disabled;
+        const unavailable = !photo || (photo.complete && !photo.naturalWidth);
+        if (unavailable) state.textContent = "Фото выпуска недоступно. Откройте предпросмотр снова.";
+      };
+      photo?.addEventListener("load", updatePhoto);
+      photo?.addEventListener("error", updatePhoto);
+      updatePhoto();
+      area.append(state);
+    }
+    area.append(actions(confirm));
   }
   return area;
 }

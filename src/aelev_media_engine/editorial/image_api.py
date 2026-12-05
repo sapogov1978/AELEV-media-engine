@@ -212,11 +212,12 @@ def build_image_router(
             ):
                 raise SourcePermissionDenied("Источник ограничивает хранение фото")
             draft = await get_draft_for_edit(session, principal, draft_id)
-            if (
-                draft.version != version
-                or (draft.source_revision_id, draft.request_id, draft.source_url) != reference
-            ):
+            if (draft.source_revision_id, draft.request_id, draft.source_url) != reference:
                 raise DraftConflict("Черновик изменился. Откройте актуальную карточку.")
+            if draft.version != version:
+                current = await get_draft_image(session, draft_id)
+                if current is None or not draft.version == current.draft_version == version + 1:
+                    raise DraftConflict("Черновик изменился. Откройте актуальную карточку.")
             attachment = await attach_original_photo(
                 session, image_storage, draft, version=version, actor_id=principal.actor_id
             )

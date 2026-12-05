@@ -180,7 +180,7 @@ async def _prepare_forward_in_background(
         return
     async with sessions() as session:
         principal = await _linked_operator(session, user_id)
-        if principal is None:
+        if principal is None or Role.EDITOR not in principal.roles:
             return
         post = await session.get(ForwardedPost, post_id)
         if post is None:

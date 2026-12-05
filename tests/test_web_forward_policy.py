@@ -187,5 +187,14 @@ async def test_import_forwarded_original_photo_respects_store_access(
     allowed = await editor.post(path, headers=csrf(editor), params={"version": draft["version"]})
     assert allowed.status_code == 200, allowed.text
     assert fetched == [_URL] and image_storage.puts == 1
+    replay = await editor.post(path, headers=csrf(editor), params={"version": draft["version"]})
+    assert replay.status_code == 200 and replay.json() == allowed.json()
+    assert fetched == [_URL, _URL] and image_storage.puts == 1
+    revision = await editor.patch(
+        f"/api/v1/content/{draft['id']}",
+        headers=csrf(editor),
+        json={"language": "ru", "text": "Новый комментарий.", "version": allowed.json()["version"]},
+    )
+    assert revision.status_code == 200, revision.text
     stale = await editor.post(path, headers=csrf(editor), params={"version": draft["version"]})
-    assert stale.status_code == 409 and fetched == [_URL]
+    assert stale.status_code == 409 and fetched == [_URL, _URL]
