@@ -40,6 +40,13 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
         "webhooks",
     ]
     paths = schema["paths"]
+    tags = {tag["name"]: tag["description"] for tag in schema["tags"]}
+    assert tags["distribution"] == "Расписание, автоматические отправки, пауза и сверка."
+    assert not any(
+        path.startswith("/api/v1/distribution/")
+        and (path.endswith("/manual") or "/manual/" in path)
+        for path in paths
+    )
     assert "/internal/tick" not in paths
     assert "/api/v1/content/{draft_id}/revisions" not in paths
     operation = paths["/api/v1/content"]["post"]
