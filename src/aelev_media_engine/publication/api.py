@@ -30,6 +30,7 @@ from aelev_media_engine.publication.control_route_schemas import (
 )
 from aelev_media_engine.publication.control_routes import (
     approve_control_route,
+    confirm_control_publication,
     read_control_approval,
     read_control_route,
     revoke_control_approval,
@@ -291,6 +292,36 @@ def build_publication_router(
             return ControlDeliveryView(
                 **approval.model_dump(),
                 job_state=await control_delivery_state(session, approval_id),
+            )
+
+    @router.post(
+        "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}/confirm",
+        tags=["channels"],
+        summary="Подтвердить публикацию контрольного поста",
+        description=(
+            "Сверьте заголовок, текст и аккаунт с контрольным согласованием. "
+            "Подтвердите, что пост появился."
+        ),
+        responses={
+            403: {"description": "У пользователя нет права согласовать публикацию"},
+            404: {"description": "Маршрут или согласование отсутствует"},
+            409: {"description": "Для этого маршрута или попытки подтверждение недоступно"},
+        },
+    )
+    async def confirm_route_control(
+        request: Request, bearer: BearerCredentials, route_id: UUID, approval_id: UUID
+    ) -> ControlApprovalView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            return await confirm_control_publication(
+                session,
+                principal,
+                route_id,
+                approval_id,
+                adapter_keys=control_adapter_keys,
+                without_lookup=controls_without_lookup,
             )
 
     @router.delete(
