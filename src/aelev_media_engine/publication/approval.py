@@ -324,7 +324,7 @@ async def _preview(
 ) -> PublicationPreview:
     draft = review.draft
     selected_languages = release_languages(draft)
-    selection = await session.get(PublicationSelection, draft.id)
+    selection = await session.get(PublicationSelection, draft.id, populate_existing=True)
     platform_ids = selection.platform_ids if selection is not None else []
     selected_routes = selection.automatic_routes if selection is not None else {}
     selection_version = selection.version if selection is not None else 0
@@ -470,6 +470,7 @@ async def get_preview(
     *,
     lock_for_release: bool = False,
     lock_source_policy: bool = True,
+    lock_draft: bool = True,
     automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
@@ -481,7 +482,7 @@ async def get_preview(
         await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     return await _preview(
         session,
-        await get_review(session, principal, draft_id),
+        await get_review(session, principal, draft_id, lock=lock_draft),
         source,
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
@@ -501,7 +502,7 @@ async def set_selection(
     source = await _publication_source_policy(session, draft_id)
     draft = await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     selected_languages = release_languages(draft)
-    selection = await session.get(PublicationSelection, draft_id)
+    selection = await session.get(PublicationSelection, draft_id, populate_existing=True)
     version = selection.version if selection is not None else 0
     if data.expected_version != version:
         raise PublicationConflict("Выбор площадок изменился. Перечитайте предпросмотр.")

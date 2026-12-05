@@ -9,7 +9,7 @@ import httpcore
 import pytest
 from conftest import editor_principal
 from httpx import AsyncClient
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 from sqlalchemy import func, select
 from test_editorial_api import editorial_client as editorial_client
 from test_editorial_selection import _PERMISSIONS, _event, _observe
@@ -17,11 +17,15 @@ from test_publication_targets import Sessions
 from test_security_api import _OWNER_PASSWORD, _TELEGRAM_USER, create_owner, login
 
 from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.editorial_bot.dialog_keys import DialogAction
 from aelev_media_engine.editorial_bot.digest import (
     DIGEST_KIND,
     DigestSendResult,
     DigestSettings,
+    _Notification,
+    _notification_button,
     _send_to_editor,
+    _source_label,
     build_digest_handler,
     enqueue_due_editorial_digest,
 )
@@ -31,6 +35,7 @@ from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.models import Actor, ActorRole, Role, SecurityAudit
+from aelev_media_engine.sources.editorial import EditorialSource
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceKind
 from aelev_media_engine.sources.service import set_source_enabled
@@ -38,22 +43,49 @@ from aelev_media_engine.worker import run_batch
 
 pytestmark = pytest.mark.postgres
 _TOKEN = SecretStr("1:" + "x" * 24)
+_WEBHOOK_SECRET = SecretStr("test-editorial-webhook-secret")
 
 
 def test_digest_settings_accept_local_time_and_json_topics(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_TOKEN", _TOKEN.get_secret_value())
+    monkeypatch.setenv(
+        "AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET", _WEBHOOK_SECRET.get_secret_value()
+    )
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_DIGEST_AT", "07:30")
     monkeypatch.setenv(
         "AELEV_MEDIA_EDITORIAL_BOT_URGENT_TOPICS", '[" Инфраструктура ", "Тема, тег"]'
     )
     settings = DigestSettings.from_environment()
     assert settings.at == time(7, 30) and settings.token == _TOKEN
+    assert settings.webhook_secret == _WEBHOOK_SECRET
     assert settings.urgent_topics == {"инфраструктура", "тема, тег"}
 
 
+@pytest.mark.parametrize("urgent", [False, True])
 async def test_bot_transport_uses_official_endpoint_and_reads_provider_cooldown(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, urgent: bool
 ) -> None:
+    editor, revision = uuid4(), uuid4()
+    notification = (
+        _Notification(actor_id=editor, revision_id=revision)
+        if urgent
+        else _Notification(actor_id=editor, day=datetime(2026, 12, 5, tzinfo=UTC).date())
+    )
+    button = _notification_button(notification, _WEBHOOK_SECRET)
+    assert button is not None
+    label = "Открыть материал" if urgent else "Открыть входящие"
+    assert button["text"] == label
+    callback = button["callback_data"]
+    assert isinstance(callback, str) and len(callback.encode()) <= 64
+    action = DialogAction.parse(callback)
+    assert action == (
+        DialogAction("candidate", revision) if urgent else DialogAction("incoming", None)
+    )
+    secret = _WEBHOOK_SECRET.get_secret_value()
+    assert action.verifies(callback, secret.encode(), editor)
+    assert not action.verifies(callback, secret.encode(), uuid4())
+    assert not action.verifies(callback, b"different-secret", editor)
+
     async def addresses(_endpoint: object) -> tuple[()]:
         return ()
 
@@ -65,10 +97,12 @@ async def test_bot_transport_uses_official_endpoint_and_reads_provider_cooldown(
         )
         body = request["content"]
         assert isinstance(body, bytes)
+        assert all(value.encode() not in body for value in (secret, str(editor), str(revision)))
         assert json.loads(body) == {
             "chat_id": 1234,
             "text": "Подборка",
             "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": [[button]]},
         }
         assert egress._EXTERNAL_REQUEST.get() is True
         yield httpcore.Response(
@@ -79,8 +113,23 @@ async def test_bot_transport_uses_official_endpoint_and_reads_provider_cooldown(
 
     monkeypatch.setattr(egress, "_addresses", addresses)
     monkeypatch.setattr(egress, "_pinned_exchange", exchange)
-    assert await _send_to_editor(_TOKEN, 1234, "Подборка") == DigestSendResult("rate_limited", 120)
+    assert await _send_to_editor(_TOKEN, 1234, "Подборка", button=button) == DigestSendResult(
+        "rate_limited", 120
+    )
     assert egress._EXTERNAL_REQUEST.get() is False
+
+
+def test_long_original_url_does_not_make_source_reference_visible() -> None:
+    source = EditorialSource(
+        id=uuid4(),
+        kind=SourceKind.EXTERNAL,
+        url="https://market.example.test/" + "a" * 3500,
+        source_name="  Исследование\nликвидности  ",
+        published_at=None,
+        expires_at=None,
+        can_forward=False,
+    )
+    assert _source_label(source) == "Исследование ликвидности"
 
 
 async def _add_recipient(
@@ -137,7 +186,7 @@ async def test_daily_job_is_unique_per_editor_and_local_day_during_repeated_hour
 
 
 async def test_digest_uses_current_candidates_and_alerts_urgent_topic_once(
-    editorial_client: AsyncClient, database_sessions: Sessions
+    editorial_client: AsyncClient, database_sessions: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = editorial_client
     await create_owner(client)
@@ -145,6 +194,7 @@ async def test_digest_uses_current_candidates_and_alerts_urgent_topic_once(
     editor = await editor_principal(client, database_sessions)
     now = utc_now()
     stale_source: UUID | None = None
+    urgent_revision_id: UUID | None = None
     async with database_sessions.begin() as session:
         for name, topic, age in (
             ("urgent", "Инфраструктура", 2),
@@ -167,28 +217,47 @@ async def test_digest_uses_current_candidates_and_alerts_urgent_topic_once(
             )
             if name == "revoked":
                 stale_source = source_id
+            if name == "urgent":
+                urgent_revision_id = UUID(revision)
     await run_batch(database_sessions, build_job_handlers(None))
 
-    captured: list[str] = []
+    captured: list[tuple[str, DialogAction]] = []
 
-    async def send(_token: SecretStr, chat_id: int, text: str) -> DigestSendResult:
+    async def send(
+        _token: SecretStr, chat_id: int, text: str, *, button: dict[str, JsonValue] | None = None
+    ) -> DigestSendResult:
         assert chat_id == _TELEGRAM_USER
-        captured.append(text)
+        assert button is not None and isinstance(data := button["callback_data"], str)
+        action = DialogAction.parse(data)
+        assert action.verifies(data, _WEBHOOK_SECRET.get_secret_value().encode(), editor.actor_id)
+        captured.append((text, action))
         return DigestSendResult("sent")
 
-    settings = DigestSettings(token=_TOKEN, at=time(0), urgent_topics=frozenset({"инфраструктура"}))
-    handlers = {DIGEST_KIND: build_digest_handler(settings, sender=send, clock=lambda: now)}
+    monkeypatch.setattr("aelev_media_engine.editorial_bot.digest._send_to_editor", send)
+    settings = DigestSettings(
+        token=_TOKEN,
+        webhook_secret=_WEBHOOK_SECRET,
+        at=time(0),
+        urgent_topics=frozenset({"инфраструктура"}),
+    )
+    handlers = {DIGEST_KIND: build_digest_handler(settings, clock=lambda: now)}
     await _schedule(database_sessions, settings, now)
     assert stale_source is not None
     async with database_sessions.begin() as session:
         await set_source_enabled(session, stale_source, False, editor, kind=SourceKind.EXTERNAL)
     evidence = await run_batch(database_sessions, handlers, clock=lambda: now)
     assert evidence.succeeded == 3
-    [daily] = [text for text in captured if text.startswith("Подборка")]
-    [urgent] = [text for text in captured if text.startswith("Срочный материал")]
-    assert daily.index("/urgent") < daily.index("/ordinary")
-    assert "/urgent" in urgent and "/ordinary" not in urgent
-    assert all("/revoked" not in text and "Причина" not in text for text in captured)
+    [(daily, daily_action)] = [value for value in captured if value[0].startswith("Подборка")]
+    [(urgent, urgent_action)] = [
+        value for value in captured if value[0].startswith("Срочный материал")
+    ]
+    assert urgent_revision_id is not None
+    assert daily_action == DialogAction("incoming", None)
+    assert urgent_action == DialogAction("candidate", urgent_revision_id)
+    assert daily.index("Срочно · urgent") < daily.index("ordinary")
+    assert "urgent" in urgent and "ordinary" not in urgent
+    assert all("revoked" not in text and "Причина" not in text for text, _ in captured)
+    assert all("https://" not in text for text, _ in captured)
     await _schedule(database_sessions, settings, now)
     assert (await run_batch(database_sessions, handlers, clock=lambda: now)).claimed == 0
 

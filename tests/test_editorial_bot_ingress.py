@@ -1,7 +1,9 @@
 import asyncio
 import hashlib
+import re
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -54,6 +56,8 @@ _SOURCE_TELEGRAM = {_SECRET_HEADER: _SOURCE_SECRET}
 _BOT = "AELEVFixtureEditorialBot"
 _EDITOR = _TELEGRAM_USER + 1
 _CHANNEL = -1000123456789
+_VISIBLE_UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.IGNORECASE)
+_HOME_ACTIONS = {"Новый пост", "Входящие", "Черновики", "Медиаплан"}
 
 
 @pytest.fixture
@@ -62,6 +66,7 @@ async def editorial_bot_client(
 ) -> AsyncIterator[AsyncClient]:
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_USERNAME", _BOT)
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET", _SECRET)
+    monkeypatch.delenv("AELEV_MEDIA_EDITORIAL_BOT_TOKEN", raising=False)
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         inbound_settings=InboundSettings.model_validate(
@@ -111,6 +116,40 @@ def _message(delivery: int, *, user_id: int = _EDITOR, **data: object) -> dict[s
     }
 
 
+def _bot_buttons(answer: dict[str, Any]) -> dict[str, Any]:
+    return {
+        button["text"]: button
+        for row in answer.get("reply_markup", {}).get("inline_keyboard", [])
+        for button in row
+    }
+
+
+def _assert_private_copy(answer: dict[str, Any]) -> None:
+    for visible in (answer.get("text", ""), *_bot_buttons(answer)):
+        assert not _VISIBLE_UUID.search(visible), visible
+        assert not re.search(r"\bID\b", visible), visible
+
+
+def _callback(delivery: int, data: str, *, user: int = _EDITOR) -> dict[str, object]:
+    return {
+        "update_id": delivery,
+        "callback_query": {
+            "id": f"callback-{delivery}",
+            "from": {"id": user, "is_bot": False},
+            "data": data,
+            "message": {"message_id": 1000 + delivery, "chat": {"id": user, "type": "private"}},
+        },
+    }
+
+
+def _button_payload(answer: dict[str, Any], label: str) -> str:
+    buttons = _bot_buttons(answer)
+    assert label in buttons, (label, list(buttons), answer.get("text"))
+    data = buttons[label]["callback_data"]
+    assert isinstance(data, str) and 1 <= len(data.encode()) <= 64
+    return data
+
+
 def _origin(published: datetime, *, message_id: int = 187) -> dict[str, object]:
     return {
         "type": "channel",
@@ -129,6 +168,7 @@ async def test_start_and_help_explain_how_to_connect_before_linking(
         )
         assert response.status_code == 200
         reply = response.json()
+        _assert_private_copy(reply)
         assert reply["method"] == "sendMessage" and reply["chat_id"] == _EDITOR
         assert "откройте ссылку из приглашения" in reply["text"].casefold()
         assert "https://" not in reply["text"]
@@ -198,6 +238,10 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
     assert sum("Telegram подключён" in item.get("text", "") for item in content) == 1
     assert sum("недействительна" in item.get("text", "") for item in content) == 1
     assert token not in str(content)
+    linked = next(item for item in content if "Telegram подключён" in item.get("text", ""))
+    assert _HOME_ACTIONS <= _bot_buttons(linked).keys()
+    for answer in content:
+        _assert_private_copy(answer)
     async with database_sessions() as session:
         actor = await session.get_one(Actor, editor_id)
         assert actor.telegram_user_id == _EDITOR
@@ -220,6 +264,11 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
         )
     )
     assert sum(reply.json().get("status") == "duplicate" for reply in replies) == 1
+    for forward in replies:
+        answer = forward.json()
+        _assert_private_copy(answer)
+        if "text" in answer:
+            assert "Добавить комментарий" in _bot_buttons(answer)
     [first, second] = [reply.json()["text"] for reply in replies if "text" in reply.json()]
     assert first == second
     inbox = await client.get(_INBOX)
@@ -280,6 +329,70 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
         f"{_INBOX}/{expired['id']}/draft", headers=csrf(client), json=draft_request
     )
     assert forbidden.status_code == 409, forbidden.text
+
+
+async def test_forwarded_comment_uses_buttons_and_keeps_the_exact_original(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    published = utc_now().replace(microsecond=0) - timedelta(hours=1)
+
+    async def deliver(event: dict[str, object]) -> dict[str, Any]:
+        response = await client.post(_WEBHOOK, headers=_TELEGRAM, json=event)
+        assert response.status_code == 200, response.text
+        answer: dict[str, Any] = response.json()
+        _assert_private_copy(answer)
+        return answer
+
+    confirmation = await deliver(_message(25, forward_origin=_origin(published)))
+    reply = await deliver(_callback(26, _button_payload(confirmation, "Добавить комментарий")))
+    body = await deliver(_callback(27, _button_payload(reply, "Без заголовка")))
+    assert "комментарий" in body["text"].casefold()
+    typed = await deliver(_message(28, text="Проверьте, как автор сравнивает торговые стратегии."))
+    language = await deliver(_callback(29, _button_payload(typed, "Русский")))
+    draft = await deliver(_callback(30, _button_payload(language, "Сохранить черновик")))
+    assert "черновик" in draft["text"].casefold()
+
+    [saved] = (await client.get("/api/v1/content")).json()
+    assert saved["kind"] == "external" and saved["source_url"] == "https://t.me/markets/187"
+    assert datetime.fromisoformat(saved["published_at"]) == published
+
+
+async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "first-editor", "editor", _EDITOR)
+    colleague = _EDITOR + 1
+    await _actor(client, "second-editor", "editor", colleague)
+
+    async def deliver(event: dict[str, object]) -> dict[str, Any]:
+        response = await client.post(_WEBHOOK, headers=_TELEGRAM, json=event)
+        assert response.status_code == 200, response.text
+        answer: dict[str, Any] = response.json()
+        _assert_private_copy(answer)
+        return answer
+
+    await deliver(_message(31, forward_origin=_origin(utc_now() - timedelta(hours=1))))
+    home = await deliver(_message(32, user_id=colleague, text="/start"))
+    inbox = await deliver(_callback(33, _button_payload(home, "Входящие"), user=colleague))
+    forwards = await deliver(_callback(34, _button_payload(inbox, "Пересылки"), user=colleague))
+    [shared] = [label for label in _bot_buttons(forwards) if label.startswith("Рынки ·")]
+    callback = _button_payload(forwards, shared)
+
+    foreign = await deliver(_callback(35, callback))
+    assert "устарела" in foreign["text"]
+    assert "Открыть оригинал" not in _bot_buttons(foreign)
+
+    card = await deliver(_callback(36, callback, user=colleague))
+    assert "Рынки" in card["text"]
+    assert _bot_buttons(card)["Открыть оригинал"]["url"] == "https://t.me/markets/187"
+    assert "Добавить комментарий" in _bot_buttons(card)
 
 
 async def test_actor_change_and_expiry_revoke_invitations(

@@ -2,6 +2,7 @@ import hmac
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from typing import cast
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -11,6 +12,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.editorial.image_storage import ImageStorage
+from aelev_media_engine.editorial_bot.dialog_keys import dialog_button
+from aelev_media_engine.editorial_bot.dialog_views import home
+from aelev_media_engine.editorial_bot.dialog_views import reply as dialog_reply
 from aelev_media_engine.editorial_bot.intake import accept_forwarded_post, build_intake_router
 from aelev_media_engine.editorial_bot.linking import (
     accept_invitation,
@@ -20,6 +24,7 @@ from aelev_media_engine.editorial_bot.linking import (
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     acknowledge_callback,
+    edit_private_card,
 )
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import (
@@ -58,11 +63,14 @@ type CommandHandler = Callable[
 class _PrivateContact:
     user_id: int
     message: dict[str, JsonValue] | None
+    card_message_id: int | None
 
 
 def _private_contact(update: TelegramUpdate) -> _PrivateContact | None:
     incoming = update.get("message")
     callback = update.get("callback_query")
+    if isinstance(incoming, dict) and isinstance(callback, dict):
+        return None
     if isinstance(incoming, dict):
         sender = incoming.get("from")
         chat_message = incoming
@@ -93,7 +101,13 @@ def _private_contact(update: TelegramUpdate) -> _PrivateContact | None:
         )
     ):
         return None
-    return _PrivateContact(user_id, editor_message)
+    identifier = chat_message.get("message_id") if editor_message is None else None
+    card_message_id = (
+        identifier
+        if type(identifier) is int and 0 < identifier <= 2**63 - 1 and chat_message.get("date") != 0
+        else None
+    )
+    return _PrivateContact(user_id, editor_message, card_message_id)
 
 
 async def _linked_editor(session: AsyncSession, user_id: int) -> Principal | None:
@@ -122,6 +136,7 @@ async def _handle_private_update(
     update: TelegramUpdate,
     *,
     now: datetime,
+    secret: bytes,
     command_handler: CommandHandler | None,
 ) -> TelegramAnswer | None:
     contact = _private_contact(update)
@@ -132,9 +147,13 @@ async def _handle_private_update(
     text = message.get("text")
     token = invitation_token(text) if forwarded is None else None
     if token is not None:
-        return _reply(
-            contact.user_id, await accept_invitation(session, contact.user_id, token, now=now)
-        )
+        status = await accept_invitation(session, contact.user_id, token, now=now)
+        linked = await _linked_editor(session, contact.user_id)
+        if linked is None:
+            return _reply(contact.user_id, status)
+        menu = home(contact.user_id, partial(dialog_button, secret, linked.actor_id))
+        menu["text"] = f"{status}\n\nВыберите раздел или перешлите материал в этот чат."
+        return menu
     principal = await _linked_editor(session, contact.user_id)
     if principal is None:
         if forwarded is None and isinstance(text, str) and text.strip() in ("/start", "/help"):
@@ -148,7 +167,17 @@ async def _handle_private_update(
         post = await accept_forwarded_post(session, principal, update_id, forwarded, now=now)
         if post is None:
             return _reply(contact.user_id, "Не удалось определить источник пересылки.")
-        return _reply(contact.user_id, f"Пересылка сохранена. ID карточки {post.id}.")
+        button = partial(dialog_button, secret, principal.actor_id)
+        rows = [[button("Входящие", "incoming")]]
+        if post.url is None:
+            return dialog_reply(
+                contact.user_id, "Пересылка сохранена. Нужна ссылка на оригинал.", rows
+            )
+        return dialog_reply(
+            contact.user_id,
+            "Пересылка сохранена.",
+            [[button("Добавить комментарий", "commentf", post.id)], *rows],
+        )
     return None if command_handler is None else await command_handler(session, principal, update)
 
 
@@ -190,27 +219,38 @@ def build_editorial_bot_router(
         if type(update_id) is not int or not 1 <= update_id <= 2**63 - 1:
             raise HTTPException(400, "Некорректный идентификатор события Telegram")
 
+        answer: TelegramAnswer | None = None
         reply: JSONResponse | None = None
 
         async def apply(session: AsyncSession, _name: str, _body: bytes, now: datetime) -> None:
-            nonlocal reply
-            result = await _handle_private_update(
-                session, update_id, update, now=now, command_handler=command_handler
+            nonlocal answer, reply
+            answer = await _handle_private_update(
+                session, update_id, update, now=now, secret=secret, command_handler=command_handler
             )
-            if result is not None:
-                reply = JSONResponse(result)
+            if answer is not None:
+                reply = JSONResponse(answer)
 
         accepted = await _store_event(
             sessions, "telegram-editorial", str(update_id), "update", body, clock(), apply
         )
         callback = update.get("callback_query")
-        if bot_token is not None and isinstance(callback, dict) and _private_contact(update):
+        contact = _private_contact(update)
+        if bot_token is not None and isinstance(callback, dict) and contact is not None:
             callback_id = callback.get("id")
             if isinstance(callback_id, str):
                 try:
                     await acknowledge_callback(bot_token, callback_id)
                 except EditorialBotTransportError:
                     pass
+                if contact.card_message_id is not None and answer is not None:
+                    try:
+                        await edit_private_card(
+                            bot_token, contact.user_id, contact.card_message_id, answer
+                        )
+                    except EditorialBotTransportError:
+                        pass
+                    else:
+                        return JSONResponse({"status": "accepted"})
         return reply if reply is not None else _webhook_response(accepted, response)
 
     return router

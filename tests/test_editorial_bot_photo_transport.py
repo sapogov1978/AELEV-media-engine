@@ -6,12 +6,13 @@ from io import BytesIO
 import httpcore
 import pytest
 from PIL import Image
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 
 from aelev_media_engine.editorial.images import MAX_IMAGE_BYTES
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     acknowledge_callback,
+    edit_private_card,
     read_telegram_photo,
     send_private_preview,
 )
@@ -164,3 +165,42 @@ async def test_preview_rejects_channel_and_missing_private_photo_receipt(
     with pytest.raises(EditorialBotTransportError):
         await send_private_preview(_TOKEN, 9, png, "image/png")
     assert len(requests) == 1
+
+
+async def test_card_update_requires_a_private_message_and_matching_receipt(
+    pinned_responses: tuple[list[httpcore.Response], list[dict[str, object]]],
+) -> None:
+    responses, requests = pinned_responses
+    answer: dict[str, JsonValue] = {
+        "method": "sendMessage",
+        "chat_id": 9,
+        "text": "Черновики",
+        "reply_markup": {"inline_keyboard": [[{"text": "Назад", "callback_data": "back"}]]},
+    }
+    with pytest.raises(EditorialBotTransportError):
+        await edit_private_card(_TOKEN, -9, 10, answer)
+    with pytest.raises(EditorialBotTransportError):
+        await edit_private_card(_TOKEN, 9, 0, answer)
+    with pytest.raises(EditorialBotTransportError):
+        await edit_private_card(_TOKEN, 9, 10, {**answer, "reply_markup": {"force_reply": True}})
+    assert not requests
+
+    responses.extend(
+        (
+            _response({"message_id": 10, "chat": {"id": 9, "type": "private"}}),
+            _response({"message_id": 10, "chat": {"id": 9, "type": "channel"}}),
+        )
+    )
+    await edit_private_card(_TOKEN, 9, 10, answer)
+    request = requests[0]
+    payload = request["content"]
+    assert isinstance(payload, bytes)
+    assert str(request["url"]).endswith("/editMessageText")
+    assert json.loads(payload) == {
+        "chat_id": 9,
+        "message_id": 10,
+        "text": "Черновики",
+        "reply_markup": answer["reply_markup"],
+    }
+    with pytest.raises(EditorialBotTransportError):
+        await edit_private_card(_TOKEN, 9, 10, answer)

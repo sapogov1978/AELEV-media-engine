@@ -214,6 +214,7 @@ async def list_editorial_sources(
     offset: int = 0,
     view: Literal["editorial", "manual"] = "editorial",
     kind: SourceKind | None = None,
+    revision_id: UUID | None = None,
 ) -> list[EditorialSource]:
     """Прочитать подходящие редакционные метаданные в одном снимке БД."""
     if limit <= 0 or offset < 0:
@@ -260,6 +261,8 @@ async def list_editorial_sources(
         )
     if kind is not None:
         query = query.where(Source.kind == kind)
+    if revision_id is not None:
+        query = query.where(SourceRevision.id == revision_id)
     adapters = source_adapters()
     rows = (await session.stream(query)).tuples()
     sources: list[EditorialSource] = []

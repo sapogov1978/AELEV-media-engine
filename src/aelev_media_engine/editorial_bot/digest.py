@@ -12,6 +12,7 @@ import httpcore
 from pydantic import (
     BaseModel,
     ConfigDict,
+    JsonValue,
     SecretStr,
     TypeAdapter,
     ValidationError,
@@ -27,7 +28,9 @@ from aelev_media_engine.editorial.queues import (
     read_external_queue,
 )
 from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.editorial_bot.dialog_keys import dialog_button
 from aelev_media_engine.editorial_bot.digest_models import EditorialBotDelivery
+from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, lock_current_lease, utc_now
 from aelev_media_engine.publication.models import DELIVERY_CONTROL_ID, PublicationDeliveryControl
@@ -59,6 +62,7 @@ class DigestSettings(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     token: SecretStr | None = None
+    webhook_secret: SecretStr | None = None
     at: time = time(9)
     urgent_topics: frozenset[str] = frozenset()
 
@@ -91,7 +95,12 @@ class DigestSettings(BaseModel):
         except ValidationError:
             raise ValueError("Укажите темы срочных уведомлений в массиве JSON") from None
         return cls.model_validate(
-            {"token": token or None, "at": configured, "urgent_topics": urgent_topics}
+            {
+                "token": token or None,
+                "webhook_secret": EditorialBotSettings.from_environment().webhook_secret,
+                "at": configured,
+                "urgent_topics": urgent_topics,
+            }
         )
 
 
@@ -242,9 +251,21 @@ async def enqueue_due_editorial_digest(
 
 
 def _source_label(source: EditorialSource) -> str:
-    name = " ".join(source.source_name.split())[:120]
-    location = source.url if len(source.url.encode("utf-16-le")) < 6000 else str(source.id)
-    return f"{name}\n{location}"
+    name = " ".join(source.source_name.split())
+    return (name[:119].rstrip() + "…" if len(name) > 120 else name) or "Внешний источник"
+
+
+def _notification_button(
+    item: _Notification, webhook_secret: SecretStr | None
+) -> dict[str, JsonValue] | None:
+    if webhook_secret is None:
+        return None
+    secret = webhook_secret.get_secret_value().encode()
+    if item.revision_id is not None:
+        return dialog_button(
+            secret, item.actor_id, "Открыть материал", "candidate", item.revision_id
+        )
+    return dialog_button(secret, item.actor_id, "Открыть входящие", "incoming")
 
 
 async def _notification_text(
@@ -284,13 +305,12 @@ async def _notification_text(
     )
     rows = ["Подборка редакции"]
     if waiting or review:
-        rows.append(f"Ждут проверки — новости AELEV {waiting}, внешние черновики {review}.")
+        rows.append(f"Ждут проверки. Новости AELEV — {waiting}. Внешние черновики — {review}.")
     for candidate in ordered[:_CARD_LIMIT]:
         label = _source_label(candidate)
         if candidate.id in urgent:
-            label = f"Срочно\n{label}"
-        if len("\n\n".join([*rows, label]).encode("utf-16-le")) <= 8000:
-            rows.append(label)
+            label = f"Срочно · {label}"
+        rows.append(label)
     return "\n\n".join(rows)
 
 
@@ -320,12 +340,18 @@ async def _telegram_retry_after(response: httpcore.Response) -> int:
     return delay or _RETRY_SECONDS
 
 
-async def _send_to_editor(token: SecretStr, chat_id: int, text: str) -> DigestSendResult:
+async def _send_to_editor(
+    token: SecretStr, chat_id: int, text: str, *, button: dict[str, JsonValue] | None = None
+) -> DigestSendResult:
     endpoint = egress._parse_endpoint(f"{_BOT_ORIGIN}/sendMessage")
-    content = json.dumps(
-        {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}},
-        ensure_ascii=False,
-    ).encode("utf-8")
+    payload: dict[str, JsonValue] = {
+        "chat_id": chat_id,
+        "text": text,
+        "link_preview_options": {"is_disabled": True},
+    }
+    if button is not None:
+        payload["reply_markup"] = {"inline_keyboard": [[button]]}
+    content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     secret = token.get_secret_value()
     if not _TOKEN.fullmatch(secret) or secret.encode("ascii") in content:
         return DigestSendResult("rejected")
@@ -409,7 +435,7 @@ def _record_state(
 
 
 def build_digest_handler(
-    settings: DigestSettings, *, sender: DigestSender = _send_to_editor, clock: Clock = utc_now
+    settings: DigestSettings, *, sender: DigestSender | None = None, clock: Clock = utc_now
 ) -> PreparedHandler:
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         try:
@@ -459,7 +485,11 @@ def build_digest_handler(
             raise LostLease
         try:
             async with asyncio.timeout(remaining):
-                sent = await sender(token, chat_id, text)
+                if sender is None:
+                    button = _notification_button(item, settings.webhook_secret)
+                    sent = await _send_to_editor(token, chat_id, text, button=button)
+                else:
+                    sent = await sender(token, chat_id, text)
         except (TimeoutError, OSError, egress.ExternalRequestError):
             sent = DigestSendResult("unknown")
 
