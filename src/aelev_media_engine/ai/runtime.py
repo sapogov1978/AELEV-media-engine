@@ -15,6 +15,11 @@ from aelev_media_engine.editorial_bot.digest import (
     build_digest_handler,
 )
 from aelev_media_engine.job_handlers import build_job_handlers
+from aelev_media_engine.operations.backup_job import (
+    BACKUP_JOB_KIND,
+    BackupJobSettings,
+    build_backup_handler,
+)
 from aelev_media_engine.worker import JobHandler
 
 
@@ -60,15 +65,22 @@ def build_configured_job_handlers(
         or development_news_provider is None
         else None
     )
-    handlers = build_job_handlers(
-        translation_provider if translation_provider is not None else configured,
-        fact_check_provider=fact_check_provider if fact_check_provider is not None else configured,
-        development_news_provider=(
-            development_news_provider if development_news_provider is not None else configured
-        ),
-        selection_provider=configured,
+    handlers = dict(
+        build_job_handlers(
+            translation_provider if translation_provider is not None else configured,
+            fact_check_provider=fact_check_provider
+            if fact_check_provider is not None
+            else configured,
+            development_news_provider=(
+                development_news_provider if development_news_provider is not None else configured
+            ),
+            selection_provider=configured,
+        )
     )
     digest = DigestSettings.from_environment()
     if digest.token is not None:
-        return {**handlers, DIGEST_KIND: build_digest_handler(digest)}
+        handlers[DIGEST_KIND] = build_digest_handler(digest)
+    backup = BackupJobSettings.from_environment()
+    if backup.enabled:
+        handlers[BACKUP_JOB_KIND] = build_backup_handler(backup)
     return handlers

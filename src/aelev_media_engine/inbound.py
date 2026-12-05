@@ -26,6 +26,7 @@ from aelev_media_engine.inbound_adapters.discovery import inbound_adapter_module
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
+from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
@@ -172,7 +173,7 @@ def build_inbound_router(
                 clock=clock,
                 schedule_due=schedule_due,
                 checkpoint=checkpoint,
-                background_kinds=frozenset((METRICS_COLLECTION_KIND,)),
+                background_kinds=frozenset((METRICS_COLLECTION_KIND, BACKUP_JOB_KIND)),
             )
             if result.timed_out:
                 async with sessions.begin() as session:
