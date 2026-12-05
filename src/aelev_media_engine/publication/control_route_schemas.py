@@ -8,6 +8,8 @@ from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.control_route_models import ControlAttemptState
 from aelev_media_engine.publication.schemas import Input, PreviewToken
 
+MAX_CONTROL_TEXT = 32_000
+
 
 def _without_nul(value: str) -> str:
     if "\x00" in value:
@@ -28,7 +30,7 @@ class ControlApprovalInput(Input):
     ) = None
     text: Annotated[
         str,
-        StringConstraints(strip_whitespace=True, min_length=1, max_length=32_000),
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_CONTROL_TEXT),
         AfterValidator(_without_nul),
     ]
 

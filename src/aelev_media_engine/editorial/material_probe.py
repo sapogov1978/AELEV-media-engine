@@ -249,6 +249,7 @@ class TelegramMaterial:
     links: tuple[str, ...]
     primary_article_url: str | None = None
     ambiguous_article: bool = False
+    published_at: datetime | None = None
 
 
 class TelegramMaterialUnavailable(RuntimeError):
@@ -267,7 +268,7 @@ def _primary_article(links: list[_TextLink]) -> tuple[str | None, bool]:
 
 
 async def read_forwarded_telegram_material(
-    source_url: str, published_at: datetime
+    source_url: str, published_at: datetime | None, *, require_text: bool = True
 ) -> TelegramMaterial | None:
     address = urlsplit(source_url)
     match = _TELEGRAM_POST.fullmatch(address.path)
@@ -288,13 +289,14 @@ async def read_forwarded_telegram_material(
         or post.card
         or post.nested_card
         or post.date_count != 1
-        or post.published_at != published_at
+        or post.published_at is None
+        or (published_at is not None and post.published_at != published_at)
     ):
         return None
-    if not text:
+    if not text and require_text:
         raise TelegramMaterialUnavailable
     primary, ambiguous = _primary_article(post.text_links)
-    return TelegramMaterial(text, tuple(sorted(post.links)), primary, ambiguous)
+    return TelegramMaterial(text, tuple(sorted(post.links)), primary, ambiguous, post.published_at)
 
 
 @dataclass(frozen=True, slots=True)

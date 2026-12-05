@@ -17,6 +17,7 @@ _HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self'; "
         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     ),
     "Referrer-Policy": "no-referrer",
@@ -26,6 +27,9 @@ _SECTIONS = {
     "users": ("Пользователи", Action.MANAGE_ACTORS),
     "internal-sources": ("Репозитории", Action.MANAGE_SOURCES),
     "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
+    "posts": ("Посты", Action.MANAGE_PUBLICATIONS),
+    "approvals": ("Согласование", Action.APPROVE_PUBLICATION),
+    "distribution": ("Выпуск и расписание", Action.MANAGE_PUBLICATIONS),
     "platforms": ("Площадки", Action.MANAGE_DESTINATIONS),
     "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
     "tags": ("Теги", Action.MANAGE_PUBLICATIONS),
@@ -39,6 +43,8 @@ _ROLES = {
 _ASSETS = {
     "manage.css": (_ASSET_DIRECTORY / "manage.css", "text/css"),
     "manage.js": (_ASSET_DIRECTORY / "manage.js", "text/javascript"),
+    "editorial.js": (_ASSET_DIRECTORY / "editorial.js", "text/javascript"),
+    "distribution.js": (_ASSET_DIRECTORY / "distribution.js", "text/javascript"),
     "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),
     "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.editorial_bot.models import TelegramInvitation
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.jobs import as_utc
-from aelev_media_engine.security.access import record_audit
+from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 from aelev_media_engine.security.api import BearerCredentials, _require_administrator
 from aelev_media_engine.security.models import Actor, ActorRole, Role
 from aelev_media_engine.worker import Clock
@@ -32,11 +32,18 @@ async def _lock_actor(session: AsyncSession, actor_id: UUID) -> Actor | None:
     return await session.get(Actor, actor_id, with_for_update=True, populate_existing=True)
 
 
-async def _unlinked_editor(session: AsyncSession, actor_id: UUID) -> Actor | None:
+async def _unlinked_account(session: AsyncSession, actor_id: UUID) -> Actor | None:
     actor = await _lock_actor(session, actor_id)
     if actor is None or not actor.enabled or actor.telegram_user_id is not None:
         return None
-    role = await session.get(ActorRole, (actor_id, Role.EDITOR))
+    role = await session.scalar(
+        select(ActorRole.role)
+        .where(
+            ActorRole.actor_id == actor_id,
+            ActorRole.role.in_((Role.EDITOR, Role.ADMINISTRATOR)),
+        )
+        .limit(1)
+    )
     return actor if role is not None else None
 
 
@@ -58,7 +65,7 @@ async def accept_invitation(
     )
     if actor_id is None:
         return _INVALID
-    actor = await _unlinked_editor(session, actor_id)
+    actor = await _unlinked_account(session, actor_id)
     if actor is None:
         return _INVALID
     invitation = await session.get(TelegramInvitation, actor_id, populate_existing=True)
@@ -75,6 +82,56 @@ async def accept_invitation(
     return "Ваш аккаунт Telegram подключён к AELEV Media Engine."
 
 
+async def issue_telegram_invitation(
+    session: AsyncSession,
+    admin: Principal,
+    actor_id: UUID,
+    settings: EditorialBotSettings,
+    *,
+    now: datetime,
+) -> InvitationResponse:
+    authorize(admin, Action.MANAGE_ACTORS)
+    if not settings.bot_username or settings.webhook_secret is None:
+        raise HTTPException(503, "Бот редакции ещё не настроен")
+    if await _unlinked_account(session, actor_id) is None:
+        raise HTTPException(409, "Выберите активного редактора или администратора без Telegram")
+    token = "aelev_" + secrets.token_urlsafe(32)
+    digest = _digest(token)
+    expires_at = now + _INVITATION_LIFETIME
+    invitation = await session.get(TelegramInvitation, actor_id)
+    if invitation is None:
+        session.add(
+            TelegramInvitation(actor_id=actor_id, token_digest=digest, expires_at=expires_at)
+        )
+    else:
+        invitation.token_digest = digest
+        invitation.expires_at = expires_at
+    record_audit(
+        session, actor_id=admin.actor_id, subject_id=actor_id, action="telegram.invited", now=now
+    )
+    return InvitationResponse(
+        url=f"https://t.me/{settings.bot_username}?start={token}", expires_at=expires_at
+    )
+
+
+async def revoke_telegram_invitation(
+    session: AsyncSession, admin: Principal, actor_id: UUID, *, now: datetime
+) -> None:
+    authorize(admin, Action.MANAGE_ACTORS)
+    if await _lock_actor(session, actor_id) is None:
+        raise HTTPException(404, "Учётная запись не найдена")
+    invitation = await session.get(TelegramInvitation, actor_id)
+    if invitation is not None:
+        await session.delete(invitation)
+        record_audit(
+            session,
+            actor_id=admin.actor_id,
+            subject_id=actor_id,
+            action="telegram.invitation_revoked",
+            now=now,
+        )
+
+
 def build_linking_router(
     sessions: async_sessionmaker[AsyncSession], settings: EditorialBotSettings, *, clock: Clock
 ) -> APIRouter:
@@ -83,9 +140,9 @@ def build_linking_router(
     @router.post(
         "/accounts/{actor_id}/invitation",
         status_code=201,
-        summary="Пригласить редактора в бот Telegram",
+        summary="Пригласить пользователя в бот Telegram",
         description=(
-            "Передайте ссылку редактору лично. Она действует 15 минут. "
+            "Передайте ссылку редактору или администратору лично. Она действует 15 минут. "
             "Новая ссылка отменяет предыдущую."
         ),
     )
@@ -95,56 +152,22 @@ def build_linking_router(
         now = as_utc(clock())
         async with sessions.begin() as session:
             admin = await _require_administrator(session, request, bearer, now=now, mutation=True)
-            if not settings.bot_username or settings.webhook_secret is None:
-                raise HTTPException(503, "Бот редакции ещё не настроен")
-            if await _unlinked_editor(session, actor_id) is None:
-                raise HTTPException(409, "Выберите активного редактора без связи с Telegram")
-            token = "aelev_" + secrets.token_urlsafe(32)
-            digest = _digest(token)
-            expires_at = now + _INVITATION_LIFETIME
-            invitation = await session.get(TelegramInvitation, actor_id)
-            if invitation is None:
-                session.add(
-                    TelegramInvitation(
-                        actor_id=actor_id, token_digest=digest, expires_at=expires_at
-                    )
-                )
-            else:
-                invitation.token_digest = digest
-                invitation.expires_at = expires_at
-            record_audit(
-                session,
-                actor_id=admin.actor_id,
-                subject_id=actor_id,
-                action="telegram.invited",
-                now=now,
+            invitation = await issue_telegram_invitation(
+                session, admin, actor_id, settings, now=now
             )
         response.headers["Cache-Control"] = "no-store"
-        return InvitationResponse(
-            url=f"https://t.me/{settings.bot_username}?start={token}", expires_at=expires_at
-        )
+        return invitation
 
     @router.delete(
         "/accounts/{actor_id}/invitation",
         status_code=204,
-        summary="Отозвать приглашение редактора в Telegram",
+        summary="Отозвать приглашение в Telegram",
     )
     async def revoke(actor_id: UUID, request: Request, bearer: BearerCredentials) -> Response:
         now = as_utc(clock())
         async with sessions.begin() as session:
             admin = await _require_administrator(session, request, bearer, now=now, mutation=True)
-            if await _lock_actor(session, actor_id) is None:
-                raise HTTPException(404, "Учётная запись не найдена")
-            invitation = await session.get(TelegramInvitation, actor_id)
-            if invitation is not None:
-                await session.delete(invitation)
-                record_audit(
-                    session,
-                    actor_id=admin.actor_id,
-                    subject_id=actor_id,
-                    action="telegram.invitation_revoked",
-                    now=now,
-                )
+            await revoke_telegram_invitation(session, admin, actor_id, now=now)
         return Response(status_code=204)
 
     return router

@@ -268,10 +268,16 @@ def build_editorial_router(
 
     @router.get("", summary="Список черновиков")
     async def drafts(
-        request: Request, bearer: BearerCredentials, limit: PageSize = 30, offset: PageOffset = 0
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+        search: Annotated[str | None, Query(max_length=120)] = None,
     ) -> list[DraftSummary]:
         async with actor(request, bearer) as (session, principal):
-            drafts = await list_drafts(session, principal, limit=limit, offset=offset)
+            drafts = await list_drafts(
+                session, principal, limit=limit, offset=offset, search=search
+            )
             return [
                 DraftSummary.model_validate(draft).model_copy(
                     update={"title": title, "release_languages": release_languages(draft)}

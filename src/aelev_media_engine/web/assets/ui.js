@@ -38,13 +38,15 @@ function cookieValue(name) {
     .find((entry) => entry.startsWith(key)) || "").slice(key.length);
 }
 
-export async function api(path, method = "GET", body) {
-  const headers = { Accept: "application/json" };
+export async function api(path, method = "GET", body, extraHeaders = {}) {
+  const headers = { Accept: "application/json", ...extraHeaders };
   if (method !== "GET" && document.body.dataset.csrfHeader) {
     headers[document.body.dataset.csrfHeader] = cookieValue(document.body.dataset.csrfCookie);
   }
   const options = { method, headers, credentials: "same-origin", cache: "no-store" };
-  if (body !== undefined) {
+  if (body instanceof FormData) {
+    options.body = body;
+  } else if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
@@ -61,7 +63,9 @@ export async function api(path, method = "GET", body) {
       window.location.assign(document.body.dataset.loginUrl || "/manage/login");
     }
     const explanation = result?.detail;
-    throw new Error(typeof explanation === "string" ? explanation : "Не удалось выполнить запрос.");
+    const error = new Error(typeof explanation === "string" ? explanation : "Не удалось выполнить запрос.");
+    error.status = response.status;
+    throw error;
   }
   return result;
 }

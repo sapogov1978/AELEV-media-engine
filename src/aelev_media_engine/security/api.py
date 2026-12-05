@@ -1,11 +1,14 @@
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+from html import escape
 from typing import Annotated, Literal, Self
+from urllib.parse import parse_qsl
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response, Security
+from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     BaseModel,
@@ -47,6 +50,7 @@ from aelev_media_engine.security.sessions import (
     revoke_actor_sessions,
     revoke_session,
     take_authentication_slots,
+    token_digest,
     valid_csrf,
     verify_password,
 )
@@ -54,6 +58,16 @@ from aelev_media_engine.security.sessions import (
 _MAX_JSON_BYTES = 16 * 1024
 # Один замок для инициализации и проверок, сохраняющих действующего администратора.
 _ACTOR_ADMIN_LOCK = 0x4145_4C45_564D_4544
+_SETUP_PREFIX = "password-setup-1"
+_SETUP_LIFETIME = timedelta(minutes=15)
+_SETUP_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
 
 _ROLE_DESCRIPTIONS = {
     Role.AUTHOR: "создаёт материалы и редактирует собственные",
@@ -95,6 +109,11 @@ class BootstrapRequest(LoginRequest):
     password: Password
     bootstrap_token: Annotated[SecretStr, Field(min_length=32, max_length=512)]
     telegram_user_id: TelegramID | None = None
+
+
+class PasswordSetupRequest(LoginRequest):
+    password: Password
+    setup_code: Annotated[SecretStr, Field(min_length=43, max_length=43)]
 
 
 class ActorCreateRequest(LoginRequest):
@@ -250,6 +269,217 @@ async def _create_actor(
     return _actor_response(Principal(actor_id, login, telegram_user_id, roles), enabled=True)
 
 
+async def lock_actor_administration(session: AsyncSession) -> None:
+    await session.execute(select(func.pg_advisory_xact_lock(_ACTOR_ADMIN_LOCK)))
+
+
+async def read_actor_accounts(
+    session: AsyncSession, principal: Principal, *, offset: int = 0, limit: int | None = None
+) -> list[ActorResponse]:
+    authorize(principal, Action.MANAGE_ACTORS)
+    actors = await session.scalars(select(Actor).order_by(Actor.login).offset(offset).limit(limit))
+    return [
+        _actor_response(await principal_for_actor(session, actor), enabled=actor.enabled)
+        for actor in actors
+    ]
+
+
+async def current_administrator(
+    session: AsyncSession, principal: Principal, *, telegram: bool = False
+) -> Principal:
+    account = await session.get(Actor, principal.actor_id, populate_existing=True)
+    if account is None or not account.enabled:
+        raise AuthorizationError("Недостаточно полномочий")
+    result = await principal_for_actor(session, account)
+    if telegram and (
+        result.telegram_user_id is None or result.telegram_user_id != principal.telegram_user_id
+    ):
+        raise AuthorizationError("Подключите Telegram к сервису")
+    authorize(result, Action.MANAGE_ACTORS)
+    return result
+
+
+async def create_actor_account(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    login: str,
+    hashed_password: str,
+    roles: frozenset[Role],
+    telegram_user_id: int | None = None,
+    now: datetime,
+) -> ActorResponse:
+    authorize(principal, Action.MANAGE_ACTORS)
+    return await _create_actor(
+        session,
+        login=login.lower(),
+        hashed_password=hashed_password,
+        roles=roles,
+        telegram_user_id=telegram_user_id,
+        created_by=principal.actor_id,
+        now=now,
+    )
+
+
+async def update_actor_account(
+    session: AsyncSession,
+    principal: Principal,
+    subject: Actor,
+    data: ActorUpdateRequest,
+    *,
+    hashed_password: str | None,
+    now: datetime,
+) -> ActorResponse:
+    authorize(principal, Action.MANAGE_ACTORS)
+    before = await principal_for_actor(session, subject)
+    roles = data.roles if data.roles is not None else before.roles
+    if (
+        subject.enabled
+        and Role.ADMINISTRATOR in before.roles
+        and (data.enabled is False or Role.ADMINISTRATOR not in roles)
+    ):
+        another = await session.scalar(
+            select(ActorRole.actor_id)
+            .join(Actor)
+            .where(
+                ActorRole.role == Role.ADMINISTRATOR,
+                ActorRole.actor_id != subject.id,
+                Actor.enabled.is_(True),
+            )
+            .limit(1)
+        )
+        if another is None:
+            raise HTTPException(409, "Требуется действующий администратор")
+    if roles != before.roles:
+        await session.execute(delete(ActorRole).where(ActorRole.actor_id == subject.id))
+        session.add_all(ActorRole(actor_id=subject.id, role=role) for role in roles)
+    if data.enabled is not None:
+        subject.enabled = data.enabled
+    if (
+        "telegram_user_id" in data.model_fields_set
+        or not subject.enabled
+        or not roles.intersection((Role.EDITOR, Role.ADMINISTRATOR))
+    ):
+        await session.execute(
+            delete(TelegramInvitation).where(TelegramInvitation.actor_id == subject.id)
+        )
+    if "telegram_user_id" in data.model_fields_set:
+        subject.telegram_user_id = data.telegram_user_id
+    if hashed_password is not None:
+        subject.password_hash = hashed_password
+    if hashed_password is not None or not subject.enabled:
+        await revoke_actor_sessions(session, subject.id, now=now)
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=subject.id,
+        action="actor.updated",
+        now=now,
+    )
+    return _actor_response(
+        Principal(subject.id, subject.login, subject.telegram_user_id, roles),
+        enabled=subject.enabled,
+    )
+
+
+def password_setup_code(now: datetime) -> tuple[SecretStr, str]:
+    """Выдать одноразовый код для установки пароля."""
+    code = secrets.token_urlsafe(32)
+    digest = token_digest(code)
+    assert digest is not None
+    expires = int((now + _SETUP_LIFETIME).timestamp())
+    return SecretStr(code), f"{_SETUP_PREFIX}${expires}${digest.hex()}"
+
+
+def _valid_setup_code(stored: str | None, code: SecretStr, now: datetime) -> bool:
+    if stored is None:
+        return False
+    try:
+        prefix, expiry, digest = stored.split("$")
+        supplied = token_digest(code.get_secret_value())
+        return (
+            prefix == _SETUP_PREFIX
+            and int(expiry) > now.timestamp()
+            and supplied is not None
+            and secrets.compare_digest(digest, supplied.hex())
+        )
+    except ValueError:
+        return False
+
+
+async def _set_password_from_code(
+    sessions: async_sessionmaker[AsyncSession], request: Request, data: PasswordSetupRequest
+) -> None:
+    now = utc_now()
+    login = data.login.lower()
+    scopes = [
+        ("password-setup/client/" + _request_peer(request), 20),
+        ("password-setup/account/" + login, 5),
+    ]
+    if not await take_authentication_slots(sessions, scopes, now=now):
+        raise _rate_limit()
+    query = select(Actor).where(Actor.login == login, Actor.enabled.is_(True))
+    async with sessions() as probe:
+        account = await probe.scalar(query)
+        stored = account.password_hash if account is not None else None
+    if not _valid_setup_code(stored, data.setup_code, now):
+        raise HTTPException(401, "Недействительный или просроченный код установки")
+    password = await hash_password(data.password)
+    async with sessions.begin() as session:
+        account = await session.scalar(query.with_for_update())
+        now = utc_now()
+        if account is None or not _valid_setup_code(account.password_hash, data.setup_code, now):
+            raise HTTPException(401, "Недействительный или просроченный код установки")
+        account.password_hash = password
+        await revoke_actor_sessions(session, account.id, now=now)
+        record_audit(
+            session,
+            actor_id=account.id,
+            subject_id=account.id,
+            action="actor.password_set",
+            now=now,
+        )
+
+
+_SETUP_FORM = """<form method="post" action="/api/v1/auth/password-setup" class="stack">
+<label>Логин <input name="login" required autocomplete="username" maxlength="64"></label>
+<label>Одноразовый код
+<input name="setup_code" required autocomplete="one-time-code" minlength="43" maxlength="43">
+</label>
+<label>Новый пароль
+<input name="password" required type="password" autocomplete="new-password"
+minlength="12" maxlength="256"></label>
+<button type="submit" class="primary">Установить пароль</button>
+</form>"""
+
+
+def _password_setup_page(message: str, *, done: bool = False, status: int = 200) -> HTMLResponse:
+    content = '<a href="/manage/login">Войти</a>' if done else _SETUP_FORM
+    return HTMLResponse(
+        f'<!doctype html><html lang="ru"><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<link rel="stylesheet" href="/manage/assets/manage.css">'
+        '<title>Установка пароля</title><main class="login">'
+        '<div class="brand">AELEV Media Engine</div><section class="card stack">'
+        f"<h1>Установка пароля</h1><p>{escape(message)}</p>{content}</section></main></html>",
+        status_code=status,
+        headers=_SETUP_HEADERS,
+    )
+
+
+async def _read_setup_form(request: Request) -> PasswordSetupRequest:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_JSON_BYTES:
+            raise HTTPException(413, "Запрос слишком большой")
+        body.extend(chunk)
+    try:
+        fields = parse_qsl(body.decode(), strict_parsing=True, max_num_fields=3)
+        return PasswordSetupRequest.model_validate(dict(fields))
+    except ValueError:
+        raise HTTPException(422, "Проверьте логин, код и длину пароля") from None
+
+
 def _session_cookies(response: Response, token: str, csrf: str) -> None:
     lifetime = int(SESSION_LIFETIME.total_seconds())
     response.set_cookie(
@@ -329,7 +559,7 @@ def build_security_router(
                 raise HTTPException(409, "Начальная настройка уже выполнена")
         password = await hash_password(data.password)
         async with sessions.begin() as session:
-            await session.execute(select(func.pg_advisory_xact_lock(_ACTOR_ADMIN_LOCK)))
+            await lock_actor_administration(session)
             if await session.scalar(select(Actor.id).limit(1)) is not None:
                 raise HTTPException(409, "Начальная настройка уже выполнена")
             return await _create_actor(
@@ -356,6 +586,31 @@ def build_security_router(
         return SessionResponse(
             actor=_actor_response(principal, enabled=True), expires_at=now + SESSION_LIFETIME
         )
+
+    @router.get("/password-setup", response_class=HTMLResponse, include_in_schema=False)
+    async def password_setup_form() -> HTMLResponse:
+        return _password_setup_page("Введите данные из приглашения и выберите пароль.")
+
+    @router.post(
+        "/password-setup",
+        status_code=204,
+        summary="Установить пароль по одноразовому коду",
+        openapi_extra=json_request_body(PasswordSetupRequest),
+    )
+    async def setup_password(request: Request) -> Response:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type == "application/x-www-form-urlencoded":
+            try:
+                await _set_password_from_code(sessions, request, await _read_setup_form(request))
+            except HTTPException as error:
+                answer = _password_setup_page(str(error.detail), status=error.status_code)
+                answer.headers.update(error.headers or {})
+                return answer
+            return _password_setup_page("Пароль установлен.", done=True)
+        await _set_password_from_code(
+            sessions, request, await _read_json(request, PasswordSetupRequest)
+        )
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.post(
         "/token",
@@ -416,12 +671,10 @@ def build_security_router(
         request: Request, response: Response, bearer: BearerCredentials
     ) -> list[ActorResponse]:
         async with sessions() as session:
-            await _require_administrator(session, request, bearer, now=utc_now(), mutation=False)
-            actors = await session.scalars(select(Actor).order_by(Actor.login))
-            result = [
-                _actor_response(await principal_for_actor(session, actor), enabled=actor.enabled)
-                for actor in actors
-            ]
+            admin = await _require_administrator(
+                session, request, bearer, now=utc_now(), mutation=False
+            )
+            result = await read_actor_accounts(session, admin)
         response.headers["Cache-Control"] = "no-store"
         return result
 
@@ -448,18 +701,18 @@ def build_security_router(
         password = await hash_password(data.password)
         try:
             async with sessions.begin() as session:
-                await session.execute(select(func.pg_advisory_xact_lock(_ACTOR_ADMIN_LOCK)))
+                await lock_actor_administration(session)
                 now = utc_now()
                 principal = await _require_administrator(
                     session, request, bearer, now=now, mutation=True
                 )
-                return await _create_actor(
+                return await create_actor_account(
                     session,
-                    login=data.login.lower(),
+                    principal,
+                    login=data.login,
                     hashed_password=password,
                     roles=data.roles,
                     telegram_user_id=data.telegram_user_id,
-                    created_by=principal.actor_id,
                     now=now,
                 )
         except IntegrityError:
@@ -500,7 +753,7 @@ def build_security_router(
         password = await hash_password(data.password) if data.password is not None else None
         try:
             async with sessions.begin() as session:
-                await session.execute(select(func.pg_advisory_xact_lock(_ACTOR_ADMIN_LOCK)))
+                await lock_actor_administration(session)
                 now = utc_now()
                 principal = await _require_administrator(
                     session, request, bearer, now=now, mutation=True
@@ -510,54 +763,8 @@ def build_security_router(
                 )
                 if subject is None:
                     raise HTTPException(404, "Актор не найден")
-                before = await principal_for_actor(session, subject)
-                roles = data.roles if data.roles is not None else before.roles
-                if (
-                    subject.enabled
-                    and Role.ADMINISTRATOR in before.roles
-                    and (data.enabled is False or Role.ADMINISTRATOR not in roles)
-                ):
-                    another = await session.scalar(
-                        select(ActorRole.actor_id)
-                        .join(Actor)
-                        .where(
-                            ActorRole.role == Role.ADMINISTRATOR,
-                            ActorRole.actor_id != subject_id,
-                            Actor.enabled.is_(True),
-                        )
-                        .limit(1)
-                    )
-                    if another is None:
-                        raise HTTPException(409, "Требуется действующий администратор")
-                if roles != before.roles:
-                    await session.execute(delete(ActorRole).where(ActorRole.actor_id == subject_id))
-                    session.add_all(ActorRole(actor_id=subject_id, role=role) for role in roles)
-                if data.enabled is not None:
-                    subject.enabled = data.enabled
-                if "telegram_user_id" in data.model_fields_set:
-                    subject.telegram_user_id = data.telegram_user_id
-                if (
-                    not subject.enabled
-                    or Role.EDITOR not in roles
-                    or "telegram_user_id" in data.model_fields_set
-                ):
-                    await session.execute(
-                        delete(TelegramInvitation).where(TelegramInvitation.actor_id == subject_id)
-                    )
-                if password is not None:
-                    subject.password_hash = password
-                if password is not None or not subject.enabled:
-                    await revoke_actor_sessions(session, subject_id, now=now)
-                record_audit(
-                    session,
-                    actor_id=principal.actor_id,
-                    subject_id=subject_id,
-                    action="actor.updated",
-                    now=now,
-                )
-                return _actor_response(
-                    Principal(subject_id, subject.login, subject.telegram_user_id, roles),
-                    enabled=subject.enabled,
+                return await update_actor_account(
+                    session, principal, subject, data, hashed_password=password, now=now
                 )
         except IntegrityError:
             raise HTTPException(409, "Идентификатор Telegram уже используется") from None

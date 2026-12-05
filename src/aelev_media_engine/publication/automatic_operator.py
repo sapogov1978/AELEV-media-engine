@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.service import DraftNotFound, _authorized_draft
+from aelev_media_engine.job_models import JobState
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
@@ -31,6 +33,34 @@ class AutomaticDeliveryEntry(AutomaticDeliveryStatus):
     route_id: UUID
     destination_url: str
     scheduled_at: datetime | None
+
+    @property
+    def awaits_reconciliation(self) -> bool:
+        return self.cancelled_at is None and (
+            self.attempt_state in {"accepted", "unknown"}
+            or (
+                self.attempt_state == "reserved"
+                and self.job_state not in {JobState.QUEUED, JobState.RUNNING}
+            )
+        )
+
+    @property
+    def accepts_publication_link(self) -> bool:
+        return self.attempt_state == "unknown" and self.provider_reference is None
+
+
+async def automatic_attempt_adapters(
+    session: AsyncSession, entries: Sequence[AutomaticDeliveryEntry]
+) -> dict[UUID, str]:
+    attempt_ids = {entry.attempt_id for entry in entries if entry.awaits_reconciliation}
+    if not attempt_ids:
+        return {}
+    rows = await session.execute(
+        select(AutomaticDeliveryAttempt.id, AutomaticDeliveryAttempt.adapter_key).where(
+            AutomaticDeliveryAttempt.id.in_(attempt_ids)
+        )
+    )
+    return dict(rows.tuples().all())
 
 
 async def _check_draft(session: AsyncSession, principal: Principal, draft_id: UUID) -> None:
@@ -178,13 +208,20 @@ async def ensure_automatic_intent(
 
 
 async def cancel_scheduled_automatic_destination(
-    session: AsyncSession, principal: Principal, draft_id: UUID, destination_id: UUID
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    destination_id: UUID,
+    *,
+    expected_approval_id: UUID | None = None,
 ) -> AutomaticDeliveryEntry:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     schedule = await session.get(PublicationSchedule, draft_id, populate_existing=True)
     if schedule is None:
         raise ScheduleNotFound("Для поста ещё не задано время выпуска")
+    if expected_approval_id is not None and schedule.approval_id != expected_approval_id:
+        raise PublicationConflict("Согласование изменилось. Откройте отправку снова.")
     approval = await session.get(PublicationApproval, schedule.approval_id)
     if approval is None or approval.draft_id != draft_id:
         raise PublicationConflict("Согласование этого поста недоступно")

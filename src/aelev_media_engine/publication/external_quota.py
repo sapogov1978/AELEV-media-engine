@@ -26,7 +26,7 @@ async def _control(session: AsyncSession, *, write: bool = False) -> Publication
         PublicationDeliveryControl.id == DELIVERY_CONTROL_ID
     )
     if write:
-        query = query.with_for_update()
+        query = query.with_for_update().execution_options(populate_existing=True)
     return (await session.scalars(query)).one()
 
 
@@ -85,7 +85,11 @@ async def read_external_quota(session: AsyncSession, principal: Principal) -> Ex
 
 
 async def set_external_quota(
-    session: AsyncSession, principal: Principal, data: ExternalQuotaInput
+    session: AsyncSession,
+    principal: Principal,
+    data: ExternalQuotaInput,
+    *,
+    expected: tuple[int, str] | None = None,
 ) -> ExternalQuotaView:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     if not await session.scalar(
@@ -94,6 +98,11 @@ async def set_external_quota(
     ):
         raise UnknownEditorialTimezone("Укажите часовой пояс IANA")
     control = await _control(session, write=True)
+    if expected is not None and expected != (
+        control.external_daily_limit,
+        control.editorial_timezone,
+    ):
+        raise PublicationConflict("Настройки выпуска изменились. Откройте раздел снова.")
     now = utc_now()
     if (control.external_daily_limit, control.editorial_timezone) != (
         data.daily_limit,

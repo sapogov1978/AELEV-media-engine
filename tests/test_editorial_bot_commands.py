@@ -239,33 +239,23 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
     await login(client, "owner", _OWNER_PASSWORD)
     await _actor(client, "editor", "editor", _EDITOR)
     chat = EditorChat(client)
-    web_sections = {
-        "internal_sources": "internal-sources",
-        "external_sources": "external-sources",
-        "platforms": "platforms",
-        "tags": "tags",
-        "reports": "reports",
-        "users": "users",
-    }
-    for command, page in web_sections.items():
+    sections = ("internal_sources", "external_sources", "platforms", "tags", "reports", "users")
+    for command in sections:
         answer = await chat.type(f"/{command}", user=_TELEGRAM_USER)
-        assert answer["text"] == SECTIONS[command].title
-        urls = [
-            button["url"]
-            for row in answer["reply_markup"]["inline_keyboard"]
-            for button in row
-            if "url" in button
-        ]
-        assert f"https://editor.test/manage/{page}" in urls
-        assert (await client.get(urls[0])).status_code == 200
-    assert set(SECTIONS) == {*web_sections, "posts", "approvals", "distribution"}
+        heading = "Отчёт" if command == "reports" else SECTIONS[command].title
+        assert answer["text"].startswith(heading)
+        assert any("callback_data" in control for control in _bot_buttons(answer).values())
+        assert all(
+            "/manage/" not in control.get("url", "") for control in _bot_buttons(answer).values()
+        )
+    assert set(SECTIONS) == {*sections, "posts", "approvals", "distribution"}
 
     assert "Недостаточно полномочий" in (await chat.type("/users"))["text"]
     assert "приглашения" in (await chat.type("/platforms", user=_EDITOR + 1))["text"]
     posts = await chat.type("/posts")
     assert {"Новый пост", "Черновики", "Входящие"} <= _bot_buttons(posts).keys()
     assert "Согласование выпуска" in (await chat.type("/approvals"))["text"]
-    assert "Медиаплан" in (await chat.type("/distribution"))["text"]
+    assert "Медиаплан" in _bot_buttons(await chat.type("/distribution"))
 
 
 async def _stage_warning(sessions: Sessions, draft_id: str, revision_id: str) -> None:

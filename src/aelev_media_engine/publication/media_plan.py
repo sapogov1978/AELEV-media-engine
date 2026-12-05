@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
-from aelev_media_engine.editorial.service import external_expires_at
+from aelev_media_engine.editorial.service import current_original_titles, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_models import (
@@ -81,6 +81,7 @@ class PlanDestination(BaseModel):
 class PlanEntry(BaseModel):
     draft_id: UUID
     kind: MaterialKind
+    title: str | None = None
     approval_id: UUID
     timing: PlanTiming | None = None
     scheduled_at: datetime | None = None
@@ -682,6 +683,14 @@ async def read_media_plan(
                 item.started_at or item.scheduled_at or datetime.max.replace(tzinfo=UTC)
             )
         )
+    visible = [
+        entry
+        for entry in [*unscheduled, *(item for day in days.values() for item in day.entries)]
+        if entry.blocker not in {"source_unavailable", "source_not_current"}
+    ]
+    titles = await current_original_titles(session, {entry.draft_id for entry in visible})
+    for entry in visible:
+        entry.title = titles.get(entry.draft_id)
     return MediaPlan(
         timezone=control.editorial_timezone,
         as_of=now,

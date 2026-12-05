@@ -13,21 +13,18 @@ from aelev_media_engine.security.access import Action
 class MenuSection:
     title: str
     permission: Action
-    page: str | None = None
 
 
 SECTIONS = {
-    "internal_sources": MenuSection(
-        "Внутренние источники", Action.MANAGE_SOURCES, "internal-sources"
-    ),
-    "external_sources": MenuSection("Внешние источники", Action.MANAGE_SOURCES, "external-sources"),
-    "platforms": MenuSection("Площадки", Action.MANAGE_DESTINATIONS, "platforms"),
+    "internal_sources": MenuSection("Внутренние источники", Action.MANAGE_SOURCES),
+    "external_sources": MenuSection("Внешние источники", Action.MANAGE_SOURCES),
+    "platforms": MenuSection("Площадки", Action.MANAGE_DESTINATIONS),
     "posts": MenuSection("Посты", Action.MANAGE_PUBLICATIONS),
-    "tags": MenuSection("Хештеги", Action.MANAGE_PUBLICATIONS, "tags"),
+    "tags": MenuSection("Хештеги", Action.MANAGE_PUBLICATIONS),
     "approvals": MenuSection("Согласование", Action.APPROVE_PUBLICATION),
     "distribution": MenuSection("Выпуск и расписание", Action.MANAGE_PUBLICATIONS),
-    "reports": MenuSection("Отчёты", Action.VIEW_REPORTS, "reports"),
-    "users": MenuSection("Пользователи", Action.MANAGE_ACTORS, "users"),
+    "reports": MenuSection("Отчёты", Action.VIEW_REPORTS),
+    "users": MenuSection("Пользователи", Action.MANAGE_ACTORS),
 }
 
 

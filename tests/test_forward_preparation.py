@@ -139,7 +139,7 @@ async def test_forward_material_requires_the_exact_card_and_original_date(
     exact = _widget(187, published, _TEXT)
     html += exact
     read = await material_probe.read_forwarded_telegram_material(_URL, published)
-    assert read == material_probe.TelegramMaterial(_TEXT, ())
+    assert read == material_probe.TelegramMaterial(_TEXT, (), published_at=published)
     assert (
         await material_probe.read_forwarded_telegram_material(_URL, published.replace(day=4))
         is None

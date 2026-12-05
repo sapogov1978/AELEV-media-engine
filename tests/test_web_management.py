@@ -38,6 +38,9 @@ async def test_panel_uses_browser_session_and_private_pages(
         "platforms",
         "adapter-requests",
         "tags",
+        "posts",
+        "approvals",
+        "distribution",
     ):
         assert f'href="/manage/{section}"' in page.text
     assert page.headers["cache-control"] == "no-store"

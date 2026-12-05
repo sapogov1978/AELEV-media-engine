@@ -55,6 +55,69 @@ class SnapshotView(BaseModel):
     click_url: str | None
 
 
+class PublicationMissing(LookupError):
+    pass
+
+
+async def read_publications(
+    session: AsyncSession, principal: Principal, *, limit: int, offset: int
+) -> list[PublicationView]:
+    authorize(principal, Action.VIEW_REPORTS)
+    rows = await session.scalars(
+        select(AnalyticsPublication)
+        .order_by(AnalyticsPublication.confirmed_at.desc(), AnalyticsPublication.attempt_id)
+        .offset(offset)
+        .limit(limit)
+    )
+    return [PublicationView.model_validate(row) for row in rows]
+
+
+async def read_publication(
+    session: AsyncSession, principal: Principal, attempt_id: UUID
+) -> PublicationView:
+    authorize(principal, Action.VIEW_REPORTS)
+    row = await session.get(AnalyticsPublication, attempt_id)
+    if row is None:
+        raise PublicationMissing("Публикация не найдена")
+    return PublicationView.model_validate(row)
+
+
+async def read_snapshots(
+    session: AsyncSession,
+    principal: Principal,
+    attempt_id: UUID,
+    *,
+    limit: int,
+    offset: int,
+) -> list[SnapshotView]:
+    publication = await read_publication(session, principal, attempt_id)
+    rows = await session.scalars(
+        select(MetricSnapshot)
+        .where(
+            MetricSnapshot.attempt_id == attempt_id,
+            MetricSnapshot.measured_at >= publication.confirmed_at,
+        )
+        .order_by(MetricSnapshot.measured_at.desc(), MetricSnapshot.collection_id)
+        .offset(offset)
+        .limit(limit)
+    )
+    items = []
+    for row in rows:
+        metrics, click_url = snapshot_metrics(row, publication.source_url)
+        items.append(
+            SnapshotView(
+                collection_id=row.collection_id,
+                measured_at=row.measured_at,
+                collected_at=row.collected_at,
+                source=row.source,
+                schema_version=row.schema_version,
+                metrics=metrics,
+                click_url=click_url,
+            )
+        )
+    return items
+
+
 def build_analytics_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
     router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
 
@@ -71,19 +134,15 @@ def build_analytics_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 yield session, principal
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
+        except PublicationMissing as error:
+            raise HTTPException(404, str(error)) from None
 
     @router.get("/publications", summary="Посмотреть историю публикаций")
     async def publications(
         request: Request, bearer: BearerCredentials, limit: PageSize = 30, offset: PageOffset = 0
     ) -> list[PublicationView]:
-        async with viewer(request, bearer) as (session, _):
-            rows = await session.scalars(
-                select(AnalyticsPublication)
-                .order_by(AnalyticsPublication.confirmed_at.desc(), AnalyticsPublication.attempt_id)
-                .offset(offset)
-                .limit(limit)
-            )
-            return [PublicationView.model_validate(row) for row in rows]
+        async with viewer(request, bearer) as (session, principal):
+            return await read_publications(session, principal, limit=limit, offset=offset)
 
     @router.get("/publications/{attempt_id:uuid}/snapshots", summary="Посмотреть снимки метрик")
     async def snapshots(
@@ -93,35 +152,8 @@ def build_analytics_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
         limit: PageSize = 30,
         offset: PageOffset = 0,
     ) -> list[SnapshotView]:
-        async with viewer(request, bearer) as (session, _):
-            publication = await session.get(AnalyticsPublication, attempt_id)
-            if publication is None:
-                raise HTTPException(404, "Публикация не найдена")
-            rows = await session.scalars(
-                select(MetricSnapshot)
-                .where(
-                    MetricSnapshot.attempt_id == attempt_id,
-                    MetricSnapshot.measured_at >= publication.confirmed_at,
-                )
-                .order_by(MetricSnapshot.measured_at.desc(), MetricSnapshot.collection_id)
-                .offset(offset)
-                .limit(limit)
-            )
-            items = []
-            for row in rows:
-                metrics, click_url = snapshot_metrics(row, publication.source_url)
-                items.append(
-                    SnapshotView(
-                        collection_id=row.collection_id,
-                        measured_at=row.measured_at,
-                        collected_at=row.collected_at,
-                        source=row.source,
-                        schema_version=row.schema_version,
-                        metrics=metrics,
-                        click_url=click_url,
-                    )
-                )
-            return items
+        async with viewer(request, bearer) as (session, principal):
+            return await read_snapshots(session, principal, attempt_id, limit=limit, offset=offset)
 
     @router.get("/reports", summary="Сформировать отчёт за неделю или месяц")
     async def report(

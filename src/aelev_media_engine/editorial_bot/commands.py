@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import Mapping, Set
+from collections.abc import Awaitable, Callable, Mapping, Set
 from datetime import UTC, datetime
 from typing import TypedDict, cast
 from uuid import UUID
@@ -23,7 +23,14 @@ from aelev_media_engine.editorial.images import (
     read_image,
     require_own_post,
 )
-from aelev_media_engine.editorial.models import Draft, EditorialTag, Language, MaterialKind
+from aelev_media_engine.editorial.material_policy import material_audiences
+from aelev_media_engine.editorial.models import (
+    Draft,
+    EditorialTag,
+    Language,
+    MaterialKind,
+    MaterialLanguage,
+)
 from aelev_media_engine.editorial.review import (
     LanguageReviewState,
     ReviewSnapshot,
@@ -40,6 +47,12 @@ from aelev_media_engine.editorial.service import (
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
+from aelev_media_engine.editorial_bot import (
+    native_accounts,
+    native_distribution,
+    native_platforms,
+    native_sources,
+)
 from aelev_media_engine.editorial_bot.composition import Composition
 from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_button
 from aelev_media_engine.editorial_bot.dialog_views import (
@@ -87,10 +100,15 @@ from aelev_media_engine.publication.automatic_operator import list_automatic_del
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
 from aelev_media_engine.publication.external_quota import read_external_quota
-from aelev_media_engine.publication.models import PublicationSelection
-from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.publisher_runtime import ControlValidator
+from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
 from aelev_media_engine.publication.schedule import ScheduleNotFound, read_schedule, set_schedule
-from aelev_media_engine.publication.schemas import PublicationPreview, ScheduleInput, SelectionInput
+from aelev_media_engine.publication.schemas import (
+    AutomaticRouteOption,
+    PublicationPreview,
+    ScheduleInput,
+    SelectionInput,
+)
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.sources.editorial import (
     decide_external_candidate,
@@ -137,6 +155,27 @@ _DELIVERY = {
     "failed": "Ошибка отправки",
 }
 _IDENTIFIERS = re.compile(r"\b(?:[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{32,64})\b", re.I)
+_NATIVE_SECTIONS = {
+    "internal_sources": native_sources.open_section,
+    "external_sources": native_sources.open_section,
+    "tags": native_sources.open_section,
+    "platforms": native_platforms.open_section,
+    "reports": native_accounts.open_section,
+    "users": native_accounts.open_section,
+    "distribution": native_distribution.open_section,
+}
+_NATIVE_CALLBACKS = {
+    "ms": native_sources.callback,
+    "mp": native_platforms.callback,
+    "mu": native_accounts.callback,
+    "md": native_distribution.callback,
+}
+_NATIVE_INPUTS = {
+    "ms_": native_sources.receive,
+    "mp_": native_platforms.receive,
+    "mu_": native_accounts.receive,
+    "md_": native_distribution.receive,
+}
 
 
 class _Adapters(TypedDict):
@@ -146,6 +185,19 @@ class _Adapters(TypedDict):
 
 def _platform_version(preview: PublicationPreview) -> str:
     return preview.preview_token + ":" + json.dumps(preview.available_platform_names)
+
+
+def _route_options(preview: PublicationPreview) -> list[AutomaticRouteOption]:
+    return [
+        option
+        for option in preview.available_automatic_routes
+        if option.platform_name in preview.selected_platform_names
+    ]
+
+
+def _route_version(preview: PublicationPreview) -> str:
+    identities = ",".join(str(option.route_id) for option in _route_options(preview))
+    return f"{preview.preview_token}:{identities}"
 
 
 def _saved_list(data: JsonValue) -> list[str]:
@@ -177,7 +229,11 @@ class _Dialog:
         automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
         image_storage: ImageStorage | None,
         bot_token: SecretStr | None,
-        public_origin: str | None,
+        control_adapter_keys: Set[str] = frozenset(),
+        control_validators: Mapping[str, ControlValidator] | None = None,
+        controls_without_lookup: Set[str] = frozenset(),
+        refresh_adapters: Callable[[], Awaitable[None]] | None = None,
+        incoming_message_id: int | None = None,
     ) -> None:
         if principal.telegram_user_id is None:
             raise AuthorizationError("Для работы нужен личный чат редактора")
@@ -188,7 +244,11 @@ class _Dialog:
         self.secret = secret
         self.image_storage = image_storage
         self.bot_token = bot_token
-        self.public_origin = public_origin
+        self.control_adapter_keys = control_adapter_keys
+        self.control_validators = control_validators if control_validators is not None else {}
+        self.controls_without_lookup = controls_without_lookup
+        self.refresh_adapters = refresh_adapters
+        self.incoming_message_id = incoming_message_id
         self.adapters: _Adapters = {
             "automatic_adapter_keys": automatic_adapter_keys,
             "automatic_adapters": automatic_adapters,
@@ -240,30 +300,12 @@ class _Dialog:
     async def open_section(self, name: str, page: int = 0) -> TelegramAnswer:
         section = SECTIONS[name]
         authorize(self.principal, section.permission)
-        if section.page is not None:
-            if self.public_origin is None:
-                return self.message(f"{section.title}\nОткройте этот раздел в панели управления.")
-            buttons: list[dict[str, JsonValue]] = [
-                {"text": "Открыть раздел", "url": f"{self.public_origin}/manage/{section.page}"}
-            ]
-            rows = [buttons]
-            if name == "platforms":
-                rows.append(
-                    [
-                        {
-                            "text": "Заявки на адаптеры",
-                            "url": f"{self.public_origin}/manage/adapter-requests",
-                        }
-                    ]
-                )
-            return self.message(section.title, *rows)
+        native_section = _NATIVE_SECTIONS.get(name)
+        if native_section is not None:
+            return await native_section(self, name, page)
         if name == "approvals":
             return await drafts(
                 self.session, self.principal, page=page, button=self.button, for_release=True
-            )
-        if name == "distribution":
-            return await plan(
-                self.session, self.principal, page=page, button=self.button, **self.adapters
             )
         return self.message(
             "Посты",
@@ -732,11 +774,51 @@ class _Dialog:
             nav.append(self.button("Далее", "targets", draft_id, page + 1))
         if nav:
             rows.append(nav)
+        if _route_options(preview):
+            rows.append([self.button("Языковые аккаунты", "routes", draft_id)])
         rows.append([self.button("К предпросмотру", "release", draft_id)])
         return self.message(
             "Площадки выпуска\nНажмите название, чтобы изменить выбор."
             if options
             else "Площадки ещё не подключены. Пост можно поставить в очередь.",
+            *rows,
+            draft=draft_id,
+        )
+
+    async def routes(self, draft_id: UUID, page: int) -> TelegramAnswer:
+        preview = await self.preview(draft_id)
+        options = _route_options(preview)
+        start = page * 6
+        if start and start >= len(options):
+            return self.stale(draft_id)
+        version = _route_version(preview)
+        rows = [
+            [
+                self.button(
+                    (
+                        "✓ "
+                        if str(option.destination_id) in preview.selected_automatic_routes
+                        else ""
+                    )
+                    + f"{option.platform_name} · {LANGUAGE_LABELS[option.language]}",
+                    "pickroute",
+                    draft_id,
+                    index,
+                    version=version,
+                )
+            ]
+            for index, option in enumerate(options[start : start + 6], start)
+        ]
+        nav = []
+        if page:
+            nav.append(self.button("Назад", "routes", draft_id, page - 1))
+        if start + 6 < len(options):
+            nav.append(self.button("Далее", "routes", draft_id, page + 1))
+        if nav:
+            rows.append(nav)
+        rows.append([self.button("К площадкам", "targets", draft_id)])
+        return self.message(
+            "Языковые аккаунты\nВыберите отдельные аккаунты или оставьте все доступные.",
             *rows,
             draft=draft_id,
         )
@@ -831,6 +913,7 @@ class _Dialog:
             and item.provider_reference.startswith("https://")
         ][:5]
         if schedule is not None:
+            buttons.append([self.button("Управлять отправками", "mddeliver", draft_id)])
             if schedule.scheduled_at is not None:
                 local = schedule.scheduled_at.astimezone(await self.zone())
                 lines.insert(0, f"Запланировано · {local:%d.%m.%Y в %H:%M}")
@@ -953,6 +1036,8 @@ class _Dialog:
             for index, name in enumerate(material_names)
         ]
         rows.append([self.button("Указать ссылку на статью", "article", draft_id)])
+        if draft.material_language is not None:
+            rows.append([self.button("Языки выпуска", "matlangs", draft_id)])
         return self.message(
             "Язык оригинала\nВыберите язык материала, на который ведёт пост.",
             *rows,
@@ -962,7 +1047,20 @@ class _Dialog:
     async def set_material(
         self, draft_id: UUID, version: int, *, language: str | None, link: str | None
     ) -> None:
-        data = MaterialInput.model_validate({"material_language": language, "article_url": link})
+        draft = await get_draft(self.session, self.principal, draft_id, lock=False)
+        allowed = material_audiences(MaterialLanguage(language)) if language else ()
+        selected = [
+            code
+            for code in draft.release_languages or ()
+            if code in {item.value for item in allowed}
+        ]
+        data = MaterialInput.model_validate(
+            {
+                "material_language": language,
+                "article_url": link,
+                "release_languages": selected or None,
+            }
+        )
         await configure_material(
             self.session,
             self.principal,
@@ -971,12 +1069,66 @@ class _Dialog:
             material=data.material(),
         )
 
+    async def material_languages(self, draft_id: UUID) -> TelegramAnswer:
+        draft = await get_draft(self.session, self.principal, draft_id)
+        allowed = material_audiences(draft.material_language)
+        if draft.kind is not MaterialKind.EXTERNAL or not allowed:
+            return await self.material(draft_id)
+        selected = set(draft.release_languages or (language.value for language in allowed))
+        rows = [
+            [
+                self.button(
+                    ("✓ " if language.value in selected else "") + LANGUAGE_LABELS[language],
+                    "matpick",
+                    draft_id,
+                    _LANGUAGES.index(language),
+                    version=str(draft.version),
+                )
+            ]
+            for language in allowed
+        ]
+        rows.append([self.button("К материалу", "material", draft_id)])
+        return self.message("Языки выпуска", *rows, draft=draft_id)
+
+    async def pick_material_language(self, draft: Draft, position: int) -> TelegramAnswer:
+        allowed = material_audiences(draft.material_language)
+        if draft.kind is not MaterialKind.EXTERNAL or position >= len(_LANGUAGES):
+            return self.stale(draft.id)
+        language = _LANGUAGES[position]
+        if language not in allowed:
+            return self.stale(draft.id)
+        selected = set(draft.release_languages or (item.value for item in allowed))
+        if language.value in selected:
+            selected.remove(language.value)
+        else:
+            selected.add(language.value)
+        if not selected:
+            return self.message("Выберите хотя бы один язык выпуска.", draft=draft.id)
+        data = MaterialInput.model_validate(
+            {
+                "article_url": draft.article_url,
+                "material_language": draft.material_language,
+                "release_languages": [item.value for item in allowed if item.value in selected],
+            }
+        )
+        await configure_material(
+            self.session,
+            self.principal,
+            draft.id,
+            expected_version=draft.version,
+            material=data.material(),
+        )
+        return await self.material_languages(draft.id)
+
     async def callback(self, supplied: str) -> TelegramAnswer:
         try:
             action = DialogAction.parse(supplied)
         except ValueError:
             return self.stale()
         name, target, page = action.operation, action.target, action.position
+        native_callback = _NATIVE_CALLBACKS.get(name[:2])
+        if native_callback is not None:
+            return await native_callback(self, action, supplied)
         if name.startswith("ct") or name in {
             "tagpick",
             "tagpage",
@@ -996,8 +1148,10 @@ class _Dialog:
             "approve",
             "aps",
             "toggle",
+            "pickroute",
             "showpost",
             "matlang",
+            "matpick",
             "editlang",
         }:
             return await self.draft_callback(action, supplied)
@@ -1071,6 +1225,8 @@ class _Dialog:
             return await self.telegram_preview(target)
         if name == "targets":
             return await self.platforms(target, page)
+        if name == "routes":
+            return await self.routes(target, page)
         if name == "status":
             return await self.status(target)
         if name in {"time", "reschedule"}:
@@ -1079,6 +1235,8 @@ class _Dialog:
             return await self.tags(target)
         if name == "material":
             return await self.material(target)
+        if name == "matlangs":
+            return await self.material_languages(target)
         if name == "proof":
             state = await request_development_fact_check(self.session, self.principal, target)
             notice = (
@@ -1148,7 +1306,7 @@ class _Dialog:
             return self.message(
                 "Напишите причину решения.", [self.button("Отмена", "cancel")], draft=target
             )
-        if name in {"matlang", "editlang"}:
+        if name in {"matlang", "matpick", "editlang"}:
             draft = await get_draft(self.session, self.principal, target, lock=False)
             if not self.verifies(action, supplied, str(draft.version)):
                 return self.stale(target)
@@ -1158,6 +1316,8 @@ class _Dialog:
                 return await self.composition.start(
                     "edit", target, _LANGUAGES[position], draft.version
                 )
+            if name == "matpick":
+                return await self.pick_material_language(draft, position)
             if position >= 3 or draft.kind != MaterialKind.EXTERNAL:
                 return self.stale(target)
             await self.set_material(
@@ -1166,6 +1326,32 @@ class _Dialog:
             return await self.draft_card(target, "Язык материала сохранён.")
 
         preview = await self.preview(target, for_display=False)
+        if name == "pickroute":
+            options = _route_options(preview)
+            if not self.verifies(action, supplied, _route_version(preview)) or position >= len(
+                options
+            ):
+                return self.stale(target)
+            option = options[position]
+            routes = {
+                UUID(key): UUID(value) for key, value in preview.selected_automatic_routes.items()
+            }
+            if option.destination_id in routes:
+                del routes[option.destination_id]
+            else:
+                routes[option.destination_id] = option.route_id
+            await set_selection(
+                self.session,
+                self.principal,
+                target,
+                SelectionInput(
+                    expected_version=preview.selection_version,
+                    platform_names=frozenset(preview.selected_platform_names),
+                    automatic_routes=routes,
+                ),
+                **self.adapters,
+            )
+            return await self.routes(target, position // 6)
         if name == "toggle":
             if not self.verifies(action, supplied, _platform_version(preview)):
                 return self.stale(target)
@@ -1177,13 +1363,13 @@ class _Dialog:
                 names.remove(selected)
             else:
                 names.add(selected)
-            current = await self.session.get(PublicationSelection, target, populate_existing=True)
-            overrides = current.automatic_routes if current is not None else {}
             routes = {
-                option.destination_id: option.route_id
-                for option in preview.available_automatic_routes
-                if option.platform_name in names
-                and overrides.get(str(option.destination_id)) == str(option.route_id)
+                item.destination_id: UUID(
+                    preview.selected_automatic_routes[str(item.destination_id)]
+                )
+                for item in preview.targets
+                if item.platform_name in names
+                and str(item.destination_id) in preview.selected_automatic_routes
             }
             await set_selection(
                 self.session,
@@ -1386,6 +1572,9 @@ class _Dialog:
             return home(self.chat_id, self.button)
         if self.update_id <= int(str(state.data.get("after", 0))):
             return self.message("Это сообщение относится к предыдущему шагу.")
+        native_input = _NATIVE_INPUTS.get(state.action[:3])
+        if native_input is not None:
+            return await native_input(self, state, text)
         if state.action.startswith("compose_"):
             return await self.composition.receive(state, text, photo_id)
         if state.action in {"search_entry", "search_results"}:
@@ -1484,7 +1673,10 @@ def build_command_handler(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
     image_storage: ImageStorage | None = None,
     bot_token: SecretStr | None = None,
-    public_origin: str | None = None,
+    control_adapter_keys: Set[str] = frozenset(),
+    control_validators: Mapping[str, ControlValidator] | None = None,
+    controls_without_lookup: Set[str] = frozenset(),
+    refresh_adapters: Callable[[], Awaitable[None]] | None = None,
 ) -> CommandHandler | None:
     if webhook_secret is None:
         return None
@@ -1500,6 +1692,7 @@ def build_command_handler(
         )
         if type(update_id) is not int:
             return None
+        message_id = message.get("message_id") if isinstance(message, dict) else None
         dialog = _Dialog(
             session,
             principal,
@@ -1509,7 +1702,11 @@ def build_command_handler(
             automatic_adapters=automatic_adapters,
             image_storage=image_storage,
             bot_token=bot_token,
-            public_origin=public_origin,
+            control_adapter_keys=control_adapter_keys,
+            control_validators=control_validators,
+            controls_without_lookup=controls_without_lookup,
+            refresh_adapters=refresh_adapters,
+            incoming_message_id=message_id if type(message_id) is int and message_id > 0 else None,
         )
         await lock_editorial_input(session, principal.actor_id)
         try:
@@ -1524,6 +1721,7 @@ def build_command_handler(
         except (
             DraftConflict,
             DraftNotFound,
+            PlatformNotFound,
             PublicationConflict,
             ScheduleNotFound,
             AuthorizationError,

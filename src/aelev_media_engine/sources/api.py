@@ -1,13 +1,13 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from math import ceil
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -43,7 +43,8 @@ from aelev_media_engine.sources.service import (
     SourcePermissionDenied,
     archive_source,
     find_confirmed_repository,
-    get_source,
+    get_registered_source,
+    list_registered_sources,
     reconfigure_external_source,
     reconfigure_internal_source,
     register_external_source,
@@ -113,6 +114,71 @@ async def _resolve_external(url: str) -> tuple[str, SourceDraft, bool]:
         raise HTTPException(422, "Некорректные данные источника") from None
 
 
+@dataclass(frozen=True, slots=True)
+class DiscoveredSource:
+    kind: SourceKind
+    draft: SourceDraft
+    address: str
+    publicly_readable: bool
+
+
+async def confirmed_source_at(
+    session: AsyncSession, kind: SourceKind, address: str
+) -> Source | None:
+    if kind is not SourceKind.DEVELOPMENT:
+        return None
+    repository = _repository_coordinates(address)
+    return await find_confirmed_repository(session, repository.owner, repository.name)
+
+
+async def discover_source(
+    sessions: async_sessionmaker[AsyncSession], kind: SourceKind, address: str
+) -> DiscoveredSource:
+    if kind is SourceKind.DEVELOPMENT:
+        draft = await _resolve_repository(_repository_coordinates(address), sessions=sessions)
+        return DiscoveredSource(kind, draft, draft.url, True)
+    normalized, draft, publicly_readable = await _resolve_external(address)
+    return DiscoveredSource(kind, draft, normalized, publicly_readable)
+
+
+async def register_discovered_source(
+    session: AsyncSession, source: DiscoveredSource, principal: Principal
+) -> Source:
+    if source.kind is SourceKind.DEVELOPMENT:
+        saved = await register_source(
+            session, source.draft, principal=principal, restore_archived=True
+        )
+        if saved.access != SourceAccess.PUBLIC:
+            return await reconfigure_internal_source(session, saved.id, source.draft, principal)
+        return saved
+    return await register_external_source(
+        session, source.draft, principal, publicly_readable=source.publicly_readable
+    )
+
+
+async def update_discovered_source(
+    session: AsyncSession,
+    source_id: UUID,
+    source: DiscoveredSource,
+    principal: Principal,
+    *,
+    expected_version: int,
+) -> Source:
+    if source.kind is SourceKind.DEVELOPMENT:
+        return await reconfigure_internal_source(
+            session, source_id, source.draft, principal, expected_version=expected_version
+        )
+    return await reconfigure_external_source(
+        session,
+        source_id,
+        source.address,
+        source.draft,
+        principal,
+        expected_version=expected_version,
+        publicly_readable=source.publicly_readable,
+    )
+
+
 def build_source_router(
     sessions: async_sessionmaker[AsyncSession], *, kind: SourceKind
 ) -> APIRouter:
@@ -143,21 +209,13 @@ def build_source_router(
         request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
     ) -> list[SourceView]:
         async with editor(request, bearer) as (session, _):
-            sources = await session.scalars(
-                select(Source)
-                .where(Source.kind == kind, Source.status != SourceStatus.ARCHIVED)
-                .order_by(Source.created_at, Source.id)
-                .offset(offset)
-                .limit(limit)
-            )
+            sources = await list_registered_sources(session, kind, limit=limit, offset=offset)
             return [source_view(source) for source in sources]
 
     @router.get("/{source_id:uuid}", summary="Получить источник")
     async def show(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer) as (session, _):
-            source = await get_source(session, source_id, kind=kind)
-            if source.status == SourceStatus.ARCHIVED:
-                raise SourceNotFound("Источник не найден")
+            source = await get_registered_source(session, source_id, kind)
             return source_view(source)
 
     examples: dict[str, JsonValue] = (
@@ -194,28 +252,12 @@ def build_source_router(
             address = await read_json_request(
                 request, SourceAddress, invalid_detail=_INVALID_REQUEST
             )
-            if internal:
-                repository = _repository_coordinates(address.url)
-                existing = await find_confirmed_repository(
-                    session, repository.owner, repository.name
-                )
-                if existing is not None:
-                    return source_view(existing)
-        if internal:
-            draft = await _resolve_repository(repository, sessions=sessions)
-        else:
-            _, draft, publicly_readable = await _resolve_external(address.url)
+            existing = await confirmed_source_at(session, kind, address.url)
+            if existing is not None:
+                return source_view(existing)
+        discovered = await discover_source(sessions, kind, address.url)
         async with editor(request, bearer, mutation=True) as (session, principal):
-            if internal:
-                source = await register_source(
-                    session, draft, principal=principal, restore_archived=True
-                )
-                if source.access != SourceAccess.PUBLIC:
-                    source = await reconfigure_internal_source(session, source.id, draft, principal)
-            else:
-                source = await register_external_source(
-                    session, draft, principal, publicly_readable=publicly_readable
-                )
+            source = await register_discovered_source(session, discovered, principal)
             return source_view(source)
 
     @router.patch(
@@ -228,34 +270,16 @@ def build_source_router(
     )
     async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, _):
-            source = await get_source(session, source_id, kind=kind)
-            if source.status == SourceStatus.ARCHIVED:
-                raise SourceNotFound("Источник не найден")
+            source = await get_registered_source(session, source_id, kind)
             version = source.policy_version
             address = await read_json_request(
                 request, SourceAddress, invalid_detail=_INVALID_REQUEST
             )
-        if internal:
-            draft = await _resolve_repository(
-                _repository_coordinates(address.url), sessions=sessions
-            )
-        else:
-            resolved_address, draft, publicly_readable = await _resolve_external(address.url)
+        discovered = await discover_source(sessions, kind, address.url)
         async with editor(request, bearer, mutation=True) as (session, principal):
-            if internal:
-                source = await reconfigure_internal_source(
-                    session, source_id, draft, principal, expected_version=version
-                )
-            else:
-                source = await reconfigure_external_source(
-                    session,
-                    source_id,
-                    resolved_address,
-                    draft,
-                    principal,
-                    expected_version=version,
-                    publicly_readable=publicly_readable,
-                )
+            source = await update_discovered_source(
+                session, source_id, discovered, principal, expected_version=version
+            )
             return source_view(source)
 
     @router.put(

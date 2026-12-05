@@ -1,3 +1,4 @@
+import re
 from uuid import UUID
 
 from sqlalchemy import or_, select
@@ -15,6 +16,8 @@ from aelev_media_engine.sources.service import (
 
 type ForwardSourcePolicy = tuple[tuple[UUID, int], ...]
 
+_VERIFIED_WEB_POST = re.compile(r"https://t\.me/[a-z][a-z0-9_]{3,31}/[1-9][0-9]{0,9}")
+
 
 async def forwarded_source_policy(
     session: AsyncSession,
@@ -25,15 +28,28 @@ async def forwarded_source_policy(
 ) -> ForwardSourcePolicy | None:
     channel_url, separator, message = url.rpartition("/")
     username = channel_url.rsplit("/", 1)[-1]
-    if (
-        url != post.url
-        or not separator
-        or not username
-        or post.origin_message_id is None
-        or url != f"https://t.me/{username}/{post.origin_message_id}"
-    ):
+    if url != post.url or not separator or not username:
         return None
-    identifiers = (f"@{username}", str(post.origin_chat_id))
+    identifiers = [f"@{username}"]
+    revisions = [message]
+    if post.delivery_id is None:
+        # Веб-приём сохраняет дату и канонический адрес из публичной карточки.
+        if (
+            post.origin_chat_id is not None
+            or post.origin_message_id is not None
+            or post.published_at > post.received_at
+            or _VERIFIED_WEB_POST.fullmatch(url) is None
+        ):
+            return None
+    else:
+        if (
+            post.origin_chat_id is None
+            or post.origin_message_id is None
+            or url != f"https://t.me/{username}/{post.origin_message_id}"
+        ):
+            return None
+        identifiers.append(str(post.origin_chat_id))
+        revisions.append(f"{post.origin_chat_id}:{message}")
     sources = await session.scalars(
         select(Source)
         .where(
@@ -55,7 +71,7 @@ async def forwarded_source_policy(
                 SourceRevision.source_id == source.id,
                 or_(
                     SourceRevision.url == url,
-                    SourceRevision.external_id.in_((message, f"{post.origin_chat_id}:{message}")),
+                    SourceRevision.external_id.in_(revisions),
                 ),
             )
             .order_by(SourceRevision.observation_number.desc())
@@ -86,13 +102,14 @@ async def draft_forwarded_source_policy(
     request_id: UUID,
     source_url: str | None,
     article_url: str | None = None,
+    operation: SourceOperation = SourceOperation.MODEL,
 ) -> ForwardSourcePolicy | None:
     if source_url is None:
         return ()
     post = await session.get(ForwardedPost, request_id)
     if post is None:
         return ()
-    policy = await forwarded_source_policy(session, post, source_url)
+    policy = await forwarded_source_policy(session, post, source_url, operation=operation)
     if policy is None or article_url is None:
         return policy
     article_policy = await linked_article_source_policy(session, article_url)

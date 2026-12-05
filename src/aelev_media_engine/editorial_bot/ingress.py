@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import cast
+from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -32,7 +33,7 @@ from aelev_media_engine.editorial_bot.linking import (
     invitation_token,
 )
 from aelev_media_engine.editorial_bot.menu import SECTIONS
-from aelev_media_engine.editorial_bot.models import ForwardedPost
+from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     acknowledge_callback,
@@ -57,7 +58,7 @@ from aelev_media_engine.security.access import (
     authorize,
     principal_for_actor,
 )
-from aelev_media_engine.security.models import Actor
+from aelev_media_engine.security.models import Actor, Role
 from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
     json_value,
@@ -70,6 +71,12 @@ type TelegramAnswer = dict[str, JsonValue]
 type CommandHandler = Callable[
     [AsyncSession, Principal, TelegramUpdate], Awaitable[TelegramAnswer | None]
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class _ForwardReceipt:
+    post_id: UUID
+    answer: TelegramAnswer
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,20 +130,35 @@ def _private_contact(update: TelegramUpdate) -> _PrivateContact | None:
     return _PrivateContact(user_id, editor_message, card_message_id)
 
 
-async def _linked_editor(session: AsyncSession, user_id: int) -> Principal | None:
-    actor = await session.scalar(
-        select(Actor)
-        .where(Actor.telegram_user_id == user_id, Actor.enabled)
-        .with_for_update(read=True)
-    )
+async def _linked_operator(
+    session: AsyncSession, user_id: int, *, lock: bool = True
+) -> Principal | None:
+    query = select(Actor).where(Actor.telegram_user_id == user_id, Actor.enabled)
+    actor = await session.scalar(query.with_for_update(read=True) if lock else query)
     if actor is None:
         return None
     principal = await principal_for_actor(session, actor)
-    try:
-        authorize(principal, Action.MANAGE_PUBLICATIONS)
-    except AuthorizationError:
-        return None
-    return principal
+    return principal if principal.roles & {Role.EDITOR, Role.ADMINISTRATOR} else None
+
+
+async def _actor_management_update(
+    session: AsyncSession, update: TelegramUpdate, user_id: int, text: JsonValue
+) -> bool:
+    callback = update.get("callback_query")
+    if isinstance(callback, dict):
+        data = callback.get("data")
+        return isinstance(data, str) and data.startswith("mu")
+    if not isinstance(text, str) or text.lstrip().startswith("/"):
+        return False
+    active = await session.scalar(
+        select(EditorialBotInput.id)
+        .join(Actor, Actor.id == EditorialBotInput.actor_id)
+        .where(
+            Actor.telegram_user_id == user_id,
+            EditorialBotInput.action.startswith("mu_"),
+        )
+    )
+    return active is not None
 
 
 def _reply(chat_id: int, text: str) -> TelegramAnswer:
@@ -147,7 +169,7 @@ async def _prepare_forward_in_background(
     sessions: async_sessionmaker[AsyncSession],
     handlers: Mapping[str, JobHandler],
     *,
-    delivery_id: int,
+    post_id: UUID,
     user_id: int,
     secret: bytes,
     bot_token: SecretStr | None,
@@ -157,12 +179,10 @@ async def _prepare_forward_in_background(
     if bot_token is None or not result.succeeded:
         return
     async with sessions() as session:
-        principal = await _linked_editor(session, user_id)
+        principal = await _linked_operator(session, user_id)
         if principal is None:
             return
-        post = await session.scalar(
-            select(ForwardedPost).where(ForwardedPost.delivery_id == delivery_id)
-        )
+        post = await session.get(ForwardedPost, post_id)
         if post is None:
             return
         draft = await find_forwarded_draft(session, principal, post)
@@ -190,7 +210,7 @@ async def _handle_private_update(
     now: datetime,
     secret: bytes,
     command_handler: CommandHandler | None,
-) -> TelegramAnswer | None:
+) -> TelegramAnswer | _ForwardReceipt | None:
     contact = _private_contact(update)
     if contact is None:
         return None
@@ -200,13 +220,17 @@ async def _handle_private_update(
     token = invitation_token(text) if forwarded is None else None
     if token is not None:
         status = await accept_invitation(session, contact.user_id, token, now=now)
-        linked = await _linked_editor(session, contact.user_id)
+        linked = await _linked_operator(session, contact.user_id)
         if linked is None:
             return _reply(contact.user_id, status)
         menu = home(contact.user_id, partial(dialog_button, secret, linked.actor_id))
         menu["text"] = f"{status}\n\nВыберите раздел или перешлите материал в этот чат."
         return menu
-    principal = await _linked_editor(session, contact.user_id)
+    # Account mutations acquire their own lock before they validate the actor and target.
+    account_update = forwarded is None and await _actor_management_update(
+        session, update, contact.user_id, text
+    )
+    principal = await _linked_operator(session, contact.user_id, lock=not account_update)
     if principal is None:
         command = text.strip().partition(" ")[0].partition("@")[0] if isinstance(text, str) else ""
         opens_menu = command in ("/start", "/help", "/menu") or (
@@ -220,20 +244,26 @@ async def _handle_private_update(
             )
         return None
     if forwarded is not None:
+        try:
+            authorize(principal, Action.MANAGE_PUBLICATIONS)
+        except AuthorizationError:
+            return _reply(contact.user_id, "Для пересылок нужен доступ редактора.")
         post = await accept_forwarded_post(session, principal, update_id, forwarded, now=now)
         if post is None:
             return _reply(contact.user_id, "Не удалось определить источник пересылки.")
         draft = await find_forwarded_draft(session, principal, post)
         if draft is None:
             await enqueue_forward_preparation(session, post, now=now)
-        return forwarded_card(
+        preparation = await read_forward_preparation(session, post) if draft is None else None
+        card = forwarded_card(
             contact.user_id,
             post,
             now,
             draft.id if draft else None,
             partial(dialog_button, secret, principal.actor_id),
-            preparation=await read_forward_preparation(session, post) if draft is None else None,
+            preparation=preparation,
         )
+        return _ForwardReceipt(post.id, card) if preparation == "queued" else card
     return None if command_handler is None else await command_handler(session, principal, update)
 
 
@@ -278,12 +308,17 @@ def build_editorial_bot_router(
 
         answer: TelegramAnswer | None = None
         reply: JSONResponse | None = None
+        post_id: UUID | None = None
 
         async def apply(session: AsyncSession, _name: str, _body: bytes, now: datetime) -> None:
-            nonlocal answer, reply
-            answer = await _handle_private_update(
+            nonlocal answer, reply, post_id
+            result = await _handle_private_update(
                 session, update_id, update, now=now, secret=secret, command_handler=command_handler
             )
+            if isinstance(result, _ForwardReceipt):
+                answer, post_id = result.answer, result.post_id
+            else:
+                answer = result
             if answer is not None:
                 reply = JSONResponse(answer)
 
@@ -294,10 +329,8 @@ def build_editorial_bot_router(
         contact = _private_contact(update)
         if (
             accepted
-            and answer is not None
+            and post_id is not None
             and contact is not None
-            and contact.message is not None
-            and contact.message.get("forward_origin") is not None
             and job_handlers is not None
             and FORWARD_PREPARATION_KIND in job_handlers
         ):
@@ -310,7 +343,7 @@ def build_editorial_bot_router(
                 _prepare_forward_in_background,
                 sessions,
                 editorial_jobs,
-                delivery_id=update_id,
+                post_id=post_id,
                 user_id=contact.user_id,
                 secret=secret,
                 bot_token=bot_token,

@@ -11,6 +11,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
+from aelev_media_engine.editorial.forward_model_policy import draft_forwarded_source_policy
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import (
     IMAGE_MEDIA_TYPES,
@@ -36,6 +37,7 @@ from aelev_media_engine.security.access import AuthorizationError, Principal
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.sources.editorial import require_editorial_photo_access
+from aelev_media_engine.sources.schemas import SourceOperation
 from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
@@ -196,9 +198,25 @@ def build_image_router(
             draft = await get_draft(session, principal, draft_id, lock=False)
             if draft.kind is not MaterialKind.EXTERNAL:
                 raise DraftConflict("Получить фото можно для внешнего поста")
+            reference = (draft.source_revision_id, draft.request_id, draft.source_url)
             if draft.source_revision_id is not None:
                 await require_editorial_photo_access(session, draft.source_revision_id)
+            elif (
+                await draft_forwarded_source_policy(
+                    session,
+                    request_id=draft.request_id,
+                    source_url=draft.source_url,
+                    operation=SourceOperation.STORE,
+                )
+                is None
+            ):
+                raise SourcePermissionDenied("Источник ограничивает хранение фото")
             draft = await get_draft_for_edit(session, principal, draft_id)
+            if (
+                draft.version != version
+                or (draft.source_revision_id, draft.request_id, draft.source_url) != reference
+            ):
+                raise DraftConflict("Черновик изменился. Откройте актуальную карточку.")
             attachment = await attach_original_photo(
                 session, image_storage, draft, version=version, actor_id=principal.actor_id
             )

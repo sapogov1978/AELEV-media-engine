@@ -105,11 +105,93 @@ async def set_draft_tags(
     return draft
 
 
-async def _tag(session: AsyncSession, tag_id: UUID, *, lock: bool = False) -> EditorialTag:
-    tag = await session.get(EditorialTag, tag_id, with_for_update=lock)
+async def list_tags(
+    session: AsyncSession, *, limit: int | None = None, offset: int = 0
+) -> list[EditorialTag]:
+    return list(
+        await session.scalars(
+            select(EditorialTag).order_by(EditorialTag.name_key).offset(offset).limit(limit)
+        )
+    )
+
+
+async def get_tag(session: AsyncSession, tag_id: UUID, *, lock: bool = False) -> EditorialTag:
+    tag = await session.get(EditorialTag, tag_id, with_for_update=lock, populate_existing=True)
     if tag is None:
         raise HTTPException(404, "Хештег не найден")
     return tag
+
+
+async def _flush_tag(session: AsyncSession) -> None:
+    try:
+        await session.flush()
+    except IntegrityError as error:
+        diagnostics = getattr(error.orig, "diag", None)
+        if getattr(diagnostics, "constraint_name", None) != "uq_editorial_tags_name_key":
+            raise
+        raise HTTPException(409, "Хештег с таким именем уже существует") from None
+
+
+async def create_tag(session: AsyncSession, principal: Principal, data: TagInput) -> EditorialTag:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    tag = EditorialTag(id=uuid4(), name=data.name, name_key=data.name.casefold())
+    session.add(tag)
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=tag.id,
+        action="tag.created",
+        now=utc_now(),
+    )
+    await _flush_tag(session)
+    return tag
+
+
+async def rename_tag(
+    session: AsyncSession,
+    principal: Principal,
+    tag_id: UUID,
+    data: TagInput,
+    *,
+    expected_name: str | None = None,
+) -> EditorialTag:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    tag = await get_tag(session, tag_id, lock=True)
+    if expected_name is not None and tag.name != expected_name:
+        raise HTTPException(409, "Хештег изменился. Откройте его снова.")
+    if data.name != tag.name:
+        tag.name = data.name
+        tag.name_key = data.name.casefold()
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=tag.id,
+            action="tag.renamed",
+            now=utc_now(),
+        )
+        await _flush_tag(session)
+    return tag
+
+
+async def delete_tag(
+    session: AsyncSession,
+    principal: Principal,
+    tag_id: UUID,
+    *,
+    expected_name: str | None = None,
+) -> None:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    tag = await get_tag(session, tag_id, lock=True)
+    if expected_name is not None and tag.name != expected_name:
+        raise HTTPException(409, "Хештег изменился. Откройте его снова.")
+    await session.delete(tag)
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=tag.id,
+        action="tag.deleted",
+        now=utc_now(),
+    )
 
 
 def build_tags_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
@@ -132,69 +214,34 @@ def build_tags_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 yield session, principal
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
-        except IntegrityError as error:
-            diagnostics = getattr(error.orig, "diag", None)
-            if getattr(diagnostics, "constraint_name", None) != "uq_editorial_tags_name_key":
-                raise
-            raise HTTPException(409, "Хештег с таким именем уже существует") from None
 
     @router.get("", summary="Список хештегов")
     async def catalog(request: Request, bearer: BearerCredentials) -> list[TagView]:
         async with actor(request, bearer) as (session, _):
-            tags = await session.scalars(select(EditorialTag).order_by(EditorialTag.name_key))
+            tags = await list_tags(session)
             return [TagView.model_validate(tag) for tag in tags]
 
     @router.post("", status_code=201, summary="Добавить хештег", openapi_extra=openapi)
     async def create(request: Request, bearer: BearerCredentials) -> TagView:
         async with actor(request, bearer, mutation=True) as (session, principal):
             data = await read_json_request(request, TagInput, invalid_detail="Укажите имя хештега")
-            tag = EditorialTag(id=uuid4(), name=data.name, name_key=data.name.casefold())
-            session.add(tag)
-            record_audit(
-                session,
-                actor_id=principal.actor_id,
-                subject_id=tag.id,
-                action="tag.created",
-                now=utc_now(),
-            )
-            await session.flush()
-            return TagView.model_validate(tag)
+            return TagView.model_validate(await create_tag(session, principal, data))
 
     @router.get("/{tag_id:uuid}", summary="Открыть хештег")
     async def read(tag_id: UUID, request: Request, bearer: BearerCredentials) -> TagView:
         async with actor(request, bearer) as (session, _):
-            return TagView.model_validate(await _tag(session, tag_id))
+            return TagView.model_validate(await get_tag(session, tag_id))
 
     @router.patch("/{tag_id:uuid}", summary="Переименовать хештег", openapi_extra=openapi)
     async def rename(tag_id: UUID, request: Request, bearer: BearerCredentials) -> TagView:
         async with actor(request, bearer, mutation=True) as (session, principal):
             data = await read_json_request(request, TagInput, invalid_detail="Укажите имя хештега")
-            tag = await _tag(session, tag_id, lock=True)
-            if data.name != tag.name:
-                tag.name = data.name
-                tag.name_key = data.name.casefold()
-                record_audit(
-                    session,
-                    actor_id=principal.actor_id,
-                    subject_id=tag.id,
-                    action="tag.renamed",
-                    now=utc_now(),
-                )
-                await session.flush()
-            return TagView.model_validate(tag)
+            return TagView.model_validate(await rename_tag(session, principal, tag_id, data))
 
     @router.delete("/{tag_id:uuid}", status_code=204, summary="Удалить хештег")
     async def remove(tag_id: UUID, request: Request, bearer: BearerCredentials) -> Response:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            tag = await _tag(session, tag_id, lock=True)
-            await session.delete(tag)
-            record_audit(
-                session,
-                actor_id=principal.actor_id,
-                subject_id=tag.id,
-                action="tag.deleted",
-                now=utc_now(),
-            )
+            await delete_tag(session, principal, tag_id)
         return Response(status_code=204)
 
     return router

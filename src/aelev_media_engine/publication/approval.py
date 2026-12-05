@@ -466,6 +466,7 @@ async def _preview(
         preview_token=token_for(targets),
         approval=approval,
         available_automatic_routes=available_automatic_routes,
+        selected_automatic_routes=selected_routes,
     )
 
 
@@ -529,7 +530,14 @@ async def set_selection(
         available = await _qualified_routes(session, platforms)
         image = await get_draft_image(session, draft_id) if automatic_adapters is not None else None
         attachment = image_view(image) if image is not None else None
+        selected_destinations = {
+            destination.id for platform in platforms for destination in platform.destinations
+        }
         for destination_id, route_id in data.automatic_routes.items():
+            if destination_id in selected_destinations and current_route_ids.get(
+                str(destination_id)
+            ) == str(route_id):
+                continue
             route = available.get(destination_id)
             if (
                 route is None
