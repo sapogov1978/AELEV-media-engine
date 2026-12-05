@@ -8,6 +8,11 @@ from aelev_media_engine.editorial.development_news import (
     enqueue_next_development_proposal,
 )
 from aelev_media_engine.editorial.selection import SELECTION_KIND, enqueue_due_selection
+from aelev_media_engine.editorial_bot.digest import (
+    DIGEST_KIND,
+    DigestSettings,
+    enqueue_due_editorial_digest,
+)
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.source_polling import enqueue_due_polls
@@ -19,6 +24,7 @@ def schedule_for(
 ) -> ScheduleDue:
     news_configured = DEVELOPMENT_NEWS_KIND in handlers
     selection_configured = SELECTION_KIND in handlers
+    digest = DigestSettings.from_environment() if DIGEST_KIND in handlers else None
 
     async def schedule(session: AsyncSession, now: datetime, limit: int) -> None:
         if news_configured:
@@ -26,6 +32,8 @@ def schedule_for(
         await enqueue_due_polls(session, now, limit)
         if selection_configured:
             await enqueue_due_selection(session, now, limit)
+        if digest is not None:
+            await enqueue_due_editorial_digest(session, now, limit, settings=digest)
         if automatic_adapter_keys and AUTOMATIC_DELIVERY_KIND in handlers:
             await enqueue_due_automatic_deliveries(
                 session, now, limit, adapter_keys=automatic_adapter_keys

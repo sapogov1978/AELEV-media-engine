@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<main class="login">
+  <div class="brand">AELEV Media Engine</div>
+  <form id="login-form" method="post" class="card stack">
+    <h1>Вход</h1>
+    <label>Логин <input name="login" autocomplete="username" maxlength="64" required></label>
+    <label>Пароль <input name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+    <button type="submit" class="primary">Войти</button>
+    <p id="status" class="status" role="status" hidden></p>
+    <noscript><p>Включите JavaScript для входа в панель.</p></noscript>
+  </form>
+</main>
+{% endblock %}

@@ -38,18 +38,16 @@ from aelev_media_engine.editorial.service import (
     current_revisions,
     edit_draft,
     get_draft,
-    get_draft_for_edit,
     list_drafts,
     replay_sourced_draft,
 )
-from aelev_media_engine.editorial.tags import TagSelection, resolve_tags
+from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
     Principal,
     authorize,
-    record_audit,
 )
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.sources.editorial import (
@@ -530,23 +528,7 @@ def build_editorial_router(
     async def select_tags(draft_id: UUID, request: Request, bearer: BearerCredentials) -> DraftView:
         async with actor(request, bearer, mutation=True) as (session, principal):
             choice = await read_json_request(request, TagSelection, invalid_detail=_INVALID_REQUEST)
-            draft = await get_draft_for_edit(session, principal, draft_id)
-            tags = await resolve_tags(session, choice.tags)
-            if draft.version != choice.version:
-                if draft.version == choice.version + 1 and draft.tags == tags:
-                    return await _draft_view(session, draft)
-                raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
-            if draft.tags != tags:
-                draft.tags = tags
-                draft.version += 1
-                record_audit(
-                    session,
-                    actor_id=principal.actor_id,
-                    subject_id=draft.id,
-                    action="publication.tags_selected",
-                    now=utc_now(),
-                )
-                await session.flush()
+            draft = await set_draft_tags(session, principal, draft_id, choice)
             return await _draft_view(session, draft)
 
     @router.get("/{draft_id:uuid}", summary="Открыть черновик")

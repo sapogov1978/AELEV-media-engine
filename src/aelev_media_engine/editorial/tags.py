@@ -11,7 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
-from aelev_media_engine.editorial.models import EditorialTag
+from aelev_media_engine.editorial.models import Draft, EditorialTag
+from aelev_media_engine.editorial.service import DraftConflict, get_draft_for_edit
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import (
     Action,
@@ -79,6 +80,29 @@ async def resolve_tags(session: AsyncSession, names: list[str]) -> list[str]:
     if len(by_key) != len(keys):
         raise HTTPException(422, "Один из хештегов отсутствует в реестре")
     return [by_key[key] for key in keys]
+
+
+async def set_draft_tags(
+    session: AsyncSession, principal: Principal, draft_id: UUID, choice: TagSelection
+) -> Draft:
+    draft = await get_draft_for_edit(session, principal, draft_id)
+    tags = await resolve_tags(session, choice.tags)
+    if draft.version != choice.version:
+        if draft.version == choice.version + 1 and draft.tags == tags:
+            return draft
+        raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
+    if draft.tags != tags:
+        draft.tags = tags
+        draft.version += 1
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=draft.id,
+            action="publication.tags_selected",
+            now=utc_now(),
+        )
+        await session.flush()
+    return draft
 
 
 async def _tag(session: AsyncSession, tag_id: UUID, *, lock: bool = False) -> EditorialTag:

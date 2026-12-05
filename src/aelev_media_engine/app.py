@@ -24,6 +24,10 @@ from aelev_media_engine.editorial.image_storage import (
 from aelev_media_engine.editorial.review_api import build_review_router
 from aelev_media_engine.editorial.tags import build_tags_router
 from aelev_media_engine.editorial.translation import TranslationProvider
+from aelev_media_engine.editorial_bot.commands import build_command_handler
+from aelev_media_engine.editorial_bot.digest import DigestSettings
+from aelev_media_engine.editorial_bot.ingress import build_editorial_bot_router
+from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
 from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
@@ -32,6 +36,7 @@ from aelev_media_engine.publication.publisher_runtime import configure_publicati
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.sources.api import build_source_router
 from aelev_media_engine.sources.schemas import SourceKind
+from aelev_media_engine.web import build_web_router
 
 
 def create_app(
@@ -46,6 +51,13 @@ def create_app(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> FastAPI:
     configured = settings or Settings.from_environment()
+    inbound = inbound_settings or InboundSettings.from_environment()
+    editorial_bot = EditorialBotSettings.from_environment()
+    editorial_bot_token = DigestSettings.from_environment().token
+    if editorial_bot.webhook_secret is not None and editorial_bot.webhook_secret == (
+        inbound.adapter_secret("telegram_webhook_secret")
+    ):
+        raise ValueError("Задайте разные секреты вебхуков редакции и источников Telegram")
     storage_settings = ImageStorageSettings.from_environment() if image_storage is None else None
     configured_storage = S3ImageStorage(storage_settings) if storage_settings is not None else None
     engine = create_engine(configured)
@@ -97,6 +109,7 @@ def create_app(
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
+    app.include_router(build_web_router(sessions))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_development_news_router(sessions))
@@ -116,9 +129,25 @@ def create_app(
     )
     app.include_router(build_image_router(sessions, image_storage or configured_storage))
     app.include_router(
+        build_editorial_bot_router(
+            sessions,
+            editorial_bot,
+            command_handler=build_command_handler(
+                editorial_bot.webhook_secret,
+                automatic_adapter_keys=publication.automatic_adapter_keys,
+                automatic_adapters=publication.automatic_adapters,
+                image_storage=image_storage or configured_storage,
+                bot_token=editorial_bot_token,
+            ),
+            image_storage=image_storage or configured_storage,
+            bot_token=editorial_bot_token,
+            max_body_bytes=inbound.webhook_max_bytes,
+        )
+    )
+    app.include_router(
         build_inbound_router(
             sessions,
-            inbound_settings or InboundSettings.from_environment(),
+            inbound,
             job_handlers=publication.handlers,
             automatic_adapter_keys=publication.automatic_adapter_keys,
             refresh_adapters=publication.refresh,
