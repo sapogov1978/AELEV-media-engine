@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import joinedload
 
 from aelev_media_engine.adapters.publication import PublicationAccountSetup, account_setups
 from aelev_media_engine.editorial.models import Language
@@ -13,6 +14,8 @@ from aelev_media_engine.publication.models import Destination, Platform, Publica
 from aelev_media_engine.publication.schemas import (
     AccountCredentials,
     AdapterFieldView,
+    AdapterRequestDestination,
+    AdapterRequestView,
     DestinationView,
     PlatformAdapterView,
     PlatformInput,
@@ -171,6 +174,31 @@ async def platform_views(
 async def list_platforms(session: AsyncSession, principal: Principal) -> list[Platform]:
     authorize(principal, Action.MANAGE_DESTINATIONS)
     return list(await session.scalars(select(Platform).order_by(Platform.name, Platform.id)))
+
+
+async def list_adapter_requests(
+    session: AsyncSession, principal: Principal
+) -> list[AdapterRequestView]:
+    authorize(principal, Action.MANAGE_DESTINATIONS)
+    platforms = await session.scalars(
+        select(Platform)
+        .options(joinedload(Platform.destinations))
+        .where(Platform.enabled, Platform.adapter_key.is_(None))
+        .order_by(Platform.name, Platform.id)
+    )
+    return [
+        AdapterRequestView(
+            platform_id=platform.id,
+            name=platform.name,
+            version=platform.version,
+            destinations=[
+                AdapterRequestDestination(language=destination.language, url=destination.url)
+                for destination in platform.destinations
+                if destination.enabled and destination.url is not None
+            ],
+        )
+        for platform in platforms.unique()
+    ]
 
 
 async def selected_platforms(

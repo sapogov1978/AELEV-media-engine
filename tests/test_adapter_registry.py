@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import update
 from test_automatic_delivery_app import _TICK_SECRET, _tick
+from test_editorial_api import _author
 from test_publication_targets import Sessions, _approve_texts, _new_draft, _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -66,6 +67,21 @@ def load_publication(sessions, image_storage):
     )
 """
 
+_ACCOUNT_SETUP = """
+from aelev_media_engine.adapters.publication import CredentialField, PublicationAccountSetup
+
+
+async def uncalled_prepare(session, vault, actor_id, url, fields):
+    raise AssertionError("Binding an adapter without credentials must not prepare an account")
+
+
+PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
+    key="request-fixture",
+    fields=(CredentialField("token", "Токен"),),
+    prepare=uncalled_prepare,
+)
+"""
+
 
 def test_publication_adapters_load_without_provider_input_packages(
     monkeypatch: pytest.MonkeyPatch,
@@ -104,6 +120,93 @@ assert len(list(adapter_modules('cli'))) == 2
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.postgres
+async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
+    migrated_schema: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packages = tmp_path / "plugins"
+    package = packages / "request_fixture"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "integration.py").write_text(_ACCOUNT_SETUP, encoding="utf-8")
+    monkeypatch.setenv("AELEV_MEDIA_ADAPTERS_DIR", str(packages))
+
+    settings = migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    channels_path = "/api/v1/channels"
+    queue_path = channels_path + "/adapter-requests"
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        assert (await client.get(queue_path)).status_code == 401
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        author = await _author(client, "adapter-request-author")
+        assert (await client.get(queue_path, headers=author)).status_code == 403
+        initial = await client.get(queue_path)
+        assert initial.status_code == 200 and initial.json() == []
+
+        pending_payload = _platform("Новая площадка", "pending")
+        for destination in pending_payload["destinations"]:
+            destination["enabled"] = destination["language"] != "sr-Latn"
+        pending = await _register(client, pending_payload)
+        no_targets = _platform("Площадка без назначений", "empty")
+        for destination in no_targets["destinations"]:
+            destination["enabled"] = False
+        inactive = await _register(client, no_targets)
+        await _register(client, {**_platform("Отключённая площадка", "disabled"), "enabled": False})
+        expected_inactive = {
+            "platform_id": inactive["id"],
+            "name": inactive["name"],
+            "version": inactive["version"],
+            "destinations": [],
+        }
+        expected = {
+            pending["id"]: {
+                "platform_id": pending["id"],
+                "name": pending["name"],
+                "version": pending["version"],
+                "destinations": [
+                    {"language": language, "url": f"https://pending.test/{language}"}
+                    for language in ("en", "ru")
+                ],
+            },
+            inactive["id"]: expected_inactive,
+        }
+        queued = await client.get(queue_path)
+        assert queued.status_code == 200, queued.text
+        assert {item["platform_id"]: item for item in queued.json()} == expected
+
+    restarted = create_app(settings)
+    async with (
+        restarted.router.lifespan_context(restarted),
+        AsyncClient(
+            transport=ASGITransport(app=restarted), base_url="https://editorial.test"
+        ) as client,
+    ):
+        await login(client, "owner", _OWNER_PASSWORD)
+        kept = await client.get(queue_path)
+        assert kept.status_code == 200, kept.text
+        assert {item["platform_id"]: item for item in kept.json()} == expected
+        available = await client.get(channels_path + "/adapters")
+        assert available.status_code == 200, available.text
+        assert "request-fixture" in {item["key"] for item in available.json()}
+        attached = await client.put(
+            f"{channels_path}/{pending['id']}",
+            headers=csrf(client),
+            json={
+                **pending_payload,
+                "expected_version": pending["version"],
+                "adapter": "request-fixture",
+            },
+        )
+        assert attached.status_code == 200, attached.text
+        assert attached.json()["adapter"] == "request-fixture"
+        remaining = await client.get(queue_path)
+        assert remaining.status_code == 200 and remaining.json() == [expected_inactive]
 
 
 @pytest.mark.postgres

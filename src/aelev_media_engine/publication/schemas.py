@@ -138,6 +138,18 @@ class PlatformView(BaseModel):
     destinations: list[DestinationView]
 
 
+class AdapterRequestDestination(BaseModel):
+    language: Language
+    url: str
+
+
+class AdapterRequestView(BaseModel):
+    platform_id: UUID
+    name: str
+    version: int
+    destinations: list[AdapterRequestDestination]
+
+
 class SelectionInput(Input):
     expected_version: Annotated[int, Field(ge=0, description="Версия выбора из предпросмотра")]
     platform_names: Annotated[

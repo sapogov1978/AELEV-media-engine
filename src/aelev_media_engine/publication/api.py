@@ -60,6 +60,7 @@ from aelev_media_engine.publication.registry import (
     PlatformNotFound,
     PublicationConflict,
     create_platform,
+    list_adapter_requests,
     list_platform_adapters,
     list_platforms,
     platform_views,
@@ -67,6 +68,7 @@ from aelev_media_engine.publication.registry import (
 )
 from aelev_media_engine.publication.schemas import (
     AccountURL,
+    AdapterRequestView,
     ApprovalView,
     ApproveInput,
     DeliveryPause,
@@ -179,6 +181,21 @@ def build_publication_router(
     async def adapters(request: Request, bearer: BearerCredentials) -> list[PlatformAdapterView]:
         async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (_, principal):
             return list_platform_adapters(principal)
+
+    @router.get(
+        "/channels/adapter-requests",
+        tags=["channels"],
+        summary="Посмотреть заявки на разработку адаптеров",
+        description=(
+            "В список входят активные площадки без адаптера. "
+            "Заявка содержит адреса активных назначений площадки."
+        ),
+    )
+    async def adapter_requests(
+        request: Request, bearer: BearerCredentials
+    ) -> list[AdapterRequestView]:
+        async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (session, principal):
+            return await list_adapter_requests(session, principal)
 
     @router.post(
         "/channels",
