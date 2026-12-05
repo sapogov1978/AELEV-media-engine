@@ -120,6 +120,33 @@ def _origin(published: datetime, *, message_id: int = 187) -> dict[str, object]:
     }
 
 
+async def test_start_and_help_explain_how_to_connect_before_linking(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    for event_id, command in ((1, "/start"), (2, "/help")):
+        response = await editorial_bot_client.post(
+            _WEBHOOK, headers=_TELEGRAM, json=_message(event_id, text=command)
+        )
+        assert response.status_code == 200
+        reply = response.json()
+        assert reply["method"] == "sendMessage" and reply["chat_id"] == _EDITOR
+        assert "откройте ссылку из приглашения" in reply["text"].casefold()
+        assert "https://" not in reply["text"]
+
+    duplicate = await editorial_bot_client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(1, text="/start")
+    )
+    assert duplicate.status_code == 200 and duplicate.json() == {"status": "duplicate"}
+
+    for update in (
+        _message(3, text="Служебное сообщение"),
+        _message(4, text="/help", forward_origin=_origin(utc_now())),
+        _message(5, text="/start", chat={"id": -1, "type": "group"}),
+    ):
+        ignored = await editorial_bot_client.post(_WEBHOOK, headers=_TELEGRAM, json=update)
+        assert ignored.status_code == 202 and ignored.json() == {"status": "accepted"}
+
+
 async def test_signed_invitation_links_once_and_preserves_forward_origin(
     editorial_bot_client: AsyncClient, database_sessions: Sessions
 ) -> None:

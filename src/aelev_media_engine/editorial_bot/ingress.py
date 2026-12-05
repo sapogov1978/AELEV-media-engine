@@ -129,13 +129,20 @@ async def _handle_private_update(
         return None
     message = contact.message or {}
     forwarded = message.get("forward_origin")
-    token = invitation_token(message.get("text")) if forwarded is None else None
+    text = message.get("text")
+    token = invitation_token(text) if forwarded is None else None
     if token is not None:
         return _reply(
             contact.user_id, await accept_invitation(session, contact.user_id, token, now=now)
         )
     principal = await _linked_editor(session, contact.user_id)
     if principal is None:
+        if forwarded is None and isinstance(text, str) and text.strip() in ("/start", "/help"):
+            return _reply(
+                contact.user_id,
+                "Для работы с ботом нужен доступ редактора. Откройте ссылку из приглашения "
+                "и нажмите Start. За новым приглашением обратитесь к администратору.",
+            )
         return None
     if forwarded is not None:
         post = await accept_forwarded_post(session, principal, update_id, forwarded, now=now)
