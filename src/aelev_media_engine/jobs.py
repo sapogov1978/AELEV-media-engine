@@ -107,6 +107,7 @@ async def claim_next(
     now: datetime,
     lease_for: timedelta,
     kinds: Collection[str],
+    background_kinds: Collection[str] = (),
 ) -> Lease | ExhaustedJob | None:
     """Захватить одну задачу или завершить последнюю истёкшую попытку."""
     now = as_utc(now)
@@ -115,10 +116,11 @@ async def claim_next(
     ready = (Job.state == JobState.QUEUED) & (Job.available_at <= now)
     expired = (Job.state == JobState.RUNNING) & (Job.lease_expires_at <= now)
     due_at = case((Job.state == JobState.RUNNING, Job.lease_expires_at), else_=Job.available_at)
+    priority = case((Job.kind.in_(background_kinds), 1), else_=0)
     job = await session.scalar(
         select(Job)
         .where(Job.kind.in_(kinds), ready | expired)
-        .order_by(due_at, Job.id)
+        .order_by(priority, due_at, Job.id)
         .limit(1)
         .with_for_update(skip_locked=True)
     )

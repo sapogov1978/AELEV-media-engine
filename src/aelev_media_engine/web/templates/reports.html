@@ -1,0 +1,24 @@
+<form id="report-filters" class="card report-filters" method="get">
+  <label>Период
+    <select name="period">
+      <option value="week">Неделя</option>
+      <option value="month">Месяц</option>
+    </select>
+  </label>
+  <label>Группировка
+    <select name="group_by">
+      <option value="topic">По теме</option>
+      <option value="language">По языку</option>
+      <option value="platform">По площадке</option>
+      <option value="publication">По публикации</option>
+    </select>
+  </label>
+  <label>Дата внутри периода <input name="on" type="date"></label>
+  <button type="submit" class="primary">Показать</button>
+</form>
+<p id="report-period" class="report-context" aria-live="polite"></p>
+<div id="report-groups"></div>
+<section class="report-history" aria-labelledby="publication-history-title">
+  <h2 id="publication-history-title">История публикаций</h2>
+  <div id="publication-history"></div>
+</section>

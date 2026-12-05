@@ -3,6 +3,8 @@ from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.analytics.contracts import MetricsProvider
+from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND, enqueue_due_metrics
 from aelev_media_engine.editorial.development_news import (
     DEVELOPMENT_NEWS_KIND,
     enqueue_next_development_proposal,
@@ -20,7 +22,10 @@ from aelev_media_engine.worker import JobHandler, ScheduleDue
 
 
 def schedule_for(
-    handlers: Mapping[str, JobHandler], *, automatic_adapter_keys: Set[str] = frozenset()
+    handlers: Mapping[str, JobHandler],
+    *,
+    automatic_adapter_keys: Set[str] = frozenset(),
+    metrics_providers: Mapping[str, MetricsProvider] | None = None,
 ) -> ScheduleDue:
     news_configured = DEVELOPMENT_NEWS_KIND in handlers
     selection_configured = SELECTION_KIND in handlers
@@ -38,5 +43,7 @@ def schedule_for(
             await enqueue_due_automatic_deliveries(
                 session, now, limit, adapter_keys=automatic_adapter_keys
             )
+        if metrics_providers is not None and METRICS_COLLECTION_KIND in handlers:
+            await enqueue_due_metrics(session, now, limit, providers=metrics_providers)
 
     return schedule

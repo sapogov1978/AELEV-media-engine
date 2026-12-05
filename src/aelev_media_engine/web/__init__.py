@@ -28,6 +28,7 @@ _SECTIONS = {
     "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
     "platforms": ("Площадки", Action.MANAGE_DESTINATIONS),
     "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
+    "reports": ("Отчёты", Action.VIEW_REPORTS),
 }
 _ROLES = {
     Role.AUTHOR.value: "Автор",
@@ -40,6 +41,7 @@ _ASSETS = {
     "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),
     "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
+    "reports.js": (_ASSET_DIRECTORY / "reports.js", "text/javascript"),
     "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
 
