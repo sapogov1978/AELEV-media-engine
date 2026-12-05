@@ -30,6 +30,7 @@ from aelev_media_engine.editorial_bot.digest import DigestSettings
 from aelev_media_engine.editorial_bot.ingress import build_editorial_bot_router
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
+from aelev_media_engine.operations.monitoring import build_monitoring_router
 from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_transport import ControlDeliveryAdapter
@@ -113,6 +114,7 @@ def create_app(
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
     app.include_router(build_web_router(sessions))
     app.include_router(build_analytics_router(sessions))
+    app.include_router(build_monitoring_router(sessions))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_development_news_router(sessions))

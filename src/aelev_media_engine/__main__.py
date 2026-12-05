@@ -19,6 +19,7 @@ from aelev_media_engine.editorial.image_storage import ImageStorageSettings, S3I
 from aelev_media_engine.inbound_adapters.discovery import inbound_adapter_modules
 from aelev_media_engine.job_handlers import PROBE_KIND
 from aelev_media_engine.jobs import enqueue, utc_now
+from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
 from aelev_media_engine.scheduling import schedule_for
@@ -65,7 +66,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
                 max_seconds=args.max_seconds,
                 lease_for=timedelta(seconds=args.lease_seconds),
                 schedule_due=schedule_due,
-                background_kinds=frozenset((METRICS_COLLECTION_KIND,)),
+                background_kinds=frozenset((METRICS_COLLECTION_KIND, BACKUP_JOB_KIND)),
             )
             if args.once or result.claimed or result.exhausted or result.timed_out:
                 print(json.dumps(asdict(result)), flush=True)

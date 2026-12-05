@@ -15,6 +15,7 @@ from aelev_media_engine.editorial_bot.digest import (
     DigestSettings,
     enqueue_due_editorial_digest,
 )
+from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, enqueue_daily_backup
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.source_polling import enqueue_due_polls
@@ -43,6 +44,8 @@ def schedule_for(
             await enqueue_due_automatic_deliveries(
                 session, now, limit, adapter_keys=automatic_adapter_keys
             )
+        if BACKUP_JOB_KIND in handlers:
+            await enqueue_daily_backup(session, now)
         if metrics_providers is not None and METRICS_COLLECTION_KIND in handlers:
             await enqueue_due_metrics(session, now, limit, providers=metrics_providers)
 
