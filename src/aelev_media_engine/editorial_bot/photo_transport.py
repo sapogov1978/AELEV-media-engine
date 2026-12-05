@@ -1,11 +1,12 @@
 import asyncio
 import json
 import re
+from collections.abc import Mapping
 from typing import Literal
 from uuid import uuid4
 
 import httpcore
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 
 from aelev_media_engine.editorial.images import (
     IMAGE_MEDIA_TYPES,
@@ -22,6 +23,7 @@ _FILE_PATH = re.compile(r"[\w-]+(?:\.[\w-]+)*(?:/[\w-]+(?:\.[\w-]+)*)*", re.ASCI
 _JSON = frozenset({"application/json"})
 _PHOTO = frozenset((*IMAGE_MEDIA_TYPES.values(), "application/octet-stream"))
 _EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png"}
+_EDIT_FIELDS = ("text", "parse_mode", "entities", "link_preview_options", "reply_markup")
 
 
 class EditorialBotTransportError(RuntimeError):
@@ -186,3 +188,41 @@ async def acknowledge_callback(token: SecretStr, callback_query_id: str) -> None
     )
     if result is not True:
         raise EditorialBotTransportError("Telegram не подтвердил обработку кнопки")
+
+
+async def edit_private_card(
+    token: SecretStr, chat_id: int, message_id: int, answer: Mapping[str, JsonValue]
+) -> None:
+    markup = answer.get("reply_markup")
+    if (
+        type(chat_id) is not int
+        or not 0 < chat_id <= MAX_TELEGRAM_USER_ID
+        or type(message_id) is not int
+        or not 0 < message_id <= 2**63 - 1
+        or answer.get("method") != "sendMessage"
+        or type(answer.get("chat_id")) is not int
+        or answer["chat_id"] != chat_id
+        or not isinstance(answer.get("text"), str)
+        or not answer["text"]
+        or (markup is not None and not (isinstance(markup, dict) and "inline_keyboard" in markup))
+    ):
+        raise EditorialBotTransportError("Обновить можно только карточку в личном чате")
+    payload = {field: answer[field] for field in _EDIT_FIELDS if field in answer}
+    payload.update(chat_id=chat_id, message_id=message_id)
+    result = _json_result(
+        await _exchange(
+            token, method="POST", path="/editMessageText", content=json.dumps(payload).encode()
+        )
+    )
+    if isinstance(result, dict):
+        chat = result.get("chat")
+        if (
+            isinstance(chat, dict)
+            and type(chat.get("id")) is int
+            and chat["id"] == chat_id
+            and chat.get("type") == "private"
+            and type(result.get("message_id")) is int
+            and result["message_id"] == message_id
+        ):
+            return
+    raise EditorialBotTransportError("Telegram не подтвердил обновление карточки")

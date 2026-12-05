@@ -466,7 +466,12 @@ def _page(limit: int, offset: int) -> None:
 
 
 async def list_drafts(
-    session: AsyncSession, principal: Principal, *, limit: int, offset: int = 0
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    limit: int,
+    offset: int = 0,
+    search: str | None = None,
 ) -> list[tuple[Draft, str | None]]:
     _page(limit, offset)
     statement = select(Draft)
@@ -475,6 +480,16 @@ async def list_drafts(
     except AuthorizationError:
         authorize(principal, Action.READ_CONTENT, Resource(principal.actor_id))
         statement = statement.where(Draft.owner_id == principal.actor_id)
+    if search:
+        title = (
+            select(DraftRevision.title)
+            .where(DraftRevision.draft_id == Draft.id, DraftRevision.language == Draft.language)
+            .order_by(DraftRevision.number.desc())
+            .limit(1)
+            .correlate(Draft)
+            .scalar_subquery()
+        )
+        statement = statement.where(title.icontains(search, autoescape=True))
     results = await session.scalars(
         statement.order_by(Draft.created_at.desc(), Draft.id.desc())
         .limit(limit)

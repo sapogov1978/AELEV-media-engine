@@ -1,6 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
+from pydantic import JsonValue
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
@@ -27,6 +29,23 @@ class TelegramInvitation(Base):
 
     actor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"), primary_key=True)
     token_digest: Mapped[bytes] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class EditorialBotInput(Base):
+    __tablename__ = "editorial_bot_inputs"
+    __table_args__ = (
+        UniqueConstraint("id", name="uq_editorial_bot_inputs_id"),
+        CheckConstraint("action <> ''", name="ck_editorial_bot_inputs_action"),
+        CheckConstraint("jsonb_typeof(data) = 'object'", name="ck_editorial_bot_inputs_data"),
+    )
+
+    actor_id: Mapped[UUID] = mapped_column(
+        ForeignKey("actors.id", ondelete="CASCADE"), primary_key=True
+    )
+    id: Mapped[UUID]
+    action: Mapped[str] = mapped_column(String(64))
+    data: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

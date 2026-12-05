@@ -1,11 +1,14 @@
-import base64
-import hmac
+import json
+import re
 from collections.abc import Mapping, Set
 from datetime import UTC, datetime
-from uuid import NAMESPACE_URL, UUID, uuid5
+from typing import TypedDict, cast
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from pydantic import AwareDatetime, JsonValue, SecretStr, TypeAdapter, ValidationError
+from pydantic import JsonValue, SecretStr, ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.api import MaterialInput
@@ -17,37 +20,59 @@ from aelev_media_engine.editorial.images import (
     read_image,
     require_own_post,
 )
-from aelev_media_engine.editorial.models import Language, MaterialKind
-from aelev_media_engine.editorial.queues import read_development_queue, read_external_queue
+from aelev_media_engine.editorial.models import Draft, EditorialTag, Language, MaterialKind
 from aelev_media_engine.editorial.review import LanguageReviewState, decide_review, get_review
-from aelev_media_engine.editorial.review_models import ReviewDecision
+from aelev_media_engine.editorial.review_models import ReviewDecision, ReviewStage
 from aelev_media_engine.editorial.service import (
     DraftConflict,
     DraftNotFound,
-    DraftOrigin,
     configure_material,
-    create_draft,
-    edit_draft,
     get_draft,
     get_draft_for_edit,
-    list_drafts,
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
+from aelev_media_engine.editorial_bot.composition import Composition
+from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_button
+from aelev_media_engine.editorial_bot.dialog_views import (
+    LANGUAGE_LABELS,
+    MATERIAL_LABELS,
+    IncomingSection,
+    QueueSection,
+    drafts,
+    home,
+    incoming,
+    plan,
+    queues,
+    reply,
+)
 from aelev_media_engine.editorial_bot.ingress import CommandHandler, TelegramAnswer, TelegramUpdate
-from aelev_media_engine.editorial_bot.intake import list_forwarded_posts, make_forwarded_draft
+from aelev_media_engine.editorial_bot.input_state import (
+    begin_input,
+    clear_input,
+    current_input,
+    lock_editorial_input,
+)
+from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     read_telegram_photo,
     send_private_preview,
 )
+from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.automatic_operator import list_automatic_deliveries
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.external_quota import read_external_quota
+from aelev_media_engine.publication.models import PublicationSelection
 from aelev_media_engine.publication.registry import PublicationConflict
-from aelev_media_engine.publication.schedule import ScheduleNotFound, set_schedule
-from aelev_media_engine.publication.schemas import ScheduleInput, SelectionInput
+from aelev_media_engine.publication.schedule import ScheduleNotFound, read_schedule, set_schedule
+from aelev_media_engine.publication.schemas import PublicationPreview, ScheduleInput, SelectionInput
 from aelev_media_engine.security.access import AuthorizationError, Principal
-from aelev_media_engine.sources.editorial import decide_external_candidate, get_editorial_source
+from aelev_media_engine.sources.editorial import (
+    decide_external_candidate,
+    get_editorial_source,
+    list_editorial_sources,
+)
 from aelev_media_engine.sources.schemas import SourceKind
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -55,109 +80,1074 @@ from aelev_media_engine.sources.service import (
     SourcePermissionDenied,
 )
 
-_HELP = (
-    "Редакция AELEV\n\n"
-    "/drafts [поиск] — черновики\n"
-    "/queues — новости разработки и внешние материалы\n"
-    "/incoming — пересылки и рекомендации\n"
-    "/candidate ID accepted — принять рекомендацию, rejected — отклонить\n"
-    "/new ru Заголовок — собственный пост, текст со следующей строки\n"
-    "/photo ID Версия — подпись к фото для собственного поста\n"
-    "/forward ID ru Заголовок — комментарий к пересылке со следующей строки\n"
-    "/source ID ru Заголовок — комментарий к рекомендации со следующей строки\n"
-    "/review ID — тексты и проверка фактов\n"
-    "/edit ID Версия ru Заголовок — правка текста со следующей строки\n"
-    "/material ID ru — язык статьи или исходного поста\n"
-    "/tags ID Версия #Research #Validation — выбрать теги из реестра\n"
-    "/proof ID — запустить фактчекинг новости разработки\n"
-    "/publish ID [время с часовым поясом] — площадки и согласование выпуска\n"
-    "/targets ID Версия Название | Название — изменить выбор площадок\n"
-    "/schedule ID 2026-12-05T19:00:00+01:00 — время собственного поста\n"
-    "/status ID — результаты отправки"
-)
-_ACTION_LABELS = {
-    "y": "Согласовать тексты",
-    "o": "Согласовать с обоснованием",
-    "n": "Отклонить тексты",
-    "p": "Согласовать выпуск",
+_LANGUAGES = tuple(Language)
+_STATES = {
+    "missing": "текст ещё не готов",
+    "stale": "нужно обновить текст",
+    "pending": "проверяем факты",
+    "optional": "проверка по запросу",
+    "passed": "факты проверены",
+    "warning": "есть замечания",
+    "failed": "факты требуют правки",
 }
-_REASON_PROMPT = "Укажите причину решения в ответ на это сообщение."
-_SCHEDULED_TIME = TypeAdapter(AwareDatetime)
+_BLOCKERS = {
+    "material_language_required": "Укажите язык оригинала.",
+    "choose_destinations": "Пост будет ждать выбора площадок.",
+    "unavailable_platforms": "Пост будет ждать доступных площадок.",
+    "duplicate_destinations": "Выберите разные назначения для публикации.",
+    "review_pending": "Сначала согласуйте тексты.",
+    "expired": "Срок актуальности материала истёк.",
+    "source_unavailable": "Источник сейчас недоступен.",
+    "automatic_route_unavailable": "Пост будет ждать подключения площадки.",
+}
+_WAITING_FOR_ROUTE = {"choose_destinations", "unavailable_platforms", "automatic_route_unavailable"}
+_DELIVERY = {
+    "reserved": "Готовится к отправке",
+    "accepted": "Площадка приняла запрос",
+    "unknown": "Проверяем результат отправки",
+    "published": "Опубликовано",
+    "absent": "Площадка не нашла пост",
+    "queued": "В очереди",
+    "running": "Отправляем",
+    "succeeded": "Проверка завершена",
+    "failed": "Ошибка отправки",
+}
+_IDENTIFIERS = re.compile(r"\b(?:[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{32,64})\b", re.I)
 
 
-def _reply(
-    chat_id: int, text: str, buttons: list[dict[str, JsonValue]] | None = None
-) -> TelegramAnswer:
-    answer: TelegramAnswer = {"method": "sendMessage", "chat_id": chat_id, "text": text}
-    if buttons:
-        answer["reply_markup"] = {"inline_keyboard": [[button] for button in buttons]}
-    return answer
+class _Adapters(TypedDict):
+    automatic_adapter_keys: Set[str]
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter]
 
 
-def _draft_arg(value: str) -> tuple[UUID, str]:
-    draft, _, extra = value.partition(" ")
-    return UUID(draft), extra.strip()
+def _platform_version(preview: PublicationPreview) -> str:
+    return preview.preview_token + ":" + json.dumps(preview.available_platform_names)
 
 
-def _post_arg(value: str) -> tuple[Language, str | None, str]:
-    header, _, text = value.partition("\n")
-    language, _, title = header.partition(" ")
-    return Language(language), title.strip() or None, text.strip()
+def _saved_list(data: JsonValue) -> list[str]:
+    if not isinstance(data, list) or not all(isinstance(value, str) for value in data):
+        raise ValueError("Список устарел")
+    return cast(list[str], data)
 
 
-def _encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+def _parts(text: str, limit: int = 3200) -> list[str]:
+    pages = []
+    while len(text) > limit:
+        end = text.rfind("\n", limit // 2, limit)
+        if end < 0:
+            end = limit
+        pages.append(text[:end])
+        text = text[end:].lstrip("\n")
+    return [*pages, text]
 
 
-def _callback(
-    secret: bytes, actor_id: UUID, operation: str, draft_id: UUID, page: int, version: str
-) -> str:
-    reference = f"{operation}.{_encode(draft_id.bytes)}.{page}"
-    proof = hmac.digest(secret, f"{actor_id}:{reference}:{version}".encode(), "sha256")
-    return f"{reference}.{_encode(proof[:12])}"
-
-
-def _pieces(text: str, size: int = 3100) -> list[str]:
-    return [text[start : start + size] for start in range(0, len(text), size)] or [""]
-
-
-def _button(text: str, callback: str) -> dict[str, JsonValue]:
-    return {"text": text, "callback_data": callback}
-
-
-def _page_reply(
-    chat_id: int,
-    *,
-    heading: str,
-    pages: list[str],
-    page: int,
-    navigate: str,
-    actions: tuple[str, ...],
-    secret: bytes,
-    actor_id: UUID,
-    draft_id: UUID,
-    version: str,
-) -> TelegramAnswer:
-    if not 0 <= page < len(pages):
-        return _reply(chat_id, "Эта страница недоступна. Откройте предпросмотр ещё раз.")
-    buttons = []
-    if page > 0:
-        buttons.append(
-            _button("Назад", _callback(secret, actor_id, navigate, draft_id, page - 1, version))
+class _Dialog:
+    def __init__(
+        self,
+        session: AsyncSession,
+        principal: Principal,
+        update_id: int,
+        *,
+        secret: bytes,
+        automatic_adapter_keys: Set[str],
+        automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
+        image_storage: ImageStorage | None,
+        bot_token: SecretStr | None,
+    ) -> None:
+        if principal.telegram_user_id is None:
+            raise AuthorizationError("Для работы нужен личный чат редактора")
+        self.session = session
+        self.principal = principal
+        self.chat_id = principal.telegram_user_id
+        self.update_id = update_id
+        self.secret = secret
+        self.image_storage = image_storage
+        self.bot_token = bot_token
+        self.adapters: _Adapters = {
+            "automatic_adapter_keys": automatic_adapter_keys,
+            "automatic_adapters": automatic_adapters,
+        }
+        self.now = utc_now()
+        self.composition = Composition(
+            session,
+            principal,
+            secret=secret,
+            update_id=update_id,
+            now=self.now,
+            image_storage=image_storage,
+            bot_token=bot_token,
         )
-    if page + 1 < len(pages):
-        buttons.append(
-            _button("Далее", _callback(secret, actor_id, navigate, draft_id, page + 1, version))
+
+    def button(
+        self,
+        label: str,
+        operation: str,
+        target: UUID | None = None,
+        position: int = 0,
+        *,
+        version: str = "navigation",
+    ) -> dict[str, JsonValue]:
+        return dialog_button(
+            self.secret,
+            self.principal.actor_id,
+            label,
+            operation,
+            target,
+            position,
+            version=version,
         )
-    else:
-        buttons.extend(
-            _button(
-                _ACTION_LABELS[action.partition("-")[0]],
-                _callback(secret, actor_id, action, draft_id, page, version),
+
+    def verifies(self, action: DialogAction, supplied: str, version: str = "navigation") -> bool:
+        return action.verifies(supplied, self.secret, self.principal.actor_id, version)
+
+    def message(
+        self, text: str, *rows: list[dict[str, JsonValue]], draft: UUID | None = None
+    ) -> TelegramAnswer:
+        navigation = [self.button("В меню", "home")]
+        if draft is not None:
+            navigation.insert(0, self.button("Открыть черновик", "draft", draft))
+        return reply(self.chat_id, text, [*rows, navigation])
+
+    def stale(self, draft: UUID | None = None) -> TelegramAnswer:
+        return self.message("Кнопка устарела. Откройте актуальную карточку.", draft=draft)
+
+    async def begin(self, action: str, **data: JsonValue) -> UUID:
+        return await begin_input(
+            self.session,
+            self.principal.actor_id,
+            action,
+            {**data, "after": self.update_id},
+            now=self.now,
+        )
+
+    async def clear(self) -> None:
+        await clear_input(self.session, self.principal.actor_id)
+
+    async def preview(self, draft_id: UUID) -> PublicationPreview:
+        return await get_preview(self.session, self.principal, draft_id, **self.adapters)
+
+    async def draft_card(self, draft_id: UUID, notice: str | None = None) -> TelegramAnswer:
+        snapshot = await get_review(self.session, self.principal, draft_id)
+        draft = snapshot.draft
+        original = snapshot.languages[draft.language].revision
+        title = original.title if original is not None else None
+        kind = MATERIAL_LABELS[draft.kind]
+        statuses = "\n".join(
+            f"{LANGUAGE_LABELS[language]} · {_STATES[item.state.value]}"
+            for language, item in snapshot.languages.items()
+        )
+        rows = [
+            [
+                self.button("Тексты и факты", "reviews", draft_id),
+                self.button("Изменить текст", "edit", draft_id),
+            ],
+            [self.button("Теги", "tags", draft_id)],
+            [
+                self.button("Подготовить выпуск", "release", draft_id),
+                self.button("Статус отправки", "status", draft_id),
+            ],
+        ]
+        if draft.kind == MaterialKind.OWN:
+            rows[1].append(self.button("Фото", "photo", draft_id))
+        elif draft.kind == MaterialKind.EXTERNAL:
+            rows[1].append(self.button("Язык и ссылка", "material", draft_id))
+        elif draft.kind == MaterialKind.DEVELOPMENT:
+            rows[1].append(self.button("Проверить факты", "proof", draft_id))
+        rows.append([self.button("К черновикам", "drafts")])
+        heading = f"{title or 'Черновик без заголовка'}\n{kind}\n\n{statuses}"
+        return self.message(f"{notice}\n\n{heading}" if notice else heading, *rows)
+
+    def pages(
+        self,
+        draft_id: UUID,
+        heading: str,
+        text: str,
+        *,
+        page: int,
+        operation: str,
+        version: str,
+        actions: list[dict[str, JsonValue]],
+        tools: list[dict[str, JsonValue]] | None = None,
+    ) -> TelegramAnswer:
+        pages = _parts(text)
+        if not 0 <= page < len(pages):
+            return self.stale(draft_id)
+        rows = []
+        navigation = []
+        if page:
+            navigation.append(self.button("Назад", operation, draft_id, page - 1, version=version))
+        if page + 1 < len(pages):
+            navigation.append(self.button("Далее", operation, draft_id, page + 1, version=version))
+        if navigation:
+            rows.append(navigation)
+        if tools:
+            rows.append(tools)
+        if page + 1 == len(pages):
+            rows.extend([action] for action in actions)
+        progress = f" · {page + 1} из {len(pages)}" if len(pages) > 1 else ""
+        return self.message(f"{heading}{progress}\n\n{pages[page]}", *rows, draft=draft_id)
+
+    async def review_card(
+        self, draft_id: UUID, *, action: DialogAction | None = None, supplied: str = ""
+    ) -> TelegramAnswer:
+        snapshot = await get_review(self.session, self.principal, draft_id)
+        version = snapshot.review_token
+        page = action.position if action else 0
+        if action and not self.verifies(action, supplied, version):
+            return self.stale(draft_id)
+        original = snapshot.stage == ReviewStage.ORIGINAL
+        sections = []
+        for language, item in snapshot.languages.items():
+            if original and language != snapshot.draft.language:
+                continue
+            section = [f"{LANGUAGE_LABELS[language]} · {_STATES[item.state.value]}"]
+            if item.revision is not None:
+                section.extend([item.revision.title or "", item.revision.text])
+            if item.report is not None:
+                for finding in item.report.findings:
+                    sources = "\n".join(finding["evidence_urls"])
+                    section.append(
+                        f"{finding['assertion']} · {_STATES.get(finding['verdict'], 'Проверка')}"
+                        f"\n{finding['note']}\n{sources}".strip()
+                    )
+            sections.append("\n".join(part for part in section if part))
+        states = (
+            {snapshot.languages[snapshot.draft.language].state}
+            if original
+            else {item.state for item in snapshot.languages.values()}
+        )
+        actions = []
+        can_confirm = not states & {
+            LanguageReviewState.MISSING,
+            LanguageReviewState.STALE,
+            LanguageReviewState.PENDING,
+            LanguageReviewState.FAILED,
+        }
+        if (
+            snapshot.draft.kind == MaterialKind.EXTERNAL
+            and snapshot.draft.material_language is None
+        ):
+            can_confirm = False
+            actions.append(self.button("Указать язык оригинала", "material", draft_id))
+        if can_confirm:
+            warning = LanguageReviewState.WARNING in states
+            label = (
+                "Утвердить с обоснованием"
+                if warning
+                else ("Утвердить оригинал" if original else "Утвердить тексты")
             )
-            for action in actions
+            actions.append(
+                self.button(label, "warn" if warning else "accept", draft_id, version=version)
+            )
+        actions.append(self.button("Вернуть на доработку", "reject", draft_id, version=version))
+        return self.pages(
+            draft_id,
+            "Оригинал и проверка фактов" if original else "Тексты и факты",
+            "\n\n".join(sections),
+            page=page,
+            operation="review",
+            version=version,
+            actions=actions,
         )
-    return _reply(chat_id, f"{heading}\nСтраница {page + 1}/{len(pages)}\n\n{pages[page]}", buttons)
+
+    async def publication_card(
+        self,
+        draft_id: UUID,
+        *,
+        action: DialogAction | None = None,
+        supplied: str = "",
+        scheduled: datetime | None = None,
+        state: EditorialBotInput | None = None,
+    ) -> TelegramAnswer:
+        preview = await self.preview(draft_id)
+        review = await get_review(self.session, self.principal, draft_id)
+        version = preview.preview_token
+        if state is not None:
+            if state.data.get("preview") != version:
+                return self.stale(draft_id)
+            version = f"{version}:{state.id}"
+        page = action.position if action else 0
+        if action and not self.verifies(action, supplied, version):
+            return self.stale(draft_id)
+        selected = ", ".join(preview.selected_platform_names) or "площадки ещё не выбраны"
+        sections = [f"Площадки · {selected}"]
+        sections.extend(
+            f"{target.platform_name} · {LANGUAGE_LABELS[target.language]}\n{target.url}"
+            for target in preview.targets
+        )
+        if preview.source:
+            sections.append(f"Оригинал · {preview.source.url}")
+        if preview.tags:
+            sections.append(" ".join(preview.tags))
+        image_visible = preview.image is None or (
+            self.image_storage is not None and self.bot_token is not None
+        )
+        if preview.image is not None:
+            if action is None and self.image_storage is not None and self.bot_token is not None:
+                image = await get_draft_image(self.session, draft_id)
+                if image is None or image.id != preview.image.id:
+                    return self.stale(draft_id)
+                content = await read_image(self.image_storage, image)
+                await send_private_preview(self.bot_token, self.chat_id, content, image.media_type)
+            sections.append("Фото в чате." if image_visible else "Фото пока недоступно.")
+        if scheduled is not None:
+            zone = await self.zone()
+            sections.append(f"Выпуск · {scheduled.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})")
+        elif preview.approval is not None and preview.approval.current:
+            sections.append("Пост уже в очереди. Время и результат доступны в статусе отправки.")
+        elif review.draft.kind == MaterialKind.OWN:
+            sections.append("Выпуск · при первой возможности")
+        if preview.blocker is not None:
+            sections.append(_BLOCKERS[preview.blocker])
+        ready = review.decision is not None and review.decision.decision == ReviewDecision.ACCEPTED
+        if not ready and preview.blocker != "review_pending":
+            sections.append("Сначала согласуйте тексты.")
+        sections.extend(
+            f"{LANGUAGE_LABELS[language]}\n{item.title or ''}\n{item.text or ''}"
+            for language, item in preview.languages.items()
+        )
+        tools = [self.button("Выбрать площадки", "targets", draft_id)]
+        if preview.approval is not None and preview.approval.current:
+            tools.append(self.button("Статус отправки", "status", draft_id))
+        elif review.draft.kind == MaterialKind.OWN:
+            tools.append(self.button("Выбрать время", "time", draft_id))
+        actions = []
+        if not ready:
+            actions.append(self.button("Тексты и факты", "reviews", draft_id))
+        elif (
+            (preview.approval is None or not preview.approval.current)
+            and image_visible
+            and (preview.blocker is None or preview.blocker in _WAITING_FOR_ROUTE)
+        ):
+            actions.append(
+                self.button(
+                    "Согласовать выпуск", "aps" if state else "approve", draft_id, version=version
+                )
+            )
+        return self.pages(
+            draft_id,
+            "Предпросмотр выпуска",
+            "\n\n".join(sections),
+            page=page,
+            operation="pvts" if state else "preview",
+            version=version,
+            actions=actions,
+            tools=tools,
+        )
+
+    async def platforms(
+        self, draft_id: UUID, page: int, *, action: DialogAction | None = None, supplied: str = ""
+    ) -> TelegramAnswer:
+        preview = await self.preview(draft_id)
+        version = _platform_version(preview)
+        if action and not self.verifies(action, supplied, version):
+            return self.stale(draft_id)
+        options = preview.available_platform_names
+        start = page * 6
+        if start and start >= len(options):
+            return self.stale(draft_id)
+        rows = [
+            [
+                self.button(
+                    ("✓ " if name in preview.selected_platform_names else "") + name,
+                    "toggle",
+                    draft_id,
+                    index,
+                    version=version,
+                )
+            ]
+            for index, name in enumerate(options[start : start + 6], start=start)
+        ]
+        nav = []
+        if page:
+            nav.append(self.button("Назад", "targets", draft_id, page - 1))
+        if start + 6 < len(options):
+            nav.append(self.button("Далее", "targets", draft_id, page + 1))
+        if nav:
+            rows.append(nav)
+        rows.append([self.button("К предпросмотру", "release", draft_id)])
+        return self.message(
+            "Площадки выпуска\nНажмите название, чтобы изменить выбор."
+            if options
+            else "Площадки ещё не подключены. Пост можно поставить в очередь.",
+            *rows,
+            draft=draft_id,
+        )
+
+    async def tags(
+        self, draft_id: UUID, page: int = 0, chosen: list[str] | None = None
+    ) -> TelegramAnswer:
+        draft = await get_draft(self.session, self.principal, draft_id)
+        selected = draft.tags if chosen is None else chosen
+        tags = list(
+            await self.session.scalars(select(EditorialTag).order_by(EditorialTag.name_key))
+        )
+        visible = tags[page * 6 : page * 6 + 6]
+        flow = await self.begin(
+            "tag_selection",
+            draft=str(draft.id),
+            version=draft.version,
+            page=page,
+            chosen=list(selected),
+            options=[tag.name for tag in visible],
+        )
+        buttons = [
+            [
+                self.button(
+                    ("✓ " if tag.name in selected else "") + tag.name,
+                    "tagpick",
+                    flow,
+                    index,
+                    version=str(flow),
+                )
+            ]
+            for index, tag in enumerate(visible)
+        ]
+        nav = []
+        if page:
+            nav.append(self.button("Назад", "tagpage", flow, page - 1, version=str(flow)))
+        if (page + 1) * 6 < len(tags):
+            nav.append(self.button("Далее", "tagpage", flow, page + 1, version=str(flow)))
+        if nav:
+            buttons.append(nav)
+        if len(selected) in (0, 2, 3):
+            buttons.append([self.button("Сохранить теги", "tagsave", flow, version=str(flow))])
+        return self.message(
+            "Теги поста\nВыберите два или три тега. Нажмите выбранный тег, чтобы снять его.\n"
+            + ("Выбрано · " + " ".join(selected) if selected else "Теги пока не выбраны."),
+            *buttons,
+            draft=draft_id,
+        )
+
+    async def zone(self) -> ZoneInfo:
+        quota = await read_external_quota(self.session, self.principal)
+        return ZoneInfo(quota.timezone)
+
+    async def time_entry(self, draft_id: UUID, *, reschedule: bool = False) -> TelegramAnswer:
+        draft = await get_draft(self.session, self.principal, draft_id)
+        if draft.kind != MaterialKind.OWN:
+            return self.message("Этот материал выходит по правилам своей очереди.", draft=draft_id)
+        preview = await self.preview(draft_id)
+        if reschedule and (preview.approval is None or not preview.approval.current):
+            return self.message("Сначала согласуйте выпуск.", draft=draft_id)
+        zone = await self.zone()
+        await self.begin(
+            "time_entry",
+            draft=str(draft_id),
+            preview=preview.preview_token,
+            reschedule=reschedule,
+        )
+        example = self.now.astimezone(zone).strftime("%d.%m.%Y")
+        return self.message(
+            f"Когда выпустить пост?\nОтправьте дату и время. Например, {example} 19:30.\n"
+            f"Часовой пояс редакции · {zone.key}.",
+            [self.button("Отмена", "cancel")],
+            draft=draft_id,
+        )
+
+    async def status(self, draft_id: UUID) -> TelegramAnswer:
+        entries = await list_automatic_deliveries(self.session, self.principal, draft_id)
+        lines = [
+            f"{entry.destination_url}\n"
+            f"{_DELIVERY.get(entry.attempt_state or entry.job_state or '', 'Готовится к выпуску')}"
+            for entry in entries
+        ]
+        try:
+            schedule = await read_schedule(self.session, self.principal, draft_id, **self.adapters)
+        except ScheduleNotFound:
+            schedule = None
+        buttons: list[list[dict[str, JsonValue]]] = [
+            [cast(dict[str, JsonValue], {"text": "Открыть пост", "url": item.provider_reference})]
+            for item in entries
+            if item.attempt_state == "published"
+            and item.provider_reference is not None
+            and item.provider_reference.startswith("https://")
+        ][:5]
+        if schedule is not None:
+            if schedule.scheduled_at is not None:
+                local = schedule.scheduled_at.astimezone(await self.zone())
+                lines.insert(0, f"Запланировано · {local:%d.%m.%Y в %H:%M}")
+            if (await get_draft(self.session, self.principal, draft_id)).kind == MaterialKind.OWN:
+                buttons.append([self.button("Изменить время", "reschedule", draft_id)])
+        return self.message(
+            "Статус отправки\n\n" + ("\n\n".join(lines)[:3200] or "Отправка ещё не началась."),
+            *buttons,
+            draft=draft_id,
+        )
+
+    async def source_card(self, target: UUID, *, forwarded: bool) -> TelegramAnswer:
+        if forwarded:
+            post = await self.session.get(ForwardedPost, target)
+            if post is None or post.owner_id != self.principal.actor_id:
+                return self.message("Пересылка больше недоступна.")
+            rows = [[self.button("Добавить комментарий", "commentf", target)]]
+            label, url = post.source_name or "Пересылка", post.url
+            back = "forwards"
+        else:
+            item = await get_editorial_source(self.session, target)
+            if item.kind is not SourceKind.EXTERNAL:
+                return self.message("Откройте новости AELEV в медиаплане.")
+            label, url = item.source_name, item.url
+            candidates = await list_editorial_sources(
+                self.session,
+                limit=1,
+                kind=SourceKind.EXTERNAL,
+                revision_id=target,
+            )
+            if not candidates and not await list_editorial_sources(
+                self.session,
+                limit=1,
+                kind=SourceKind.EXTERNAL,
+                revision_id=target,
+                view="manual",
+            ):
+                return self.message("Материал больше недоступен во входящих.")
+            back = "incoming" if candidates else "manual"
+            candidate = candidates[0] if candidates else None
+            if candidate is not None and candidate.selection_reason:
+                label += "\n\n" + candidate.selection_reason
+            if candidate is not None and candidate.candidate_status == "pending":
+                rows = [
+                    [
+                        self.button("Взять в работу", "take", target),
+                        self.button("Отклонить", "skip", target),
+                    ]
+                ]
+            else:
+                rows = [[self.button("Написать комментарий", "comments", target)]]
+        if url:
+            rows.insert(0, [{"text": "Открыть оригинал", "url": url}])
+        rows.append([self.button("К входящим", back)])
+        return self.message(label, *rows)
+
+    async def decide(
+        self, draft_id: UUID, version: str, *, reject: bool, reason: str | None
+    ) -> TelegramAnswer:
+        snapshot = await get_review(self.session, self.principal, draft_id)
+        if version != snapshot.review_token:
+            return self.stale(draft_id)
+        await decide_review(
+            self.session,
+            self.principal,
+            draft_id,
+            expected_version=snapshot.draft.version,
+            expected_review_token=version,
+            decision=ReviewDecision.REJECTED if reject else ReviewDecision.ACCEPTED,
+            reason=reason,
+        )
+        await self.clear()
+        if reject:
+            notice = "Текст возвращён на доработку."
+        elif snapshot.stage == ReviewStage.ORIGINAL:
+            notice = "Оригинал утверждён. Готовим языковые версии."
+        else:
+            notice = "Тексты утверждены. Можно подготовить выпуск."
+        return await self.draft_card(draft_id, notice)
+
+    async def material(self, draft_id: UUID) -> TelegramAnswer:
+        draft = await get_draft(self.session, self.principal, draft_id)
+        if draft.kind != MaterialKind.EXTERNAL:
+            return self.stale(draft_id)
+        material_names = {"en": "Английский", "ru": "Русский", "sr": "Сербский"}
+        current = draft.material_language.value if draft.material_language is not None else ""
+        rows = [
+            [
+                self.button(
+                    ("✓ " if current == name else "") + material_names[name],
+                    "matlang",
+                    draft_id,
+                    index,
+                    version=str(draft.version),
+                )
+            ]
+            for index, name in enumerate(material_names)
+        ]
+        rows.append([self.button("Указать ссылку на статью", "article", draft_id)])
+        return self.message(
+            "Язык оригинала\nВыберите язык материала, на который ведёт пост.",
+            *rows,
+            draft=draft_id,
+        )
+
+    async def set_material(
+        self, draft_id: UUID, version: int, *, language: str | None, link: str | None
+    ) -> None:
+        data = MaterialInput.model_validate({"material_language": language, "article_url": link})
+        await configure_material(
+            self.session,
+            self.principal,
+            draft_id,
+            expected_version=version,
+            material=data.material(),
+        )
+
+    async def callback(self, supplied: str) -> TelegramAnswer:
+        try:
+            action = DialogAction.parse(supplied)
+        except ValueError:
+            return self.stale()
+        name, target, page = action.operation, action.target, action.position
+        if name.startswith("ct") or name in {
+            "tagpick",
+            "tagpage",
+            "tagsave",
+            "saveinput",
+            "confirmtime",
+            "searchpage",
+        }:
+            return await self.input_callback(action, supplied)
+        if target is not None and name in {
+            "review",
+            "accept",
+            "warn",
+            "reject",
+            "preview",
+            "pvts",
+            "approve",
+            "aps",
+            "toggle",
+            "matlang",
+            "editlang",
+        }:
+            return await self.draft_callback(action, supplied)
+        if not self.verifies(action, supplied):
+            return self.stale()
+        await self.clear()
+        if name in {"home", "cancel"}:
+            return home(self.chat_id, self.button)
+        if name == "new":
+            return await self.composition.start("own")
+        if name == "drafts":
+            return await drafts(self.session, self.principal, page=page, button=self.button)
+        if name == "search":
+            await self.begin("search_entry")
+            return self.message(
+                "Напишите слово или часть заголовка.", [self.button("Отмена", "cancel")]
+            )
+        if name == "plan":
+            return await plan(
+                self.session, self.principal, page=page, button=self.button, **self.adapters
+            )
+        if name in {"incoming", "forwards", "manual"}:
+            return await incoming(
+                self.session,
+                self.principal,
+                section=cast(IncomingSection, name),
+                page=page,
+                button=self.button,
+            )
+        if name in {"dev", "ext"}:
+            return await queues(
+                self.session,
+                self.principal,
+                section=cast(QueueSection, name),
+                page=page,
+                button=self.button,
+            )
+        if target is None:
+            return self.stale()
+        if name == "draft":
+            return await self.draft_card(target)
+        if name in {"candidate", "forward"}:
+            return await self.source_card(target, forwarded=name == "forward")
+        if name in {"take", "skip"}:
+            await decide_external_candidate(
+                self.session, self.principal, target, "accepted" if name == "take" else "rejected"
+            )
+            if name == "take":
+                return self.message(
+                    "Материал взят в работу.",
+                    [self.button("Написать комментарий", "comments", target)],
+                )
+            return self.message("Материал отклонён.", [self.button("К входящим", "incoming")])
+        if name in {"commentf", "comments"}:
+            return await self.composition.start(
+                "forward" if name == "commentf" else "external", target
+            )
+        if name == "reviews":
+            return await self.review_card(target)
+        if name == "release":
+            return await self.publication_card(target)
+        if name == "targets":
+            return await self.platforms(target, page)
+        if name == "status":
+            return await self.status(target)
+        if name in {"time", "reschedule"}:
+            return await self.time_entry(target, reschedule=name == "reschedule")
+        if name == "tags":
+            return await self.tags(target)
+        if name == "material":
+            return await self.material(target)
+        if name == "proof":
+            state = await request_development_fact_check(self.session, self.principal, target)
+            notice = (
+                "Проверка фактов поставлена в очередь."
+                if state == "queued"
+                else "Факты уже проверены."
+            )
+            return await self.draft_card(target, notice)
+        return await self.start_draft_input(name, target)
+
+    async def start_draft_input(self, name: str, draft_id: UUID) -> TelegramAnswer:
+        draft = await get_draft(self.session, self.principal, draft_id)
+        if name == "edit":
+            snapshot = await get_review(self.session, self.principal, draft_id)
+            rows = [
+                [
+                    self.button(
+                        LANGUAGE_LABELS[language],
+                        "editlang",
+                        draft_id,
+                        index,
+                        version=str(draft.version),
+                    )
+                ]
+                for index, language in enumerate(_LANGUAGES)
+                if language in snapshot.languages
+            ]
+            return self.message("Какой текст изменить?", *rows, draft=draft_id)
+        if name == "photo" and draft.kind == MaterialKind.OWN:
+            await self.begin("photo_entry", draft=str(draft_id), version=draft.version)
+            return self.message(
+                "Пришлите фото в формате JPEG или PNG.", [self.button("Отмена", "cancel")]
+            )
+        if name == "article" and draft.kind == MaterialKind.EXTERNAL:
+            await self.begin("article_entry", draft=str(draft_id), version=draft.version)
+            return self.message("Отправьте ссылку на статью.", [self.button("Отмена", "cancel")])
+        return self.stale(draft_id)
+
+    async def draft_callback(self, action: DialogAction, supplied: str) -> TelegramAnswer:
+        name, target, position = action.operation, action.target, action.position
+        assert target is not None
+        if name == "review":
+            return await self.review_card(target, action=action, supplied=supplied)
+        if name in {"accept", "warn", "reject"}:
+            snapshot = await get_review(self.session, self.principal, target)
+            version = snapshot.review_token
+            if not self.verifies(action, supplied, version):
+                return self.stale(target)
+            if name == "accept":
+                return await self.decide(target, version, reject=False, reason=None)
+            await self.begin("reason", draft=str(target), review=version, reject=name == "reject")
+            return self.message(
+                "Напишите причину решения.", [self.button("Отмена", "cancel")], draft=target
+            )
+        if name in {"matlang", "editlang"}:
+            draft = await get_draft(self.session, self.principal, target)
+            if not self.verifies(action, supplied, str(draft.version)):
+                return self.stale(target)
+            if name == "editlang":
+                if position >= len(_LANGUAGES):
+                    return self.stale(target)
+                return await self.composition.start(
+                    "edit", target, _LANGUAGES[position], draft.version
+                )
+            if position >= 3 or draft.kind != MaterialKind.EXTERNAL:
+                return self.stale(target)
+            await self.set_material(
+                target, draft.version, language=("en", "ru", "sr")[position], link=draft.article_url
+            )
+            return await self.material(target)
+
+        preview = await self.preview(target)
+        if name == "toggle":
+            if not self.verifies(action, supplied, _platform_version(preview)):
+                return self.stale(target)
+            if position >= len(preview.available_platform_names):
+                return self.stale(target)
+            names = set(preview.selected_platform_names)
+            selected = preview.available_platform_names[position]
+            if selected in names:
+                names.remove(selected)
+            else:
+                names.add(selected)
+            current = await self.session.get(PublicationSelection, target, populate_existing=True)
+            overrides = current.automatic_routes if current is not None else {}
+            routes = {
+                option.destination_id: option.route_id
+                for option in preview.available_automatic_routes
+                if option.platform_name in names
+                and overrides.get(str(option.destination_id)) == str(option.route_id)
+            }
+            await set_selection(
+                self.session,
+                self.principal,
+                target,
+                SelectionInput(
+                    expected_version=preview.selection_version,
+                    platform_names=frozenset(names),
+                    automatic_routes=routes,
+                ),
+                **self.adapters,
+            )
+            return await self.platforms(target, position // 6)
+        state = None
+        scheduled = None
+        version = preview.preview_token
+        if name in {"pvts", "aps"}:
+            state = await current_input(self.session, self.principal.actor_id, now=self.now)
+            if (
+                state is None
+                or state.action != "scheduled_preview"
+                or state.data.get("draft") != str(target)
+                or state.data.get("preview") != version
+            ):
+                return self.stale(target)
+            scheduled = datetime.fromisoformat(str(state.data["scheduled"]))
+            version = f"{version}:{state.id}"
+        if not self.verifies(action, supplied, version):
+            return self.stale(target)
+        if name in {"preview", "pvts"}:
+            return await self.publication_card(
+                target, action=action, supplied=supplied, scheduled=scheduled, state=state
+            )
+        await approve(
+            self.session,
+            self.principal,
+            target,
+            expected_preview_token=preview.preview_token,
+            scheduled_at=scheduled,
+            **self.adapters,
+        )
+        await self.clear()
+        notice = _BLOCKERS.get(preview.blocker, "") if preview.blocker else ""
+        return await self.draft_card(target, "Пост в очереди." + (" " + notice if notice else ""))
+
+    async def input_callback(self, action: DialogAction, supplied: str) -> TelegramAnswer:
+        state = await current_input(self.session, self.principal.actor_id, now=self.now)
+        if (
+            state is None
+            or action.target != state.id
+            or not self.verifies(action, supplied, str(state.id))
+        ):
+            return self.stale()
+        name = action.operation
+        if state.action.startswith("compose_"):
+            if not name.startswith("ct"):
+                return self.stale()
+            result = await self.composition.callback(state, action, supplied)
+            return (
+                await self.draft_card(result.id, "Черновик сохранён.")
+                if isinstance(result, Draft)
+                else result
+            )
+        if state.action == "search_results" and name == "searchpage":
+            return await self.search_results(state, action.position)
+        if "draft" not in state.data:
+            return self.stale()
+        draft_id = UUID(str(state.data["draft"]))
+        if state.action == "tag_selection" and name in {"tagpick", "tagpage", "tagsave"}:
+            draft = await get_draft(self.session, self.principal, draft_id)
+            if draft.version != state.data["version"]:
+                return self.stale(draft_id)
+            chosen = _saved_list(state.data["chosen"]).copy()
+            page = int(str(state.data["page"]))
+            if name == "tagpick":
+                options = _saved_list(state.data["options"])
+                if action.position >= len(options):
+                    return self.stale(draft_id)
+                tag = options[action.position]
+                if tag in chosen:
+                    chosen.remove(tag)
+                elif len(chosen) < 3:
+                    chosen.append(tag)
+                return await self.tags(draft_id, page, chosen)
+            if name == "tagpage":
+                return await self.tags(draft_id, action.position, chosen)
+            await set_draft_tags(
+                self.session,
+                self.principal,
+                draft_id,
+                TagSelection(version=draft.version, tags=chosen),
+            )
+            await self.clear()
+            return await self.draft_card(draft_id, "Теги сохранены.")
+        if name == "saveinput":
+            return await self.save_input(state, draft_id)
+        if name == "confirmtime" and state.action == "confirm_time":
+            preview = await self.preview(draft_id)
+            if (
+                state.data["preview"] != preview.preview_token
+                or preview.approval is None
+                or not preview.approval.current
+            ):
+                return self.stale(draft_id)
+            await set_schedule(
+                self.session,
+                self.principal,
+                draft_id,
+                ScheduleInput(
+                    approval_id=preview.approval.id,
+                    scheduled_at=datetime.fromisoformat(str(state.data["scheduled"])),
+                ),
+                **self.adapters,
+            )
+            await self.clear()
+            return await self.draft_card(draft_id, "Время выпуска сохранено.")
+        return self.stale(draft_id)
+
+    async def save_input(self, state: EditorialBotInput, draft_id: UUID) -> TelegramAnswer:
+        if state.action == "reason":
+            return await self.decide(
+                draft_id,
+                str(state.data["review"]),
+                reject=state.data["reject"] is True,
+                reason=str(state.data["value"]),
+            )
+        if state.action == "article_entry":
+            draft = await get_draft(self.session, self.principal, draft_id)
+            await self.set_material(
+                draft_id,
+                int(str(state.data["version"])),
+                language=draft.material_language.value if draft.material_language else None,
+                link=str(state.data["value"]),
+            )
+            await self.clear()
+            return await self.material(draft_id)
+        if state.action != "photo_entry":
+            return self.stale(draft_id)
+        if self.bot_token is None or self.image_storage is None:
+            return self.message("Хранилище фото сейчас недоступно.", draft=draft_id)
+        draft = await get_draft_for_edit(self.session, self.principal, draft_id)
+        require_own_post(draft)
+        if draft.version != state.data["version"]:
+            return self.stale(draft_id)
+        content, media_type = await read_telegram_photo(self.bot_token, str(state.data["value"]))
+        await attach_image(
+            self.session,
+            self.image_storage,
+            draft,
+            version=draft.version,
+            actor_id=self.principal.actor_id,
+            content=content,
+            media_type=media_type,
+        )
+        await self.clear()
+        return await self.draft_card(draft_id, "Фото сохранено.")
+
+    async def receive(self, text: str | None, photo_id: str | None) -> TelegramAnswer:
+        text = text.strip() if text else None
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text and photo_id is None else ""
+        if command in {
+            "/start",
+            "/help",
+            "/menu",
+            "/cancel",
+            "/new",
+            "/drafts",
+            "/incoming",
+            "/plan",
+            "/queues",
+        }:
+            await self.clear()
+            if command == "/new":
+                return await self.composition.start("own")
+            if command == "/drafts":
+                return await drafts(self.session, self.principal, page=0, button=self.button)
+            if command == "/incoming":
+                return await incoming(
+                    self.session, self.principal, section="incoming", page=0, button=self.button
+                )
+            if command in {"/plan", "/queues"}:
+                return await plan(
+                    self.session, self.principal, page=0, button=self.button, **self.adapters
+                )
+            return home(self.chat_id, self.button)
+
+        state = await current_input(self.session, self.principal.actor_id, now=self.now)
+        if state is None:
+            return home(self.chat_id, self.button)
+        if self.update_id <= int(str(state.data.get("after", 0))):
+            return self.message("Это сообщение относится к предыдущему шагу.")
+        if state.action.startswith("compose_"):
+            return await self.composition.receive(state, text, photo_id)
+        if state.action in {"search_entry", "search_results"}:
+            if text is None or len(text) > 120:
+                return self.message("Введите часть заголовка до 120 символов.")
+            await self.begin("search_results", query=text)
+            search = await current_input(self.session, self.principal.actor_id, now=self.now)
+            assert search is not None
+            return await self.search_results(search, 0)
+        if "draft" not in state.data:
+            return self.stale()
+        target = UUID(str(state.data["draft"]))
+        if state.action == "time_entry" and text:
+            return await self.receive_time(state, target, text)
+        if state.action == "photo_entry" and photo_id:
+            value = photo_id
+            prompt = "Сохранить присланное фото?"
+        elif state.action in {"reason", "article_entry"} and text:
+            value = text
+            prompt = "Сохранить этот ответ?\n\n" + text[:2400]
+        else:
+            return self.message(
+                "Продолжите кнопками на предыдущем экране или вернитесь в меню.",
+                [self.button("Отмена", "cancel")],
+                draft=target,
+            )
+        flow = await self.begin(state.action, **{**state.data, "value": value})
+        return self.message(
+            prompt,
+            [
+                self.button("Сохранить", "saveinput", flow, version=str(flow)),
+                self.button("Отмена", "cancel"),
+            ],
+        )
+
+    async def search_results(self, state: EditorialBotInput, page: int) -> TelegramAnswer:
+        def search_button(
+            label: str, operation: str, target: UUID | None, position: int
+        ) -> dict[str, JsonValue]:
+            if operation == "searchpage":
+                return self.button(label, operation, state.id, position, version=str(state.id))
+            return self.button(label, operation, target, position)
+
+        return await drafts(
+            self.session,
+            self.principal,
+            page=page,
+            button=search_button,
+            search=str(state.data["query"]),
+        )
+
+    async def receive_time(
+        self, state: EditorialBotInput, draft_id: UUID, text: str
+    ) -> TelegramAnswer:
+        zone = await self.zone()
+        try:
+            local = datetime.strptime(text, "%d.%m.%Y %H:%M")
+        except ValueError:
+            return self.message(
+                "Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ.",
+                [self.button("Отмена", "cancel")],
+            )
+        first = local.replace(tzinfo=zone, fold=0)
+        second = local.replace(tzinfo=zone, fold=1)
+        if first.utcoffset() != second.utcoffset():
+            return self.message(
+                "Выберите другое время. В этот час меняется часовой пояс.",
+                [self.button("Отмена", "cancel")],
+            )
+        moment = first.astimezone(UTC)
+        if moment <= self.now:
+            return self.message(
+                "Это время прошло. Введите дату и время в будущем.",
+                [self.button("Отмена", "cancel")],
+            )
+        if state.data.get("reschedule"):
+            flow = await self.begin(
+                "confirm_time", **{**state.data, "scheduled": moment.isoformat()}
+            )
+            return self.message(
+                f"Перенести выпуск на {first:%d.%m.%Y в %H:%M} ({zone.key})?",
+                [
+                    self.button("Подтвердить время", "confirmtime", flow, version=str(flow)),
+                    self.button("Отмена", "cancel"),
+                ],
+            )
+        await self.begin("scheduled_preview", **{**state.data, "scheduled": moment.isoformat()})
+        current = await current_input(self.session, self.principal.actor_id, now=self.now)
+        return await self.publication_card(draft_id, scheduled=moment, state=current)
 
 
 def build_command_handler(
@@ -172,473 +1162,36 @@ def build_command_handler(
         return None
     secret = webhook_secret.get_secret_value().encode()
 
-    async def show_review(
-        session: AsyncSession,
-        principal: Principal,
-        draft_id: UUID,
-        page: int = 0,
-        supplied: str | None = None,
-    ) -> TelegramAnswer:
-        chat_id = _chat_id(principal)
-        snapshot = await get_review(session, principal, draft_id)
-        if supplied is not None and not hmac.compare_digest(
-            supplied,
-            _callback(secret, principal.actor_id, "r", draft_id, page, snapshot.review_token),
-        ):
-            return _reply(chat_id, "Тексты изменились. Откройте проверку ещё раз.")
-        sections = []
-        for language, item in snapshot.languages.items():
-            revision = item.revision
-            section = f"{language.value} · {item.state.value}\n"
-            if revision is not None:
-                section += f"{revision.title or ''}\n{revision.text}"
-            if item.report is not None:
-                for finding in item.report.findings:
-                    sources = ", ".join(finding["evidence_urls"])
-                    section += f"\n{finding['assertion']} · {finding['verdict']} {sources}"
-            sections.append(section)
-        states = {item.state for item in snapshot.languages.values()}
-        return _page_reply(
-            chat_id,
-            heading=f"Тексты и факты · {draft_id} · Версия {snapshot.draft.version}",
-            pages=_pieces("\n\n".join(sections)),
-            page=page,
-            navigate="r",
-            actions=("o" if LanguageReviewState.WARNING in states else "y", "n"),
-            secret=secret,
-            actor_id=principal.actor_id,
-            draft_id=draft_id,
-            version=snapshot.review_token,
-        )
-
-    async def show_publication(
-        session: AsyncSession,
-        principal: Principal,
-        draft_id: UUID,
-        page: int = 0,
-        supplied: str | None = None,
-        timestamp: int | None = None,
-    ) -> TelegramAnswer:
-        chat_id = _chat_id(principal)
-        navigation = f"v-{timestamp}" if timestamp is not None else "v"
-        action = f"p-{timestamp}" if timestamp is not None else "p"
-        preview = await get_preview(
-            session,
-            principal,
-            draft_id,
-            automatic_adapter_keys=automatic_adapter_keys,
-            automatic_adapters=automatic_adapters,
-        )
-        if supplied is not None and not hmac.compare_digest(
-            supplied,
-            _callback(
-                secret, principal.actor_id, navigation, draft_id, page, preview.preview_token
-            ),
-        ):
-            return _reply(chat_id, "Материал или площадки изменились. Откройте выпуск ещё раз.")
-        sections = [
-            "Площадки: " + (", ".join(preview.available_platform_names) or "пока нет"),
-            "Выбор: " + (", ".join(preview.selected_platform_names) or "пост ждёт выбора"),
-            f"/targets {draft_id} {preview.selection_version} Название | Название",
-            "Назначения: "
-            + (", ".join(f"{t.language.value} · {t.url}" for t in preview.targets) or "пока нет"),
-        ]
-        if preview.source is not None:
-            sections.append(f"Источник: {preview.source.url}")
-        if preview.tags:
-            sections.append(" ".join(preview.tags))
-        image_visible = True
-        if preview.image is not None:
-            image_visible = image_storage is not None and bot_token is not None
-            if supplied is None and image_storage is not None and bot_token is not None:
-                image = await get_draft_image(session, draft_id)
-                if image is None or image.id != preview.image.id:
-                    return _reply(chat_id, "Изображение изменилось. Откройте выпуск ещё раз.")
-                content = await read_image(image_storage, image)
-                await send_private_preview(bot_token, chat_id, content, image.media_type)
-            sections.append(
-                "Откройте изображение в чате." if image_visible else "Фото пока недоступно в боте."
-            )
-        if timestamp is not None:
-            scheduled_at = datetime.fromtimestamp(timestamp, UTC)
-            sections.append(f"Время выпуска: {scheduled_at.isoformat()}")
-        if preview.blocker:
-            sections.append(f"Состояние: {preview.blocker}")
-        sections.extend(
-            f"{language.value}\n{text.title or ''}\n{text.text or ''}"
-            for language, text in preview.languages.items()
-        )
-        admissible = preview.blocker in (
-            None,
-            "choose_destinations",
-            "automatic_route_unavailable",
-            "unavailable_platforms",
-        )
-        return _page_reply(
-            chat_id,
-            heading=f"Выпуск · {draft_id}",
-            pages=_pieces("\n\n".join(sections)),
-            page=page,
-            navigate=navigation,
-            actions=(action,) if admissible and image_visible else (),
-            secret=secret,
-            actor_id=principal.actor_id,
-            draft_id=draft_id,
-            version=preview.preview_token,
-        )
-
-    async def on_callback(
-        session: AsyncSession, principal: Principal, supplied: str, *, reason: str | None = None
-    ) -> TelegramAnswer:
-        if not supplied.isascii() or len(supplied) > 64:
-            return _reply(_chat_id(principal), "Откройте материал ещё раз.")
-        reference, raw_id, position, _proof = supplied.split(".")
-        operation, _, scheduled = reference.partition("-")
-        draft_id = UUID(bytes=base64.b64decode(raw_id + "==", altchars=b"-_", validate=True))
-        page = int(position)
-        chat_id = _chat_id(principal)
-        if operation == "r":
-            return await show_review(session, principal, draft_id, page, supplied)
-        if operation == "v":
-            return await show_publication(
-                session, principal, draft_id, page, supplied, int(scheduled) if scheduled else None
-            )
-        if operation in {"y", "n", "o"}:
-            snapshot = await get_review(session, principal, draft_id)
-            expected = _callback(
-                secret, principal.actor_id, operation, draft_id, page, snapshot.review_token
-            )
-            if hmac.compare_digest(expected, supplied):
-                if operation in {"n", "o"} and not reason:
-                    answer = _reply(chat_id, f"{_REASON_PROMPT}\n{supplied}")
-                    answer["reply_markup"] = {"force_reply": True}
-                    return answer
-                await decide_review(
-                    session,
-                    principal,
-                    draft_id,
-                    expected_version=snapshot.draft.version,
-                    expected_review_token=snapshot.review_token,
-                    decision=ReviewDecision.REJECTED
-                    if operation == "n"
-                    else ReviewDecision.ACCEPTED,
-                    reason=reason,
-                )
-                return _reply(
-                    chat_id, f"Решение сохранено.\n/review {draft_id}\n/publish {draft_id}"
-                )
-        elif operation == "p":
-            preview = await get_preview(
-                session,
-                principal,
-                draft_id,
-                automatic_adapter_keys=automatic_adapter_keys,
-                automatic_adapters=automatic_adapters,
-            )
-            expected = _callback(
-                secret, principal.actor_id, reference, draft_id, page, preview.preview_token
-            )
-            if hmac.compare_digest(expected, supplied):
-                await approve(
-                    session,
-                    principal,
-                    draft_id,
-                    expected_preview_token=preview.preview_token,
-                    scheduled_at=datetime.fromtimestamp(int(scheduled), UTC) if scheduled else None,
-                    automatic_adapter_keys=automatic_adapter_keys,
-                    automatic_adapters=automatic_adapters,
-                )
-                return _reply(chat_id, f"Пост в очереди.\n/status {draft_id}\n/schedule {draft_id}")
-        return _reply(chat_id, "Предпросмотр изменился или устарел. Откройте материал ещё раз.")
-
-    async def on_message(
-        session: AsyncSession,
-        principal: Principal,
-        text: str,
-        update_id: int,
-        *,
-        photo_id: str | None = None,
-    ) -> TelegramAnswer:
-        chat_id = _chat_id(principal)
-        command, _, argument = text.strip().partition(" ")
-        command = command.partition("@")[0]
-        argument = argument.strip()
-        if command == "/drafts":
-            results = await list_drafts(session, principal, limit=10 if not argument else 100)
-            lines = [
-                f"{title or 'Без заголовка'}\n/review {draft.id}\n/publish {draft.id}"
-                for draft, title in results
-                if not argument or argument.casefold() in (title or "").casefold()
-            ][:10]
-            return _reply(chat_id, "\n\n".join(lines)[:3900] or "Черновиков по запросу нет.")
-        if command == "/queues":
-            development = await read_development_queue(session, principal, limit=4, offset=0)
-            external = await read_external_queue(session, principal, limit=4, offset=0)
-            sections = []
-            for heading, entries in (
-                ("Разработка", development.items),
-                ("Внешние материалы", external.items),
-            ):
-                sections.append(heading)
-                sections.extend(
-                    f"{item.title or item.source_name or item.url or 'Материал'}"
-                    f" · {item.state.value}"
-                    + (f"\n/review {item.draft_id}" if item.draft_id is not None else "")
-                    for item in entries
-                )
-                if not entries:
-                    sections.append("Очередь пуста.")
-            return _reply(chat_id, "\n".join(sections)[:3900])
-        if command == "/incoming":
-            external = await read_external_queue(session, principal, limit=4, offset=0)
-            forwards = await list_forwarded_posts(session, principal, limit=4)
-            sections = ["Рекомендации"]
-            for item in external.candidates:
-                sections.append(
-                    f"{item.source_name}\n{item.url}\n{item.selection_reason or ''}"
-                    f"\n/candidate {item.id} accepted\n/source {item.id}"
-                )
-            if not external.candidates:
-                sections.append("Рекомендаций пока нет.")
-            sections.append("Пересылки")
-            sections.extend(
-                f"{post.source_name or 'Источник скрыт'}\n{post.url or 'Адрес отсутствует'}"
-                f"\n/forward {post.id}"
-                for post in forwards
-            )
-            if not forwards:
-                sections.append("Пересылок пока нет.")
-            return _reply(chat_id, "\n\n".join(sections)[:3900])
-        if command == "/candidate":
-            candidate_id, decision = _draft_arg(argument)
-            if decision not in ("accepted", "rejected"):
-                return _reply(chat_id, "Введите accepted или rejected после ID кандидата.")
-            await decide_external_candidate(
-                session,
-                principal,
-                candidate_id,
-                "accepted" if decision == "accepted" else "rejected",
-            )
-            return _reply(chat_id, f"Решение сохранено.\n/source {candidate_id}\n/incoming")
-        if command in {"/new", "/forward", "/source"}:
-            if command == "/forward":
-                post_id, argument = _draft_arg(argument)
-                language, title, body = _post_arg(argument)
-                draft = await make_forwarded_draft(
-                    session,
-                    principal,
-                    post_id,
-                    language=language,
-                    title=title,
-                    text=body,
-                    image_storage=image_storage,
-                )
-            elif command == "/source":
-                revision_id, argument = _draft_arg(argument)
-                language, title, body = _post_arg(argument)
-                item = await get_editorial_source(session, revision_id)
-                if item.kind is not SourceKind.EXTERNAL:
-                    return _reply(chat_id, "Новости разработки берите в /queues.")
-                draft = await create_draft(
-                    session,
-                    principal,
-                    language=language,
-                    title=title,
-                    text=body,
-                    request_id=uuid5(
-                        NAMESPACE_URL, f"aelev:telegram-editorial:{chat_id}:{update_id}"
-                    ),
-                    image_storage=image_storage,
-                    origin=DraftOrigin(
-                        kind=MaterialKind.EXTERNAL,
-                        source_revision_id=item.id,
-                        source_url=item.url,
-                        source_name=item.source_name,
-                        published_at=item.published_at,
-                        attribution="link",
-                    ),
-                )
-            else:
-                language, title, body = _post_arg(argument)
-                draft = await create_draft(
-                    session,
-                    principal,
-                    language=language,
-                    title=title,
-                    text=body,
-                    origin=DraftOrigin(kind=MaterialKind.OWN),
-                    request_id=uuid5(
-                        NAMESPACE_URL, f"aelev:telegram-editorial:{chat_id}:{update_id}"
-                    ),
-                )
-                if photo_id is not None:
-                    if bot_token is None or image_storage is None:
-                        raise DraftConflict("Хранилище фото бота пока недоступно.")
-                    content, media_type = await read_telegram_photo(bot_token, photo_id)
-                    await attach_image(
-                        session,
-                        image_storage,
-                        draft,
-                        version=draft.version,
-                        actor_id=principal.actor_id,
-                        content=content,
-                        media_type=media_type,
-                    )
-            return _reply(chat_id, f"Черновик создан.\n/review {draft.id}")
-        if command == "/photo":
-            draft_id, raw_version = _draft_arg(argument)
-            if photo_id is None or bot_token is None or image_storage is None:
-                return _reply(chat_id, "Отправьте PNG или JPEG с этой командой в подписи.")
-            draft = await get_draft_for_edit(session, principal, draft_id)
-            require_own_post(draft)
-            if draft.version != int(raw_version):
-                raise DraftConflict("Черновик изменился. Откройте /review ещё раз.")
-            content, media_type = await read_telegram_photo(bot_token, photo_id)
-            await attach_image(
-                session,
-                image_storage,
-                draft,
-                version=draft.version,
-                actor_id=principal.actor_id,
-                content=content,
-                media_type=media_type,
-            )
-            return _reply(chat_id, f"Фото сохранено.\n/review {draft_id}")
-        if command in {
-            "/review",
-            "/edit",
-            "/material",
-            "/tags",
-            "/proof",
-            "/publish",
-            "/targets",
-            "/schedule",
-            "/status",
-        }:
-            draft_id, extra = _draft_arg(argument)
-            if command == "/review":
-                return await show_review(session, principal, draft_id)
-            if command == "/edit":
-                version, _, post = extra.partition(" ")
-                language, title, body = _post_arg(post)
-                await edit_draft(
-                    session,
-                    principal,
-                    draft_id,
-                    expected_version=int(version),
-                    language=language,
-                    title=title,
-                    text=body,
-                )
-                return await show_review(session, principal, draft_id)
-            if command == "/material":
-                language_name, _, article_url = extra.partition(" ")
-                draft = await get_draft(session, principal, draft_id)
-                material = MaterialInput.model_validate(
-                    {
-                        "material_language": language_name,
-                        "article_url": article_url or draft.article_url,
-                    }
-                ).material()
-                await configure_material(
-                    session,
-                    principal,
-                    draft_id,
-                    expected_version=draft.version,
-                    material=material,
-                )
-                return await show_review(session, principal, draft_id)
-            if command == "/tags":
-                version, _, names = extra.partition(" ")
-                await set_draft_tags(
-                    session,
-                    principal,
-                    draft_id,
-                    TagSelection(version=int(version), tags=names.split()),
-                )
-                return await show_review(session, principal, draft_id)
-            if command == "/proof":
-                status = await request_development_fact_check(session, principal, draft_id)
-                return _reply(chat_id, f"Проверка: {status}\n/review {draft_id}")
-            if command == "/publish":
-                timestamp = (
-                    int(_SCHEDULED_TIME.validate_python(extra).timestamp()) if extra else None
-                )
-                return await show_publication(session, principal, draft_id, timestamp=timestamp)
-            if command == "/targets":
-                version, _, names = extra.partition(" ")
-                await set_selection(
-                    session,
-                    principal,
-                    draft_id,
-                    SelectionInput(
-                        expected_version=int(version),
-                        platform_names=frozenset(
-                            name.strip() for name in names.split("|") if name.strip()
-                        ),
-                    ),
-                    automatic_adapter_keys=automatic_adapter_keys,
-                    automatic_adapters=automatic_adapters,
-                )
-                return await show_publication(session, principal, draft_id)
-            if command == "/schedule":
-                preview = await get_preview(
-                    session,
-                    principal,
-                    draft_id,
-                    automatic_adapter_keys=automatic_adapter_keys,
-                    automatic_adapters=automatic_adapters,
-                )
-                if preview.approval is None or not preview.approval.current:
-                    return _reply(chat_id, f"Сначала согласуйте выпуск.\n/publish {draft_id}")
-                await set_schedule(
-                    session,
-                    principal,
-                    draft_id,
-                    ScheduleInput(
-                        approval_id=preview.approval.id, scheduled_at=datetime.fromisoformat(extra)
-                    ),
-                    automatic_adapter_keys=automatic_adapter_keys,
-                    automatic_adapters=automatic_adapters,
-                )
-                return _reply(chat_id, f"Время сохранено.\n/status {draft_id}")
-            deliveries = await list_automatic_deliveries(session, principal, draft_id)
-            return _reply(
-                chat_id,
-                "\n".join(
-                    f"{entry.destination_url} · {entry.attempt_state or entry.job_state}"
-                    for entry in deliveries
-                )[:3900]
-                or "Попыток отправки пока нет.",
-            )
-        return _reply(chat_id, _HELP)
-
     async def handle(
         session: AsyncSession, principal: Principal, update: TelegramUpdate
     ) -> TelegramAnswer | None:
-        callback = update.get("callback_query")
-        message = update.get("message")
+        callback, message, update_id = (
+            update.get("callback_query"),
+            update.get("message"),
+            update.get("update_id"),
+        )
+        if type(update_id) is not int:
+            return None
+        dialog = _Dialog(
+            session,
+            principal,
+            update_id,
+            secret=secret,
+            automatic_adapter_keys=automatic_adapter_keys,
+            automatic_adapters=automatic_adapters,
+            image_storage=image_storage,
+            bot_token=bot_token,
+        )
+        await lock_editorial_input(session, principal.actor_id)
         try:
             async with session.begin_nested():
                 if isinstance(callback, dict) and isinstance(data := callback.get("data"), str):
-                    return await on_callback(session, principal, data)
+                    return await dialog.callback(data)
                 if isinstance(message, dict):
                     text = message.get("text") or message.get("caption")
-                    if not isinstance(text, str):
-                        return None
-                    photo_id = _photo_id(message)
-                    previous = message.get("reply_to_message")
-                    if isinstance(previous, dict) and isinstance(
-                        prompt := previous.get("text"), str
-                    ):
-                        first_line, _, proof = prompt.partition("\n")
-                        if first_line == _REASON_PROMPT and proof.startswith(("n.", "o.")):
-                            return await on_callback(session, principal, proof, reason=text.strip())
-                    update_id = update.get("update_id")
-                    if type(update_id) is int:
-                        return await on_message(
-                            session, principal, text, update_id, photo_id=photo_id
-                        )
+                    return await dialog.receive(
+                        text if isinstance(text, str) else None, _photo_id(message)
+                    )
         except (
             DraftConflict,
             DraftNotFound,
@@ -649,16 +1202,24 @@ def build_command_handler(
             SourceNotFound,
             SourcePermissionDenied,
         ) as error:
-            return _reply(_chat_id(principal), str(error))
+            return dialog.message(_friendly_conflict(str(error)))
         except HTTPException as error:
-            return _reply(_chat_id(principal), str(error.detail))
+            return dialog.message(_friendly_conflict(str(error.detail)))
         except (EditorialBotTransportError, ImageStorageUnavailable):
-            return _reply(_chat_id(principal), "Фото пока недоступно. Повторите команду.")
+            return dialog.message("Не удалось открыть фото. Попробуйте ещё раз.")
         except (ValidationError, ValueError, OverflowError, OSError):
-            return _reply(_chat_id(principal), "Проверьте команду и её параметры. Откройте /help.")
+            return dialog.message("Проверьте введённые данные и повторите действие.")
         return None
 
     return handle
+
+
+def _friendly_conflict(detail: str) -> str:
+    if _IDENTIFIERS.search(detail) or any(
+        word in detail.casefold() for word in (" id", "верси", "ревизи", "токен", "uid")
+    ):
+        return "Карточка изменилась. Откройте её снова через меню."
+    return detail
 
 
 def _photo_id(message: dict[str, JsonValue]) -> str | None:
@@ -668,16 +1229,7 @@ def _photo_id(message: dict[str, JsonValue]) -> str | None:
             if isinstance(item, dict) and isinstance(file_id := item.get("file_id"), str):
                 return file_id
     document = message.get("document")
-    if (
-        isinstance(document, dict)
-        and document.get("mime_type") in ("image/jpeg", "image/png")
-        and isinstance(file_id := document.get("file_id"), str)
-    ):
-        return file_id
+    if isinstance(document, dict) and document.get("mime_type") in ("image/jpeg", "image/png"):
+        file_id = document.get("file_id")
+        return file_id if isinstance(file_id, str) else None
     return None
-
-
-def _chat_id(principal: Principal) -> int:
-    if principal.telegram_user_id is None:
-        raise AuthorizationError("Свяжите аккаунт редактора с Telegram.")
-    return principal.telegram_user_id

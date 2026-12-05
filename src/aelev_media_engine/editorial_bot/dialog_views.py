@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Set
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from aelev_media_engine.editorial.models import Language, MaterialKind
+from aelev_media_engine.editorial.queues import (
+    QueueState,
+    read_development_queue,
+    read_external_queue,
+)
+from aelev_media_engine.editorial.service import current_original_titles, list_drafts
+from aelev_media_engine.editorial_bot.intake import list_forwarded_posts
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.external_quota import read_external_quota
+from aelev_media_engine.publication.media_plan import PlanEntry, read_media_plan
+from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
+from aelev_media_engine.sources.editorial import list_editorial_sources
+from aelev_media_engine.sources.schemas import SourceKind
+
+if TYPE_CHECKING:
+    from aelev_media_engine.editorial_bot.ingress import TelegramAnswer
+
+type ButtonFactory = Callable[[str, str, UUID | None, int], dict[str, JsonValue]]
+type ButtonRows = list[list[dict[str, JsonValue]]]
+type IncomingSection = Literal["incoming", "forwards", "manual"]
+type QueueSection = Literal["dev", "ext"]
+
+_PAGE_SIZE = 5
+LANGUAGE_LABELS = {
+    Language.RU: "Русский",
+    Language.EN: "Английский",
+    Language.SR_LATN: "Сербский латиницей",
+}
+MATERIAL_LABELS = {
+    MaterialKind.OWN: "Свой пост",
+    MaterialKind.EXTERNAL: "Внешний материал",
+    MaterialKind.DEVELOPMENT: "Новость AELEV",
+}
+_QUEUE_LABELS = {
+    QueueState.PREPARATION_PENDING: "Готовится",
+    QueueState.PREPARATION_FAILED: "Ошибка подготовки",
+    QueueState.FILTERED_OUT: "Пропущено после отбора",
+    QueueState.NOT_SELECTED: "Ждёт оценки",
+    QueueState.REVIEW_PENDING: "Ждёт проверки",
+    QueueState.REVIEWED: "Тексты согласованы",
+    QueueState.REJECTED: "Отклонено редактором",
+    QueueState.RELEASE_STARTED: "Выпуск начался",
+    QueueState.EXPIRED: "Срок публикации прошёл",
+    QueueState.DATE_UNKNOWN: "Дата оригинала неизвестна",
+    QueueState.FUTURE: "Дата оригинала ещё не наступила",
+    QueueState.SOURCE_UNAVAILABLE: "Источник недоступен",
+}
+_PLAN_BLOCK_LABELS = {
+    "approval_stale": "Проверьте обновлённый пост",
+    "automatic_route_unavailable": "Ждёт готового маршрута",
+    "choose_destinations": "Ждёт выбора площадок",
+    "development_head_pending": "Ждёт более ранней новости",
+    "development_import_pending": "Ждёт импорта ченджлога",
+    "duplicate_destinations": "Проверьте совпадающие адреса площадок",
+    "expired": "Срок публикации прошёл",
+    "expires_before_slot": "Срок пройдёт до ближайшего выпуска",
+    "material_language_required": "Укажите язык оригинала",
+    "missing_source_date": "Дата оригинала неизвестна",
+    "paused": "Выпуск на паузе",
+    "quota_unavailable": "Ждёт свободного места в плане",
+    "review_pending": "Ждёт согласования текстов",
+    "source_not_current": "Источник изменился",
+    "source_unavailable": "Источник недоступен",
+    "unavailable_platforms": "Выбранные площадки недоступны",
+}
+_PLAN_STATUS = {"started": "Выпуск начался", "scheduled": "В расписании", "forecast": "Прогноз"}
+
+
+def reply(chat_id: int, text: str, rows: ButtonRows) -> TelegramAnswer:
+    answer: TelegramAnswer = {
+        "method": "sendMessage",
+        "chat_id": chat_id,
+        "text": text,
+        "link_preview_options": {"is_disabled": True},
+    }
+    if rows:
+        keyboard: list[JsonValue] = []
+        for row in rows:
+            cells: list[JsonValue] = list(row)
+            keyboard.append(cells)
+        answer["reply_markup"] = {"inline_keyboard": keyboard}
+    return answer
+
+
+def home(chat_id: int, button: ButtonFactory) -> TelegramAnswer:
+    return reply(
+        chat_id,
+        "Редакция AELEV\n\nВыберите раздел или перешлите материал в этот чат.",
+        [
+            [button("Входящие", "incoming", None, 0), button("Черновики", "drafts", None, 0)],
+            [button("Медиаплан", "plan", None, 0), button("Новый пост", "new", None, 0)],
+        ],
+    )
+
+
+def _chat_id(principal: Principal) -> int:
+    if principal.telegram_user_id is None:
+        raise AuthorizationError("Свяжите аккаунт редактора с Telegram.")
+    return principal.telegram_user_id
+
+
+def _short(value: str, length: int = 72) -> str:
+    label = " ".join(value.split())
+    return label if len(label) <= length else label[: length - 1].rstrip() + "…"
+
+
+def _stamp(value: datetime | None, zone: ZoneInfo) -> str:
+    return value.astimezone(zone).strftime("%d.%m %H:%M") if value else "Без даты"
+
+
+def _navigation(button: ButtonFactory, operation: str, page: int, more: bool) -> ButtonRows:
+    steps = []
+    if page > 0:
+        steps.append(button("Предыдущая", operation, None, page - 1))
+    if more:
+        steps.append(button("Следующая", operation, None, page + 1))
+    main = [button("В меню", "home", None, 0)]
+    return [steps, main] if steps else [main]
+
+
+async def drafts(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    page: int,
+    button: ButtonFactory,
+    search: str | None = None,
+) -> TelegramAnswer:
+    items = await list_drafts(
+        session,
+        principal,
+        limit=_PAGE_SIZE + 1,
+        offset=page * _PAGE_SIZE,
+        search=search,
+    )
+    zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
+    rows: ButtonRows = []
+    lines = []
+    for draft, title in items[:_PAGE_SIZE]:
+        label = _short(title or "Без заголовка")
+        lines.append(f"{label}\n{MATERIAL_LABELS[draft.kind]} · {LANGUAGE_LABELS[draft.language]}")
+        rows.append([button(f"{label} · {_stamp(draft.created_at, zone)}", "draft", draft.id, 0)])
+    rows.append([button("Найти черновик", "search", None, 0), button("Новый пост", "new", None, 0)])
+    title = f"Поиск · {search}" if search else "Черновики"
+    return reply(
+        _chat_id(principal),
+        title + "\n\n" + ("\n\n".join(lines) or "На этой странице нет черновиков."),
+        rows
+        + _navigation(button, "searchpage" if search else "drafts", page, len(items) > _PAGE_SIZE),
+    )
+
+
+async def incoming(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    page: int,
+    button: ButtonFactory,
+    section: IncomingSection = "incoming",
+) -> TelegramAnswer:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
+    limit, offset = _PAGE_SIZE + 1, page * _PAGE_SIZE
+    cards: list[tuple[str, str, UUID]] = []
+    if section == "forwards":
+        posts = await list_forwarded_posts(session, principal, limit=limit, offset=offset)
+        for post in posts:
+            source_label = _short(post.source_name or "Пересланное сообщение", 48)
+            name = f"{source_label} · {_stamp(post.published_at, zone)}"
+            state = "Есть ссылка на оригинал" if post.url else "Нужна ссылка на оригинал"
+            cards.append((name, state, post.id))
+        title, action = "Пересылки", "forward"
+    else:
+        sources = await list_editorial_sources(
+            session,
+            limit=limit,
+            offset=offset,
+            view="manual" if section == "manual" else "editorial",
+            kind=SourceKind.EXTERNAL,
+        )
+        for source in sources:
+            name = f"{_short(source.source_name, 48)} · {_stamp(source.published_at, zone)}"
+            reason = _short(source.selection_reason or "", 160)
+            detail = " · ".join(
+                filter(None, ("В работе" if source.candidate_status == "accepted" else "", reason))
+            )
+            cards.append((name, detail, source.id))
+        title, action = ("Ручной разбор" if section == "manual" else "Рекомендации"), "candidate"
+    lines = [f"{name}\n{detail}".rstrip() for name, detail, _ in cards[:_PAGE_SIZE]]
+    rows = [[button(name, action, target, 0)] for name, _, target in cards[:_PAGE_SIZE]]
+    rows.append(
+        [
+            button(label, operation, None, 0)
+            for label, operation in (
+                ("Рекомендации", "incoming"),
+                ("Пересылки", "forwards"),
+                ("Ручной разбор", "manual"),
+            )
+            if operation != section
+        ]
+    )
+    return reply(
+        _chat_id(principal),
+        f"{title}\n\n" + ("\n\n".join(lines) or "На этой странице нет материалов."),
+        rows + _navigation(button, section, page, len(cards) > _PAGE_SIZE),
+    )
+
+
+async def queues(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    page: int,
+    button: ButtonFactory,
+    section: QueueSection = "dev",
+) -> TelegramAnswer:
+    limit, offset = _PAGE_SIZE + 1, page * _PAGE_SIZE
+    heading = "Очередь новостей AELEV" if section == "dev" else "Очередь внешних материалов"
+    if section == "dev":
+        queue = await read_development_queue(session, principal, limit=limit, offset=offset)
+        entries = queue.items
+        if entries and not queue.history_ready:
+            heading += "\nПервичный импорт ещё идёт."
+        elif queue.blocked_by is not None:
+            heading += "\nБолее ранняя новость задерживает очередь."
+    else:
+        external = await read_external_queue(session, principal, limit=limit, offset=offset)
+        entries = external.items
+    rows = []
+    lines = []
+    for entry in entries[:_PAGE_SIZE]:
+        title = _short(entry.title or entry.source_name or "Материал")
+        date = f"{entry.published_at:%d.%m.%Y} · " if entry.published_at is not None else ""
+        lines.append(f"{title}\n{date}{_QUEUE_LABELS[entry.state]}")
+        if entry.draft_id is not None:
+            rows.append([button(title, "draft", entry.draft_id, 0)])
+    rows.append(
+        [
+            button("Внешние материалы", "ext", None, 0)
+            if section == "dev"
+            else button("Новости AELEV", "dev", None, 0),
+            button("Медиаплан", "plan", None, 0),
+        ]
+    )
+    return reply(
+        _chat_id(principal),
+        heading + "\n\n" + ("\n\n".join(lines) or "На этой странице нет материалов."),
+        rows + _navigation(button, section, page, len(entries) > _PAGE_SIZE),
+    )
+
+
+def _plan_status(entry: PlanEntry) -> str:
+    if entry.blocker is not None:
+        return _PLAN_BLOCK_LABELS.get(entry.blocker, "Проверьте доступность выпуска")
+    if entry.timing is not None:
+        return _PLAN_STATUS[entry.timing]
+    return "Время ещё не выбрано"
+
+
+async def plan(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    page: int,
+    button: ButtonFactory,
+    automatic_adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
+) -> TelegramAnswer:
+    media_plan = await read_media_plan(
+        session,
+        principal,
+        automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
+    )
+    entries = [
+        (day.date.strftime("%d.%m"), entry) for day in media_plan.days for entry in day.entries
+    ]
+    entries.extend(("Без даты", entry) for entry in media_plan.unscheduled)
+    start = page * _PAGE_SIZE
+    batch = entries[start : start + _PAGE_SIZE]
+    titles = await current_original_titles(
+        session,
+        {
+            entry.draft_id
+            for _, entry in batch
+            if entry.blocker not in {"source_unavailable", "source_not_current"}
+        },
+    )
+    zone = ZoneInfo(media_plan.timezone)
+    first, last = media_plan.days[0].date, media_plan.days[-1].date
+    heading = f"Медиаплан · 14 дней\n{first:%d.%m}–{last:%d.%m} · {zone.key}"
+    if media_plan.paused:
+        heading += "\nВыпуск на паузе."
+    rows = []
+    lines = []
+    for date, entry in batch:
+        kind = MATERIAL_LABELS[entry.kind]
+        snapshot_title = None
+        if entry.blocker not in {"source_unavailable", "source_not_current"}:
+            snapshot_title = next(
+                (target.title for target in entry.destinations if target.title), None
+            )
+        title = _short(snapshot_title or titles.get(entry.draft_id) or kind)
+        instant = entry.scheduled_at or entry.started_at
+        time = f" {instant.astimezone(zone):%H:%M}" if instant is not None else ""
+        lines.append(f"{date}{time} · {_plan_status(entry)}\n{title} · {kind}")
+        rows.append([button(f"{date}{time} · {title}", "draft", entry.draft_id, 0)])
+    rows.append([button("Новости AELEV", "dev", None, 0), button("Внешние", "ext", None, 0)])
+    return reply(
+        _chat_id(principal),
+        heading + "\n\n" + ("\n\n".join(lines) or "На этой странице нет выпусков."),
+        rows + _navigation(button, "plan", page, len(entries) > start + _PAGE_SIZE),
+    )
