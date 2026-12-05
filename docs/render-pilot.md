@@ -558,3 +558,17 @@ INT-05 принят по живым проверкам и расчёту на 31
 | Cloudflare Workers | Cron даёт 72 плановых запуска в сутки. По суточному срезу аккаунта GraphQL показал выборочную оценку 80 вызовов Worker проекта. CPU p99 за проверенное окно — 4,150 мс, последний проверенный новый запуск — около 2 мс. | 100 000 вызовов в сутки, для Cron на Free лимит CPU 10 мс на запуск. [Ограничения Workers](https://developers.cloudflare.com/workers/platform/limits/) |
 
 Запас в общем пуле Render по расчёту составляет около 58 ч, а в Neon — около 13 CU-ч. Расчёт относится к текущей нагрузке пилота и видимым сервисам. При росте редакционного трафика, вводе дополнительных сервисов или изменении частоты фоновых задач оценку повторяют на новом суточном срезе. Сводные счётчики **Render → Billing → Monthly Included Usage** и **Neon → Overview → Usage → Network transfer** используются для последующего контроля. Минутные точки активности и интервалы развёртываний дают оценку расхода Render. Счётчик Neon CLI покрывает исходящий трафик прокси PostgreSQL, а чтение S3 оценено отдельно по измеренному объекту. [Учёт Render](https://render.com/docs/free#tracking-usage), [учёт Neon](https://neon.com/docs/introduction/monitor-usage#project-overview), [плановые метрики Neon API](https://neon.com/docs/guides/consumption-metrics)
+
+## Бот, аналитика и резервное копирование 5 декабря 2026 года
+
+Таблица использует время Europe/Belgrade. После выкладки `/healthz` и `/readyz` вернули HTTP `200`.
+
+| Время | Коммит | Проверка |
+| --- | --- | --- |
+| 16:43:07 | `e4c2c14` | Telegram сохранил вебхук для сообщений и callback. Запрос без `X-Telegram-Bot-Api-Secret-Token` получил `401`. Панель открылась под учётной записью владельца. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca31k8u01pc73bpbusg) |
+| 17:11:21 | `c358174` | Панель и API показали две доставки в истории и в отчётах за неделю и месяц. PostgreSQL сохранила два снимка со статусом `unsupported` для показателей Telegram. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca3eotg1s2s73aeff10) |
+| 17:23:51 | `4f9e5ce` | Подписанный сигнал запустил резервное копирование. `/metrics` показал одну успешную задачу копирования. [Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dca3khd9el5s7383shmg) |
+
+Контрольный сигнал `c2802824-299f-4a1b-acea-bbca7bd1cd82` вернул `processed`. Повтор сигнала с тем же ID вернул `duplicate`. Копия от 16:24:50 UTC содержит схему с ревизией `0038_analytics` и одно вложение. Оператор проверил шифрование архива, размер и SHA-256 вложения. [Протокол приёмки](release-acceptance.md#восстановление-и-наблюдение)
+
+После выкладки Cloudflare запустил Worker в 16:40:36 UTC по расписанию `*/20 * * * *`. Render принял сигнал и завершил порцию в 16:40:37 UTC. PostgreSQL сохранила результат под ID этого запуска. [Расписание Worker](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
