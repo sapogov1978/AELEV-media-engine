@@ -89,6 +89,31 @@ def test_citations_leave_text_without_an_eligible_link_unchanged(
     assert publication_text_with_citations(text, report) == text
 
 
+def test_publication_does_not_add_original_report_as_a_fact_citation() -> None:
+    origin_url = "https://example.org/announcement"
+    article_url = "https://research.example.org/2026/report"
+    text = "Результаты исследования опубликованы."
+    report = FactCheckReport(
+        findings=[
+            {
+                "assertion": text,
+                "verdict": CheckVerdict.PASSED,
+                "note": "",
+                "evidence_urls": [article_url],
+                "citation_excerpt": text,
+            }
+        ],
+        evidence=[
+            {
+                "url": article_url,
+                "acquired_at": utc_now().isoformat(),
+                "sha256": sha256(_EXCERPT.encode()).hexdigest(),
+            }
+        ],
+    )
+    assert publication_text_with_citations(text, report, origin_urls=(origin_url,)) == text
+
+
 class Checker:
     def __init__(self) -> None:
         self.searches: list[FactCheckRequest] = []

@@ -20,6 +20,7 @@ from aelev_media_engine.editorial.review_models import (
     ReviewDecision,
     ReviewStage,
 )
+from aelev_media_engine.editorial.review_presentation import present_fact_check
 from aelev_media_engine.editorial.service import (
     _SOURCE_URL,
     DraftConflict,
@@ -179,11 +180,10 @@ async def record_fact_check(
 
 
 def _language_review(
+    draft: Draft,
     revision: DraftRevision | None,
     original: DraftRevision | None,
     report: FactCheckReport | None,
-    *,
-    optional: bool,
 ) -> LanguageReview:
     if revision is None:
         return LanguageReview(None, LanguageReviewState.MISSING, None)
@@ -192,8 +192,13 @@ def _language_review(
     ):
         return LanguageReview(revision, LanguageReviewState.STALE, None)
     if report is not None:
-        return LanguageReview(revision, LanguageReviewState(report.verdict.value), report)
-    state = LanguageReviewState.OPTIONAL if optional else LanguageReviewState.PENDING
+        verdict = present_fact_check(draft, report).verdict
+        return LanguageReview(revision, LanguageReviewState(verdict.value), report)
+    state = (
+        LanguageReviewState.OPTIONAL
+        if draft.kind is MaterialKind.DEVELOPMENT
+        else LanguageReviewState.PENDING
+    )
     return LanguageReview(revision, state, None)
 
 
@@ -317,9 +322,7 @@ async def _snapshot(
             continue
         revision = by_language.get(language)
         report = reports.get(revision.id) if revision is not None else None
-        languages[language] = _language_review(
-            revision, original, report, optional=draft.kind is MaterialKind.DEVELOPMENT
-        )
+        languages[language] = _language_review(draft, revision, original, report)
     return _review_snapshot(draft, languages, latest)
 
 
@@ -348,7 +351,13 @@ async def current_translation_approval(
     )
 
 
-def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: str | None) -> None:
+def _check_decision(
+    snapshot: ReviewSnapshot,
+    decision: ReviewDecision,
+    reason: str | None,
+    *,
+    include_fact_citations: bool,
+) -> None:
     if decision is ReviewDecision.REJECTED:
         if reason is None:
             raise DraftConflict("Укажите причину отклонения")
@@ -378,7 +387,7 @@ def _check_decision(snapshot: ReviewSnapshot, decision: ReviewDecision, reason: 
         raise DraftConflict("Подготовьте заголовки на языках выпуска")
     if states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}:
         raise DraftConflict("Устраните ошибки и дождитесь завершения проверки фактов")
-    if LanguageReviewState.WARNING in states and reason is None:
+    if include_fact_citations and LanguageReviewState.WARNING in states and reason is None:
         raise DraftConflict("Объясните решение по предупреждениям проверки фактов")
 
 
@@ -416,7 +425,12 @@ async def decide_review(
     now = utc_now()
     if decision is ReviewDecision.ACCEPTED:
         check_external_freshness(draft.kind, draft.published_at, now)
-    _check_decision(snapshot, decision, reason)
+    citations = (
+        snapshot.include_fact_citations
+        if include_fact_citations is None
+        else include_fact_citations
+    )
+    _check_decision(snapshot, decision, reason, include_fact_citations=citations)
     original = snapshot.languages[draft.language]
     revision_ids, report_ids = _pinned_ids(
         (original,) if snapshot.stage is ReviewStage.ORIGINAL else snapshot.languages.values()
@@ -429,11 +443,7 @@ async def decide_review(
         stage=snapshot.stage,
         decision=decision,
         reason=reason,
-        include_fact_citations=(
-            snapshot.include_fact_citations
-            if include_fact_citations is None
-            else include_fact_citations
-        ),
+        include_fact_citations=citations,
         revision_ids=revision_ids,
         report_ids=report_ids,
         created_at=_next_created_at(

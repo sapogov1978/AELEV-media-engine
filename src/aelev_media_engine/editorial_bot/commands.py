@@ -58,6 +58,7 @@ from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_bu
 from aelev_media_engine.editorial_bot.dialog_views import (
     LANGUAGE_LABELS,
     MATERIAL_LABELS,
+    ButtonRows,
     IncomingSection,
     QueueSection,
     drafts,
@@ -69,6 +70,7 @@ from aelev_media_engine.editorial_bot.dialog_views import (
     queues,
     reply,
 )
+from aelev_media_engine.editorial_bot.fact_report import render_report, report_controls
 from aelev_media_engine.editorial_bot.forward_preparation import (
     enqueue_forward_preparation,
     read_forward_preparation,
@@ -363,6 +365,7 @@ class _Dialog:
             return await self.review_card(draft_id, notice=notice, snapshot=snapshot)
         elif draft.kind == MaterialKind.DEVELOPMENT:
             rows[1].append(self.button("Проверить факты", "proof", draft_id))
+        rows.extend(report_controls(self, snapshot))
         rows.append([self.button("К черновикам", "drafts")])
         heading = f"{title or 'Черновик без заголовка'}\n{kind}\n\n{statuses}"
         return self.message(f"{notice}\n\n{heading}" if notice else heading, *rows)
@@ -377,7 +380,7 @@ class _Dialog:
         operation: str,
         version: str,
         actions: list[dict[str, JsonValue]],
-        tools: list[dict[str, JsonValue]] | None = None,
+        tools: ButtonRows | None = None,
     ) -> TelegramAnswer:
         pages = _parts(text)
         if not 0 <= page < len(pages):
@@ -391,7 +394,7 @@ class _Dialog:
         if navigation:
             rows.append(navigation)
         if tools:
-            rows.append(tools)
+            rows.extend(tools)
         if page + 1 == len(pages):
             rows.extend([action] for action in actions)
         progress = f" · {page + 1} из {len(pages)}" if len(pages) > 1 else ""
@@ -437,24 +440,20 @@ class _Dialog:
             section = [f"{LANGUAGE_LABELS[language]} · {status}"]
             if item.revision is not None:
                 section.extend([item.revision.title or "", item.revision.text])
-            if item.report is not None:
-                for finding in item.report.findings:
-                    sources = "\n".join(finding["evidence_urls"])
-                    section.append(
-                        f"{finding['assertion']} · {_STATES.get(finding['verdict'], 'Проверка')}"
-                        f"\n{finding['note']}\n{sources}".strip()
-                    )
             sections.append("\n".join(part for part in section if part))
         actions = self.review_buttons(snapshot)
-        tools = None
-        heading = "Оригинал и проверка фактов" if original else "Тексты и факты"
+        tools = report_controls(self, snapshot)
+        heading = "Исходный текст" if original else "Тексты публикации"
         if external:
             if original:
-                heading = "Комментарий и проверка фактов"
-            tools = [
-                self.button("Обновить", "reviews", draft_id),
-                self.button("Предпросмотр в Telegram", "render", draft_id),
-            ]
+                heading = "Комментарий"
+            tools.insert(
+                0,
+                [
+                    self.button("Обновить", "reviews", draft_id),
+                    self.button("Предпросмотр в Telegram", "render", draft_id),
+                ],
+            )
             if decided:
                 actions.append(self.button("Подготовить выпуск", "release", draft_id))
                 actions.append(self.button("Статус отправки", "status", draft_id))
@@ -499,18 +498,23 @@ class _Dialog:
             operation = "warn" if warning else "accept"
             if external:
                 actions.extend(
-                    self.button(label, operation, draft.id, choice, version=snapshot.review_token)
-                    for choice, label in (
-                        (1, "Согласовать"),
-                        (2, "Согласовать без публикации фактчекинга"),
+                    self.button(label, action, draft.id, choice, version=snapshot.review_token)
+                    for choice, action, label in (
+                        (1, operation, "Согласовать"),
+                        (2, "accept", "Согласовать без публикации фактчекинга"),
                     )
                 )
             else:
                 label = "Утвердить оригинал" if original else "Утвердить тексты"
-                if warning:
+                if warning and snapshot.include_fact_citations:
                     label = "Утвердить с обоснованием"
                 actions.append(
-                    self.button(label, operation, draft.id, version=snapshot.review_token)
+                    self.button(
+                        label,
+                        operation if snapshot.include_fact_citations else "accept",
+                        draft.id,
+                        version=snapshot.review_token,
+                    )
                 )
         rejected = "Не согласовано" if external else "Вернуть на доработку"
         actions.append(self.button(rejected, "reject", draft.id, version=snapshot.review_token))
@@ -644,7 +648,7 @@ class _Dialog:
             operation="pvts" if state else "preview",
             version=version,
             actions=actions,
-            tools=tools,
+            tools=[tools, *report_controls(self, review)],
         )
 
     async def telegram_preview(
@@ -704,6 +708,7 @@ class _Dialog:
             reply_markup = inline_keyboard(
                 [
                     *[[action] for action in actions],
+                    *report_controls(self, review),
                     [self.button("Тексты и факты", "reviews", draft_id)],
                 ]
             )
@@ -1140,6 +1145,7 @@ class _Dialog:
             return await self.input_callback(action, supplied)
         if target is not None and name in {
             "review",
+            "facts",
             "accept",
             "warn",
             "reject",
@@ -1280,6 +1286,11 @@ class _Dialog:
         assert target is not None
         if name == "review":
             return await self.review_card(target, action=action, supplied=supplied)
+        if name == "facts":
+            snapshot = await get_review(self.session, self.principal, target, lock=False)
+            if not self.verifies(action, supplied, snapshot.review_token):
+                return self.stale(target)
+            return render_report(self, snapshot, position)
         if name == "showpost":
             return await self.telegram_preview(target, action=action, supplied=supplied)
         if name in {"accept", "warn", "reject"}:
@@ -1288,7 +1299,13 @@ class _Dialog:
             if not self.verifies(action, supplied, version) or position not in (0, 1, 2):
                 return self.stale(target)
             include_fact_citations = {0: None, 1: True, 2: False}[position]
-            if name == "accept":
+            if name == "accept" or (
+                name == "warn"
+                and (
+                    include_fact_citations is False
+                    or (include_fact_citations is None and not snapshot.include_fact_citations)
+                )
+            ):
                 return await self.decide(
                     target,
                     version,

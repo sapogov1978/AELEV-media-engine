@@ -13,11 +13,18 @@ from test_inbound import NOW, TICK_SECRET, _tick_headers
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.ai import editorial
-from aelev_media_engine.ai.budget import AiUsage, AiUsageState
+from aelev_media_engine.ai.budget import AiBudget, AiUsage, AiUsageState
 from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
 from aelev_media_engine.ai.settings import DEFAULT_MODEL, OpenAISettings, microusd
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.fact_check import (
+    FactCheckRequest,
+    OfficialEvidence,
+    PrimaryReport,
+)
+from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.editorial.review_models import CheckVerdict
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
@@ -57,6 +64,145 @@ def test_openai_reads_models_limits_and_domains_from_environment(
     assert "controlled-test-key" not in repr(settings)
 
 
+async def test_fact_search_excludes_origin_and_checks_claim_against_independent_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    post = "https://t.me/research/46"
+    article = "https://research.example/article"
+    same_publisher = "https://news.research.example/report"
+    unrelated = "https://nasa.gov/uncited"
+    document = "https://www.nasa.gov/history/apollo-11/"
+    canonical = "https://www.nasa.gov/history/apollo-11-mission/"
+    claim = "Apollo 11 prvi put je sleteo na Mesec 2000. godine."
+    quote = "Apollo 11 landed on the Moon on July 20, 1969."
+    request = FactCheckRequest(
+        language=Language.SR_LATN,
+        text=claim,
+        origin_urls=(post, article),
+        primary_report=PrimaryReport(url=article, registered=True),
+    )
+    provider = editorial.OpenAIEditorialProvider(
+        OpenAISettings(evidence_domains=("research.example", "nasa.gov")),
+        OpenAIResponses(SecretStr("test-key")),
+        AiBudget(async_sessionmaker(), monthly_limit_microusd=1_000_000),
+    )
+    fetches: list[str] = []
+
+    async def search(**parameters: object) -> ResponsesResult:
+        assert parameters["search_domains"] == ("nasa.gov",)
+        instructions = str(parameters["instructions"])
+        assert "Search for each claim" in instructions
+        assert "evidence that contradicts the claim" in instructions
+        assert parameters["data"] == {"language": "sr-Latn", "title": None, "text": claim}
+        return ResponsesResult(
+            DEFAULT_MODEL,
+            {"urls": [article, same_publisher, unrelated, document]},
+            20,
+            10,
+            (article, same_publisher, document),
+            1,
+        )
+
+    async def fetch(scope: CredentialScope, endpoint: str, **options: object) -> ExternalResponse:
+        assert scope.provider == "evidence"
+        assert options["allowed_origins"] == ("https://www.nasa.gov",)
+        fetches.append(endpoint)
+        return ExternalResponse(
+            status_code=200,
+            content_type="text/html",
+            headers={"content-type": "text/html; charset=utf-8"},
+            body=(
+                f'<html><head><link rel="canonical" href="{canonical}"></head>'
+                f"<body><main><p>{quote}</p></main></body></html>"
+            ).encode(),
+            url=endpoint,
+        )
+
+    monkeypatch.setattr(provider, "_structured", search)
+    monkeypatch.setattr(editorial, "request_external", fetch)
+    evidence = await provider.find_evidence(request)
+    assert fetches == [document]
+    assert len(evidence) == 1 and evidence[0].canonical_url == canonical
+
+    model_quote = quote
+    model_verdict = "failed"
+
+    async def check(**parameters: object) -> ResponsesResult:
+        instructions = str(parameters["instructions"])
+        assert "Latin script for sr-Latn" in instructions
+        assert "only when independent primary evidence directly supports it" in instructions
+        assert "when independent primary evidence directly contradicts the claim" in instructions
+        assert "Use warning when the original is the only source" in instructions
+        assert "Copy at least 16 and at most 1,000 characters into evidence_quotes" in instructions
+        assert parameters["data"] == {
+            "language": "sr-Latn",
+            "title": None,
+            "text": claim,
+            "evidence": [
+                {"url": article, "excerpt": claim, "source_role": "origin_context"},
+                {"url": document, "excerpt": quote, "source_role": "independent_candidate"},
+            ],
+        }
+        return ResponsesResult(
+            DEFAULT_MODEL,
+            {
+                "language": "sr-Latn",
+                "verdict": model_verdict,
+                "findings": [
+                    {
+                        "assertion": claim,
+                        "verdict": model_verdict,
+                        "note": "NASA navodi da je Apollo 11 sleteo na Mesec u julu 1969.",
+                        "evidence_urls": [document],
+                        "evidence_quotes": [{"url": document, "excerpt": model_quote}],
+                        "citation_excerpt": claim if model_verdict == "passed" else None,
+                    },
+                ],
+            },
+            30,
+            25,
+            (),
+            0,
+        )
+
+    monkeypatch.setattr(provider, "_structured", check)
+    origin = OfficialEvidence(url=article, acquired_at=utc_now(), excerpt=claim)
+    result = await provider.check(request, (origin, *evidence))
+    assert result.verdict is CheckVerdict.FAILED
+    assert result.findings[0].evidence_urls == (document,)
+
+    model_quote = "Apollo 11 landed on the Moon on July 20, 2000."
+    for verdict in ("passed", "failed"):
+        model_verdict = verdict
+        unverified = await provider.check(request, (origin, *evidence))
+        assert unverified.verdict is CheckVerdict.WARNING
+        assert unverified.findings[0].verdict is CheckVerdict.WARNING
+        assert unverified.findings[0].evidence_urls == ()
+        assert unverified.findings[0].citation_excerpt is None
+
+
+async def test_fact_search_skips_provider_without_independent_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    article = "https://www.research.example/article"
+    provider = editorial.OpenAIEditorialProvider(
+        OpenAISettings(evidence_domains=("research.example",)),
+        OpenAIResponses(SecretStr("test-key")),
+        AiBudget(async_sessionmaker(), monthly_limit_microusd=1_000_000),
+    )
+
+    async def search(**_parameters: object) -> ResponsesResult:
+        pytest.fail("Fact search must not call the provider without independent domains")
+
+    monkeypatch.setattr(provider, "_structured", search)
+    request = FactCheckRequest(
+        language=Language.EN,
+        text="The article makes a claim.",
+        origin_urls=(article,),
+    )
+    assert await provider.find_evidence(request) == ()
+
+
 @pytest.fixture
 def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setenv("AELEV_MEDIA_OPENAI_API_KEY", "controlled-test-key")
@@ -87,13 +233,16 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             assert set(payload) == {"language", "title", "text"}
             assert payload["title"] == _TITLES[payload["language"]]
             result = {"urls": [_NONSOURCE, _UNCITED, _LINK]}
-        elif schema_name == "aelev_fact_check_v3":
+        elif schema_name == "aelev_fact_check_v4":
             assert not web_search and not allowed_domains
             assert payload["title"] == _TITLES[payload["language"]]
-            assert payload["evidence"] == [{"url": _LINK, "excerpt": _POST}]
+            assert payload["evidence"] == [
+                {"url": _LINK, "excerpt": _POST, "source_role": "independent_candidate"}
+            ]
             definitions = schema["$defs"]
             assert isinstance(definitions, dict)
-            assert "citation_excerpt" in definitions["Finding"]["required"]
+            required = definitions["_OpenAIFinding"]["required"]
+            assert "citation_excerpt" in required and "evidence_quotes" in required
             result = {
                 "language": payload["language"],
                 "verdict": "passed",
@@ -103,6 +252,7 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
                         "verdict": "passed",
                         "note": "Подтверждено по источнику.",
                         "evidence_urls": [_LINK],
+                        "evidence_quotes": [{"url": _LINK, "excerpt": _POST}],
                         "citation_excerpt": payload["text"],
                     },
                 ],
@@ -185,7 +335,7 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
     draft_url = f"/api/v1/content/{created.json()['id']}"
     original_tick = await _tick(client)
     assert original_tick["succeeded"] == 1 and original_tick["failed"] == 0
-    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v3"]
+    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v4"]
     review = (await client.get(draft_url + "/review")).json()
     assert review["languages"]["en"]["report"]["verdict"] == "passed"
     assert review["languages"]["en"]["title"] == _TITLES["en"]
@@ -228,10 +378,11 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
     assert sum(item.task == "evidence" for item in usage) == 3
     assert sum(item.task == "fact_check" for item in usage) == 3
     assert all(
-        item.schema_version == 3 and item.prompt_version == "v3"
+        item.schema_version == 4 and item.prompt_version == "v6"
         for item in usage
         if item.task == "fact_check"
     )
+    assert all(item.prompt_version == "v4" for item in usage if item.task == "evidence")
     assert all(item.input_tokens == 100 and item.output_tokens == 25 for item in usage)
     assert sum(item.actual_microusd or 0 for item in usage) == 30_200
 

@@ -7,6 +7,8 @@ const reviewStates = {
   optional: "Проверка по запросу", passed: "Факты проверены", warning: "Есть замечания",
   failed: "Требуется правка",
 };
+const findingLabels = { passed: "Подтверждено", warning: "Не подтверждено", failed: "Опровергнуто" };
+const reportLabels = { passed: "Проверка завершена", warning: "Есть замечания", failed: "Требуется правка" };
 const forwardStates = {
   queued: "В очереди", preparing: "Готовим комментарий", ready: "Комментарий готов",
   blocked: "Обработка источника ограничена", unavailable: "Оригинал недоступен",
@@ -186,21 +188,74 @@ function materialControls(draft, refresh) {
   return result;
 }
 
-function reviewPanel(draft, review, refresh) {
+function reviewVersions(draft, review) {
+  return Object.entries(review.languages).filter(([lang]) => review.stage !== "original" || lang === draft.language);
+}
+
+function factReportPanel(versions) {
+  const reports = versions.filter(([, item]) => item.report?.presentation);
+  if (!reports.length) return null;
+  const area = card("Проверка фактов");
+  area.id = "fact-report";
+  for (const [lang, item] of reports) {
+    const { verdict, findings } = item.report.presentation;
+    const counts = { passed: 0, warning: 0, failed: 0 };
+    for (const finding of findings) counts[finding.verdict]++;
+    const group = element("section", undefined, { className: "stack" });
+    group.append(element("h3", `${languages[lang]} · ${reportLabels[verdict]}`));
+    if (!findings.length) {
+      group.append(copy("Проверка не дала выводов по конкретным утверждениям."));
+      area.append(group);
+      continue;
+    }
+    const totals = element("ul", undefined, { className: "fact-counts" });
+    for (const [state, title] of Object.entries(findingLabels)) {
+      totals.append(element("li", `${title} · ${counts[state]}`));
+    }
+    group.append(totals);
+    for (const finding of findings) {
+      const detail = element("details", undefined, { className: "fact-finding" });
+      detail.append(element("summary", `${findingLabels[finding.verdict]} · ${finding.assertion}`));
+      const body = element("div", undefined, { className: "stack" });
+      if (finding.note) body.append(copy(finding.note));
+      const sources = element("ul");
+      for (const address of finding.evidence_urls) {
+        let url;
+        try {
+          url = new URL(address);
+        } catch {
+          continue;
+        }
+        if (url.protocol !== "https:" || url.username || url.password || url.port) continue;
+        const source = element("li");
+        source.append(element("a", url.hostname.replace(/^www\./, ""), {
+          href: url.href, target: "_blank", rel: "noopener noreferrer",
+        }));
+        sources.append(source);
+      }
+      if (sources.childElementCount) body.append(element("strong", "Источники"), sources);
+      if (body.childElementCount) {
+        detail.append(body);
+        group.append(detail);
+      } else {
+        group.append(copy(`${findingLabels[finding.verdict]} · ${finding.assertion}`));
+      }
+    }
+    area.append(group);
+  }
+  return area;
+}
+
+function reviewPanel(draft, review, refresh, versions, hasReport) {
   const original = review.stage === "original";
-  const area = card(original ? "Комментарий и проверка фактов" : "Тексты и проверка фактов");
-  const versions = Object.entries(review.languages).filter(([lang]) => !original || lang === draft.language);
+  const heading = original && draft.kind === "external" ? "Комментарий" : "Тексты публикации";
+  const area = card(heading);
   for (const [lang, item] of versions) {
     area.append(element("h3", `${languages[lang]} · ${reviewStates[item.state]}`));
     if (item.title) area.append(element("strong", item.title));
     if (item.text) area.append(copy(item.text));
-    for (const finding of item.report?.findings || []) {
-      const check = element("div", undefined, { className: "stack" });
-      check.append(copy(finding.assertion), copy(finding.note));
-      for (const url of finding.evidence_urls) check.append(externalLink(url));
-      area.append(check);
-    }
   }
+  if (hasReport) area.append(element("a", "Смотреть проверку фактов", { href: "#fact-report" }));
   const decision = review.decision || review.original_decision;
   if (decision?.decision === "rejected") area.append(copy(`На доработке. ${decision.reason}`));
   if (review.decision?.decision === "accepted") return area;
@@ -208,21 +263,34 @@ function reviewPanel(draft, review, refresh) {
     && (draft.kind !== "external" || draft.material_language);
   const warning = versions.some(([, item]) => item.state === "warning");
   const node = form();
-  const reason = element("textarea", undefined, { name: "reason", maxLength: 2000 });
-  node.append(label("Причина решения при предупреждении или отклонении", reason));
-  const apply = async (accepted, citations) => {
-    if ((!accepted || warning) && !reason.value.trim()) {
-      reason.focus();
-      throw new Error("Укажите причину решения.");
-    }
+  const reason = element("textarea", undefined, { name: "reason", maxLength: 2000, required: true });
+  let pendingDecision;
+  node.hidden = true;
+  node.append(label("Причина решения", reason), actions(submitButton("Сохранить"), button("Отмена", () => {
+    node.hidden = true;
+    reason.value = "";
+  })));
+  const save = async (accepted, citations, explanation) => {
     await api(`/content/${encodeURIComponent(draft.id)}/review`, "POST", {
       expected_version: review.version, expected_review_token: review.review_token,
-      decision: accepted ? "accepted" : "rejected", reason: reason.value.trim() || null,
+      decision: accepted ? "accepted" : "rejected", reason: explanation,
       include_fact_citations: citations,
     });
     await refresh();
     showStatus(accepted && original ? "Комментарий согласован. Приложение подготовит переводы." : "Решение сохранено.");
   };
+  const apply = async (accepted, citations) => {
+    if (accepted && (!warning || citations === false)) return save(accepted, citations, null);
+    pendingDecision = { accepted, citations };
+    node.hidden = false;
+    reason.value = "";
+    reason.focus();
+  };
+  bindForm(node, () => {
+    const explanation = reason.value.trim();
+    if (!explanation) throw new Error("Укажите причину решения.");
+    return save(pendingDecision.accepted, pendingDecision.citations, explanation);
+  });
   const choices = [];
   if (ready) {
     choices.push(button("Согласовать", () => apply(true, true), "primary"));
@@ -231,7 +299,7 @@ function reviewPanel(draft, review, refresh) {
     }
   }
   choices.push(button("Не согласовано", () => apply(false, null)));
-  area.append(node, actions(...choices));
+  area.append(actions(...choices), node);
   return area;
 }
 
@@ -364,8 +432,12 @@ export async function mountEditorial(page) {
       await refresh();
     })));
     info.append(...materialControls(draft, refresh));
-    const panels = [actions(button("К списку", () => list())), info, reviewPanel(draft, review, refresh),
-      releasePanel(draft, review, preview, refresh, quota.timezone)];
+    const visibleVersions = reviewVersions(draft, review);
+    const factReport = factReportPanel(visibleVersions);
+    const panels = [actions(button("К списку", () => list())), info,
+      reviewPanel(draft, review, refresh, visibleVersions, Boolean(factReport))];
+    if (factReport) panels.push(factReport);
+    panels.push(releasePanel(draft, review, preview, refresh, quota.timezone));
     if (preview.approval) {
       panels.push(await deliveryDetails(draft.id, refresh, draft.kind === "own", quota.timezone));
       if (current !== generation) return;
