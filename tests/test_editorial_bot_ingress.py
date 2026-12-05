@@ -361,6 +361,40 @@ async def test_forwarded_comment_uses_buttons_and_keeps_the_exact_original(
     assert datetime.fromisoformat(saved["published_at"]) == published
 
 
+async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "first-editor", "editor", _EDITOR)
+    colleague = _EDITOR + 1
+    await _actor(client, "second-editor", "editor", colleague)
+
+    async def deliver(event: dict[str, object]) -> dict[str, Any]:
+        response = await client.post(_WEBHOOK, headers=_TELEGRAM, json=event)
+        assert response.status_code == 200, response.text
+        answer: dict[str, Any] = response.json()
+        _assert_private_copy(answer)
+        return answer
+
+    await deliver(_message(31, forward_origin=_origin(utc_now() - timedelta(hours=1))))
+    home = await deliver(_message(32, user_id=colleague, text="/start"))
+    inbox = await deliver(_callback(33, _button_payload(home, "Входящие"), user=colleague))
+    forwards = await deliver(_callback(34, _button_payload(inbox, "Пересылки"), user=colleague))
+    [shared] = [label for label in _bot_buttons(forwards) if label.startswith("Рынки ·")]
+    callback = _button_payload(forwards, shared)
+
+    foreign = await deliver(_callback(35, callback))
+    assert "устарела" in foreign["text"]
+    assert "Открыть оригинал" not in _bot_buttons(foreign)
+
+    card = await deliver(_callback(36, callback, user=colleague))
+    assert "Рынки" in card["text"]
+    assert _bot_buttons(card)["Открыть оригинал"]["url"] == "https://t.me/markets/187"
+    assert "Добавить комментарий" in _bot_buttons(card)
+
+
 async def test_actor_change_and_expiry_revoke_invitations(
     editorial_bot_client: AsyncClient, database_sessions: Sessions
 ) -> None:

@@ -310,8 +310,10 @@ async def _snapshot(
     return _review_snapshot(draft, languages, latest)
 
 
-async def get_review(session: AsyncSession, principal: Principal, draft_id: UUID) -> ReviewSnapshot:
-    draft = await get_draft(session, principal, draft_id)
+async def get_review(
+    session: AsyncSession, principal: Principal, draft_id: UUID, *, lock: bool = True
+) -> ReviewSnapshot:
+    draft = await get_draft(session, principal, draft_id, lock=lock)
     return await _snapshot(session, draft, await _latest_decisions(session, draft.id))
 
 

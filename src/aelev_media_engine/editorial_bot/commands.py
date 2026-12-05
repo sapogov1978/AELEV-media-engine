@@ -67,7 +67,7 @@ from aelev_media_engine.publication.models import PublicationSelection
 from aelev_media_engine.publication.registry import PublicationConflict
 from aelev_media_engine.publication.schedule import ScheduleNotFound, read_schedule, set_schedule
 from aelev_media_engine.publication.schemas import PublicationPreview, ScheduleInput, SelectionInput
-from aelev_media_engine.security.access import AuthorizationError, Principal
+from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.sources.editorial import (
     decide_external_candidate,
     get_editorial_source,
@@ -137,7 +137,7 @@ def _parts(text: str, limit: int = 3200) -> list[str]:
         if end < 0:
             end = limit
         pages.append(text[:end])
-        text = text[end:].lstrip("\n")
+        text = text[end:]
     return [*pages, text]
 
 
@@ -223,8 +223,16 @@ class _Dialog:
     async def clear(self) -> None:
         await clear_input(self.session, self.principal.actor_id)
 
-    async def preview(self, draft_id: UUID) -> PublicationPreview:
-        return await get_preview(self.session, self.principal, draft_id, **self.adapters)
+    async def preview(self, draft_id: UUID, *, for_display: bool = True) -> PublicationPreview:
+        # Команды публикации проверяют токен под собственными блокировками.
+        return await get_preview(
+            self.session,
+            self.principal,
+            draft_id,
+            lock_source_policy=for_display,
+            lock_draft=for_display,
+            **self.adapters,
+        )
 
     async def draft_card(self, draft_id: UUID, notice: str | None = None) -> TelegramAnswer:
         snapshot = await get_review(self.session, self.principal, draft_id)
@@ -576,12 +584,15 @@ class _Dialog:
         )
 
     async def source_card(self, target: UUID, *, forwarded: bool) -> TelegramAnswer:
+        authorize(self.principal, Action.MANAGE_PUBLICATIONS)
         if forwarded:
             post = await self.session.get(ForwardedPost, target)
-            if post is None or post.owner_id != self.principal.actor_id:
+            if post is None:
                 return self.message("Пересылка больше недоступна.")
-            rows = [[self.button("Добавить комментарий", "commentf", target)]]
+            rows = [[self.button("Добавить комментарий", "commentf", target)]] if post.url else []
             label, url = post.source_name or "Пересылка", post.url
+            if not url:
+                label += "\nПерешлите сообщение из публичного канала со ссылкой на оригинал."
             back = "forwards"
         else:
             item = await get_editorial_source(self.session, target)
@@ -623,7 +634,7 @@ class _Dialog:
     async def decide(
         self, draft_id: UUID, version: str, *, reject: bool, reason: str | None
     ) -> TelegramAnswer:
-        snapshot = await get_review(self.session, self.principal, draft_id)
+        snapshot = await get_review(self.session, self.principal, draft_id, lock=False)
         if version != snapshot.review_token:
             return self.stale(draft_id)
         await decide_review(
@@ -822,7 +833,7 @@ class _Dialog:
         if name == "review":
             return await self.review_card(target, action=action, supplied=supplied)
         if name in {"accept", "warn", "reject"}:
-            snapshot = await get_review(self.session, self.principal, target)
+            snapshot = await get_review(self.session, self.principal, target, lock=False)
             version = snapshot.review_token
             if not self.verifies(action, supplied, version):
                 return self.stale(target)
@@ -833,7 +844,7 @@ class _Dialog:
                 "Напишите причину решения.", [self.button("Отмена", "cancel")], draft=target
             )
         if name in {"matlang", "editlang"}:
-            draft = await get_draft(self.session, self.principal, target)
+            draft = await get_draft(self.session, self.principal, target, lock=False)
             if not self.verifies(action, supplied, str(draft.version)):
                 return self.stale(target)
             if name == "editlang":
@@ -849,7 +860,7 @@ class _Dialog:
             )
             return await self.material(target)
 
-        preview = await self.preview(target)
+        preview = await self.preview(target, for_display=False)
         if name == "toggle":
             if not self.verifies(action, supplied, _platform_version(preview)):
                 return self.stale(target)
@@ -937,7 +948,7 @@ class _Dialog:
             return self.stale()
         draft_id = UUID(str(state.data["draft"]))
         if state.action == "tag_selection" and name in {"tagpick", "tagpage", "tagsave"}:
-            draft = await get_draft(self.session, self.principal, draft_id)
+            draft = await get_draft(self.session, self.principal, draft_id, lock=False)
             if draft.version != state.data["version"]:
                 return self.stale(draft_id)
             chosen = _saved_list(state.data["chosen"]).copy()
@@ -965,7 +976,7 @@ class _Dialog:
         if name == "saveinput":
             return await self.save_input(state, draft_id)
         if name == "confirmtime" and state.action == "confirm_time":
-            preview = await self.preview(draft_id)
+            preview = await self.preview(draft_id, for_display=False)
             if (
                 state.data["preview"] != preview.preview_token
                 or preview.approval is None
@@ -995,7 +1006,7 @@ class _Dialog:
                 reason=str(state.data["value"]),
             )
         if state.action == "article_entry":
-            draft = await get_draft(self.session, self.principal, draft_id)
+            draft = await get_draft(self.session, self.principal, draft_id, lock=False)
             await self.set_material(
                 draft_id,
                 int(str(state.data["version"])),
