@@ -3,9 +3,20 @@ from uuid import UUID
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
+from test_development_release import _dispatch_due_publications
 from test_editorial_translation import _accept_original
-from test_publication_targets import Sessions, _approve_texts, _choose, _platform, _register
+from test_publication_targets import (
+    PublicationFixturePublisher,
+    Sessions,
+    _approve_texts,
+    _choose,
+    _confirm,
+    _platform,
+    _qualify_fixture_routes,
+    _register,
+)
 from test_publication_targets import editorial_client as editorial_client
+from test_publication_targets import publication_client as publication_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial import material_probe
@@ -27,16 +38,17 @@ _CONTENT = "/api/v1/content"
     ],
 )
 async def test_external_article_limits_translations_and_destinations(
-    editorial_client: AsyncClient,
+    publication_client: AsyncClient,
     database_sessions: Sessions,
     language: str,
     selected: list[str] | None,
     expected: set[str],
 ) -> None:
-    client = editorial_client
+    client = publication_client
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     platform = await _register(client, _platform("Редакция", "editorial"))
+    await _qualify_fixture_routes(database_sessions, platform)
     result = await client.post(
         f"{_CONTENT}/external",
         headers=csrf(client),
@@ -59,6 +71,67 @@ async def test_external_article_limits_translations_and_destinations(
     preview = await _choose(client, draft["id"], 0, [platform["name"]])
     assert {target["language"] for target in preview["targets"]} == expected
     assert preview["blocker"] is None
+
+
+@pytest.mark.postgres
+async def test_approved_russian_article_waits_and_releases_only_to_russian_destination(
+    publication_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = publication_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    original = "https://t.me/marketresearch/21"
+    article = "https://publisher.test/research-ru"
+    response = await client.post(
+        f"{_CONTENT}/external",
+        headers=csrf(client),
+        json={
+            "url": original,
+            "article_url": article,
+            "language": "ru",
+            "material_language": "ru",
+            "text": "Рекомендация редакции.",
+            "published_at": utc_now().isoformat(),
+        },
+    )
+    assert response.status_code == 201, response.text
+    draft_id = response.json()["id"]
+    await _approve_texts(client, database_sessions, draft_id)
+    approval_path = f"/api/v1/approvals/{draft_id}"
+    schedule_path = f"/api/v1/distribution/{draft_id}/schedule"
+    empty = (await client.get(approval_path)).json()
+    assert empty["blocker"] == "choose_destinations"
+    waiting = await _confirm(client, draft_id, empty["preview_token"])
+    assert waiting["current"] and waiting["targets"] == []
+    assert (await client.get(schedule_path)).json()["approval_id"] == waiting["id"]
+
+    platform = await _register(client, _platform("Редакция", "editorial"))
+    routes = await _qualify_fixture_routes(database_sessions, platform)
+    destination_ids = {item["language"]: item["id"] for item in platform["destinations"]}
+    english_id = destination_ids["en"]
+    rejected = await client.put(
+        f"{approval_path}/destinations",
+        headers=csrf(client),
+        json={
+            "expected_version": 0,
+            "platform_names": [platform["name"]],
+            "automatic_routes": {english_id: str(routes[english_id])},
+        },
+    )
+    assert rejected.status_code == 409, rejected.text
+    selected = await _choose(client, draft_id, 0, [platform["name"]])
+    [target] = selected["approval"]["targets"]
+    assert target["language"] == "ru" and target["destination_id"] == destination_ids["ru"]
+    assert selected["source"] == {"url": article, "attribution": "link"}
+    assert selected["approval"]["review_id"] == waiting["review_id"]
+
+    publisher = PublicationFixturePublisher()
+    await _dispatch_due_publications(database_sessions, publisher, utc_now())
+    [sent] = publisher.sent
+    assert sent.language.value == "ru" and str(sent.destination_id) == destination_ids["ru"]
+    assert sent.source_url == article and sent.source_attribution == "link"
+    retained = (await client.get(f"{_CONTENT}/{draft_id}")).json()
+    assert retained["source_url"] == original and retained["article_url"] == article
 
 
 async def test_ambiguous_telegram_post_waits_for_article_choice(
@@ -90,9 +163,16 @@ async def test_unknown_language_requires_editor_input(editorial_client: AsyncCli
     assert response.status_code == 201, response.text
     draft = response.json()
     path = f"{_CONTENT}/{draft['id']}"
-    preview = await client.get(f"/api/v1/approvals/{draft['id']}")
-    assert preview.json()["blocker"] == "material_language_required"
-    assert preview.json()["available_platform_names"] == []
+    approval_path = f"/api/v1/approvals/{draft['id']}"
+    preview = (await client.get(approval_path)).json()
+    assert preview["blocker"] == "material_language_required"
+    assert preview["available_platform_names"] == []
+    approval = await client.post(
+        approval_path,
+        headers=csrf(client),
+        json={"expected_preview_token": preview["preview_token"]},
+    )
+    assert approval.status_code == 409 and "язык внешнего материала" in approval.json()["detail"]
     review = (await client.get(f"{path}/review")).json()
     blocked = await client.post(
         f"{path}/review",
