@@ -12,6 +12,7 @@ from aelev_media_engine.security.models import Role
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 
 _DIRECTORY = Path(__file__).parent
+_ASSET_DIRECTORY = _DIRECTORY / "assets"
 _HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -34,12 +35,12 @@ _ROLES = {
     Role.ADMINISTRATOR.value: "Администратор",
 }
 _ASSETS = {
-    "manage.css": "text/css",
-    "manage.js": "text/javascript",
-    "users.js": "text/javascript",
-    "sources.js": "text/javascript",
-    "platforms.js": "text/javascript",
-    "ui.js": "text/javascript",
+    "manage.css": (_ASSET_DIRECTORY / "manage.css", "text/css"),
+    "manage.js": (_ASSET_DIRECTORY / "manage.js", "text/javascript"),
+    "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),
+    "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
+    "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
+    "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
 
 
@@ -49,11 +50,12 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
 
     @router.get("/assets/{name}")
     async def asset(name: str) -> FileResponse:
-        media_type = _ASSETS.get(name)
-        if media_type is None:
+        file = _ASSETS.get(name)
+        if file is None:
             raise HTTPException(404, "Файл не найден")
+        path, media_type = file
         return FileResponse(
-            _DIRECTORY / "assets" / name,
+            path,
             media_type=media_type,
             headers={"X-Content-Type-Options": "nosniff"},
         )
