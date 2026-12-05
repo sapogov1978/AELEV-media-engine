@@ -19,6 +19,7 @@ from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 from aelev_media_engine import cli_support
 from aelev_media_engine.adapters.telegram import cli
 from aelev_media_engine.adapters.telegram.publisher import TelegramAccount
+from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.automatic_transport import (
@@ -57,7 +58,10 @@ def test_runtime_separates_control_and_automatic_adapters(
 ) -> None:
     sessions = async_sessionmaker[AsyncSession]()
     empty = configure_publication_runtime(sessions, {})
-    assert not empty.automatic_adapter_keys and not empty.handlers
+    assert not empty.control_adapter_keys
+    assert not empty.automatic_adapter_keys
+    assert not empty.metrics_providers
+    assert set(empty.handlers) == {METRICS_COLLECTION_KIND}
     credential_id = uuid4()
     telegram_configuration = {
         "credential_id": str(credential_id),
@@ -80,7 +84,11 @@ def test_runtime_separates_control_and_automatic_adapters(
     configured = configure_publication_runtime(sessions, {})
     assert configured.control_adapter_keys == {"telegram", "viber"}
     assert configured.automatic_adapter_keys == {"telegram"}
-    assert set(configured.handlers) == {CONTROL_DELIVERY_KIND, AUTOMATIC_DELIVERY_KIND}
+    assert set(configured.handlers) == {
+        CONTROL_DELIVERY_KIND,
+        AUTOMATIC_DELIVERY_KIND,
+        METRICS_COLLECTION_KIND,
+    }
     adapter = configured.automatic_adapters["telegram"]
     assert isinstance(adapter, PublicationURLVerifier)
     request = AutomaticDeliveryRequest(
