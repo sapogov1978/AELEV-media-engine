@@ -357,7 +357,7 @@ async def test_forwarded_comment_uses_buttons_and_keeps_the_exact_original(
     assert "Комментарий сохранён" in draft["text"]
     assert "проверяем факты" in draft["text"]
     assert "Проверьте, как автор сравнивает торговые стратегии." in draft["text"]
-    assert "Утвердить комментарий" not in _bot_buttons(draft)
+    assert "Согласовать" not in _bot_buttons(draft)
     assert "Предпросмотр в Telegram" in _bot_buttons(draft)
 
     [saved] = (await client.get("/api/v1/content")).json()

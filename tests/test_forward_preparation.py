@@ -32,6 +32,10 @@ from aelev_media_engine.worker import run_batch
 
 _URL = "https://t.me/markets/187"
 _ARTICLE = "https://research.example/test?utm_source=telegram"
+_ARTICLE_TEXT = (
+    "The authors compare the performance of a trading strategy across several markets. "
+    "The results help readers understand how to distinguish a stable effect from a coincidence."
+)
 _TEXT = (
     "Авторы сравнили работу торговой стратегии на нескольких участках рынка. "
     "Открытые результаты показывают, как отделить устойчивый эффект от удачного совпадения."
@@ -45,6 +49,79 @@ def _widget(identifier: int, published: datetime, body: str) -> str:
         f'<a class="tgme_widget_message_date" href="https://t.me/markets/{identifier}">'
         f'<time datetime="{published.isoformat()}">date</time></a></div>'
     )
+
+
+def _report_links(marker: str) -> str:
+    return (
+        '<a href="https://research.example/exchanges">Exchange dashboard</a>'
+        '<a href="https://research.example/exchanges/binance">Binance</a>'
+        '<a hidden href="https://other.example/reports/hidden">Full report</a><br>'
+        f'<b>{marker}</b> <a href="{_ARTICLE}">{_ARTICLE}</a>'
+    )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "Explore the full recap:",
+        "Полный отчёт:",
+        "Pročitajte ceo izveštaj:",
+        "Прочитајте цео извештај:",
+    ],
+)
+async def test_explicit_report_wins_over_other_links(
+    monkeypatch: pytest.MonkeyPatch, marker: str
+) -> None:
+    published = datetime(2026, 12, 5, 10, tzinfo=UTC)
+    body = _report_links(marker)
+
+    async def page(url: str) -> str | None:
+        if url == f"{_URL}?embed=1":
+            return _widget(187, published, body)
+        assert url == _ARTICLE
+        return None
+
+    monkeypatch.setattr(material_probe, "fetch_material_page", page)
+    source = await material_probe.read_forwarded_telegram_material(_URL, published)
+    assert source is not None and source.primary_article_url == _ARTICLE
+    assert not source.ambiguous_article and len(source.links) == 4
+    assert await material_probe.inspect_material(_URL) == (_ARTICLE, None)
+    body += f'<br><b>{marker}</b> <a href="https://news.example/reports/different">Report</a>'
+    ambiguous = await material_probe.read_forwarded_telegram_material(_URL, published)
+    assert ambiguous is not None and ambiguous.ambiguous_article
+    assert ambiguous.primary_article_url is None
+
+
+async def test_article_reader_checks_canonical_identity_and_uses_only_report_prose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    html = (
+        '<html lang="en"><head><title>Market Report</title>'
+        '<link rel="canonical" href="https://research.example/test"></head>'
+        f"<main><article>{_ARTICLE_TEXT}<aside>Unrelated recommendation</aside>"
+        "</article></main></html>"
+    )
+
+    async def page(url: str) -> str:
+        assert url == _ARTICLE
+        return html
+
+    monkeypatch.setattr(material_probe, "fetch_linked_article_page", page)
+    article = await material_probe.read_linked_article(_ARTICLE)
+    assert article == material_probe.LinkedArticle(
+        "Market Report", _ARTICLE_TEXT, MaterialLanguage.EN
+    )
+    html = html.replace(
+        'href="https://research.example/test"', 'href="https://research.example/different"'
+    )
+    with pytest.raises(material_probe.LinkedArticleUnavailable):
+        await material_probe.read_linked_article(_ARTICLE)
+    html = html.replace(
+        'href="https://research.example/different"', 'href="https://research.example/test"'
+    )
+    html = html.replace("</main>", f"<article>{_ARTICLE_TEXT}</article></main>")
+    with pytest.raises(material_probe.LinkedArticleUnavailable):
+        await material_probe.read_linked_article(_ARTICLE)
 
 
 async def test_forward_material_requires_the_exact_card_and_original_date(
@@ -76,14 +153,36 @@ async def test_forward_material_requires_the_exact_card_and_original_date(
 @pytest.mark.postgres
 @pytest.mark.parametrize(
     "workflow",
-    ["ready", "article", "blocked", "manual", "manual_after", "transient", "unavailable"],
+    [
+        "ready",
+        "article",
+        "article_unavailable",
+        "article_changed",
+        "article_denied",
+        "article_bad_evidence",
+        "blocked",
+        "manual",
+        "manual_after",
+        "transient",
+        "unavailable",
+    ],
 )
 async def test_forward_job_respects_source_policy_and_manual_input(
     editorial_bot_client: AsyncClient,
     database_sessions: Sessions,
     monkeypatch: pytest.MonkeyPatch,
     workflow: Literal[
-        "ready", "article", "blocked", "manual", "manual_after", "transient", "unavailable"
+        "ready",
+        "article",
+        "article_unavailable",
+        "article_changed",
+        "article_denied",
+        "article_bad_evidence",
+        "blocked",
+        "manual",
+        "manual_after",
+        "transient",
+        "unavailable",
     ],
 ) -> None:
     client = editorial_bot_client
@@ -108,6 +207,14 @@ async def test_forward_job_respects_source_policy_and_manual_input(
                 ),
                 principal=editor,
             )
+        elif workflow == "article_denied":
+            await register_source(
+                session,
+                SourceDraft(
+                    adapter="manual", external_id="report", url=_ARTICLE, display_name="Report"
+                ),
+                principal=editor,
+            )
         elif workflow == "manual":
             await begin_input(
                 session,
@@ -119,6 +226,8 @@ async def test_forward_job_respects_source_policy_and_manual_input(
         assert await read_forward_preparation(session, post) == "queued"
 
     reads = 0
+    article_reads = 0
+    article_case = workflow.startswith("article")
 
     async def page(url: str) -> str | None:
         nonlocal reads
@@ -126,31 +235,45 @@ async def test_forward_job_respects_source_policy_and_manual_input(
         if workflow == "unavailable" or (workflow == "transient" and reads == 1):
             assert url == f"{_URL}?embed=1"
             return None
-        assert workflow in {"ready", "article", "manual_after", "transient"}
-        if url == _ARTICLE:
-            assert workflow == "article"
-            return (
-                '<html lang="en"><article>The authors compare the performance of a trading '
-                "strategy across several markets. The results help readers understand how to "
-                "distinguish a stable effect from a coincidence.</article></html>"
-            )
         assert url == f"{_URL}?embed=1"
-        body = _TEXT + f'<a href="{_ARTICLE}">Статья</a>'
-        if workflow != "article":
-            body += '<a href="https://other.example/test">Приложение</a>'
+        body = _TEXT + (
+            _report_links("Explore the full recap:")
+            if article_case
+            else '<a href="https://first.example/test">Открытые данные</a><a href="https://other.example/test">Приложение</a>'
+        )
+        if workflow == "article_changed" and reads > 1:
+            body = body.replace(_ARTICLE, "https://research.example/reports/different")
         return _widget(187, published, body)
 
+    async def article_page(url: str) -> str | None:
+        nonlocal article_reads
+        article_reads += 1
+        assert url == _ARTICLE and workflow != "article_denied"
+        if workflow in {"article_unavailable", "article_changed"}:
+            return None
+        return (
+            '<html lang="en"><head><title>Market Report</title></head>'
+            f"<article>{_ARTICLE_TEXT}</article></html>"
+        )
+
     monkeypatch.setattr(material_probe, "fetch_material_page", page)
+    monkeypatch.setattr(material_probe, "fetch_linked_article_page", article_page)
 
     class Provider:
         async def propose_forward_comment(
             self, request: ForwardCommentRequest, admit: ModelAdmission
         ) -> ForwardCommentResult:
             assert (
-                workflow in {"ready", "article", "manual_after", "transient"}
+                workflow
+                in {"ready", "article", "article_bad_evidence", "manual_after", "transient"}
                 and request.source_url == _URL
             )
-            assert request.text.startswith(_TEXT)
+            if article_case:
+                assert request.article_url == _ARTICLE and request.text == _ARTICLE_TEXT
+                assert request.title == "Market Report" and request.telegram_text is not None
+                assert request.telegram_text.startswith(_TEXT)
+            else:
+                assert request.text.startswith(_TEXT) and request.article_url is None
             assert await admit()
             if workflow == "manual_after":
                 async with database_sessions.begin() as session:
@@ -168,15 +291,19 @@ async def test_forward_job_respects_source_policy_and_manual_input(
             return ForwardCommentResult(
                 title="Полезный эксперимент",
                 text="Этот пример помогает оценить устойчивость результата.",
-                evidence_excerpt="отделить устойчивый эффект от удачного совпадения",
+                evidence_excerpt=(
+                    "distinguish a stable effect from a coincidence"
+                    if workflow == "article"
+                    else "отделить устойчивый эффект от удачного совпадения"
+                ),
             )
 
     handlers = {FORWARD_PREPARATION_KIND: build_forward_preparation_handler(Provider())}
     result = await run_batch(database_sessions, handlers, max_jobs=1)
-    if workflow in {"transient", "unavailable"}:
+    if workflow in {"transient", "unavailable", "article_unavailable", "article_changed"}:
         async with database_sessions() as session:
             assert await read_forward_preparation(session, post) == "queued"
-        retries = 2 if workflow == "unavailable" else 1
+        retries = 1 if workflow in {"transient", "article_changed"} else 2
         for retry in range(1, retries + 1):
             now = utc_now() + timedelta(minutes=retry * 2)
 
@@ -190,6 +317,10 @@ async def test_forward_job_respects_source_policy_and_manual_input(
                 clock=clock,
             )
         assert reads == retries + 1
+        if workflow == "article_unavailable":
+            assert article_reads == retries + 1
+        if workflow == "article_changed":
+            assert article_reads == 1
     async with database_sessions() as session:
         draft = await find_forwarded_draft(session, editor, post)
         checks = (await session.scalars(select(Job).where(Job.kind == FACT_CHECK_KIND))).all()
@@ -199,6 +330,10 @@ async def test_forward_job_respects_source_policy_and_manual_input(
             "manual": "queued",
             "manual_after": "queued",
             "unavailable": "unavailable",
+            "article_unavailable": "article_unavailable",
+            "article_changed": "needs_editor",
+            "article_denied": "blocked",
+            "article_bad_evidence": "needs_editor",
         }.get(workflow, "ready")
         assert await read_forward_preparation(session, post) == status
         if not success:

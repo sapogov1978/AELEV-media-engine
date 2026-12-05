@@ -1,6 +1,7 @@
 from uuid import UUID
 
 import pytest
+from conftest import run_cli
 from httpx import AsyncClient
 from sqlalchemy import select
 from test_development_release import _dispatch_due_publications
@@ -21,12 +22,15 @@ from test_publication_targets import editorial_client as editorial_client
 from test_publication_targets import publication_client as publication_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial import material_probe
 from aelev_media_engine.editorial.fact_check import build_fact_check_handler
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.automatic_models import AutomaticDeliveryAttempt
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.worker import run_batch
 
 _CONTENT = "/api/v1/content"
@@ -79,8 +83,15 @@ async def test_external_article_limits_translations_and_destinations(
 
 
 @pytest.mark.postgres
+@pytest.mark.parametrize(
+    "include_fact_citations", [None, False], ids=["default", "without-citations"]
+)
 async def test_approved_russian_article_waits_and_releases_only_to_russian_destination(
-    publication_client: AsyncClient, database_sessions: Sessions
+    publication_client: AsyncClient,
+    database_sessions: Sessions,
+    migrated_schema: Settings,
+    include_fact_citations: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = publication_client
     await create_owner(client)
@@ -88,7 +99,8 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     original = "https://t.me/marketresearch/21"
     article = "https://publisher.test/research-ru"
     claim = "Отчёт раскрывает методику."
-    comment = f"{claim} Её стоит обсудить."
+    suffix = "Её стоит обсудить. Ссылка редакции https://editorial.test/context"
+    comment = f"{claim} {suffix}"
     response = await client.post(
         f"{_CONTENT}/external",
         headers=csrf(client),
@@ -111,6 +123,10 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     assert checked.succeeded == 1
     draft_path = f"{_CONTENT}/{draft_id}"
     review = (await client.get(f"{draft_path}/review")).json()
+    assert review["include_fact_citations"] is True
+    choice = (
+        {} if include_fact_citations is None else {"include_fact_citations": include_fact_citations}
+    )
     original_review = await client.post(
         f"{draft_path}/review",
         headers=csrf(client),
@@ -118,19 +134,69 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
             "decision": "accepted",
             "expected_version": review["version"],
             "expected_review_token": review["review_token"],
+            **choice,
         },
     )
     assert original_review.status_code == 200, original_review.text
-    await _accept_localized(client, draft_path)
     approval_path = f"/api/v1/approvals/{draft_id}"
     schedule_path = f"/api/v1/distribution/{draft_id}/schedule"
+    with_links = include_fact_citations is not False
+    cited_text = f"{claim} ({_EVIDENCE_URL}) {suffix}"
+    expected_text = cited_text if with_links else comment
+    original_snapshot = original_review.json()
+    assert original_snapshot["original_decision"]["include_fact_citations"] is with_links
+    original_preview = (await client.get(approval_path)).json()
+    assert original_preview["include_fact_citations"] is with_links
+    assert original_preview["languages"]["ru"]["text"] == expected_text
+    localized = await _accept_localized(client, draft_path)
+    assert localized["decision"]["include_fact_citations"] is with_links
+    assert localized["languages"]["ru"]["report"]["findings"][0]["evidence_urls"] == [_EVIDENCE_URL]
     empty = (await client.get(approval_path)).json()
     assert empty["blocker"] == "choose_destinations"
-    cited_text = f"{claim} ({_EVIDENCE_URL}) Её стоит обсудить."
-    assert empty["languages"]["ru"]["text"] == cited_text
+    assert empty["languages"]["ru"]["text"] == expected_text
+    if not with_links:
+        for enabled, body in ((True, cited_text), (False, comment)):
+            changed = await client.post(
+                f"{draft_path}/review",
+                headers=csrf(client),
+                json={
+                    "decision": "accepted",
+                    "expected_version": localized["version"],
+                    "expected_review_token": localized["review_token"],
+                    "include_fact_citations": enabled,
+                },
+            )
+            assert changed.status_code == 200, changed.text
+            localized = changed.json()
+            next_preview = (await client.get(approval_path)).json()
+            assert next_preview["include_fact_citations"] is enabled
+            assert next_preview["languages"]["ru"]["text"] == body
+            stale = await client.post(
+                approval_path,
+                headers=csrf(client),
+                json={"expected_preview_token": empty["preview_token"]},
+            )
+            assert stale.status_code == 409, stale.text
+            empty = next_preview
     waiting = await _confirm(client, draft_id, empty["preview_token"])
     assert waiting["current"] and waiting["targets"] == []
     assert (await client.get(schedule_path)).json()["approval_id"] == waiting["id"]
+    if with_links:
+        run_cli(migrated_schema, "alembic", "downgrade", "0039_editorial_bot_input")
+        run_cli(migrated_schema, "alembic", "upgrade", "head")
+        migrated = (await client.get(approval_path)).json()
+        assert migrated["preview_token"] == empty["preview_token"]
+        assert migrated["approval"]["id"] == waiting["id"] and migrated["approval"]["current"]
+    else:
+        with pytest.raises(AssertionError, match="Откат удалит решение"):
+            run_cli(migrated_schema, "alembic", "downgrade", "0039_editorial_bot_input")
+
+        def fits(
+            _publisher: PublicationFixturePublisher, request: AutomaticDeliveryRequest
+        ) -> bool:
+            return len(request.text) <= len(comment)
+
+        monkeypatch.setattr(PublicationFixturePublisher, "supports_content", fits)
 
     platform = await _register(client, _platform("Редакция", "editorial"))
     routes = await _qualify_fixture_routes(database_sessions, platform)
@@ -147,6 +213,7 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     )
     assert rejected.status_code == 409, rejected.text
     selected = await _choose(client, draft_id, 0, [platform["name"]])
+    assert selected["blocker"] is None
     [target] = selected["approval"]["targets"]
     assert target["language"] == "ru" and target["destination_id"] == destination_ids["ru"]
     assert selected["source"] == {"url": article, "attribution": "link"}
@@ -156,8 +223,12 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     await _dispatch_due_publications(database_sessions, publisher, utc_now())
     [sent] = publisher.sent
     assert sent.language.value == "ru" and str(sent.destination_id) == destination_ids["ru"]
-    assert sent.text == cited_text
+    assert sent.text == expected_text
     assert sent.source_url == article and sent.source_attribution == "link"
+    async with database_sessions() as session:
+        [attempt] = list(await session.scalars(select(AutomaticDeliveryAttempt)))
+        assert attempt.request_snapshot["text"] == expected_text
+        assert attempt.request_snapshot["source_url"] == article
     retained = (await client.get(f"{_CONTENT}/{draft_id}")).json()
     assert retained["source_url"] == original and retained["article_url"] == article
     assert retained["revisions"][0]["text"] == comment

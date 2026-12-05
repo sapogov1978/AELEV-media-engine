@@ -51,6 +51,7 @@ from aelev_media_engine.editorial_bot.dialog_views import (
     forwarded_card,
     home,
     incoming,
+    inline_keyboard,
     plan,
     queues,
     reply,
@@ -402,36 +403,7 @@ class _Dialog:
                         f"\n{finding['note']}\n{sources}".strip()
                     )
             sections.append("\n".join(part for part in section if part))
-        states = (
-            {snapshot.languages[snapshot.draft.language].state}
-            if original
-            else {item.state for item in snapshot.languages.values()}
-        )
-        actions = []
-        can_confirm = not states & {
-            LanguageReviewState.MISSING,
-            LanguageReviewState.STALE,
-            LanguageReviewState.PENDING,
-            LanguageReviewState.FAILED,
-        }
-        if (
-            snapshot.draft.kind == MaterialKind.EXTERNAL
-            and snapshot.draft.material_language is None
-        ):
-            can_confirm = False
-            actions.append(self.button("Указать язык оригинала", "material", draft_id))
-        if can_confirm and not decided:
-            warning = LanguageReviewState.WARNING in states
-            label = "Утвердить тексты"
-            if original:
-                label = "Утвердить комментарий" if external else "Утвердить оригинал"
-            if warning:
-                label = "Утвердить с обоснованием"
-            actions.append(
-                self.button(label, "warn" if warning else "accept", draft_id, version=version)
-            )
-        if not decided:
-            actions.append(self.button("Вернуть на доработку", "reject", draft_id, version=version))
+        actions = self.review_buttons(snapshot)
         tools = None
         heading = "Оригинал и проверка фактов" if original else "Тексты и факты"
         if external:
@@ -461,6 +433,46 @@ class _Dialog:
             actions=actions,
             tools=tools,
         )
+
+    def review_buttons(self, snapshot: ReviewSnapshot) -> list[dict[str, JsonValue]]:
+        if snapshot.decision is not None and snapshot.decision.decision is ReviewDecision.ACCEPTED:
+            return []
+        draft = snapshot.draft
+        original = snapshot.stage is ReviewStage.ORIGINAL
+        external = draft.kind is MaterialKind.EXTERNAL
+        languages = (
+            [snapshot.languages[draft.language]] if original else snapshot.languages.values()
+        )
+        states = {item.state for item in languages}
+        actions = []
+        if external and draft.material_language is None:
+            actions.append(self.button("Указать язык оригинала", "material", draft.id))
+        elif not states & {
+            LanguageReviewState.MISSING,
+            LanguageReviewState.STALE,
+            LanguageReviewState.PENDING,
+            LanguageReviewState.FAILED,
+        }:
+            warning = LanguageReviewState.WARNING in states
+            operation = "warn" if warning else "accept"
+            if external:
+                actions.extend(
+                    self.button(label, operation, draft.id, choice, version=snapshot.review_token)
+                    for choice, label in (
+                        (1, "Согласовать"),
+                        (2, "Согласовать без публикации фактчекинга"),
+                    )
+                )
+            else:
+                label = "Утвердить оригинал" if original else "Утвердить тексты"
+                if warning:
+                    label = "Утвердить с обоснованием"
+                actions.append(
+                    self.button(label, operation, draft.id, version=snapshot.review_token)
+                )
+        rejected = "Не согласовано" if external else "Вернуть на доработку"
+        actions.append(self.button(rejected, "reject", draft.id, version=snapshot.review_token))
+        return actions
 
     async def stopped_preparation(self, snapshot: ReviewSnapshot) -> dict[Language, str]:
         waiting_for_check = {
@@ -644,6 +656,15 @@ class _Dialog:
         )
         back = [self.button("Предпросмотр в Telegram", "render", draft_id)]
         review = await get_review(self.session, self.principal, draft_id, lock=False)
+        reply_markup = None
+        if draft.kind is MaterialKind.EXTERNAL:
+            actions = self.review_buttons(review) if review.stage is ReviewStage.ORIGINAL else []
+            reply_markup = inline_keyboard(
+                [
+                    *[[action] for action in actions],
+                    [self.button("Тексты и факты", "reviews", draft_id)],
+                ]
+            )
         if review.decision is not None and review.decision.decision is ReviewDecision.ACCEPTED:
             back.append(self.button("К выпуску", "release", draft_id))
         if post is None:
@@ -664,8 +685,17 @@ class _Dialog:
                     raise ImageStorageUnavailable("Хранилище фото недоступно")
                 photo = TelegramPhoto(image.media_type, await read_image(self.image_storage, image))
             if self.bot_token is None:
-                return {"method": post.method, "chat_id": self.chat_id, **post.parameters()}
-            await send_private_post_preview(self.bot_token, self.chat_id, post, photo=photo)
+                answer: TelegramAnswer = {
+                    "method": post.method,
+                    "chat_id": self.chat_id,
+                    **post.parameters(),
+                }
+                if reply_markup is not None:
+                    answer["reply_markup"] = reply_markup
+                return answer
+            await send_private_post_preview(
+                self.bot_token, self.chat_id, post, photo=photo, reply_markup=reply_markup
+            )
         except (EditorialBotTransportError, ImageStorageUnavailable):
             return self.message(
                 "Не удалось показать пост. Попробуйте ещё раз.", back, draft=draft_id
@@ -869,7 +899,13 @@ class _Dialog:
         return self.message(label, *rows)
 
     async def decide(
-        self, draft_id: UUID, version: str, *, reject: bool, reason: str | None
+        self,
+        draft_id: UUID,
+        version: str,
+        *,
+        reject: bool,
+        reason: str | None,
+        include_fact_citations: bool | None = None,
     ) -> TelegramAnswer:
         snapshot = await get_review(self.session, self.principal, draft_id, lock=False)
         if version != snapshot.review_token:
@@ -882,6 +918,7 @@ class _Dialog:
             expected_review_token=version,
             decision=ReviewDecision.REJECTED if reject else ReviewDecision.ACCEPTED,
             reason=reason,
+            include_fact_citations=include_fact_citations,
         )
         await self.clear()
         if reject:
@@ -1090,11 +1127,24 @@ class _Dialog:
         if name in {"accept", "warn", "reject"}:
             snapshot = await get_review(self.session, self.principal, target, lock=False)
             version = snapshot.review_token
-            if not self.verifies(action, supplied, version):
+            if not self.verifies(action, supplied, version) or position not in (0, 1, 2):
                 return self.stale(target)
+            include_fact_citations = {0: None, 1: True, 2: False}[position]
             if name == "accept":
-                return await self.decide(target, version, reject=False, reason=None)
-            await self.begin("reason", draft=str(target), review=version, reject=name == "reject")
+                return await self.decide(
+                    target,
+                    version,
+                    reject=False,
+                    reason=None,
+                    include_fact_citations=include_fact_citations,
+                )
+            await self.begin(
+                "reason",
+                draft=str(target),
+                review=version,
+                reject=name == "reject",
+                include_fact_citations=include_fact_citations,
+            )
             return self.message(
                 "Напишите причину решения.", [self.button("Отмена", "cancel")], draft=target
             )
@@ -1260,11 +1310,13 @@ class _Dialog:
 
     async def save_input(self, state: EditorialBotInput, draft_id: UUID) -> TelegramAnswer:
         if state.action == "reason":
+            citations = state.data.get("include_fact_citations")
             return await self.decide(
                 draft_id,
                 str(state.data["review"]),
                 reject=state.data["reject"] is True,
                 reason=str(state.data["value"]),
+                include_fact_citations=citations if isinstance(citations, bool) else None,
             )
         if state.action == "article_entry":
             draft = await get_draft(self.session, self.principal, draft_id, lock=False)

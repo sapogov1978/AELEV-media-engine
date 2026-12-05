@@ -226,7 +226,12 @@ async def test_private_post_preview_uses_the_publication_payload(
         response["photo"] = [{}]
     responses.append(_response(response))
     photo = TelegramPhoto("image/png", png) if has_photo else None
-    assert await send_private_post_preview(_TOKEN, 9, post, photo=photo) == 15
+    keyboard: JsonValue = {
+        "inline_keyboard": [[{"text": "Согласовать", "callback_data": "review"}]]
+    }
+    assert (
+        await send_private_post_preview(_TOKEN, 9, post, photo=photo, reply_markup=keyboard) == 15
+    )
     [request] = requests
     body = request["content"]
     assert isinstance(body, bytes)
@@ -234,6 +239,7 @@ async def test_private_post_preview_uses_the_publication_payload(
         assert str(request["url"]).endswith("/sendPhoto")
         assert b'name="caption"\r\n\r\n' + expected_text.encode() + b"\r\n" in body
         assert b'name="caption_entities"\r\n\r\n' + json.dumps(expected_bold).encode() in body
+        assert b'name="reply_markup"\r\n\r\n' + json.dumps(keyboard).encode() in body
         assert (
             b'name="photo"; filename="image.png"\r\nContent-Type: image/png\r\n\r\n' + png in body
         )
@@ -244,6 +250,7 @@ async def test_private_post_preview_uses_the_publication_payload(
             "text": expected_text,
             "entities": expected_bold,
             "link_preview_options": {"is_disabled": True},
+            "reply_markup": keyboard,
         }
 
 

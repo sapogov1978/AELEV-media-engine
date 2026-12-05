@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from pydantic import (
@@ -27,6 +27,11 @@ from aelev_media_engine.editorial.fact_check_jobs import (
 from aelev_media_engine.editorial.forward_model_policy import (
     ForwardSourcePolicy,
     draft_forwarded_source_policy,
+    linked_article_source_policy,
+)
+from aelev_media_engine.editorial.material_probe import (
+    TelegramMaterialUnavailable,
+    read_forwarded_telegram_material,
 )
 from aelev_media_engine.editorial.model_admission import record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
@@ -44,6 +49,7 @@ from aelev_media_engine.editorial.service import (
     _current_revision,
     external_expires_at,
 )
+from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import Lease, lock_current_lease, utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
@@ -80,12 +86,18 @@ class _ProviderData(BaseModel):
     )
 
 
+class PrimaryReport(_ProviderData):
+    url: Annotated[WebURL, AfterValidator(_official_url)]
+    registered: bool
+
+
 class FactCheckRequest(_ProviderData):
     language: Language
     title: str | None = Field(default=None, repr=False)
     text: str = Field(repr=False)
     schema_version: Literal[2] = 2
     prompt_version: Literal["v2"] = "v2"
+    primary_report: PrimaryReport | None = Field(default=None, exclude=True, repr=False)
 
 
 def _evidence_text(value: str) -> str:
@@ -128,8 +140,20 @@ class FactCheckProvider(Protocol):
     ) -> FactCheckResult: ...
 
 
+@runtime_checkable
+class PrimaryReportReader(Protocol):
+    async def read_primary_report(self, report: PrimaryReport) -> OfficialEvidence | None: ...
+
+
 class FactCheckProviderError(RuntimeError):
     """Ошибка провайдера с безопасным сообщением для очереди."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ForwardedArticle:
+    source_url: str
+    published_at: datetime
+    report: PrimaryReport
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +161,7 @@ class _CheckInput:
     request: FactCheckRequest
     source_policy: ForwardSourcePolicy
     expires_at: datetime | None
+    forwarded_article: _ForwardedArticle | None
 
     def remaining_time(self, lease: Lease) -> float:
         now = utc_now()
@@ -206,22 +231,35 @@ async def _input(
 ) -> _CheckInput | None:
     reference = (
         await session.execute(
-            select(Draft.source_revision_id, Draft.request_id, Draft.source_url).where(
-                Draft.id == job.draft_id
-            )
+            select(
+                Draft.source_revision_id, Draft.request_id, Draft.source_url, Draft.article_url
+            ).where(Draft.id == job.draft_id)
         )
     ).one_or_none()
     if reference is None:
         return None
 
-    source_revision_id, request_id, source_url = reference
+    source_revision_id, request_id, source_url, article_url = reference
     access = None
+    forwarded_article = None
     if source_revision_id is None:
         policy = await draft_forwarded_source_policy(
             session, request_id=request_id, source_url=source_url
         )
         if policy is None:
             return None
+        if source_url is not None and article_url is not None:
+            post = await session.get(ForwardedPost, request_id)
+            if post is not None and post.url == source_url:
+                article_policy = await linked_article_source_policy(session, article_url)
+                if article_policy is None:
+                    return None
+                policy += article_policy
+                forwarded_article = _ForwardedArticle(
+                    source_url,
+                    post.published_at,
+                    PrimaryReport(url=article_url, registered=bool(article_policy)),
+                )
     else:
         # Связанные операции блокируют источник и учётную запись перед черновиком.
         try:
@@ -238,6 +276,7 @@ async def _input(
         or draft.source_revision_id != source_revision_id
         or draft.request_id != request_id
         or draft.source_url != source_url
+        or draft.article_url != article_url
         or (draft.kind is MaterialKind.DEVELOPMENT) != job.manual
         or (access is not None and access.source.kind.value != draft.kind.value)
     ):
@@ -267,6 +306,7 @@ async def _input(
         ),
         source_policy=policy,
         expires_at=expires_at,
+        forwarded_article=forwarded_article,
     )
 
 
@@ -327,26 +367,64 @@ async def _skip(_session: AsyncSession, _lease: Lease) -> None:
     pass
 
 
+async def _with_verified_report(
+    request: FactCheckRequest, article: _ForwardedArticle
+) -> FactCheckRequest:
+    try:
+        post = await read_forwarded_telegram_material(article.source_url, article.published_at)
+    except TelegramMaterialUnavailable:
+        return request
+    if post is None or post.primary_article_url != article.report.url:
+        return request
+    return request.model_copy(update={"primary_report": article.report})
+
+
 def build_fact_check_handler(provider: FactCheckProvider) -> PreparedHandler:
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         job = parse_fact_check_job(lease)
         async with sessions.begin() as session:
             candidate = await _input(session, job)
-            if candidate is None or not await record_model_admission(
+            if candidate is None:
+                return _skip
+            if candidate.forwarded_article is None and not await record_model_admission(
                 session, lease, action=_EVIDENCE_ADMISSION, expires_at=candidate.expires_at
             ):
                 return _skip
 
         try:
+            request = candidate.request
+            primary_evidence = None
+            if candidate.forwarded_article is not None:
+                request = await _with_verified_report(request, candidate.forwarded_article)
+                report = request.primary_report
+                if report is not None and isinstance(provider, PrimaryReportReader):
+                    primary_evidence = await provider.read_primary_report(report)
+                    if primary_evidence is not None:
+                        primary_evidence = OfficialEvidence.model_validate(primary_evidence)
+                        if primary_evidence.url != report.url:
+                            raise FactCheckProviderError("Адрес отчёта отличается от оригинала")
+                if primary_evidence is None:
+                    request = candidate.request
+                async with sessions.begin() as session:
+                    if not _same_input(await _input(session, job), candidate):
+                        return _skip
+                    if not await record_model_admission(
+                        session, lease, action=_EVIDENCE_ADMISSION, expires_at=candidate.expires_at
+                    ):
+                        return _skip
             timeout = candidate.remaining_time(lease)
             if timeout <= 0:
                 return _skip
-            request = candidate.request
             async with asyncio.timeout(min(timeout, _PROVIDER_TIMEOUT_SECONDS)):
                 candidates = await provider.find_evidence(request)
             if not isinstance(candidates, tuple) or len(candidates) > 20:
                 raise FactCheckProviderError("Получен недопустимый набор доказательств")
             evidence = tuple(OfficialEvidence.model_validate(item) for item in candidates)
+            if primary_evidence is not None:
+                evidence = (
+                    primary_evidence,
+                    *(item for item in evidence if item.url != primary_evidence.url),
+                )
             if len({item.url for item in evidence}) != len(evidence) or any(
                 item.acquired_at > utc_now() for item in evidence
             ):

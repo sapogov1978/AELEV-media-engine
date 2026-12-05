@@ -207,11 +207,14 @@ async def send_private_post_preview(
     post: RenderedTelegramPost,
     *,
     photo: TelegramPhoto | None = None,
+    reply_markup: JsonValue = None,
 ) -> int:
     _require_private_chat(chat_id)
     if post.has_photo != (photo is not None):
         raise EditorialBotTransportError("Фото предпросмотра отличается от фото поста")
     parameters = {"chat_id": chat_id, **post.parameters()}
+    if reply_markup is not None:
+        parameters["reply_markup"] = reply_markup
     if photo is not None:
         result = await _send_private_photo(token, parameters, photo)
     else:

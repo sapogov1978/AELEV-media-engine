@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, Protocol, Self
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, model_validator
 from sqlalchemy import select
@@ -11,13 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.editorial.forward_model_policy import (
     ForwardSourcePolicy,
     forwarded_source_policy,
+    linked_article_source_policy,
 )
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.material_probe import (
+    LinkedArticleUnavailable,
     TelegramMaterialUnavailable,
     detect_material_language,
-    inspect_material,
     read_forwarded_telegram_material,
+    read_linked_article,
 )
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Language, MaterialKind, MaterialLanguage
@@ -51,6 +53,7 @@ from aelev_media_engine.worker import (
 
 FORWARD_PREPARATION_KIND = "editorial.forward_preparation"
 _MODEL_ADMISSION = "forward_preparation.model_admitted"
+_MATERIAL_SELECTED = "forward_preparation.material_selected"
 _MODEL_TIMEOUT = 20.0
 _LANGUAGES = {
     MaterialLanguage.EN: Language.EN,
@@ -58,9 +61,15 @@ _LANGUAGES = {
     MaterialLanguage.SR: Language.SR_LATN,
 }
 
-type _Outcome = Literal["ready", "blocked", "unavailable", "needs_editor"]
+type _Outcome = Literal["ready", "blocked", "unavailable", "article_unavailable", "needs_editor"]
 type ForwardPreparationState = Literal["queued", "preparing", "failed"] | _Outcome
-_OUTCOME_VALUES: tuple[_Outcome, ...] = ("ready", "blocked", "unavailable", "needs_editor")
+_OUTCOME_VALUES: tuple[_Outcome, ...] = (
+    "ready",
+    "blocked",
+    "unavailable",
+    "article_unavailable",
+    "needs_editor",
+)
 _OUTCOMES: dict[str, _Outcome] = {
     f"forward_preparation.{outcome}": outcome for outcome in _OUTCOME_VALUES
 }
@@ -72,6 +81,8 @@ class ForwardCommentRequest:
     source_url: str
     text: str = field(repr=False)
     title: str | None = field(default=None, repr=False)
+    article_url: str | None = None
+    telegram_text: str | None = field(default=None, repr=False)
 
 
 class ForwardCommentResult(BaseModel):
@@ -227,6 +238,40 @@ def _finish(outcome: _Outcome) -> Handler:
     return apply
 
 
+async def _retry_material(
+    sessions: async_sessionmaker[AsyncSession], lease: Lease, deadline: datetime, outcome: _Outcome
+) -> Handler:
+    retry_at = utc_now() + timedelta(minutes=1)
+    async with sessions.begin() as session:
+        job = await session.get(Job, lease.job_id)
+        if job is not None and job.attempts < job.max_attempts and retry_at < deadline:
+            raise RetryJob(retry_at) from None
+    return _finish(outcome)
+
+
+async def _pin_material(session: AsyncSession, lease: Lease, article_url: str | None) -> bool:
+    if not await lock_current_lease(session, lease, now=utc_now()):
+        raise LostLease
+    selection = uuid5(lease.job_id, article_url or "")
+    existing = await session.scalar(
+        select(SecurityAudit.id).where(
+            SecurityAudit.subject_id == lease.job_id, SecurityAudit.action == _MATERIAL_SELECTED
+        )
+    )
+    if existing is not None:
+        return selection == existing
+    session.add(
+        SecurityAudit(
+            id=selection,
+            actor_id=None,
+            subject_id=lease.job_id,
+            action=_MATERIAL_SELECTED,
+            occurred_at=utc_now(),
+        )
+    )
+    return True
+
+
 def build_forward_preparation_handler(
     provider: ForwardCommentProvider, *, image_storage: ImageStorage | None = None
 ) -> PreparedHandler:
@@ -242,34 +287,47 @@ def build_forward_preparation_handler(
                 original.source_url, original.published_at
             )
         except TelegramMaterialUnavailable:
-            retry_at = utc_now() + timedelta(minutes=1)
-            async with sessions.begin() as session:
-                job = await session.get(Job, lease.job_id)
-                if (
-                    job is not None
-                    and job.attempts < job.max_attempts
-                    and retry_at < original.deadline
-                ):
-                    raise RetryJob(retry_at) from None
-            return _finish("unavailable")
+            return await _retry_material(sessions, lease, original.deadline, "unavailable")
         if source is None:
             return _finish("unavailable")
+        if source.ambiguous_article:
+            return _finish("needs_editor")
         original_language = detect_material_language(source.text)
-        if len(source.links) == 1:
-            article_url, material_language = await inspect_material(
-                original.source_url, source.links[0]
-            )
-        else:
-            article_url, material_language = None, original_language
+        article_url = source.primary_article_url
+
+        async def current_article_policy(session: AsyncSession) -> ForwardSourcePolicy | None:
+            return await linked_article_source_policy(session, article_url) if article_url else ()
+
+        async with sessions.begin() as session:
+            article_policy = await current_article_policy(session)
+            if article_policy is None:
+                return _finish("blocked")
+            if not await _pin_material(session, lease, article_url):
+                return _finish("needs_editor")
+        try:
+            article = await read_linked_article(article_url) if article_url else None
+        except LinkedArticleUnavailable:
+            return await _retry_material(sessions, lease, original.deadline, "article_unavailable")
+        material_language = article.language if article is not None else original_language
         known_language = material_language or original_language
         chosen = _LANGUAGES[known_language] if known_language is not None else Language.RU
-        request = ForwardCommentRequest(chosen, original.source_url, source.text)
+        request = ForwardCommentRequest(
+            language=chosen,
+            source_url=original.source_url,
+            text=article.text if article is not None else source.text,
+            title=article.title if article is not None else None,
+            article_url=article_url,
+            telegram_text=source.text[:2000] if article is not None else None,
+        )
         admitted = False
 
         async def admit() -> bool:
             nonlocal admitted
             async with sessions.begin() as session:
-                if await _input(session, post_id) != original:
+                if (
+                    await _input(session, post_id) != original
+                    or await current_article_policy(session) != article_policy
+                ):
                     return False
                 admitted = await record_model_admission(
                     session, lease, action=_MODEL_ADMISSION, expires_at=original.deadline
@@ -297,7 +355,7 @@ def build_forward_preparation_handler(
             result is None
             or result.text is None
             or result.evidence_excerpt is None
-            or result.evidence_excerpt not in source.text
+            or result.evidence_excerpt not in request.text
         ):
             return _finish("needs_editor")
 
@@ -306,7 +364,7 @@ def build_forward_preparation_handler(
             if isinstance(current, str):
                 await _finish(current)(session, lease)
                 return
-            if current != original:
+            if current != original or await current_article_policy(session) != article_policy:
                 await _finish("blocked")(session, lease)
                 return
             if not await lock_current_lease(session, lease, now=utc_now()):

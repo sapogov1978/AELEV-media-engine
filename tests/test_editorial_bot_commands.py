@@ -40,6 +40,7 @@ from test_security_api import (
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial import material_probe
+from aelev_media_engine.editorial.model_admission import ModelAdmission
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import record_fact_check
 from aelev_media_engine.editorial.review_models import CheckVerdict
@@ -88,6 +89,7 @@ _FORWARDED_TEXT = (
 )
 _FORWARDED_TITLE = "A baseline for comparing models"
 _EDITORIAL_COMMENT = "The useful part is the comparison against a common baseline."
+_ARTICLE_URL = "https://research.example.test/reports/forecasting-baselines"
 
 
 class ForwardWriter:
@@ -95,9 +97,9 @@ class ForwardWriter:
         self.requests: list[ForwardCommentRequest] = []
 
     async def propose_forward_comment(
-        self, request: ForwardCommentRequest, admit: Any
+        self, request: ForwardCommentRequest, admit: ModelAdmission
     ) -> ForwardCommentResult:
-        await admit()
+        assert await admit()
         self.requests.append(request)
         return ForwardCommentResult(
             title=_FORWARDED_TITLE, text=_EDITORIAL_COMMENT, evidence_excerpt=_FORWARDED_TEXT
@@ -120,24 +122,39 @@ class ForwardTranslator(TranslationFixture):
         return TranslationResult(target_language=request.target_language, title=title, text=text)
 
 
-@pytest.fixture
+@pytest.fixture(params=[False, True], ids=["telegram-only", "linked-report"])
 async def prepared_forward_chat(
-    migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[tuple[EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime]]:
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[tuple[EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime, str]]:
     published = utc_now().replace(microsecond=0) - timedelta(hours=1)
+    link_to_report = request.param
+    content = _FORWARDED_TEXT
+    if link_to_report:
+        content = (
+            'New results on <a href="https://research.example.test/dashboard">the dashboard</a>.'
+            f'<br><br><b>Explore the full recap:</b> <a href="{_ARTICLE_URL}">{_ARTICLE_URL}</a>'
+        )
 
     async def fetch(url: str) -> str:
+        if link_to_report and url == _ARTICLE_URL:
+            return (
+                '<html lang="en"><head><title>Forecasting baselines</title></head>'
+                f"<body><article><p>{_FORWARDED_TEXT}</p></article></body></html>"
+            )
         assert url == "https://t.me/markets/187?embed=1"
         return (
             '<div data-post="Markets/188"><div class="tgme_widget_message_text">'
             "Unrelated neighbouring post.</div></div>"
             '<div data-post="Markets/187"><div class="tgme_widget_message_text">'
-            f"{_FORWARDED_TEXT}</div>"
+            f"{content}</div>"
             '<a class="tgme_widget_message_date" href="https://t.me/Markets/187">'
             f'<time datetime="{published.isoformat()}"></time></a></div>'
         )
 
     monkeypatch.setattr(material_probe, "fetch_material_page", fetch)
+    monkeypatch.setattr(material_probe, "fetch_linked_article_page", fetch)
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_USERNAME", "AELEVFixtureEditorialBot")
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET", _SECRET)
     monkeypatch.delenv("AELEV_MEDIA_EDITORIAL_BOT_TOKEN", raising=False)
@@ -156,13 +173,22 @@ async def prepared_forward_chat(
         await create_owner(client)
         await login(client, "owner", _OWNER_PASSWORD)
         await _actor(client, "editor", "editor", _EDITOR)
-        yield EditorChat(client), writer, translator, checker, published
+        yield (
+            EditorChat(client),
+            writer,
+            translator,
+            checker,
+            published,
+            _ARTICLE_URL if link_to_report else "https://t.me/markets/187",
+        )
 
 
 async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
-    prepared_forward_chat: tuple[EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime],
+    prepared_forward_chat: tuple[
+        EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime, str
+    ],
 ) -> None:
-    chat, writer, translator, checker, published = prepared_forward_chat
+    chat, writer, translator, checker, published, report_url = prepared_forward_chat
     origin = _origin(published)
     receipt = await chat.deliver(_message(next(chat.updates), forward_origin=origin))
     assert "Материал в очереди" in receipt["text"]
@@ -179,21 +205,25 @@ async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     preview_languages = await chat.press(comment, "Предпросмотр в Telegram")
     shown = await chat.press(preview_languages, "Английский")
     assert (
-        shown["text"] == f"{_FORWARDED_TITLE}\n\n{_EDITORIAL_COMMENT} ({_EVIDENCE_URL})\n\n"
-        "https://t.me/markets/187"
+        shown["text"]
+        == f"{_FORWARDED_TITLE}\n\n{_EDITORIAL_COMMENT} ({_EVIDENCE_URL})\n\n{report_url}"
     )
     assert shown["entities"] == [{"type": "bold", "offset": 0, "length": len(_FORWARDED_TITLE)}]
     assert shown["chat_id"] == _EDITOR
+    assert {"Согласовать", "Согласовать без публикации фактчекинга", "Не согласовано"} <= (
+        _bot_buttons(shown).keys()
+    )
 
-    original = await chat.press(comment, "Утвердить комментарий")
+    original = await chat.press(shown, "Согласовать без публикации фактчекинга")
     assert "Готовим переводы" in original["text"]
     await _tick(chat.client, succeeded=4)
     assert len(translator.requests) == 2
     localized = await chat.press(original, "Обновить")
-    assert "Утвердить тексты" in _bot_buttons(localized)
-    texts = await chat.press(localized, "Утвердить тексты")
+    assert "Согласовать" in _bot_buttons(localized)
+    texts = await chat.press(localized, "Согласовать без публикации фактчекинга")
     release = await chat.press(texts, "Подготовить выпуск")
     assert "Согласовать выпуск" in _bot_buttons(release)
+    assert _EVIDENCE_URL not in release["text"]
     approved = await chat.press(release, "Согласовать выпуск")
     assert "Пост в очереди" in approved["text"]
 

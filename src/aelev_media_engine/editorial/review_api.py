@@ -3,7 +3,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -40,6 +40,13 @@ class ReviewInput(BaseModel):
     decision: ReviewDecision
     reason: str | None = Field(
         default=None, description="Обязательно при отклонении и согласовании с предупреждением."
+    )
+    include_fact_citations: StrictBool | None = Field(
+        default=None,
+        description=(
+            "Добавить ссылки проверки фактов в текст поста. "
+            "По умолчанию система добавляет ссылки. Без значения система сохраняет текущий выбор."
+        ),
     )
 
 
@@ -84,6 +91,7 @@ class DecisionView(BaseModel):
     editor_id: UUID
     decision: ReviewDecision
     reason: str | None
+    include_fact_citations: bool
     created_at: datetime
 
 
@@ -92,6 +100,7 @@ class EditorialReviewView(BaseModel):
     version: int
     review_token: ReviewToken
     original_language: Language
+    include_fact_citations: bool
     stage: ReviewStage = Field(
         description="original — просмотр исходного текста, localized — просмотр всех языков."
     )
@@ -120,6 +129,7 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
         version=snapshot.draft.version,
         review_token=snapshot.review_token,
         original_language=snapshot.draft.language,
+        include_fact_citations=snapshot.include_fact_citations,
         stage=snapshot.stage,
         languages=languages,
         original_decision=(
@@ -186,6 +196,7 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                     expected_review_token=data.expected_review_token,
                     decision=data.decision,
                     reason=data.reason,
+                    include_fact_citations=data.include_fact_citations,
                 )
                 return _review_view(snapshot)
         except AuthorizationError as error:

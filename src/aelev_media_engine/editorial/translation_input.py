@@ -55,19 +55,19 @@ async def translation_input(
 
     reference = (
         await session.execute(
-            select(Draft.source_revision_id, Draft.request_id, Draft.source_url).where(
-                Draft.id == job.draft_id
-            )
+            select(
+                Draft.source_revision_id, Draft.request_id, Draft.source_url, Draft.article_url
+            ).where(Draft.id == job.draft_id)
         )
     ).one_or_none()
     if reference is None:
         return None
 
-    source_revision_id, request_id, source_url = reference
+    source_revision_id, request_id, source_url, article_url = reference
     access = None
     if source_revision_id is None:
         source_policy = await draft_forwarded_source_policy(
-            session, request_id=request_id, source_url=source_url
+            session, request_id=request_id, source_url=source_url, article_url=article_url
         )
         if source_policy is None:
             return None
@@ -87,6 +87,7 @@ async def translation_input(
         or draft.source_revision_id != source_revision_id
         or draft.request_id != request_id
         or draft.source_url != source_url
+        or draft.article_url != article_url
         or draft.language == job.target_language
         or job.target_language not in release_languages(draft)
         or not await current_translation_approval(session, draft, approval_id)

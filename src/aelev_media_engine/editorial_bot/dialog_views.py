@@ -84,6 +84,14 @@ _PLAN_BLOCK_LABELS = {
 _PLAN_STATUS = {"started": "Выпуск начался", "scheduled": "В расписании", "forecast": "Прогноз"}
 
 
+def inline_keyboard(rows: ButtonRows) -> JsonValue:
+    keyboard: list[JsonValue] = []
+    for row in rows:
+        cells: list[JsonValue] = list(row)
+        keyboard.append(cells)
+    return {"inline_keyboard": keyboard}
+
+
 def reply(chat_id: int, text: str, rows: ButtonRows) -> TelegramAnswer:
     answer: TelegramAnswer = {
         "method": "sendMessage",
@@ -92,11 +100,7 @@ def reply(chat_id: int, text: str, rows: ButtonRows) -> TelegramAnswer:
         "link_preview_options": {"is_disabled": True},
     }
     if rows:
-        keyboard: list[JsonValue] = []
-        for row in rows:
-            cells: list[JsonValue] = list(row)
-            keyboard.append(cells)
-        answer["reply_markup"] = {"inline_keyboard": keyboard}
+        answer["reply_markup"] = inline_keyboard(rows)
     return answer
 
 
@@ -127,6 +131,7 @@ def forwarded_card(
             "ready": "Комментарий готов. Обновите карточку.",
             "blocked": "Источник запрещает автоматическую подготовку. Добавьте свой комментарий.",
             "unavailable": "Бот не смог прочитать оригинал. Добавьте свой комментарий.",
+            "article_unavailable": "Статья недоступна. Откройте оригинал и добавьте комментарий.",
             "needs_editor": "Боту не хватило данных для комментария. Добавьте свой комментарий.",
             "failed": "Не удалось подготовить комментарий. Добавьте свой комментарий.",
         }.get(preparation or "", "Добавьте комментарий. Бот проверит факты после сохранения.")

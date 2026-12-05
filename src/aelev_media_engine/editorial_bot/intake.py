@@ -55,6 +55,7 @@ class ForwardedPostView(BaseModel):
         "ready",
         "blocked",
         "unavailable",
+        "article_unavailable",
         "needs_editor",
         "failed",
     ]
