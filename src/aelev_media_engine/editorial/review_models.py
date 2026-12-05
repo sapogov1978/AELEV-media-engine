@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from uuid import UUID
 
 from sqlalchemy import (
@@ -46,6 +46,7 @@ class FactCheckFinding(TypedDict):
     verdict: CheckVerdict
     note: str
     evidence_urls: list[str]
+    citation_excerpt: NotRequired[str]
 
 
 _VERDICT_TYPE = Enum(

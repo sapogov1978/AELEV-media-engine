@@ -15,6 +15,7 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.citations import publication_text_with_citations
 from aelev_media_engine.editorial.fact_check import (
     FactCheckRequest,
     FactCheckResult,
@@ -23,7 +24,7 @@ from aelev_media_engine.editorial.fact_check import (
     build_fact_check_handler,
 )
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
-from aelev_media_engine.editorial.review_models import CheckVerdict
+from aelev_media_engine.editorial.review_models import CheckVerdict, FactCheckReport
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
@@ -53,6 +54,41 @@ _EVIDENCE_URL = "https://www.sec.gov/edgar/search/"
 _EXCERPT = "Search EDGAR filings."
 
 
+@pytest.mark.parametrize(
+    ("text", "excerpt", "verdict", "proof_url"),
+    [
+        ("Факт. Факт.", "Факт.", CheckVerdict.PASSED, _EVIDENCE_URL),
+        ("Описание.", "Утверждение из заголовка.", CheckVerdict.PASSED, _EVIDENCE_URL),
+        ("Микропроцесс.", "процесс", CheckVerdict.PASSED, _EVIDENCE_URL),
+        ("Факт.", "Факт.", CheckVerdict.WARNING, _EVIDENCE_URL),
+        ("Факт.", "Факт.", CheckVerdict.PASSED, "https://unknown.test/report"),
+        (f"Факт. ({_EVIDENCE_URL})", "Факт.", CheckVerdict.PASSED, _EVIDENCE_URL),
+    ],
+)
+def test_citations_leave_text_without_an_eligible_link_unchanged(
+    text: str, excerpt: str, verdict: CheckVerdict, proof_url: str
+) -> None:
+    report = FactCheckReport(
+        findings=[
+            {
+                "assertion": excerpt,
+                "verdict": verdict,
+                "note": "",
+                "evidence_urls": [proof_url],
+                "citation_excerpt": excerpt,
+            }
+        ],
+        evidence=[
+            {
+                "url": _EVIDENCE_URL,
+                "acquired_at": utc_now().isoformat(),
+                "sha256": sha256(_EXCERPT.encode()).hexdigest(),
+            }
+        ],
+    )
+    assert publication_text_with_citations(text, report) == text
+
+
 class Checker:
     def __init__(self) -> None:
         self.searches: list[FactCheckRequest] = []
@@ -60,6 +96,7 @@ class Checker:
         self.before_result: Callable[[], Awaitable[None]] | None = None
         self.before_evidence: Callable[[], Awaitable[None]] | None = None
         self.link: str | None = _EVIDENCE_URL
+        self.citation_excerpt: str | None = None
         self.return_findings = True
         self.acquired_at = utc_now()
 
@@ -87,6 +124,7 @@ class Checker:
                     verdict=CheckVerdict.PASSED,
                     note="Сверено с официальным документом.",
                     evidence_urls=(self.link,) if self.link is not None else (),
+                    citation_excerpt=self.citation_excerpt or request.text,
                 ),
             )
             if self.return_findings
@@ -142,6 +180,7 @@ async def test_check_original_and_generated_localizations(
     assert review["languages"]["ru"]["state"] == "passed"
     report = review["languages"]["ru"]["report"]
     assert report["findings"][0]["evidence_urls"] == [_EVIDENCE_URL]
+    assert report["findings"][0]["citation_excerpt"] == _COMMENT
     snapshot = report["evidence"][0]
     assert snapshot["url"] == _EVIDENCE_URL
     assert snapshot["sha256"] == sha256(_EXCERPT.encode()).hexdigest()
@@ -318,6 +357,7 @@ async def test_passed_requires_confirmed_evidence(
     if has_findings:
         assert report["findings"][0]["verdict"] == "warning"
         assert report["findings"][0]["evidence_urls"] == []
+        assert report["findings"][0]["citation_excerpt"] is None
     else:
         assert report["findings"] == []
 

@@ -87,10 +87,13 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             assert set(payload) == {"language", "title", "text"}
             assert payload["title"] == _TITLES[payload["language"]]
             result = {"urls": [_NONSOURCE, _UNCITED, _LINK]}
-        elif schema_name == "aelev_fact_check_v2":
+        elif schema_name == "aelev_fact_check_v3":
             assert not web_search and not allowed_domains
             assert payload["title"] == _TITLES[payload["language"]]
             assert payload["evidence"] == [{"url": _LINK, "excerpt": _POST}]
+            definitions = schema["$defs"]
+            assert isinstance(definitions, dict)
+            assert "citation_excerpt" in definitions["Finding"]["required"]
             result = {
                 "language": payload["language"],
                 "verdict": "passed",
@@ -100,6 +103,7 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
                         "verdict": "passed",
                         "note": "Подтверждено по источнику.",
                         "evidence_urls": [_LINK],
+                        "citation_excerpt": payload["text"],
                     },
                 ],
             }
@@ -181,7 +185,7 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
     draft_url = f"/api/v1/content/{created.json()['id']}"
     original_tick = await _tick(client)
     assert original_tick["succeeded"] == 1 and original_tick["failed"] == 0
-    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v2"]
+    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v3"]
     review = (await client.get(draft_url + "/review")).json()
     assert review["languages"]["en"]["report"]["verdict"] == "passed"
     assert review["languages"]["en"]["title"] == _TITLES["en"]
@@ -209,6 +213,10 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
         assert item["report"]["verdict"] == "passed"
         assert item["report"]["findings"][0]["evidence_urls"] == [_LINK]
         assert item["report"]["evidence"][0]["url"] == _LINK
+    preview = await client.get(f"/api/v1/approvals/{draft['id']}")
+    assert preview.status_code == 200, preview.text
+    for language, item in preview.json()["languages"].items():
+        assert item["text"] == f"{versions[language]['text']} ({_LINK})"
 
     async with database_sessions() as session:
         usage = list(await session.scalars(select(AiUsage)))
@@ -219,6 +227,11 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
     assert sum(item.task == "translation" for item in usage) == 2
     assert sum(item.task == "evidence" for item in usage) == 3
     assert sum(item.task == "fact_check" for item in usage) == 3
+    assert all(
+        item.schema_version == 3 and item.prompt_version == "v3"
+        for item in usage
+        if item.task == "fact_check"
+    )
     assert all(item.input_tokens == 100 and item.output_tokens == 25 for item in usage)
     assert sum(item.actual_microusd or 0 for item in usage) == 30_200
 

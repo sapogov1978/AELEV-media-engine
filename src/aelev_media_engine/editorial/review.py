@@ -77,16 +77,18 @@ def _normalize_findings(
 
     normalized: list[FactCheckFinding] = []
     for finding in findings:
-        if not isinstance(finding, dict) or set(finding) != _FINDING_FIELDS:
+        if not isinstance(finding, dict) or set(finding) - {"citation_excerpt"} != _FINDING_FIELDS:
             raise DraftConflict(error_message)
         assertion = finding["assertion"]
         note = finding["note"]
         evidence = finding["evidence_urls"]
+        excerpt = finding.get("citation_excerpt")
         if (
             not isinstance(assertion, str)
             or not isinstance(note, str)
             or not isinstance(evidence, list)
             or len(evidence) > _MAX_EVIDENCE_URLS
+            or (excerpt is not None and not isinstance(excerpt, str))
         ):
             raise DraftConflict(error_message)
 
@@ -104,14 +106,15 @@ def _normalize_findings(
             raise DraftConflict("Проверка содержит вывод строже итоговой оценки")
 
         note = note.strip()
-        normalized.append(
-            {
-                "assertion": _checked_text(assertion.strip(), _MAX_NOTE, error_message),
-                "verdict": finding_verdict,
-                "note": _checked_text(note, _MAX_NOTE, error_message) if note else "",
-                "evidence_urls": urls,
-            }
+        item = FactCheckFinding(
+            assertion=_checked_text(assertion.strip(), _MAX_NOTE, error_message),
+            verdict=finding_verdict,
+            note=_checked_text(note, _MAX_NOTE, error_message) if note else "",
+            evidence_urls=urls,
         )
+        if excerpt and excerpt.strip() and finding_verdict is CheckVerdict.PASSED:
+            item["citation_excerpt"] = _checked_text(excerpt, _MAX_NOTE, error_message)
+        normalized.append(item)
     return normalized
 
 

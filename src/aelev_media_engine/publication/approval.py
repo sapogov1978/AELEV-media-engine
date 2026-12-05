@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.citations import publication_text_with_citations
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.material_policy import release_languages
@@ -141,7 +142,7 @@ def _supports_automatic_route(
         route,
         attempt_id=_PREVIEW_ATTEMPT_ID,
         title=revision.title,
-        text=revision.text,
+        text=publication_text_with_citations(revision.text, localized.report),
         image=image,
         source=publication_source(review.draft),
     )
@@ -382,6 +383,25 @@ async def _preview(
     if draft.tags:
         evidence += (draft.tags,)
 
+    languages = {}
+    cited_texts = {}
+    for language, item in review.languages.items():
+        revision = item.revision if item.state is not LanguageReviewState.STALE else None
+        text = None
+        if revision is not None:
+            text = publication_text_with_citations(revision.text, item.report)
+            if text != revision.text:
+                cited_texts[language] = text
+        languages[language] = PublicationText(
+            title=revision.title if revision is not None else None,
+            text=text,
+            review_state=item.state,
+            revision_id=revision.id if revision is not None else None,
+            report_id=item.report.id if item.report is not None else None,
+        )
+    if cited_texts:
+        evidence += ({"cited_texts": cited_texts},)
+
     def token_for(snapshot_targets: list[Target]) -> str:
         snapshot = (
             *identity,
@@ -415,16 +435,6 @@ async def _preview(
             latest,
             current=editorial_block is None
             and latest.preview_token == token_for(approved_snapshot),
-        )
-    languages = {}
-    for language, item in review.languages.items():
-        revision = item.revision if item.state is not LanguageReviewState.STALE else None
-        languages[language] = PublicationText(
-            title=revision.title if revision is not None else None,
-            text=revision.text if revision is not None else None,
-            review_state=item.state,
-            revision_id=revision.id if revision is not None else None,
-            report_id=item.report.id if item.report is not None else None,
         )
     return PublicationPreview(
         draft_id=draft.id,

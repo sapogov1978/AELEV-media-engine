@@ -4,10 +4,12 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from test_development_release import _dispatch_due_publications
+from test_editorial_fact_check import _EVIDENCE_URL, Checker
 from test_editorial_translation import _accept_original
 from test_publication_targets import (
     PublicationFixturePublisher,
     Sessions,
+    _accept_localized,
     _approve_texts,
     _choose,
     _confirm,
@@ -20,9 +22,12 @@ from test_publication_targets import publication_client as publication_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial import material_probe
+from aelev_media_engine.editorial.fact_check import build_fact_check_handler
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.worker import run_batch
 
 _CONTENT = "/api/v1/content"
 
@@ -82,6 +87,8 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     await login(client, "owner", _OWNER_PASSWORD)
     original = "https://t.me/marketresearch/21"
     article = "https://publisher.test/research-ru"
+    claim = "Отчёт раскрывает методику."
+    comment = f"{claim} Её стоит обсудить."
     response = await client.post(
         f"{_CONTENT}/external",
         headers=csrf(client),
@@ -90,17 +97,37 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
             "article_url": article,
             "language": "ru",
             "material_language": "ru",
-            "text": "Рекомендация редакции.",
+            "text": comment,
             "published_at": utc_now().isoformat(),
         },
     )
     assert response.status_code == 201, response.text
     draft_id = response.json()["id"]
-    await _approve_texts(client, database_sessions, draft_id)
+    checker = Checker()
+    checker.citation_excerpt = claim
+    checked = await run_batch(
+        database_sessions, {FACT_CHECK_KIND: build_fact_check_handler(checker)}
+    )
+    assert checked.succeeded == 1
+    draft_path = f"{_CONTENT}/{draft_id}"
+    review = (await client.get(f"{draft_path}/review")).json()
+    original_review = await client.post(
+        f"{draft_path}/review",
+        headers=csrf(client),
+        json={
+            "decision": "accepted",
+            "expected_version": review["version"],
+            "expected_review_token": review["review_token"],
+        },
+    )
+    assert original_review.status_code == 200, original_review.text
+    await _accept_localized(client, draft_path)
     approval_path = f"/api/v1/approvals/{draft_id}"
     schedule_path = f"/api/v1/distribution/{draft_id}/schedule"
     empty = (await client.get(approval_path)).json()
     assert empty["blocker"] == "choose_destinations"
+    cited_text = f"{claim} ({_EVIDENCE_URL}) Её стоит обсудить."
+    assert empty["languages"]["ru"]["text"] == cited_text
     waiting = await _confirm(client, draft_id, empty["preview_token"])
     assert waiting["current"] and waiting["targets"] == []
     assert (await client.get(schedule_path)).json()["approval_id"] == waiting["id"]
@@ -129,9 +156,11 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     await _dispatch_due_publications(database_sessions, publisher, utc_now())
     [sent] = publisher.sent
     assert sent.language.value == "ru" and str(sent.destination_id) == destination_ids["ru"]
+    assert sent.text == cited_text
     assert sent.source_url == article and sent.source_attribution == "link"
     retained = (await client.get(f"{_CONTENT}/{draft_id}")).json()
     assert retained["source_url"] == original and retained["article_url"] == article
+    assert retained["revisions"][0]["text"] == comment
 
 
 async def test_ambiguous_telegram_post_waits_for_article_choice(

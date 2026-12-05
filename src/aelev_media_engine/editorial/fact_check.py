@@ -17,6 +17,7 @@ from pydantic import (
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.citations import citation_end
 from aelev_media_engine.editorial.fact_check_jobs import (
     FACT_CHECK_KIND,
     FactCheckJob,
@@ -102,6 +103,9 @@ class Finding(_ProviderData):
     verdict: CheckVerdict
     note: Annotated[str, StringConstraints(max_length=2_000)] = Field(repr=False)
     evidence_urls: Annotated[tuple[str, ...], Field(max_length=10)]
+    citation_excerpt: Annotated[str, StringConstraints(min_length=1, max_length=2_000)] | None = (
+        Field(repr=False)
+    )
 
 
 class FactCheckResult(_ProviderData):
@@ -260,7 +264,7 @@ def _same_input(current: _CheckInput | None, expected: _CheckInput) -> bool:
 
 
 def _evidence_for_report(
-    result: FactCheckResult, evidence: tuple[OfficialEvidence, ...]
+    result: FactCheckResult, evidence: tuple[OfficialEvidence, ...], *, text: str
 ) -> tuple[CheckVerdict, list[FactCheckFinding], list[FactCheckEvidence]]:
     by_url = {item.url: item for item in evidence}
     references = {url for finding in result.findings for url in finding.evidence_urls}
@@ -270,14 +274,20 @@ def _evidence_for_report(
     findings: list[FactCheckFinding] = []
     for finding in result.findings:
         unsupported = finding.verdict is CheckVerdict.PASSED and not finding.evidence_urls
-        findings.append(
-            FactCheckFinding(
-                assertion=finding.assertion,
-                verdict=CheckVerdict.WARNING if unsupported else finding.verdict,
-                note="Официальное доказательство отсутствует." if unsupported else finding.note,
-                evidence_urls=list(finding.evidence_urls),
-            )
+        item = FactCheckFinding(
+            assertion=finding.assertion,
+            verdict=CheckVerdict.WARNING if unsupported else finding.verdict,
+            note="Официальное доказательство отсутствует." if unsupported else finding.note,
+            evidence_urls=list(finding.evidence_urls),
         )
+        excerpt = finding.citation_excerpt
+        if (
+            item["verdict"] is CheckVerdict.PASSED
+            and excerpt is not None
+            and citation_end(text, excerpt) is not None
+        ):
+            item["citation_excerpt"] = excerpt
+        findings.append(item)
     verdict = (
         result.verdict
         if findings or result.verdict != CheckVerdict.PASSED
@@ -342,7 +352,7 @@ def build_fact_check_handler(provider: FactCheckProvider) -> PreparedHandler:
             result = FactCheckResult.model_validate(raw)
             if result.language is not request.language:
                 raise FactCheckProviderError("Проверку вернули для другого языка")
-            verdict, findings, snapshots = _evidence_for_report(result, evidence)
+            verdict, findings, snapshots = _evidence_for_report(result, evidence, text=request.text)
         except (LostLease, RetryJob, FactCheckProviderError):
             raise
         except (ValidationError, UnicodeError):

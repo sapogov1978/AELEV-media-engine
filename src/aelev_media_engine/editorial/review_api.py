@@ -48,6 +48,9 @@ class FindingView(BaseModel):
     verdict: CheckVerdict
     note: str
     evidence_urls: list[str]
+    citation_excerpt: str | None = Field(
+        default=None, description="Дословный фрагмент текста для размещения ссылки."
+    )
 
 
 class EvidenceView(BaseModel):
@@ -96,7 +99,7 @@ class EditorialReviewView(BaseModel):
     original_decision: DecisionView | None = Field(
         description="Действующее решение по исходному тексту."
     )
-    decision: DecisionView | None = Field(description="Действующее решение по всем трём текстам.")
+    decision: DecisionView | None = Field(description="Действующее решение по текстам выпуска.")
 
 
 def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
@@ -160,7 +163,7 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
         summary="Согласовать или отклонить тексты публикации",
         description=(
             "Согласование оригинала автоматически ставит недостающие переводы в очередь. "
-            "После подготовки переводов редактор утверждает три языковые версии вместе."
+            "После подготовки переводов редактор утверждает все языковые версии выпуска."
         ),
         openapi_extra=json_request_body(ReviewInput),
     )
