@@ -190,6 +190,16 @@ curl -fsS "$render_url/healthz"
 curl -fsS "$render_url/readyz"
 ```
 
+### Подключить редакторского бота Telegram
+
+Примените миграции `0036_editorial_bot` и `0037_editorial_bot_delivery` до запуска сборки с ботом. Проверьте права роли приложения на новые таблицы. Панель управления доступна по адресу `/manage`.
+
+Укажите в Render имя через `AELEV_MEDIA_EDITORIAL_BOT_USERNAME` и токен через `AELEV_MEDIA_EDITORIAL_BOT_TOKEN`. Создайте отдельный секрет для `AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET`. Секрет редакции должен отличаться от `AELEV_MEDIA_TELEGRAM_WEBHOOK_SECRET`, который использует вход источников.
+
+Проверьте `getWebhookInfo` у бота редакции. Через `setWebhook` задайте URL приложения с путём `/webhooks/telegram-editorial`. Укажите секрет через `secret_token` и список событий `["message", "callback_query"]` через `allowed_updates`. Проверьте URL повторной командой `getWebhookInfo`. [Telegram Bot API](https://core.telegram.org/bots/api#setwebhook)
+
+Войдите в `/manage/users`. Создайте приглашение для редактора. Откройте приглашение в личном чате с ботом. Нажмите `Start`. Отправьте `/help`. Проверьте список команд в ответе. [Команды редактора](editorial-drafts.md#работа-редактора-в-telegram)
+
 ## 4. Настройка планировщика через Workers Free
 
 Подготовить Worker можно до развёртывания Render. Расписание включается после запуска SEC-02, применения миграций и HTTP `200` на `/readyz`. Планировщик отправляет HTTPS-запрос в Render с двумя настройками из таблицы выше. S3-совместимое хранилище проверяется отдельным сценарием, описанным в конце руководства.

@@ -1,0 +1,395 @@
+import asyncio
+import hashlib
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID, uuid4
+
+import pytest
+from conftest import run_cli
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from test_publication_targets import Sessions
+from test_security_api import (
+    _AUTHOR_PASSWORD,
+    _BOOTSTRAP_TOKEN,
+    _OWNER_PASSWORD,
+    _TELEGRAM_USER,
+    create_owner,
+    csrf,
+    login,
+)
+
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.editorial_bot.ingress import (
+    TelegramAnswer,
+    TelegramUpdate,
+    build_editorial_bot_router,
+)
+from aelev_media_engine.editorial_bot.models import TelegramInvitation
+from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
+from aelev_media_engine.inbound import InboundSettings
+from aelev_media_engine.inbound_models import InboundEvent
+from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.security.access import Principal, record_audit
+from aelev_media_engine.security.models import Actor, SecurityAudit
+from aelev_media_engine.sources.models import SourceRevision
+
+pytestmark = pytest.mark.postgres
+_WEBHOOK = "/webhooks/telegram-editorial"
+_SOURCE_WEBHOOK = "/webhooks/telegram"
+_INBOX = "/api/v1/content/inbox/telegram"
+_ACCOUNTS = "/api/v1/telegram/accounts"
+_ACTORS = "/api/v1/auth/actors"
+_SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
+_SECRET = "editorial_fixture_secret"
+_SOURCE_SECRET = "source_fixture_secret"
+_TELEGRAM = {_SECRET_HEADER: _SECRET}
+_SOURCE_TELEGRAM = {_SECRET_HEADER: _SOURCE_SECRET}
+_BOT = "AELEVFixtureEditorialBot"
+_EDITOR = _TELEGRAM_USER + 1
+_CHANNEL = -1000123456789
+
+
+@pytest.fixture
+async def editorial_bot_client(
+    migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch, unavailable_telegram_preview: None
+) -> AsyncIterator[AsyncClient]:
+    monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_USERNAME", _BOT)
+    monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET", _SECRET)
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        inbound_settings=InboundSettings.model_validate(
+            {"telegram_webhook_secret": _SOURCE_SECRET}
+        ),
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editor.test") as client,
+    ):
+        yield client
+
+
+async def _actor(client: AsyncClient, name: str, role: str, telegram_id: int | None = None) -> UUID:
+    response = await client.post(
+        _ACTORS,
+        headers=csrf(client),
+        json={
+            "login": name,
+            "password": _AUTHOR_PASSWORD,
+            "roles": [role],
+            "telegram_user_id": telegram_id,
+        },
+    )
+    assert response.status_code == 201, response.text
+    return UUID(response.json()["actor_id"])
+
+
+async def _invite(client: AsyncClient, actor_id: UUID) -> str:
+    response = await client.post(f"{_ACCOUNTS}/{actor_id}/invitation", headers=csrf(client))
+    assert response.status_code == 201, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    url = urlsplit(str(response.json()["url"]))
+    assert (url.scheme, url.hostname, url.path) == ("https", "t.me", f"/{_BOT}")
+    assert datetime.fromisoformat(response.json()["expires_at"]) > utc_now()
+    return parse_qs(url.query)["start"][0]
+
+
+def _message(delivery: int, *, user_id: int = _EDITOR, **data: object) -> dict[str, object]:
+    return {
+        "update_id": delivery,
+        "message": {
+            "from": {"id": user_id, "is_bot": False},
+            "chat": {"id": user_id, "type": "private"},
+            **data,
+        },
+    }
+
+
+def _origin(published: datetime, *, message_id: int = 187) -> dict[str, object]:
+    return {
+        "type": "channel",
+        "date": int(published.timestamp()),
+        "chat": {"id": _CHANNEL, "type": "channel", "title": "Рынки", "username": "Markets"},
+        "message_id": message_id,
+    }
+
+
+async def test_signed_invitation_links_once_and_preserves_forward_origin(
+    editorial_bot_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_bot_client
+    assert (await client.get(_INBOX)).status_code == 401
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    editor_id = await _actor(client, "editor", "editor")
+    invite_path = f"{_ACCOUNTS}/{editor_id}/invitation"
+    assert (await client.post(invite_path)).status_code == 403
+    previous = await _invite(client, editor_id)
+    token = await _invite(client, editor_id)
+    assert token != previous
+    async with database_sessions() as session:
+        invitation = await session.get(TelegramInvitation, editor_id)
+        assert (
+            invitation is not None
+            and invitation.token_digest == hashlib.sha256(token.encode()).digest()
+        )
+
+    published = utc_now().replace(microsecond=0) - timedelta(hours=2)
+    origin = _origin(published)
+    wrong_secret = await client.post(
+        _WEBHOOK, headers=_SOURCE_TELEGRAM, json=_message(1, text=f"/start {token}")
+    )
+    assert wrong_secret.status_code == 401
+    replaced = await client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(1, text=f"/start {previous}")
+    )
+    assert "недействительна" in replaced.json()["text"]
+    for event in (
+        _message(2, text=f"/start {token}", chat={"id": -1, "type": "group"}),
+        _message(3, text=f"/start {token}", forward_origin=origin),
+        _message(4, forward_origin=origin),
+    ):
+        ignored = await client.post(_WEBHOOK, headers=_TELEGRAM, json=event)
+        assert ignored.status_code == 202 and ignored.json() == {"status": "accepted"}
+    assert (await client.get(_INBOX)).json() == []
+
+    replies = await asyncio.gather(
+        *(
+            client.post(_WEBHOOK, headers=_TELEGRAM, json=_message(event, text=f"/start {token}"))
+            for event in (5, 5, 6)
+        )
+    )
+    content = [response.json() for response in replies]
+    assert {response.status_code for response in replies} == {200}
+    assert {"status": "duplicate"} in content
+    assert sum("Telegram подключён" in item.get("text", "") for item in content) == 1
+    assert sum("недействительна" in item.get("text", "") for item in content) == 1
+    assert token not in str(content)
+    async with database_sessions() as session:
+        actor = await session.get_one(Actor, editor_id)
+        assert actor.telegram_user_id == _EDITOR
+        assert await session.get(TelegramInvitation, editor_id) is None
+        audit_count = await session.scalar(
+            select(func.count())
+            .select_from(SecurityAudit)
+            .where(SecurityAudit.subject_id == editor_id, SecurityAudit.action == "telegram.linked")
+        )
+        assert audit_count == 1
+
+    replies = await asyncio.gather(
+        *(
+            client.post(
+                _WEBHOOK,
+                headers=_TELEGRAM,
+                json=_message(event, forward_origin=origin, text="Не сохраняйте текст источника"),
+            )
+            for event in (7, 7, 8)
+        )
+    )
+    assert sum(reply.json().get("status") == "duplicate" for reply in replies) == 1
+    [first, second] = [reply.json()["text"] for reply in replies if "text" in reply.json()]
+    assert first == second
+    inbox = await client.get(_INBOX)
+    assert inbox.status_code == 200 and "Не сохраняйте текст источника" not in inbox.text
+    [post] = inbox.json()
+    assert post["url"] == "https://t.me/markets/187" and post["source_name"] == "Рынки"
+    assert post["status"] == "awaiting_comment"
+    assert datetime.fromisoformat(post["published_at"]) == published
+
+    draft_path = f"{_INBOX}/{post['id']}/draft"
+    draft_request = {"language": "ru", "material_language": "en", "text": "Комментарий редактора"}
+    draft = await client.post(draft_path, headers=csrf(client), json=draft_request)
+    assert draft.status_code == 201, draft.text
+    repeated = await client.post(draft_path, headers=csrf(client), json=draft_request)
+    assert repeated.status_code == 201 and repeated.json()["id"] == draft.json()["id"]
+    assert draft.json()["source_url"] == post["url"]
+    assert draft.json()["published_at"] == post["published_at"]
+
+    sources = "/api/v1/sources/external"
+    candidate = await client.post(
+        sources, headers=csrf(client), json={"url": "https://t.me/markets"}
+    )
+    assert candidate.status_code == 201, candidate.text
+    source_id = UUID(candidate.json()["id"])
+    channel_post = {
+        "message_id": 25,
+        "date": origin["date"],
+        "text": "Текст",
+        "chat": origin["chat"],
+    }
+    payload = {"update_id": 7, "channel_post": channel_post}
+    assert (await client.post(_SOURCE_WEBHOOK, headers=_TELEGRAM, json=payload)).status_code == 401
+    assert (
+        await client.post(_SOURCE_WEBHOOK, headers=_SOURCE_TELEGRAM, json=payload)
+    ).status_code == 202
+    enabled = await client.put(
+        f"{sources}/{source_id}/enabled", headers=csrf(client), json={"enabled": True}
+    )
+    assert enabled.status_code == 200, enabled.text
+    second_post = await client.post(
+        _SOURCE_WEBHOOK, headers=_SOURCE_TELEGRAM, json={**payload, "update_id": 8}
+    )
+    assert second_post.status_code == 202, second_post.text
+    async with database_sessions() as session:
+        assert await session.scalar(
+            select(SourceRevision).where(SourceRevision.source_id == source_id)
+        )
+    assert (await client.get(_INBOX)).json() == [post]
+
+    old_origin = _origin(published - timedelta(days=14), message_id=188)
+    stale = await client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(9, forward_origin=old_origin)
+    )
+    assert stale.status_code == 200, stale.text
+    [expired, current] = (await client.get(_INBOX)).json()
+    assert expired["status"] == "expired" and current == post
+    forbidden = await client.post(
+        f"{_INBOX}/{expired['id']}/draft", headers=csrf(client), json=draft_request
+    )
+    assert forbidden.status_code == 409, forbidden.text
+
+
+async def test_actor_change_and_expiry_revoke_invitations(
+    editorial_bot_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    actor_id = await _actor(client, "editor-expiry", "editor")
+    invite_path = f"{_ACCOUNTS}/{actor_id}/invitation"
+    token = await _invite(client, actor_id)
+    taken = await client.post(
+        _WEBHOOK,
+        headers=_TELEGRAM,
+        json=_message(20, user_id=_TELEGRAM_USER, text=f"/start {token}"),
+    )
+    assert "уже подключён" in taken.json()["text"]
+    async with database_sessions.begin() as session:
+        invitation = await session.get_one(TelegramInvitation, actor_id)
+        invitation.expires_at = utc_now() - timedelta(seconds=1)
+    expired = await client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(21, text=f"/start {token}")
+    )
+    assert "недействительна" in expired.json()["text"]
+
+    token = await _invite(client, actor_id)
+    assert (await client.delete(invite_path, headers=csrf(client))).status_code == 204
+    revoked = await client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(22, text=f"/start {token}")
+    )
+    assert "недействительна" in revoked.json()["text"]
+
+    token = await _invite(client, actor_id)
+    for roles in (["author"], ["editor"]):
+        changed = await client.patch(
+            f"{_ACTORS}/{actor_id}", headers=csrf(client), json={"roles": roles}
+        )
+        assert changed.status_code == 200, changed.text
+    obsolete = await client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(23, text=f"/start {token}")
+    )
+    assert "недействительна" in obsolete.json()["text"]
+    async with database_sessions() as session:
+        assert (await session.get_one(Actor, actor_id)).telegram_user_id is None
+
+    author_telegram = _EDITOR + 1
+    await _actor(client, "linked-author", "author", author_telegram)
+    unauthorized = await client.post(
+        _WEBHOOK,
+        headers=_TELEGRAM,
+        json=_message(24, user_id=author_telegram, forward_origin=_origin(utc_now())),
+    )
+    assert unauthorized.status_code == 202 and unauthorized.json() == {"status": "accepted"}
+    assert (await client.get(_INBOX)).json() == []
+    await login(client, "linked-author", _AUTHOR_PASSWORD)
+    assert (await client.get(_INBOX)).status_code == 403
+
+
+async def test_private_command_and_webhook_event_commit_together(
+    editorial_bot_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    await create_owner(editorial_bot_client)
+    invalid_reply = True
+
+    async def handle(
+        session: AsyncSession, principal: Principal, update: TelegramUpdate
+    ) -> TelegramAnswer:
+        assert principal.telegram_user_id == _TELEGRAM_USER and update.get("update_id") == 301
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=principal.actor_id,
+            action="fixture.editorial_command",
+            now=utc_now(),
+        )
+        if invalid_reply:
+            return {"number": float("nan")}
+        return {"method": "sendMessage", "chat_id": _TELEGRAM_USER, "text": "Команда выполнена."}
+
+    app = FastAPI()
+    app.include_router(
+        build_editorial_bot_router(
+            database_sessions,
+            EditorialBotSettings(bot_username=_BOT, webhook_secret=SecretStr(_SECRET)),
+            command_handler=handle,
+        )
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="https://editor.test"
+    ) as client:
+        data = _message(301, user_id=_TELEGRAM_USER, text="/plan")
+        assert (await client.post(_WEBHOOK, headers=_TELEGRAM, json=data)).status_code == 500
+        async with database_sessions() as session:
+            assert await session.scalar(select(InboundEvent)) is None
+            assert not await session.scalar(
+                select(SecurityAudit).where(SecurityAudit.action == "fixture.editorial_command")
+            )
+        invalid_reply = False
+        accepted = await client.post(_WEBHOOK, headers=_TELEGRAM, json=data)
+        assert accepted.status_code == 200 and accepted.json()["text"] == "Команда выполнена."
+        replay = await client.post(_WEBHOOK, headers=_TELEGRAM, json=data)
+        assert replay.status_code == 200 and replay.json() == {"status": "duplicate"}
+    async with database_sessions() as session:
+        events = (await session.scalars(select(InboundEvent))).all()
+        assert len(events) == 1 and events[0].provider == "telegram-editorial"
+        audit_count = await session.scalar(
+            select(func.count())
+            .select_from(SecurityAudit)
+            .where(SecurityAudit.action == "fixture.editorial_command")
+        )
+        assert audit_count == 1
+
+
+async def test_editorial_bot_migration_keeps_existing_telegram_binding(
+    postgres_schema: Settings,
+) -> None:
+    run_cli(postgres_schema, "alembic", "upgrade", "0035_approval_without_routes")
+    engine = create_engine(postgres_schema)
+    actor_id = uuid4()
+    try:
+        sessions = create_sessions(engine)
+        async with sessions.begin() as session:
+            session.add(
+                Actor(
+                    id=actor_id,
+                    login="existing-editor",
+                    password_hash="unused",
+                    telegram_user_id=_TELEGRAM_USER,
+                    enabled=True,
+                    created_at=utc_now(),
+                )
+            )
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        run_cli(postgres_schema, "alembic", "check")
+        run_cli(postgres_schema, "alembic", "downgrade", "0035_approval_without_routes")
+        run_cli(postgres_schema, "alembic", "upgrade", "head")
+        async with sessions() as session:
+            assert (await session.get_one(Actor, actor_id)).telegram_user_id == _TELEGRAM_USER
+    finally:
+        await engine.dispose()

@@ -9,6 +9,11 @@ from aelev_media_engine.ai.settings import OpenAISettings, microusd
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.translation import TranslationProvider
+from aelev_media_engine.editorial_bot.digest import (
+    DIGEST_KIND,
+    DigestSettings,
+    build_digest_handler,
+)
 from aelev_media_engine.job_handlers import build_job_handlers
 from aelev_media_engine.worker import JobHandler
 
@@ -55,7 +60,7 @@ def build_configured_job_handlers(
         or development_news_provider is None
         else None
     )
-    return build_job_handlers(
+    handlers = build_job_handlers(
         translation_provider if translation_provider is not None else configured,
         fact_check_provider=fact_check_provider if fact_check_provider is not None else configured,
         development_news_provider=(
@@ -63,3 +68,7 @@ def build_configured_job_handlers(
         ),
         selection_provider=configured,
     )
+    digest = DigestSettings.from_environment()
+    if digest.token is not None:
+        return {**handlers, DIGEST_KIND: build_digest_handler(digest)}
+    return handlers

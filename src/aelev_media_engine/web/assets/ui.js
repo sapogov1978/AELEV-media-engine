@@ -1,0 +1,113 @@
+export function element(tag, text, properties = {}) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return Object.assign(node, properties);
+}
+
+export function button(text, click, className = "") {
+  const node = element("button", text, { type: "button", className });
+  node.addEventListener("click", () => action(node, click));
+  return node;
+}
+
+export function submitButton(text) {
+  return element("button", text, { type: "submit", className: "primary" });
+}
+
+export function label(text, control) {
+  const node = element("label", undefined, { className: control.type === "checkbox" ? "check" : "" });
+  if (control.type === "checkbox") node.append(control, text);
+  else node.append(text, control);
+  return node;
+}
+
+export function form(properties = {}) {
+  return element("form", undefined, { method: "post", className: "stack", ...properties });
+}
+
+export function bindForm(node, callback) {
+  node.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void action(event.submitter, () => callback(node));
+  });
+}
+
+function cookieValue(name) {
+  const key = `${name}=`;
+  return (document.cookie.split(";").map((entry) => entry.trim())
+    .find((entry) => entry.startsWith(key)) || "").slice(key.length);
+}
+
+export async function api(path, method = "GET", body) {
+  const headers = { Accept: "application/json" };
+  if (method !== "GET" && document.body.dataset.csrfHeader) {
+    headers[document.body.dataset.csrfHeader] = cookieValue(document.body.dataset.csrfCookie);
+  }
+  const options = { method, headers, credentials: "same-origin", cache: "no-store" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(`/api/v1${path}`, options);
+  } catch {
+    throw new Error("Не удалось связаться с сервером.");
+  }
+  if (response.status === 204) return undefined;
+  const result = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    if (response.status === 401 && document.body.dataset.page !== "login") {
+      window.location.assign("/manage/login");
+    }
+    const explanation = result?.detail;
+    throw new Error(typeof explanation === "string" ? explanation : "Не удалось выполнить запрос.");
+  }
+  return result;
+}
+
+export function showStatus(text = "", error = false) {
+  const status = document.querySelector("#status");
+  status.textContent = text;
+  status.dataset.error = String(error);
+  status.hidden = !text;
+}
+
+export async function action(control, execute) {
+  if (control) control.disabled = true;
+  showStatus();
+  try {
+    await execute();
+  } catch (error) {
+    showStatus(error instanceof Error ? error.message : "Не удалось выполнить действие.", true);
+  } finally {
+    if (control) control.disabled = false;
+  }
+}
+
+export function externalLink(address) {
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    return element("span", address);
+  }
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+    return element("span", address);
+  }
+  return element("a", address, { href: url.href, target: "_blank", rel: "noopener noreferrer" });
+}
+
+export function records() {
+  return document.querySelector("#records");
+}
+
+export function chip(text, active) {
+  return element("span", text, { className: active ? "chip active" : "chip" });
+}
+
+export const languages = {
+  ru: "Русский",
+  "sr-Latn": "Сербский латиницей",
+  en: "Английский",
+};

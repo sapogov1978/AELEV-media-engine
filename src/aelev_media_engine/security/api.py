@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body
+from aelev_media_engine.editorial_bot.models import TelegramInvitation
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import (
     MAX_TELEGRAM_USER_ID,
@@ -535,6 +536,14 @@ def build_security_router(
                     subject.enabled = data.enabled
                 if "telegram_user_id" in data.model_fields_set:
                     subject.telegram_user_id = data.telegram_user_id
+                if (
+                    not subject.enabled
+                    or Role.EDITOR not in roles
+                    or "telegram_user_id" in data.model_fields_set
+                ):
+                    await session.execute(
+                        delete(TelegramInvitation).where(TelegramInvitation.actor_id == subject_id)
+                    )
                 if password is not None:
                     subject.password_hash = password
                 if password is not None or not subject.enabled:

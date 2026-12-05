@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="layout">
+  <aside class="sidebar">
+    <a class="brand" href="/manage">AELEV Media Engine</a>
+    {% if sections %}
+    <nav aria-label="Управление">
+      {% for key, label in sections.items() %}
+      <a href="/manage/{{ key }}"{% if page == key %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+    <div class="account">
+      <span>{{ login }}</span>
+      <button type="button" id="logout">Выйти</button>
+    </div>
+  </aside>
+  <main class="workspace">
+    <h1>{{ title }}</h1>
+    <p id="status" class="status" role="status" hidden></p>
+    {% if page == "forbidden" %}
+    <p>У вашей учётной записи нет доступа к этому разделу.</p>
+    {% elif page == "users" %}
+    <details class="card">
+      <summary>Добавить пользователя</summary>
+      <form class="stack" id="add-actor" method="post">
+        <div class="fields">
+          <label>Логин <input name="login" autocomplete="off" minlength="3" maxlength="64" required></label>
+          <label>Пароль <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+        </div>
+        <fieldset class="roles">
+          <legend>Роли</legend>
+          {% for key, label in roles.items() %}
+          <label><input type="checkbox" name="role" value="{{ key }}"> {{ label }}</label>
+          {% endfor %}
+        </fieldset>
+        <div><button type="submit" class="primary">Добавить</button></div>
+      </form>
+    </details>
+    <div id="invitation" class="card stack" hidden></div>
+    {% elif page in ("internal-sources", "external-sources") %}
+    <form class="card stack" id="add-source" method="post">
+      <label>Адрес {{ "репозитория" if page == "internal-sources" else "источника" }}
+        <input name="url" type="url" placeholder="https://" maxlength="2048" required>
+      </label>
+      <div><button type="submit" class="primary">Добавить</button></div>
+    </form>
+    {% elif page == "platforms" %}
+    <details class="card" id="add-platform">
+      <summary>Добавить площадку</summary>
+    </details>
+    {% endif %}
+    {% if page != "forbidden" %}
+    <div id="records" class="records"></div>
+    <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>
+    {% endif %}
+  </main>
+</div>
+{% endblock %}
