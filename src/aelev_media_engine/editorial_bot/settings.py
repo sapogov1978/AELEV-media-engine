@@ -1,5 +1,6 @@
 import os
 import re
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 
@@ -12,6 +13,7 @@ class EditorialBotSettings(BaseModel):
 
     bot_username: str | None = None
     webhook_secret: SecretStr | None = None
+    public_origin: str | None = None
 
     @field_validator("bot_username")
     @classmethod
@@ -22,6 +24,31 @@ class EditorialBotSettings(BaseModel):
         if not _BOT_USERNAME.fullmatch(username):
             raise ValueError("Укажите имя бота Telegram")
         return username
+
+    @field_validator("public_origin")
+    @classmethod
+    def validate_public_origin(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        url = urlsplit(value)
+        port = url.port
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.path not in ("", "/")
+            or url.query
+            or url.fragment
+            or port == 0
+            or any(
+                character.isspace() or ord(character) < 32 or ord(character) == 127
+                for character in value
+            )
+            or "\\" in value
+        ):
+            raise ValueError("Укажите HTTPS-адрес сервиса без пути")
+        return f"https://{url.netloc}"
 
     @field_validator("webhook_secret")
     @classmethod
@@ -36,4 +63,7 @@ class EditorialBotSettings(BaseModel):
         return cls(
             bot_username=os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_USERNAME") or None,
             webhook_secret=SecretStr(secret) if secret else None,
+            public_origin=os.environ.get("AELEV_MEDIA_PUBLIC_URL")
+            or os.environ.get("RENDER_EXTERNAL_URL")
+            or None,
         )

@@ -21,6 +21,7 @@ from aelev_media_engine.editorial_bot.linking import (
     build_linking_router,
     invitation_token,
 )
+from aelev_media_engine.editorial_bot.menu import SECTIONS
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     acknowledge_callback,
@@ -156,7 +157,11 @@ async def _handle_private_update(
         return menu
     principal = await _linked_editor(session, contact.user_id)
     if principal is None:
-        if forwarded is None and isinstance(text, str) and text.strip() in ("/start", "/help"):
+        command = text.strip().partition(" ")[0].partition("@")[0] if isinstance(text, str) else ""
+        opens_menu = command in ("/start", "/help", "/menu") or (
+            command.startswith("/") and command[1:] in SECTIONS
+        )
+        if forwarded is None and opens_menu:
             return _reply(
                 contact.user_id,
                 "Для работы с ботом нужен доступ редактора. Откройте ссылку из приглашения "

@@ -137,6 +137,7 @@ async def drafts(
     page: int,
     button: ButtonFactory,
     search: str | None = None,
+    for_release: bool = False,
 ) -> TelegramAnswer:
     items = await list_drafts(
         session,
@@ -148,17 +149,24 @@ async def drafts(
     zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
     rows: ButtonRows = []
     lines = []
+    operation = "release" if for_release else "draft"
     for draft, title in items[:_PAGE_SIZE]:
         label = _short(title or "Без заголовка")
         lines.append(f"{label}\n{MATERIAL_LABELS[draft.kind]} · {LANGUAGE_LABELS[draft.language]}")
-        rows.append([button(f"{label} · {_stamp(draft.created_at, zone)}", "draft", draft.id, 0)])
-    rows.append([button("Найти черновик", "search", None, 0), button("Новый пост", "new", None, 0)])
-    title = f"Поиск · {search}" if search else "Черновики"
+        rows.append([button(f"{label} · {_stamp(draft.created_at, zone)}", operation, draft.id, 0)])
+    if for_release:
+        title, navigation = "Согласование выпуска", "approvals"
+    else:
+        title, navigation = (
+            (f"Поиск · {search}", "searchpage") if search else ("Черновики", "drafts")
+        )
+        rows.append(
+            [button("Найти черновик", "search", None, 0), button("Новый пост", "new", None, 0)]
+        )
     return reply(
         _chat_id(principal),
         title + "\n\n" + ("\n\n".join(lines) or "На этой странице нет черновиков."),
-        rows
-        + _navigation(button, "searchpage" if search else "drafts", page, len(items) > _PAGE_SIZE),
+        rows + _navigation(button, navigation, page, len(items) > _PAGE_SIZE),
     )
 
 

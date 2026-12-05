@@ -22,10 +22,11 @@ from test_editorial_bot_ingress import (
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
 from test_editorial_translation import _record_passed
 from test_publication_targets import Sessions
-from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
+from test_security_api import _OWNER_PASSWORD, _TELEGRAM_USER, create_owner, csrf, login
 
 from aelev_media_engine.editorial.review import record_fact_check
 from aelev_media_engine.editorial.review_models import CheckVerdict
+from aelev_media_engine.editorial_bot.menu import SECTIONS
 from aelev_media_engine.jobs import utc_now
 
 pytestmark = pytest.mark.postgres
@@ -56,6 +57,41 @@ class EditorChat:
         self, answer: dict[str, Any], label: str, *, user: int = _EDITOR, status: int = 200
     ) -> dict[str, Any]:
         return await self.deliver(self.button_event(answer, label, user=user), status)
+
+
+async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: AsyncClient) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    chat = EditorChat(client)
+    web_sections = {
+        "internal_sources": "internal-sources",
+        "external_sources": "external-sources",
+        "platforms": "platforms",
+        "tags": "tags",
+        "reports": "reports",
+        "users": "users",
+    }
+    for command, page in web_sections.items():
+        answer = await chat.type(f"/{command}", user=_TELEGRAM_USER)
+        assert answer["text"] == SECTIONS[command].title
+        urls = [
+            button["url"]
+            for row in answer["reply_markup"]["inline_keyboard"]
+            for button in row
+            if "url" in button
+        ]
+        assert f"https://editor.test/manage/{page}" in urls
+        assert (await client.get(urls[0])).status_code == 200
+    assert set(SECTIONS) == {*web_sections, "posts", "approvals", "distribution"}
+
+    assert "Недостаточно полномочий" in (await chat.type("/users"))["text"]
+    assert "приглашения" in (await chat.type("/platforms", user=_EDITOR + 1))["text"]
+    posts = await chat.type("/posts")
+    assert {"Новый пост", "Черновики", "Входящие"} <= _bot_buttons(posts).keys()
+    assert "Согласование выпуска" in (await chat.type("/approvals"))["text"]
+    assert "Медиаплан" in (await chat.type("/distribution"))["text"]
 
 
 async def _stage_warning(sessions: Sessions, draft_id: str, revision_id: str) -> None:
