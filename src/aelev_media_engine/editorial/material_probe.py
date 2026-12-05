@@ -1,7 +1,9 @@
 import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from email.message import Message
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 import pycld2  # type: ignore[import-untyped]
 
@@ -14,6 +16,86 @@ from aelev_media_engine.source_adapters.markup import parse_html
 _TELEGRAM_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31}/[1-9][0-9]{0,9})/?")
 _TELEGRAM_DOMAINS = {"t.me", "telegram.me"}
 _HTML = ("text/html", "application/xhtml+xml")
+_ARTICLE_MARKER = re.compile(
+    r"(?:\b(?:(?:explore|read|see|view|open|download)\s+(?:the\s+)?(?:full\s+)?"
+    r"(?:report|article|recap|study|research)|full\s+(?:report|article|recap|study))"
+    r"|\b(?:(?:читайте|смотрите|прочитайте|откройте)\s+(?:полный\s+|полную\s+)?"
+    r"(?:отч[её]т|статью|обзор|исследование)|полный\s+(?:отч[её]т|обзор|текст)|полная\s+статья)"
+    r"|\b(?:(?:pročitajte|procitajte|pogledajte|otvorite|preuzmite)\s+"
+    r"(?:(?:ceo|celi|cijeli|celokupan|kompletan)\s+)?(?:izveštaj|izvestaj|članak|clanak|pregled|istraživanje)"
+    r"|(?:ceo|cijeli|kompletan)\s+(?:izveštaj|izvestaj|članak|clanak|pregled))"
+    r"|\b(?:(?:прочитајте|погледајте|отворите|преузмите)\s+)?(?:цео|комплетан)\s+"
+    r"(?:извештај|чланак|преглед))\s*[:：–—-]?\s*$",
+    re.IGNORECASE,
+)
+_ARTICLE_PATHS = frozenset(
+    {
+        "article",
+        "articles",
+        "blog",
+        "insights",
+        "news",
+        "paper",
+        "papers",
+        "posts",
+        "report",
+        "reports",
+        "research",
+        "studies",
+    }
+)
+_NONARTICLE_PATHS = frozenset(
+    {
+        "asset",
+        "assets",
+        "coins",
+        "currencies",
+        "dashboard",
+        "dashboards",
+        "exchange",
+        "exchanges",
+        "market",
+        "markets",
+        "portfolio",
+        "price",
+        "person",
+        "persons",
+        "profile",
+        "profiles",
+        "tickers",
+        "watchlist",
+    }
+)
+_SOCIAL_HOSTS = frozenset(
+    {
+        "t.me",
+        "telegram.me",
+        "x.com",
+        "twitter.com",
+        "facebook.com",
+        "instagram.com",
+        "linkedin.com",
+        "youtube.com",
+        "youtu.be",
+    }
+)
+
+
+def _article_path(url: str) -> tuple[bool, bool]:
+    address = urlsplit(url)
+    host = (address.hostname or "").removeprefix("www.")
+    parts = address.path.casefold().strip("/").split("/")
+    if len(parts) > 1 and parts[0] in {"en", "ru", "sr", "sr-latn"}:
+        parts = parts[1:]
+    blocked = host in _SOCIAL_HOSTS or parts[0] in _NONARTICLE_PATHS
+    blocked = blocked or parts[-1] in _NONARTICLE_PATHS
+    return (not blocked and bool(parts[-1])), any(part in _ARTICLE_PATHS for part in parts[:-1])
+
+
+@dataclass(frozen=True, slots=True)
+class _TextLink:
+    url: str
+    primary: bool
 
 
 class _TelegramPost(HTMLParser):
@@ -24,35 +106,82 @@ class _TelegramPost(HTMLParser):
         self.card = 0
         self.content = 0
         self.links: set[str] = set()
+        self.text_links: list[_TextLink] = []
         self.text: list[str] = []
+        self._line = ""
+        self._link: tuple[str, bool, list[str]] | None = None
+        self.matches = 0
+        self.nested_card = False
+        self.date_link = False
+        self.date_count = 0
+        self.published_at: datetime | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         fields = dict(attrs)
         if tag == "div":
             self.depth += 1
             classes = (fields.get("class") or "").split()
+            if self.card and fields.get("data-post"):
+                self.nested_card = True
             if (fields.get("data-post") or "").lower() == self.identity:
+                self.matches += 1
                 self.card = self.depth
             if self.card and "tgme_widget_message_text" in classes:
                 self.content = self.depth
-        elif tag == "a" and self.content and (url := fields.get("href")):
+                self._line = ""
+        elif tag == "br" and self.content:
+            self._line = ""
+        elif tag == "a" and self.card and (url := fields.get("href")):
+            if "tgme_widget_message_date" in (fields.get("class") or "").split():
+                self.date_link = url.lower() == f"https://t.me/{self.identity}"
+            if not self.content:
+                return
             try:
                 if urlsplit(https_url(url)).hostname not in _TELEGRAM_DOMAINS:
                     self.links.add(url)
+                    if "hidden" not in fields and "display:none" not in (
+                        fields.get("style") or ""
+                    ).lower().replace(" ", ""):
+                        self._link = (url, bool(_ARTICLE_MARKER.search(self._line)), [])
+            except ValueError:
+                pass
+        elif tag == "time" and self.card and self.date_link:
+            self.date_count += 1
+            try:
+                published = datetime.fromisoformat(fields.get("datetime") or "")
+                if published.tzinfo is not None:
+                    self.published_at = published.astimezone(UTC)
             except ValueError:
                 pass
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self.date_link = False
+            if self._link is not None:
+                url, primary, label = self._link
+                if "".join(label).strip():
+                    self.text_links.append(
+                        _TextLink(
+                            url,
+                            primary
+                            or bool(_ARTICLE_MARKER.fullmatch(" ".join("".join(label).split()))),
+                        )
+                    )
+                self._link = None
         if tag == "div":
             if self.depth == self.content:
                 self.content = 0
             if self.depth == self.card:
                 self.card = 0
+                self.date_link = False
             self.depth = max(0, self.depth - 1)
 
     def handle_data(self, data: str) -> None:
         if self.content:
             self.text.append(data)
+            self._line = (self._line + data).rsplit("\n", 1)[-1][-300:]
+            if self._link is not None:
+                self._link[2].append(data)
 
 
 def _known_language(value: str | None) -> MaterialLanguage | None:
@@ -83,7 +212,7 @@ def detect_material_language(
     return None
 
 
-async def fetch_material_page(url: str) -> str | None:
+async def _fetch_page(url: str, *, exact: bool) -> str | None:
     try:
         address = urlsplit(https_url(url))
         response = await request_external(
@@ -91,17 +220,227 @@ async def fetch_material_page(url: str) -> str | None:
             url,
             allowed_origins=(f"{address.scheme}://{address.netloc}",),
             allowed_content_types=_HTML,
-            max_body_bytes=512 * 1024,
-            max_redirects=2,
-            timeout_seconds=2,
+            max_body_bytes=(2 * 1024 if exact else 512) * 1024,
+            max_redirects=0 if exact else 2,
+            timeout_seconds=4 if exact else 2,
         )
         if response.status_code != 200:
+            return None
+        if exact and _article_identity(response.url) != _article_identity(url):
             return None
         content = Message()
         content["content-type"] = response.headers.get("content-type", "text/html")
         return response.body.decode(content.get_content_charset() or "utf-8-sig")
     except (ExternalRequestError, LookupError, ValueError, UnicodeError):
         return None
+
+
+async def fetch_material_page(url: str) -> str | None:
+    return await _fetch_page(url, exact=False)
+
+
+async def fetch_linked_article_page(url: str) -> str | None:
+    return await _fetch_page(url, exact=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramMaterial:
+    text: str
+    links: tuple[str, ...]
+    primary_article_url: str | None = None
+    ambiguous_article: bool = False
+
+
+class TelegramMaterialUnavailable(RuntimeError):
+    pass
+
+
+def _primary_article(links: list[_TextLink]) -> tuple[str | None, bool]:
+    explicit = {link.url for link in links if link.primary and _article_path(link.url)[0]}
+    eligible = {link.url for link in links if _article_path(link.url)[0]}
+    candidates = explicit or {url for url in eligible if _article_path(url)[1]}
+    if not candidates and len(eligible) == 1:
+        candidates = eligible
+    if len(candidates) != 1:
+        return None, len(candidates) > 1
+    return next(iter(candidates)), False
+
+
+async def read_forwarded_telegram_material(
+    source_url: str, published_at: datetime
+) -> TelegramMaterial | None:
+    address = urlsplit(source_url)
+    match = _TELEGRAM_POST.fullmatch(address.path)
+    if (address.scheme, address.netloc) != ("https", "t.me") or match is None:
+        return None
+    original = await fetch_material_page(f"https://t.me/{match[1]}?embed=1")
+    if original is None:
+        raise TelegramMaterialUnavailable
+    post = _TelegramPost(match[1])
+    try:
+        post.feed(original)
+        post.close()
+    except (ValueError, AssertionError, OverflowError):
+        return None
+    text = " ".join(" ".join(post.text).split())[:12_000]
+    if (
+        post.matches != 1
+        or post.card
+        or post.nested_card
+        or post.date_count != 1
+        or post.published_at != published_at
+    ):
+        return None
+    if not text:
+        raise TelegramMaterialUnavailable
+    primary, ambiguous = _primary_article(post.text_links)
+    return TelegramMaterial(text, tuple(sorted(post.links)), primary, ambiguous)
+
+
+@dataclass(frozen=True, slots=True)
+class LinkedArticle:
+    title: str
+    text: str
+    language: MaterialLanguage | None
+
+
+class LinkedArticleUnavailable(RuntimeError):
+    pass
+
+
+_PAGE_VOID = frozenset(
+    {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+)
+_PAGE_BLOCK = frozenset(
+    {"blockquote", "br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p", "section"}
+)
+_PAGE_SKIP = frozenset(
+    {"aside", "footer", "head", "nav", "noscript", "script", "style", "template"}
+)
+
+
+@dataclass
+class _ArticleSection:
+    depth: int
+    priority: int
+    parts: list[str]
+    headings: int = 0
+
+
+class _ArticleProse(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._nodes: list[tuple[str, bool]] = []
+        self._active: list[_ArticleSection] = []
+        self._closed: list[_ArticleSection] = []
+        self._article_meta = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        fields = dict(attrs)
+        if tag == "meta" and fields.get("property") == "og:type":
+            self._article_meta |= fields.get("content") == "article"
+        hidden = (
+            tag in _PAGE_SKIP
+            or "hidden" in fields
+            or fields.get("aria-hidden") == "true"
+            or "display:none" in (fields.get("style") or "").lower().replace(" ", "")
+            or (bool(self._nodes) and self._nodes[-1][1])
+        )
+        if tag not in _PAGE_VOID:
+            self._nodes.append((tag, hidden))
+        if hidden:
+            return
+        if tag not in _PAGE_VOID and "articleBody" in (fields.get("itemprop") or "").split():
+            self._active.append(_ArticleSection(len(self._nodes), 2, []))
+        elif tag in ("article", "main"):
+            self._active.append(_ArticleSection(len(self._nodes), int(tag == "article"), []))
+        if tag == "h1":
+            for section in self._active:
+                section.headings += 1
+        if tag in _PAGE_BLOCK:
+            self.handle_data(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        match = next(
+            (i for i in range(len(self._nodes) - 1, -1, -1) if self._nodes[i][0] == tag), None
+        )
+        if match is None:
+            return
+        if tag in _PAGE_BLOCK:
+            self.handle_data(" ")
+        while self._active and self._active[-1].depth > match:
+            section = self._active.pop()
+            if section.depth == match + 1:
+                self._closed.append(section)
+        del self._nodes[match:]
+
+    def handle_data(self, data: str) -> None:
+        if self._nodes and not self._nodes[-1][1]:
+            for section in self._active:
+                section.parts.append(data)
+
+    def prose(self) -> str | None:
+        possible = [
+            section
+            for section in self._closed
+            if section.priority or (self._article_meta and section.headings == 1)
+        ]
+        if not possible:
+            return None
+        priority = max(section.priority for section in possible)
+        selected = [section for section in possible if section.priority == priority]
+        if len(selected) != 1:
+            return None
+        text = " ".join("".join(selected[0].parts).split())[:12_000]
+        return text if len(text) >= 80 else None
+
+
+def _article_identity(url: str) -> tuple[str, str, tuple[tuple[str, str], ...]]:
+    address = urlsplit(https_url(url))
+    arguments = tuple(
+        sorted(
+            (name, value)
+            for name, value in parse_qsl(address.query, keep_blank_values=True)
+            if not name.casefold().startswith("utm_") and name.casefold() not in {"fbclid", "gclid"}
+        )
+    )
+    return address.hostname or "", address.path.rstrip("/"), arguments
+
+
+async def read_linked_article(url: str) -> LinkedArticle:
+    body = await fetch_linked_article_page(url)
+    if body is None:
+        raise LinkedArticleUnavailable
+    try:
+        page = parse_html(body, include_text=False)
+        if page.canonical and _article_identity(urljoin(url, page.canonical)) != _article_identity(
+            url
+        ):
+            raise LinkedArticleUnavailable
+        reader = _ArticleProse()
+        reader.feed(body)
+        reader.close()
+        text = reader.prose()
+    except (ValueError, AssertionError):
+        raise LinkedArticleUnavailable from None
+    if not page.title or not text:
+        raise LinkedArticleUnavailable
+    return LinkedArticle(page.title, text, detect_material_language(text, page.language))
 
 
 async def inspect_material(
@@ -121,9 +460,9 @@ async def inspect_material(
                 post.close()
             except (ValueError, AssertionError):
                 return None, language
-            if len(post.links) == 1:
-                article_url = next(iter(post.links))
-            elif not post.links:
+            if post.matches == 1 and not post.card and not post.nested_card:
+                article_url, _ambiguous = _primary_article(post.text_links)
+            if not post.links and not post.nested_card and post.matches == 1:
                 return None, language or detect_material_language(" ".join(post.text))
         if article_url is None:
             return None, language
@@ -137,6 +476,13 @@ async def inspect_material(
         return article_url, None
     try:
         page = parse_html(body, include_text=True)
+        if (
+            match is not None
+            and page.canonical
+            and _article_identity(urljoin(material_url, page.canonical))
+            != _article_identity(material_url)
+        ):
+            return article_url, None
     except ValueError:
         return article_url, None
     return article_url, detect_material_language(

@@ -8,11 +8,14 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from pydantic import JsonValue, SecretStr, ValidationError
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.adapters.telegram.formatting import render_telegram_post
+from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.api import MaterialInput
 from aelev_media_engine.editorial.fact_check import request_development_fact_check
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import (
     attach_image,
@@ -21,7 +24,12 @@ from aelev_media_engine.editorial.images import (
     require_own_post,
 )
 from aelev_media_engine.editorial.models import Draft, EditorialTag, Language, MaterialKind
-from aelev_media_engine.editorial.review import LanguageReviewState, decide_review, get_review
+from aelev_media_engine.editorial.review import (
+    LanguageReviewState,
+    ReviewSnapshot,
+    decide_review,
+    get_review,
+)
 from aelev_media_engine.editorial.review_models import ReviewDecision, ReviewStage
 from aelev_media_engine.editorial.service import (
     DraftConflict,
@@ -31,6 +39,7 @@ from aelev_media_engine.editorial.service import (
     get_draft_for_edit,
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
+from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.editorial_bot.composition import Composition
 from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_button
 from aelev_media_engine.editorial_bot.dialog_views import (
@@ -39,11 +48,17 @@ from aelev_media_engine.editorial_bot.dialog_views import (
     IncomingSection,
     QueueSection,
     drafts,
+    forwarded_card,
     home,
     incoming,
+    inline_keyboard,
     plan,
     queues,
     reply,
+)
+from aelev_media_engine.editorial_bot.forward_preparation import (
+    enqueue_forward_preparation,
+    read_forward_preparation,
 )
 from aelev_media_engine.editorial_bot.ingress import CommandHandler, TelegramAnswer, TelegramUpdate
 from aelev_media_engine.editorial_bot.input_state import (
@@ -52,17 +67,25 @@ from aelev_media_engine.editorial_bot.input_state import (
     current_input,
     lock_editorial_input,
 )
+from aelev_media_engine.editorial_bot.intake import (
+    ForwardedDraftExists,
+    find_forwarded_draft,
+    get_forwarded_post_for_comment,
+)
 from aelev_media_engine.editorial_bot.menu import SECTIONS
 from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     read_telegram_photo,
+    send_private_post_preview,
     send_private_preview,
 )
+from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.automatic_operator import list_automatic_deliveries
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
 from aelev_media_engine.publication.external_quota import read_external_quota
 from aelev_media_engine.publication.models import PublicationSelection
 from aelev_media_engine.publication.registry import PublicationConflict
@@ -295,7 +318,7 @@ class _Dialog:
         if draft.kind == MaterialKind.OWN:
             rows[1].append(self.button("Фото", "photo", draft_id))
         elif draft.kind == MaterialKind.EXTERNAL:
-            rows[1].append(self.button("Язык и ссылка", "material", draft_id))
+            return await self.review_card(draft_id, notice=notice, snapshot=snapshot)
         elif draft.kind == MaterialKind.DEVELOPMENT:
             rows[1].append(self.button("Проверить факты", "proof", draft_id))
         rows.append([self.button("К черновикам", "drafts")])
@@ -333,19 +356,43 @@ class _Dialog:
         return self.message(f"{heading}{progress}\n\n{pages[page]}", *rows, draft=draft_id)
 
     async def review_card(
-        self, draft_id: UUID, *, action: DialogAction | None = None, supplied: str = ""
+        self,
+        draft_id: UUID,
+        *,
+        action: DialogAction | None = None,
+        supplied: str = "",
+        notice: str | None = None,
+        snapshot: ReviewSnapshot | None = None,
     ) -> TelegramAnswer:
-        snapshot = await get_review(self.session, self.principal, draft_id)
+        if snapshot is None:
+            snapshot = await get_review(self.session, self.principal, draft_id)
         version = snapshot.review_token
         page = action.position if action else 0
         if action and not self.verifies(action, supplied, version):
             return self.stale(draft_id)
         original = snapshot.stage == ReviewStage.ORIGINAL
+        external = snapshot.draft.kind is MaterialKind.EXTERNAL
+        stopped = await self.stopped_preparation(snapshot) if external else {}
+        decided = (
+            snapshot.decision is not None and snapshot.decision.decision is ReviewDecision.ACCEPTED
+        )
         sections = []
+        if notice:
+            sections.append(notice)
+        if external and snapshot.draft.source_url:
+            sections.append(f"Оригинал · {snapshot.draft.source_url}")
         for language, item in snapshot.languages.items():
             if original and language != snapshot.draft.language:
                 continue
-            section = [f"{LANGUAGE_LABELS[language]} · {_STATES[item.state.value]}"]
+            status = stopped.get(language, _STATES[item.state.value])
+            if (
+                external
+                and not original
+                and language not in stopped
+                and item.state in {LanguageReviewState.MISSING, LanguageReviewState.STALE}
+            ):
+                status = "готовим перевод"
+            section = [f"{LANGUAGE_LABELS[language]} · {status}"]
             if item.revision is not None:
                 section.extend([item.revision.title or "", item.revision.text])
             if item.report is not None:
@@ -356,44 +403,115 @@ class _Dialog:
                         f"\n{finding['note']}\n{sources}".strip()
                     )
             sections.append("\n".join(part for part in section if part))
-        states = (
-            {snapshot.languages[snapshot.draft.language].state}
-            if original
-            else {item.state for item in snapshot.languages.values()}
-        )
-        actions = []
-        can_confirm = not states & {
-            LanguageReviewState.MISSING,
-            LanguageReviewState.STALE,
-            LanguageReviewState.PENDING,
-            LanguageReviewState.FAILED,
-        }
-        if (
-            snapshot.draft.kind == MaterialKind.EXTERNAL
-            and snapshot.draft.material_language is None
-        ):
-            can_confirm = False
-            actions.append(self.button("Указать язык оригинала", "material", draft_id))
-        if can_confirm:
-            warning = LanguageReviewState.WARNING in states
-            label = (
-                "Утвердить с обоснованием"
-                if warning
-                else ("Утвердить оригинал" if original else "Утвердить тексты")
+        actions = self.review_buttons(snapshot)
+        tools = None
+        heading = "Оригинал и проверка фактов" if original else "Тексты и факты"
+        if external:
+            if original:
+                heading = "Комментарий и проверка фактов"
+            tools = [
+                self.button("Обновить", "reviews", draft_id),
+                self.button("Предпросмотр в Telegram", "render", draft_id),
+            ]
+            if decided:
+                actions.append(self.button("Подготовить выпуск", "release", draft_id))
+                actions.append(self.button("Статус отправки", "status", draft_id))
+            actions.extend(
+                [
+                    self.button("Изменить текст", "edit", draft_id),
+                    self.button("Язык и ссылка", "material", draft_id),
+                    self.button("Теги", "tags", draft_id),
+                ]
             )
-            actions.append(
-                self.button(label, "warn" if warning else "accept", draft_id, version=version)
-            )
-        actions.append(self.button("Вернуть на доработку", "reject", draft_id, version=version))
         return self.pages(
             draft_id,
-            "Оригинал и проверка фактов" if original else "Тексты и факты",
+            heading,
             "\n\n".join(sections),
             page=page,
             operation="review",
             version=version,
             actions=actions,
+            tools=tools,
         )
+
+    def review_buttons(self, snapshot: ReviewSnapshot) -> list[dict[str, JsonValue]]:
+        if snapshot.decision is not None and snapshot.decision.decision is ReviewDecision.ACCEPTED:
+            return []
+        draft = snapshot.draft
+        original = snapshot.stage is ReviewStage.ORIGINAL
+        external = draft.kind is MaterialKind.EXTERNAL
+        languages = (
+            [snapshot.languages[draft.language]] if original else snapshot.languages.values()
+        )
+        states = {item.state for item in languages}
+        actions = []
+        if external and draft.material_language is None:
+            actions.append(self.button("Указать язык оригинала", "material", draft.id))
+        elif not states & {
+            LanguageReviewState.MISSING,
+            LanguageReviewState.STALE,
+            LanguageReviewState.PENDING,
+            LanguageReviewState.FAILED,
+        }:
+            warning = LanguageReviewState.WARNING in states
+            operation = "warn" if warning else "accept"
+            if external:
+                actions.extend(
+                    self.button(label, operation, draft.id, choice, version=snapshot.review_token)
+                    for choice, label in (
+                        (1, "Согласовать"),
+                        (2, "Согласовать без публикации фактчекинга"),
+                    )
+                )
+            else:
+                label = "Утвердить оригинал" if original else "Утвердить тексты"
+                if warning:
+                    label = "Утвердить с обоснованием"
+                actions.append(
+                    self.button(label, operation, draft.id, version=snapshot.review_token)
+                )
+        rejected = "Не согласовано" if external else "Вернуть на доработку"
+        actions.append(self.button(rejected, "reject", draft.id, version=snapshot.review_token))
+        return actions
+
+    async def stopped_preparation(self, snapshot: ReviewSnapshot) -> dict[Language, str]:
+        waiting_for_check = {
+            str(item.revision.id): language
+            for language, item in snapshot.languages.items()
+            if item.revision is not None and item.state is LanguageReviewState.PENDING
+        }
+        waiting_for_translation = {
+            language.value: language
+            for language, item in snapshot.languages.items()
+            if item.state in {LanguageReviewState.MISSING, LanguageReviewState.STALE}
+        }
+        pending = []
+        if waiting_for_check:
+            pending.append(
+                (Job.kind == FACT_CHECK_KIND) & Job.idempotency_key.in_(waiting_for_check)
+            )
+        if waiting_for_translation and snapshot.original_decision is not None:
+            pending.append(
+                (Job.kind == TRANSLATION_KIND)
+                & (Job.payload["approval_id"].as_string() == str(snapshot.original_decision.id))
+                & Job.payload["target_language"].as_string().in_(waiting_for_translation)
+            )
+        if not pending:
+            return {}
+        records = await self.session.scalars(
+            select(Job)
+            .where(Job.state.in_((JobState.SUCCEEDED, JobState.DEAD_LETTER)), or_(*pending))
+            .order_by(Job.created_at)
+        )
+        messages = {}
+        for job in records:
+            if job.kind == FACT_CHECK_KIND:
+                language = waiting_for_check[job.idempotency_key]
+                messages[language] = "фактчекинг завершился без отчёта"
+            else:
+                language = waiting_for_translation[str(job.payload["target_language"])]
+                messages[language] = "перевод завершился без результата"
+        return messages
 
     async def publication_card(
         self,
@@ -434,7 +552,12 @@ class _Dialog:
                     return self.stale(draft_id)
                 content = await read_image(self.image_storage, image)
                 await send_private_preview(self.bot_token, self.chat_id, content, image.media_type)
-            sections.append("Фото в чате." if image_visible else "Фото пока недоступно.")
+            if not image_visible:
+                sections.append("Фото пока недоступно.")
+            elif review.draft.kind is MaterialKind.EXTERNAL:
+                sections.append("Фото входит в предпросмотр в Telegram.")
+            else:
+                sections.append("Фото в чате.")
         if scheduled is not None:
             zone = await self.zone()
             sections.append(f"Выпуск · {scheduled.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})")
@@ -452,6 +575,8 @@ class _Dialog:
             for language, item in preview.languages.items()
         )
         tools = [self.button("Выбрать площадки", "targets", draft_id)]
+        if review.draft.kind is MaterialKind.EXTERNAL:
+            tools.append(self.button("Предпросмотр в Telegram", "render", draft_id))
         if preview.approval is not None and preview.approval.current:
             tools.append(self.button("Статус отправки", "status", draft_id))
         elif review.draft.kind == MaterialKind.OWN:
@@ -479,6 +604,103 @@ class _Dialog:
             actions=actions,
             tools=tools,
         )
+
+    async def telegram_preview(
+        self, draft_id: UUID, *, action: DialogAction | None = None, supplied: str = ""
+    ) -> TelegramAnswer:
+        preview = await self.preview(draft_id)
+        draft = await get_draft(self.session, self.principal, draft_id)
+        visible = preview.release_languages or (draft.language,)
+        languages = [
+            language
+            for language in visible
+            if language in preview.languages and preview.languages[language].text is not None
+        ]
+        if not languages and preview.languages[draft.language].text is not None:
+            languages = [draft.language]
+        if not languages:
+            return self.message("Предпросмотр появится, когда будет готов текст.", draft=draft_id)
+        if action is None:
+            return self.message(
+                "Выберите язык поста. Бот покажет пост в этом чате.",
+                *[
+                    [
+                        self.button(
+                            LANGUAGE_LABELS[language],
+                            "showpost",
+                            draft_id,
+                            position,
+                            version=preview.preview_token,
+                        )
+                    ]
+                    for position, language in enumerate(languages)
+                ],
+                draft=draft_id,
+            )
+        if not self.verifies(action, supplied, preview.preview_token) or not (
+            0 <= action.position < len(languages)
+        ):
+            return self.stale(draft_id)
+        language = languages[action.position]
+        item = preview.languages[language]
+        assert item.text is not None
+        post = render_telegram_post(
+            title=item.title,
+            text=item.text,
+            source_url=preview.source.url if preview.source else None,
+            tags=tuple(preview.tags),
+            editorial_tag=DEFAULT_DEVELOPMENT_TAG
+            if draft.kind is MaterialKind.DEVELOPMENT
+            else None,
+            has_photo=preview.image is not None,
+        )
+        back = [self.button("Предпросмотр в Telegram", "render", draft_id)]
+        review = await get_review(self.session, self.principal, draft_id, lock=False)
+        reply_markup = None
+        if draft.kind is MaterialKind.EXTERNAL:
+            actions = self.review_buttons(review) if review.stage is ReviewStage.ORIGINAL else []
+            reply_markup = inline_keyboard(
+                [
+                    *[[action] for action in actions],
+                    [self.button("Тексты и факты", "reviews", draft_id)],
+                ]
+            )
+        if review.decision is not None and review.decision.decision is ReviewDecision.ACCEPTED:
+            back.append(self.button("К выпуску", "release", draft_id))
+        if post is None:
+            limit = "1024" if preview.image else "4096"
+            return self.message(
+                f"Telegram не принимает этот текст. Проверьте формат и лимит в {limit} символов.",
+                [self.button("Изменить текст", "edit", draft_id)],
+                back,
+                draft=draft_id,
+            )
+        photo = None
+        try:
+            if preview.image is not None:
+                image = await get_draft_image(self.session, draft_id)
+                if image is None or image.id != preview.image.id:
+                    return self.stale(draft_id)
+                if self.image_storage is None or self.bot_token is None:
+                    raise ImageStorageUnavailable("Хранилище фото недоступно")
+                photo = TelegramPhoto(image.media_type, await read_image(self.image_storage, image))
+            if self.bot_token is None:
+                answer: TelegramAnswer = {
+                    "method": post.method,
+                    "chat_id": self.chat_id,
+                    **post.parameters(),
+                }
+                if reply_markup is not None:
+                    answer["reply_markup"] = reply_markup
+                return answer
+            await send_private_post_preview(
+                self.bot_token, self.chat_id, post, photo=photo, reply_markup=reply_markup
+            )
+        except (EditorialBotTransportError, ImageStorageUnavailable):
+            return self.message(
+                "Не удалось показать пост. Попробуйте ещё раз.", back, draft=draft_id
+            )
+        return self.message("Предпросмотр отправлен в этот чат.", back, draft=draft_id)
 
     async def platforms(
         self, draft_id: UUID, page: int, *, action: DialogAction | None = None, supplied: str = ""
@@ -626,11 +848,19 @@ class _Dialog:
             post = await self.session.get(ForwardedPost, target)
             if post is None:
                 return self.message("Пересылка больше недоступна.")
-            rows = [[self.button("Добавить комментарий", "commentf", target)]] if post.url else []
-            label, url = post.source_name or "Пересылка", post.url
-            if not url:
-                label += "\nПерешлите сообщение из публичного канала со ссылкой на оригинал."
-            back = "forwards"
+            draft = await find_forwarded_draft(self.session, self.principal, post)
+            if draft is None:
+                await enqueue_forward_preparation(self.session, post, now=self.now)
+            return forwarded_card(
+                self.chat_id,
+                post,
+                self.now,
+                draft.id if draft else None,
+                self.button,
+                preparation=await read_forward_preparation(self.session, post)
+                if draft is None
+                else None,
+            )
         else:
             item = await get_editorial_source(self.session, target)
             if item.kind is not SourceKind.EXTERNAL:
@@ -669,7 +899,13 @@ class _Dialog:
         return self.message(label, *rows)
 
     async def decide(
-        self, draft_id: UUID, version: str, *, reject: bool, reason: str | None
+        self,
+        draft_id: UUID,
+        version: str,
+        *,
+        reject: bool,
+        reason: str | None,
+        include_fact_citations: bool | None = None,
     ) -> TelegramAnswer:
         snapshot = await get_review(self.session, self.principal, draft_id, lock=False)
         if version != snapshot.review_token:
@@ -682,12 +918,18 @@ class _Dialog:
             expected_review_token=version,
             decision=ReviewDecision.REJECTED if reject else ReviewDecision.ACCEPTED,
             reason=reason,
+            include_fact_citations=include_fact_citations,
         )
         await self.clear()
         if reject:
             notice = "Текст возвращён на доработку."
         elif snapshot.stage == ReviewStage.ORIGINAL:
-            notice = "Оригинал утверждён. Готовим языковые версии."
+            if snapshot.draft.kind is MaterialKind.EXTERNAL:
+                notice = "Комментарий утверждён."
+                if any(language is not snapshot.draft.language for language in snapshot.languages):
+                    notice += " Готовим переводы для языков выпуска."
+            else:
+                notice = "Оригинал утверждён. Готовим языковые версии."
         else:
             notice = "Тексты утверждены. Можно подготовить выпуск."
         return await self.draft_card(draft_id, notice)
@@ -754,6 +996,7 @@ class _Dialog:
             "approve",
             "aps",
             "toggle",
+            "showpost",
             "matlang",
             "editlang",
         }:
@@ -810,14 +1053,22 @@ class _Dialog:
                     [self.button("Написать комментарий", "comments", target)],
                 )
             return self.message("Материал отклонён.", [self.button("К входящим", "incoming")])
-        if name in {"commentf", "comments"}:
-            return await self.composition.start(
-                "forward" if name == "commentf" else "external", target
+        if name == "commentf":
+            post = await get_forwarded_post_for_comment(
+                self.session, self.principal, target, now=self.now
             )
+            draft = await find_forwarded_draft(self.session, self.principal, post)
+            if draft is not None:
+                return await self.draft_card(draft.id)
+            return await self.composition.start("forward", target)
+        if name == "comments":
+            return await self.composition.start("external", target)
         if name == "reviews":
             return await self.review_card(target)
         if name == "release":
             return await self.publication_card(target)
+        if name == "render":
+            return await self.telegram_preview(target)
         if name == "targets":
             return await self.platforms(target, page)
         if name == "status":
@@ -871,14 +1122,29 @@ class _Dialog:
         assert target is not None
         if name == "review":
             return await self.review_card(target, action=action, supplied=supplied)
+        if name == "showpost":
+            return await self.telegram_preview(target, action=action, supplied=supplied)
         if name in {"accept", "warn", "reject"}:
             snapshot = await get_review(self.session, self.principal, target, lock=False)
             version = snapshot.review_token
-            if not self.verifies(action, supplied, version):
+            if not self.verifies(action, supplied, version) or position not in (0, 1, 2):
                 return self.stale(target)
+            include_fact_citations = {0: None, 1: True, 2: False}[position]
             if name == "accept":
-                return await self.decide(target, version, reject=False, reason=None)
-            await self.begin("reason", draft=str(target), review=version, reject=name == "reject")
+                return await self.decide(
+                    target,
+                    version,
+                    reject=False,
+                    reason=None,
+                    include_fact_citations=include_fact_citations,
+                )
+            await self.begin(
+                "reason",
+                draft=str(target),
+                review=version,
+                reject=name == "reject",
+                include_fact_citations=include_fact_citations,
+            )
             return self.message(
                 "Напишите причину решения.", [self.button("Отмена", "cancel")], draft=target
             )
@@ -897,7 +1163,7 @@ class _Dialog:
             await self.set_material(
                 target, draft.version, language=("en", "ru", "sr")[position], link=draft.article_url
             )
-            return await self.material(target)
+            return await self.draft_card(target, "Язык материала сохранён.")
 
         preview = await self.preview(target, for_display=False)
         if name == "toggle":
@@ -975,12 +1241,18 @@ class _Dialog:
         if state.action.startswith("compose_"):
             if not name.startswith("ct"):
                 return self.stale()
-            result = await self.composition.callback(state, action, supplied)
-            return (
-                await self.draft_card(result.id, "Черновик сохранён.")
-                if isinstance(result, Draft)
-                else result
-            )
+            try:
+                async with self.session.begin_nested():
+                    result = await self.composition.callback(state, action, supplied)
+            except ForwardedDraftExists as error:
+                return self.message(
+                    "Другой редактор уже сохранил комментарий к этому материалу.",
+                    draft=error.draft_id,
+                )
+            notice = "Черновик сохранён."
+            if state.data.get("kind") == "forward":
+                notice = "Комментарий сохранён. Проверка фактов в очереди."
+            return await self.draft_card(result.id, notice) if isinstance(result, Draft) else result
         if state.action == "search_results" and name == "searchpage":
             return await self.search_results(state, action.position)
         if "draft" not in state.data:
@@ -1038,11 +1310,13 @@ class _Dialog:
 
     async def save_input(self, state: EditorialBotInput, draft_id: UUID) -> TelegramAnswer:
         if state.action == "reason":
+            citations = state.data.get("include_fact_citations")
             return await self.decide(
                 draft_id,
                 str(state.data["review"]),
                 reject=state.data["reject"] is True,
                 reason=str(state.data["value"]),
+                include_fact_citations=citations if isinstance(citations, bool) else None,
             )
         if state.action == "article_entry":
             draft = await get_draft(self.session, self.principal, draft_id, lock=False)

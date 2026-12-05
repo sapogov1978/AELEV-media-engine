@@ -8,11 +8,17 @@ from aelev_media_engine.ai.responses import OpenAIResponses
 from aelev_media_engine.ai.settings import OpenAISettings, microusd
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
+from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.editorial_bot.digest import (
     DIGEST_KIND,
     DigestSettings,
     build_digest_handler,
+)
+from aelev_media_engine.editorial_bot.forward_preparation import (
+    FORWARD_PREPARATION_KIND,
+    ForwardCommentProvider,
+    build_forward_preparation_handler,
 )
 from aelev_media_engine.job_handlers import build_job_handlers
 from aelev_media_engine.operations.backup_job import (
@@ -35,6 +41,7 @@ def create_openai_provider(
         settings.evidence_model,
         settings.development_news_model,
         settings.selection_model,
+        settings.forward_comment_model,
     }:
         settings.price(model)
     limits: dict[str, int] = {
@@ -57,12 +64,15 @@ def build_configured_job_handlers(
     translation_provider: TranslationProvider | None = None,
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
+    forward_comment_provider: ForwardCommentProvider | None = None,
+    image_storage: ImageStorage | None = None,
 ) -> Mapping[str, JobHandler]:
     configured = (
         create_openai_provider(sessions)
         if translation_provider is None
         or fact_check_provider is None
         or development_news_provider is None
+        or forward_comment_provider is None
         else None
     )
     handlers = dict(
@@ -77,6 +87,13 @@ def build_configured_job_handlers(
             selection_provider=configured,
         )
     )
+    forward_provider = (
+        forward_comment_provider if forward_comment_provider is not None else configured
+    )
+    if forward_provider is not None:
+        handlers[FORWARD_PREPARATION_KIND] = build_forward_preparation_handler(
+            forward_provider, image_storage=image_storage
+        )
     digest = DigestSettings.from_environment()
     if digest.token is not None:
         handlers[DIGEST_KIND] = build_digest_handler(digest)

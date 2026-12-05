@@ -67,6 +67,13 @@ class ReviewSnapshot:
     decision: EditorialReview | None
     review_token: str
 
+    @property
+    def include_fact_citations(self) -> bool:
+        for decision in (self.decision, self.original_decision):
+            if decision is not None and decision.decision is ReviewDecision.ACCEPTED:
+                return decision.include_fact_citations
+        return True
+
 
 def _normalize_findings(
     findings: list[FactCheckFinding], verdict: CheckVerdict
@@ -220,9 +227,15 @@ def _review_token(
     decision_ids = [
         str(item.id) if item is not None else None for item in (original_decision, decision)
     ]
-    payload = json.dumps(
-        (str(draft.id), draft.version, stage.value, values, decision_ids), separators=(",", ":")
+    identity: tuple[object, ...] = (str(draft.id), draft.version, stage.value, values, decision_ids)
+    choices = tuple(
+        item.include_fact_citations if item is not None else True
+        for item in (original_decision, decision)
     )
+    # Прежние согласования со ссылками сохраняют тот же токен.
+    if not all(choices):
+        identity += ({"include_fact_citations": choices},)
+    payload = json.dumps(identity, separators=(",", ":"))
     return sha256(payload.encode()).hexdigest()
 
 
@@ -378,6 +391,7 @@ async def decide_review(
     expected_review_token: str,
     decision: ReviewDecision,
     reason: str | None = None,
+    include_fact_citations: bool | None = None,
 ) -> ReviewSnapshot:
     """Зафиксировать внутреннее решение редактора по показанным текстам и отчётам."""
     authorize(principal, Action.APPROVE_PUBLICATION)
@@ -392,6 +406,8 @@ async def decide_review(
         decision = ReviewDecision(decision)
     except ValueError:
         raise DraftConflict("Некорректное редакторское решение") from None
+    if include_fact_citations is not None and type(include_fact_citations) is not bool:
+        raise DraftConflict("Укажите, нужно ли добавить ссылки проверки в публикацию")
     reason = reason.strip() if reason is not None else None
     if reason:
         reason = _checked_text(reason, _MAX_NOTE, "Некорректное обоснование решения")
@@ -413,6 +429,11 @@ async def decide_review(
         stage=snapshot.stage,
         decision=decision,
         reason=reason,
+        include_fact_citations=(
+            snapshot.include_fact_citations
+            if include_fact_citations is None
+            else include_fact_citations
+        ),
         revision_ids=revision_ids,
         report_ids=report_ids,
         created_at=_next_created_at(

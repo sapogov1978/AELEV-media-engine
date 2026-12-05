@@ -50,7 +50,9 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
     storage = S3ImageStorage(storage_settings) if storage_settings is not None else None
     try:
         publication = configure_publication_runtime(
-            sessions, build_configured_job_handlers(sessions), image_storage=storage
+            sessions,
+            build_configured_job_handlers(sessions, image_storage=storage),
+            image_storage=storage,
         )
         schedule_due = schedule_for(
             publication.handlers,

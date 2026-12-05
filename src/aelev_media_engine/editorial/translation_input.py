@@ -8,6 +8,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.forward_model_policy import (
+    ForwardSourcePolicy,
+    draft_forwarded_source_policy,
+)
 from aelev_media_engine.editorial.material_policy import release_languages
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.review import current_translation_approval
@@ -33,7 +37,7 @@ class TranslationInput:
     target_language: Language
     text: str = field(repr=False)
     author_id: UUID = field(repr=False)
-    source_policy: tuple[UUID, int] | None
+    source_policy: ForwardSourcePolicy
     expires_at: datetime | None
     title: str | None = field(default=None, repr=False)
 
@@ -50,19 +54,30 @@ async def translation_input(
         return None
 
     reference = (
-        await session.execute(select(Draft.source_revision_id).where(Draft.id == job.draft_id))
+        await session.execute(
+            select(
+                Draft.source_revision_id, Draft.request_id, Draft.source_url, Draft.article_url
+            ).where(Draft.id == job.draft_id)
+        )
     ).one_or_none()
     if reference is None:
         return None
 
-    source_revision_id = reference[0]
+    source_revision_id, request_id, source_url, article_url = reference
     access = None
-    if source_revision_id is not None:
+    if source_revision_id is None:
+        source_policy = await draft_forwarded_source_policy(
+            session, request_id=request_id, source_url=source_url, article_url=article_url
+        )
+        if source_policy is None:
+            return None
+    else:
         # Связанные операции блокируют источник и учётную запись перед черновиком.
         try:
             access = await get_editorial_source_for_model(session, source_revision_id)
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
+        source_policy = ((access.source.id, access.policy_version),)
 
     draft = await session.get(
         Draft, job.draft_id, with_for_update={"read": not lock}, populate_existing=True
@@ -70,6 +85,9 @@ async def translation_input(
     if (
         draft is None
         or draft.source_revision_id != source_revision_id
+        or draft.request_id != request_id
+        or draft.source_url != source_url
+        or draft.article_url != article_url
         or draft.language == job.target_language
         or job.target_language not in release_languages(draft)
         or not await current_translation_approval(session, draft, approval_id)
@@ -90,9 +108,7 @@ async def translation_input(
     if access is not None and access.source.kind.value != draft.kind.value:
         return None
     deadlines = [external_expires_at(draft.kind, draft.published_at)]
-    source_policy = None
     if access is not None:
-        source_policy = (access.source.id, access.policy_version)
         deadlines.extend((access.source.expires_at, access.credential_expires_at))
     source = TranslationInput(
         draft.language,

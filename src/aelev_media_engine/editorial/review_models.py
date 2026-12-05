@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Text,
     text,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -143,6 +144,7 @@ class EditorialReview(Base):
     )
     decision: Mapped[ReviewDecision] = mapped_column(_DECISION_TYPE)
     reason: Mapped[str | None] = mapped_column(Text)
+    include_fact_citations: Mapped[bool] = mapped_column(server_default=true())
     revision_ids: Mapped[list[str]] = mapped_column(JSONB)
     report_ids: Mapped[list[str]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

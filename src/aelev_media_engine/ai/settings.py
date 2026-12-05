@@ -8,7 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints,
 
 from aelev_media_engine.editorial.selection import SelectionTopic
 
-type AiTask = Literal["translation", "evidence", "fact_check", "development_news", "selection"]
+type AiTask = Literal[
+    "translation", "evidence", "fact_check", "development_news", "selection", "forward_comment"
+]
 type USD = Annotated[Decimal, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
 type ModelName = Annotated[
     str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-]+$")
@@ -101,6 +103,7 @@ class OpenAISettings(BaseModel):
     evidence_model: ModelName = DEFAULT_MODEL
     development_news_model: ModelName = DEFAULT_MODEL
     selection_model: ModelName = DEFAULT_MODEL
+    forward_comment_model: ModelName = DEFAULT_MODEL
     selection_topics: Annotated[tuple[SelectionTopic, ...], Field(min_length=1, max_length=25)] = (
         _DEFAULT_SELECTION_TOPICS
     )

@@ -19,13 +19,16 @@ from aelev_media_engine.adapters.telegram.bot_api import (
     TelegramMethod,
     call_telegram_bot,
 )
+from aelev_media_engine.adapters.telegram.formatting import (
+    RenderedTelegramPost,
+    render_telegram_post,
+)
 from aelev_media_engine.adapters.telegram.post import read_telegram_post
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import read_image
 from aelev_media_engine.editorial.models import DraftImage
-from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
@@ -118,32 +121,19 @@ async def discover_telegram_channel(url: str, token: SecretStr) -> int:
     return chat_id
 
 
-def _publication_text(request: TelegramRequest) -> str | None:
-    if not request.text.strip():
-        return None
-    parts = [value for value in (request.title, request.text) if value is not None]
-    limit = 4096
-    tags: tuple[str, ...] = ()
+def _publication_post(request: TelegramRequest) -> RenderedTelegramPost | None:
     if isinstance(request, AutomaticDeliveryRequest):
-        tags = request.tags
         if request.source_attribution == "forward":
             return None
-        if request.image is not None:
-            limit = 1024
-        if request.source_url is not None:
-            parts.append(request.source_url)
-        if request.editorial_tag is not None:
-            parts.append(request.editorial_tag)
-    text = append_publication_tags("\n\n".join(parts), tags)
-    if any(char in text for char in ("\r", "\x00")) or text != text.strip():
-        return None
-    try:
-        size = len(text.encode("utf-16-le"))
-    except UnicodeEncodeError:
-        return None
-    if size > 2 * limit:
-        return None
-    return text
+        return render_telegram_post(
+            title=request.title,
+            text=request.text,
+            source_url=request.source_url,
+            editorial_tag=request.editorial_tag,
+            tags=request.tags,
+            has_photo=request.image is not None,
+        )
+    return render_telegram_post(title=request.title, text=request.text)
 
 
 def _message_id(value: object) -> int | None:
@@ -192,7 +182,7 @@ class TelegramPublisher:
         )
 
     def supports_content(self, request: TelegramRequest) -> bool:
-        return _publication_text(request) is not None and (
+        return _publication_post(request) is not None and (
             not isinstance(request, AutomaticDeliveryRequest)
             or request.image is None
             or self._image_storage is not None
@@ -252,48 +242,28 @@ class TelegramPublisher:
         return TelegramPhoto(image.media_type, content)
 
     async def publish(self, request: TelegramRequest) -> ControlObservation:
-        text = _publication_text(request)
-        if text is None or not self.permits_target(request):
+        post = _publication_post(request)
+        if post is None or not self.permits_target(request):
             return _unknown(request)
         credential = await self._verified_credential()
         if credential is None:
             return _unknown(request)
         image = request.image if isinstance(request, AutomaticDeliveryRequest) else None
-        content_key = "text" if image is None else "caption"
-        entities_key = "entities" if image is None else "caption_entities"
-        parameters: dict[str, object] = {"chat_id": self._account.chat_id, content_key: text}
-        bold = None
-        if request.title:
-            bold = {
-                "type": "bold",
-                "offset": 0,
-                "length": len(request.title.encode("utf-16-le")) // 2,
-            }
-            parameters[entities_key] = [bold]
-        if image is None:
-            parameters["link_preview_options"] = {"is_disabled": True}
-            result = await self._call(
-                credential, "sendMessage", parameters, attempt_id=request.attempt_id
-            )
-        else:
-            photo = await self._read_photo(image)
-            if photo is None:
-                return _unknown(request)
-            result = await self._call(
-                credential,
-                "sendPhoto",
-                parameters,
-                attempt_id=request.attempt_id,
-                photo=photo,
-            )
+        photo = await self._read_photo(image) if image is not None else None
+        if image is not None and photo is None:
+            return _unknown(request)
+        result = await self._call(
+            credential,
+            post.method,
+            {"chat_id": self._account.chat_id, **post.parameters()},
+            attempt_id=request.attempt_id,
+            photo=photo,
+        )
         if (
             result is None
-            or result.get(content_key) != text
+            or not post.matches(result)
             or _channel(result.get("chat"), self._account.username) != self._account.chat_id
         ):
-            return _unknown(request)
-        entities = result.get(entities_key)
-        if bold is not None and (not isinstance(entities, list) or bold not in entities):
             return _unknown(request)
         if image is not None:
             variants = result.get("photo")
@@ -351,18 +321,17 @@ class TelegramPublisher:
     async def _verify(
         self, request: TelegramRequest, message_id: int, *, from_time: datetime, to_time: datetime
     ) -> ControlObservation:
-        text = _publication_text(request)
-        if text is None or not self.permits_target(request):
+        rendered = _publication_post(request)
+        if rendered is None or not self.permits_target(request):
             return _unknown(request)
         if await self._verified_credential() is None:
             return _unknown(request)
         post = await read_telegram_post(self._account.username, message_id)
-        expects_photo = isinstance(request, AutomaticDeliveryRequest) and request.image is not None
         if (
             post is None
-            or post.text != text
+            or post.text != rendered.text
             or (post.bold_title is not None and post.bold_title != request.title)
-            or post.has_photo != expects_photo
+            or post.has_photo != rendered.has_photo
             or not from_time <= post.published_at <= to_time
         ):
             return _unknown(request)

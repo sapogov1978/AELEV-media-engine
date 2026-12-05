@@ -15,8 +15,13 @@ from aelev_media_engine.editorial.queues import (
     read_development_queue,
     read_external_queue,
 )
-from aelev_media_engine.editorial.service import current_original_titles, list_drafts
+from aelev_media_engine.editorial.service import (
+    current_original_titles,
+    external_expires_at,
+    list_drafts,
+)
 from aelev_media_engine.editorial_bot.intake import list_forwarded_posts
+from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.external_quota import read_external_quota
 from aelev_media_engine.publication.media_plan import PlanEntry, read_media_plan
@@ -25,6 +30,7 @@ from aelev_media_engine.sources.editorial import list_editorial_sources
 from aelev_media_engine.sources.schemas import SourceKind
 
 if TYPE_CHECKING:
+    from aelev_media_engine.editorial_bot.forward_preparation import ForwardPreparationState
     from aelev_media_engine.editorial_bot.ingress import TelegramAnswer
 
 type ButtonFactory = Callable[[str, str, UUID | None, int], dict[str, JsonValue]]
@@ -78,6 +84,14 @@ _PLAN_BLOCK_LABELS = {
 _PLAN_STATUS = {"started": "Выпуск начался", "scheduled": "В расписании", "forecast": "Прогноз"}
 
 
+def inline_keyboard(rows: ButtonRows) -> JsonValue:
+    keyboard: list[JsonValue] = []
+    for row in rows:
+        cells: list[JsonValue] = list(row)
+        keyboard.append(cells)
+    return {"inline_keyboard": keyboard}
+
+
 def reply(chat_id: int, text: str, rows: ButtonRows) -> TelegramAnswer:
     answer: TelegramAnswer = {
         "method": "sendMessage",
@@ -86,12 +100,50 @@ def reply(chat_id: int, text: str, rows: ButtonRows) -> TelegramAnswer:
         "link_preview_options": {"is_disabled": True},
     }
     if rows:
-        keyboard: list[JsonValue] = []
-        for row in rows:
-            cells: list[JsonValue] = list(row)
-            keyboard.append(cells)
-        answer["reply_markup"] = {"inline_keyboard": keyboard}
+        answer["reply_markup"] = inline_keyboard(rows)
     return answer
+
+
+def forwarded_card(
+    chat_id: int,
+    post: ForwardedPost,
+    now: datetime,
+    draft_id: UUID | None,
+    button: ButtonFactory,
+    *,
+    preparation: ForwardPreparationState | None = None,
+) -> TelegramAnswer:
+    rows: ButtonRows = []
+    if post.url:
+        rows.append([{"text": "Открыть оригинал", "url": post.url}])
+    expires_at = external_expires_at(MaterialKind.EXTERNAL, post.published_at)
+    if draft_id is not None:
+        text = "Комментарий уже в черновике. Откройте его, чтобы продолжить."
+        rows.append([button("Открыть черновик", "draft", draft_id, 0)])
+    elif post.url is None:
+        text = "Перешлите сообщение из публичного канала со ссылкой на оригинал."
+    elif expires_at is not None and now >= expires_at:
+        text = "Срок актуальности материала истёк."
+    else:
+        text = {
+            "queued": "Материал в очереди. Бот подготовит комментарий и проверит факты.",
+            "preparing": "Бот готовит комментарий. Затем он проверит факты.",
+            "ready": "Комментарий готов. Обновите карточку.",
+            "blocked": "Источник запрещает автоматическую подготовку. Добавьте свой комментарий.",
+            "unavailable": "Бот не смог прочитать оригинал. Добавьте свой комментарий.",
+            "article_unavailable": "Статья недоступна. Откройте оригинал и добавьте комментарий.",
+            "needs_editor": "Боту не хватило данных для комментария. Добавьте свой комментарий.",
+            "failed": "Не удалось подготовить комментарий. Добавьте свой комментарий.",
+        }.get(preparation or "", "Добавьте комментарий. Бот проверит факты после сохранения.")
+        rows.insert(
+            0,
+            [
+                button("Обновить", "forward", post.id, 0),
+                button("Написать свой комментарий", "commentf", post.id, 0),
+            ],
+        )
+    rows.append([button("К пересылкам", "forwards", None, 0)])
+    return reply(chat_id, f"{post.source_name or 'Пересылка'}\n\n{text}", rows)
 
 
 def home(chat_id: int, button: ButtonFactory) -> TelegramAnswer:

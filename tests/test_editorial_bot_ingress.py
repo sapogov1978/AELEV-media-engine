@@ -269,14 +269,14 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
         answer = forward.json()
         _assert_private_copy(answer)
         if "text" in answer:
-            assert "Добавить комментарий" in _bot_buttons(answer)
+            assert "Написать свой комментарий" in _bot_buttons(answer)
     [first, second] = [reply.json()["text"] for reply in replies if "text" in reply.json()]
     assert first == second
     inbox = await client.get(_INBOX)
     assert inbox.status_code == 200 and "Не сохраняйте текст источника" not in inbox.text
     [post] = inbox.json()
     assert post["url"] == "https://t.me/markets/187" and post["source_name"] == "Рынки"
-    assert post["status"] == "awaiting_comment"
+    assert post["status"] == "queued"
     assert datetime.fromisoformat(post["published_at"]) == published
 
     draft_path = f"{_INBOX}/{post['id']}/draft"
@@ -349,13 +349,16 @@ async def test_forwarded_comment_uses_buttons_and_keeps_the_exact_original(
         return answer
 
     confirmation = await deliver(_message(25, forward_origin=_origin(published)))
-    reply = await deliver(_callback(26, _button_payload(confirmation, "Добавить комментарий")))
-    body = await deliver(_callback(27, _button_payload(reply, "Без заголовка")))
-    assert "комментарий" in body["text"].casefold()
+    body = await deliver(_callback(26, _button_payload(confirmation, "Написать свой комментарий")))
+    assert "чем материал интересен читателям" in body["text"].casefold()
     typed = await deliver(_message(28, text="Проверьте, как автор сравнивает торговые стратегии."))
     language = await deliver(_callback(29, _button_payload(typed, "Русский")))
-    draft = await deliver(_callback(30, _button_payload(language, "Сохранить черновик")))
-    assert "черновик" in draft["text"].casefold()
+    draft = await deliver(_callback(30, _button_payload(language, "Сохранить и проверить")))
+    assert "Комментарий сохранён" in draft["text"]
+    assert "проверяем факты" in draft["text"]
+    assert "Проверьте, как автор сравнивает торговые стратегии." in draft["text"]
+    assert "Согласовать" not in _bot_buttons(draft)
+    assert "Предпросмотр в Telegram" in _bot_buttons(draft)
 
     [saved] = (await client.get("/api/v1/content")).json()
     assert saved["kind"] == "external" and saved["source_url"] == "https://t.me/markets/187"
@@ -393,7 +396,7 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
     card = await deliver(_callback(36, callback, user=colleague))
     assert "Рынки" in card["text"]
     assert _bot_buttons(card)["Открыть оригинал"]["url"] == "https://t.me/markets/187"
-    assert "Добавить комментарий" in _bot_buttons(card)
+    assert "Написать свой комментарий" in _bot_buttons(card)
 
 
 async def test_actor_change_and_expiry_revoke_invitations(

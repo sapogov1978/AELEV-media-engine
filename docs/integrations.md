@@ -32,7 +32,7 @@
 
 ## ИИ и доказательства
 
-Web Service и команда `worker` подключают OpenAI через `AELEV_MEDIA_OPENAI_API_KEY` из защищённого окружения. Для локальных проверок используйте отдельную PostgreSQL и настройки тестового процесса. С адаптером включаются отбор внешних материалов, автоматические проверки текущих редакций и переводы согласованного оригинала. [Граница ИИ](adr/20261201-0005-ai-boundary.md), [редакторский цикл](editorial-drafts.md#автоматическая-проверка-фактов)
+Web Service и команда `worker` подключают OpenAI через `AELEV_MEDIA_OPENAI_API_KEY` из защищённого окружения. Для локальных проверок используйте отдельную PostgreSQL и настройки тестового процесса. Адаптер отбирает материалы, готовит комментарии к пересылкам, проверяет тексты и переводит согласованный оригинал. [Граница ИИ](adr/20261201-0005-ai-boundary.md), [редакторский цикл](editorial-drafts.md#автоматическая-проверка-фактов)
 
 | Переменная | Назначение и начальное значение |
 | --- | --- |
@@ -40,9 +40,10 @@ Web Service и команда `worker` подключают OpenAI через `A
 | `AELEV_MEDIA_OPENAI_EVIDENCE_MODEL` | Поиск официальных ссылок, `gpt-6-luna`. |
 | `AELEV_MEDIA_OPENAI_FACT_CHECK_MODEL` | Сопоставление утверждений с доказательствами, `gpt-6-luna`. |
 | `AELEV_MEDIA_OPENAI_SELECTION_MODEL` | Отбор внешних материалов, `gpt-6-luna`. |
+| `AELEV_MEDIA_OPENAI_FORWARD_COMMENT_MODEL` | Подготовка комментария к пересылке, `gpt-6-luna`. |
 | `AELEV_MEDIA_OPENAI_SELECTION_TOPICS` | Общий список от 1 до 25 тем в виде массива JSON. По умолчанию список включает рыночные исследования, рыночную теорию, сложные системы, разработку, ИИ и открытое ПО. |
 | `AELEV_MEDIA_OPENAI_MONTHLY_BUDGET_USD` | Общий бюджет на календарный месяц UTC, 1 доллар. Значение 0 откладывает вызовы. |
-| `AELEV_MEDIA_OPENAI_TASK_LIMITS_USD` | Необязательный JSON с лимитами задач `selection`, `translation`, `evidence` и `fact_check` в долларах. |
+| `AELEV_MEDIA_OPENAI_TASK_LIMITS_USD` | Необязательный JSON с лимитами задач `selection`, `translation`, `evidence`, `fact_check`, `development_news` и `forward_comment` в долларах. |
 | `AELEV_MEDIA_OPENAI_EVIDENCE_DOMAINS` | Список официальных доменов через запятую. Начальный список включает государственные, финансовые и технические источники. |
 | `AELEV_MEDIA_OPENAI_MODEL_PRICES` | Необязательный JSON по ID модели. Ставки задаются в `input_usd_per_million` и `output_usd_per_million`, верхний объём поискового контекста в `search_input_tokens_per_call`. Для тарифов с фиксированным объёмом укажите `fixed_search_input_tokens_per_call`. |
 
@@ -154,7 +155,7 @@ Web Service и команда `worker` подключают OpenAI через `A
 
 Локальная проверка проходит путь от согласования до отдельного чтения поста. Она подтверждает один вызов отправки при повторном запуске очереди. [Проверка выпуска со ссылкой](../tests/test_telegram_external_post.py)
 
-Бот редакции принимает пересылки для подготовки материала. [Формат выпуска](adr/20261204-0020-telegram-external-post-with-link.md)
+Бот редакции принимает пересылки и ставит их в очередь подготовки. Проверка связывает публичную карточку с точным каналом и номером сообщения. Повторная пересылка использует ту же запись. [Подготовка пересылок](adr/20261205-0029-forwarded-material-preparation.md), [формат выпуска](adr/20261204-0020-telegram-external-post-with-link.md)
 
 ### Настройка webhook Viber
 

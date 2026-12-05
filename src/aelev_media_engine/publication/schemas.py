@@ -224,6 +224,7 @@ class PublicationPreview(BaseModel):
     draft_id: UUID
     draft_version: int
     selection_version: int
+    include_fact_citations: bool = True
     tags: list[str] = Field(default_factory=list)
     available_platform_names: list[str]
     selected_platform_names: list[str]

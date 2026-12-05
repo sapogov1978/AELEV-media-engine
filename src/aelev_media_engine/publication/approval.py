@@ -142,7 +142,9 @@ def _supports_automatic_route(
         route,
         attempt_id=_PREVIEW_ATTEMPT_ID,
         title=revision.title,
-        text=publication_text_with_citations(revision.text, localized.report),
+        text=publication_text_with_citations(
+            revision.text, localized.report if review.include_fact_citations else None
+        ),
         image=image,
         source=publication_source(review.draft),
     )
@@ -385,11 +387,14 @@ async def _preview(
 
     languages = {}
     cited_texts = {}
+    include_fact_citations = review.include_fact_citations
     for language, item in review.languages.items():
         revision = item.revision if item.state is not LanguageReviewState.STALE else None
         text = None
         if revision is not None:
-            text = publication_text_with_citations(revision.text, item.report)
+            text = publication_text_with_citations(
+                revision.text, item.report if include_fact_citations else None
+            )
             if text != revision.text:
                 cited_texts[language] = text
         languages[language] = PublicationText(
@@ -440,6 +445,7 @@ async def _preview(
         draft_id=draft.id,
         draft_version=draft.version,
         selection_version=selection_version,
+        include_fact_citations=include_fact_citations,
         tags=draft.tags,
         available_platform_names=await available_platform_names(session, selected_languages),
         selected_platform_names=sorted(platform.name for platform in platforms),
