@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from typing import Any
@@ -5,10 +6,12 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from test_editorial_bot_ingress import (
     _EDITOR,
     _HOME_ACTIONS,
+    _SECRET,
     _TELEGRAM,
     _VISIBLE_UUID,
     _WEBHOOK,
@@ -18,15 +21,35 @@ from test_editorial_bot_ingress import (
     _button_payload,
     _callback,
     _message,
+    _origin,
 )
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
-from test_editorial_translation import _record_passed
+from test_editorial_fact_check import _EVIDENCE_URL, Checker, _tick
+from test_editorial_translation import TranslationFixture, _record_passed
+from test_inbound import TICK_SECRET
 from test_publication_targets import Sessions
-from test_security_api import _OWNER_PASSWORD, _TELEGRAM_USER, create_owner, csrf, login
+from test_security_api import (
+    _BOOTSTRAP_TOKEN,
+    _OWNER_PASSWORD,
+    _TELEGRAM_USER,
+    create_owner,
+    csrf,
+    login,
+)
 
+from aelev_media_engine.app import create_app
+from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial import material_probe
+from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import record_fact_check
 from aelev_media_engine.editorial.review_models import CheckVerdict
+from aelev_media_engine.editorial.translation import TranslationRequest, TranslationResult
+from aelev_media_engine.editorial_bot.forward_preparation import (
+    ForwardCommentRequest,
+    ForwardCommentResult,
+)
 from aelev_media_engine.editorial_bot.menu import SECTIONS
+from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.jobs import utc_now
 
 pytestmark = pytest.mark.postgres
@@ -57,6 +80,127 @@ class EditorChat:
         self, answer: dict[str, Any], label: str, *, user: int = _EDITOR, status: int = 200
     ) -> dict[str, Any]:
         return await self.deliver(self.button_event(answer, label, user=user), status)
+
+
+_FORWARDED_TEXT = (
+    "Researchers compared several forecasting models against a common baseline and reported "
+    "the results using samples drawn from different periods of market activity."
+)
+_FORWARDED_TITLE = "A baseline for comparing models"
+_EDITORIAL_COMMENT = "The useful part is the comparison against a common baseline."
+
+
+class ForwardWriter:
+    def __init__(self) -> None:
+        self.requests: list[ForwardCommentRequest] = []
+
+    async def propose_forward_comment(
+        self, request: ForwardCommentRequest, admit: Any
+    ) -> ForwardCommentResult:
+        await admit()
+        self.requests.append(request)
+        return ForwardCommentResult(
+            title=_FORWARDED_TITLE, text=_EDITORIAL_COMMENT, evidence_excerpt=_FORWARDED_TEXT
+        )
+
+
+class ForwardTranslator(TranslationFixture):
+    async def translate(self, request: TranslationRequest) -> TranslationResult:
+        self.requests.append(request)
+        title, text = {
+            Language.RU: (
+                "Базовая модель для сравнения",
+                "Полезно сравнить результаты с общей моделью.",
+            ),
+            Language.SR_LATN: (
+                "Osnova za poređenje",
+                "Korisno je uporediti rezultate sa zajedničkom osnovom.",
+            ),
+        }[request.target_language]
+        return TranslationResult(target_language=request.target_language, title=title, text=text)
+
+
+@pytest.fixture
+async def prepared_forward_chat(
+    migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime]]:
+    published = utc_now().replace(microsecond=0) - timedelta(hours=1)
+
+    async def fetch(url: str) -> str:
+        assert url == "https://t.me/markets/187?embed=1"
+        return (
+            '<div data-post="Markets/188"><div class="tgme_widget_message_text">'
+            "Unrelated neighbouring post.</div></div>"
+            '<div data-post="Markets/187"><div class="tgme_widget_message_text">'
+            f"{_FORWARDED_TEXT}</div>"
+            '<a class="tgme_widget_message_date" href="https://t.me/Markets/187">'
+            f'<time datetime="{published.isoformat()}"></time></a></div>'
+        )
+
+    monkeypatch.setattr(material_probe, "fetch_material_page", fetch)
+    monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_USERNAME", "AELEVFixtureEditorialBot")
+    monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET", _SECRET)
+    monkeypatch.delenv("AELEV_MEDIA_EDITORIAL_BOT_TOKEN", raising=False)
+    writer, translator, checker = ForwardWriter(), ForwardTranslator(), Checker()
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
+        translation_provider=translator,
+        fact_check_provider=checker,
+        forward_comment_provider=writer,
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editor.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        await _actor(client, "editor", "editor", _EDITOR)
+        yield EditorChat(client), writer, translator, checker, published
+
+
+async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
+    prepared_forward_chat: tuple[EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime],
+) -> None:
+    chat, writer, translator, checker, published = prepared_forward_chat
+    origin = _origin(published)
+    receipt = await chat.deliver(_message(next(chat.updates), forward_origin=origin))
+    assert "Материал в очереди" in receipt["text"]
+    assert "Открыть оригинал" in _bot_buttons(receipt)
+    assert len(writer.requests) == len(checker.checks) == 1
+    assert _FORWARDED_TEXT in writer.requests[0].text
+    assert "Unrelated neighbouring post" not in writer.requests[0].text
+    assert not translator.requests
+
+    forwarded = await chat.press(receipt, "Обновить")
+    comment = await chat.press(forwarded, "Открыть черновик")
+    assert _EDITORIAL_COMMENT in comment["text"]
+    assert "факты проверены" in comment["text"]
+    preview_languages = await chat.press(comment, "Предпросмотр в Telegram")
+    shown = await chat.press(preview_languages, "Английский")
+    assert (
+        shown["text"] == f"{_FORWARDED_TITLE}\n\n{_EDITORIAL_COMMENT} ({_EVIDENCE_URL})\n\n"
+        "https://t.me/markets/187"
+    )
+    assert shown["entities"] == [{"type": "bold", "offset": 0, "length": len(_FORWARDED_TITLE)}]
+    assert shown["chat_id"] == _EDITOR
+
+    original = await chat.press(comment, "Утвердить комментарий")
+    assert "Готовим переводы" in original["text"]
+    await _tick(chat.client, succeeded=4)
+    assert len(translator.requests) == 2
+    localized = await chat.press(original, "Обновить")
+    assert "Утвердить тексты" in _bot_buttons(localized)
+    texts = await chat.press(localized, "Утвердить тексты")
+    release = await chat.press(texts, "Подготовить выпуск")
+    assert "Согласовать выпуск" in _bot_buttons(release)
+    approved = await chat.press(release, "Согласовать выпуск")
+    assert "Пост в очереди" in approved["text"]
+
+    repeated = await chat.deliver(_message(next(chat.updates), forward_origin=origin))
+    assert "Открыть черновик" in _bot_buttons(repeated)
+    assert len(writer.requests) == 1
+    assert len((await chat.client.get("/api/v1/content")).json()) == 1
 
 
 async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: AsyncClient) -> None:

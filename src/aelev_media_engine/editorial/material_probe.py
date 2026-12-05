@@ -1,4 +1,6 @@
 import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from email.message import Message
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
@@ -25,29 +27,52 @@ class _TelegramPost(HTMLParser):
         self.content = 0
         self.links: set[str] = set()
         self.text: list[str] = []
+        self.matches = 0
+        self.nested_card = False
+        self.date_link = False
+        self.date_count = 0
+        self.published_at: datetime | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         fields = dict(attrs)
         if tag == "div":
             self.depth += 1
             classes = (fields.get("class") or "").split()
+            if self.card and fields.get("data-post"):
+                self.nested_card = True
             if (fields.get("data-post") or "").lower() == self.identity:
+                self.matches += 1
                 self.card = self.depth
             if self.card and "tgme_widget_message_text" in classes:
                 self.content = self.depth
-        elif tag == "a" and self.content and (url := fields.get("href")):
+        elif tag == "a" and self.card and (url := fields.get("href")):
+            if "tgme_widget_message_date" in (fields.get("class") or "").split():
+                self.date_link = url.lower() == f"https://t.me/{self.identity}"
+            if not self.content:
+                return
             try:
                 if urlsplit(https_url(url)).hostname not in _TELEGRAM_DOMAINS:
                     self.links.add(url)
             except ValueError:
                 pass
+        elif tag == "time" and self.card and self.date_link:
+            self.date_count += 1
+            try:
+                published = datetime.fromisoformat(fields.get("datetime") or "")
+                if published.tzinfo is not None:
+                    self.published_at = published.astimezone(UTC)
+            except ValueError:
+                pass
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self.date_link = False
         if tag == "div":
             if self.depth == self.content:
                 self.content = 0
             if self.depth == self.card:
                 self.card = 0
+                self.date_link = False
             self.depth = max(0, self.depth - 1)
 
     def handle_data(self, data: str) -> None:
@@ -102,6 +127,46 @@ async def fetch_material_page(url: str) -> str | None:
         return response.body.decode(content.get_content_charset() or "utf-8-sig")
     except (ExternalRequestError, LookupError, ValueError, UnicodeError):
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class TelegramMaterial:
+    text: str
+    links: tuple[str, ...]
+
+
+class TelegramMaterialUnavailable(RuntimeError):
+    pass
+
+
+async def read_forwarded_telegram_material(
+    source_url: str, published_at: datetime
+) -> TelegramMaterial | None:
+    address = urlsplit(source_url)
+    match = _TELEGRAM_POST.fullmatch(address.path)
+    if (address.scheme, address.netloc) != ("https", "t.me") or match is None:
+        return None
+    original = await fetch_material_page(f"https://t.me/{match[1]}?embed=1")
+    if original is None:
+        raise TelegramMaterialUnavailable
+    post = _TelegramPost(match[1])
+    try:
+        post.feed(original)
+        post.close()
+    except (ValueError, AssertionError, OverflowError):
+        return None
+    text = " ".join(" ".join(post.text).split())[:12_000]
+    if (
+        post.matches != 1
+        or post.card
+        or post.nested_card
+        or post.date_count != 1
+        or post.published_at != published_at
+    ):
+        return None
+    if not text:
+        raise TelegramMaterialUnavailable
+    return TelegramMaterial(text, tuple(sorted(post.links)))
 
 
 async def inspect_material(

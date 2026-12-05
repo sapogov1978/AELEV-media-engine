@@ -27,6 +27,7 @@ from aelev_media_engine.editorial.tags import build_tags_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.editorial_bot.commands import build_command_handler
 from aelev_media_engine.editorial_bot.digest import DigestSettings
+from aelev_media_engine.editorial_bot.forward_preparation import ForwardCommentProvider
 from aelev_media_engine.editorial_bot.ingress import build_editorial_bot_router
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
@@ -48,6 +49,7 @@ def create_app(
     translation_provider: TranslationProvider | None = None,
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
+    forward_comment_provider: ForwardCommentProvider | None = None,
     image_storage: ImageStorage | None = None,
     control_adapters: Mapping[str, ControlDeliveryAdapter] | None = None,
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
@@ -71,6 +73,8 @@ def create_app(
             translation_provider=translation_provider,
             fact_check_provider=fact_check_provider,
             development_news_provider=development_news_provider,
+            forward_comment_provider=forward_comment_provider,
+            image_storage=image_storage or configured_storage,
         ),
         control_adapters=control_adapters,
         automatic_adapters=automatic_adapters,
@@ -147,6 +151,7 @@ def create_app(
             ),
             image_storage=image_storage or configured_storage,
             bot_token=editorial_bot_token,
+            job_handlers=publication.handlers,
             max_body_bytes=inbound.webhook_max_bytes,
         )
     )

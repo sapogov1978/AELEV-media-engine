@@ -129,7 +129,9 @@ class Composition:
                     "kept_body": revision is not None,
                 }
             )
-        elif kind in ("external", "forward"):
+        elif kind == "forward":
+            return await self._keep("compose_body", data)
+        elif kind == "external":
             _subject(target)
         return await self._keep("compose_title", data)
 
@@ -272,10 +274,12 @@ class Composition:
 
         label = "текст поста" if data.kind in ("own", "edit") else "комментарий"
         text = f"Отправьте {label}."
+        if data.kind == "forward" and not data.body:
+            text = "Напишите, чем материал интересен читателям."
         rows = []
         if data.body:
             excerpt = data.body[:900] + ("…" if len(data.body) > 900 else "")
-            text = f"{data.title or 'Без заголовка'}\n\n{excerpt}"
+            text = f"{data.title}\n\n{excerpt}" if data.title else excerpt
             if data.kept_body:
                 text += "\n\nОтправьте новый текст, чтобы заменить текущий."
             else:
@@ -285,7 +289,8 @@ class Composition:
                 text += "\nВыберите язык текста."
             else:
                 text += f"\nЯзык текста — {LANGUAGE_LABELS[language]}."
-                rows.append([self._button("Сохранить черновик", "ctsave", flow)])
+                save = "Сохранить и проверить" if data.kind == "forward" else "Сохранить черновик"
+                rows.append([self._button(save, "ctsave", flow)])
             if data.kind != "edit":
                 rows.append(
                     [
@@ -299,7 +304,13 @@ class Composition:
                 photo_label = "Заменить фото" if data.photo_id else "Добавить фото"
                 rows.append([self._button(photo_label, "ctbody", flow, 3)])
             rows.append([self._button("Заменить текст", "ctbody", flow, 2)])
-        rows.append([self._button("Назад", "ctbody", flow, 1), cancel])
+        if data.kind == "forward":
+            if data.body:
+                title = "Изменить заголовок" if data.title else "Добавить заголовок"
+                rows.append([self._button(title, "ctbody", flow, 1)])
+            rows.append([cancel])
+        else:
+            rows.append([self._button("Назад", "ctbody", flow, 1), cancel])
         return reply(self.chat_id, text, rows)
 
     def _require_photo_storage(self) -> None:
@@ -332,6 +343,7 @@ class Composition:
                 title=data.title,
                 text=data.body,
                 image_storage=self.image_storage,
+                require_new=True,
             )
         else:
             origin = DraftOrigin(kind=MaterialKind.OWN)

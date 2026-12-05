@@ -9,7 +9,8 @@ pytestmark = pytest.mark.postgres
 
 async def test_report_panel_uses_authenticated_report_api(client: AsyncClient) -> None:
     anonymous = await client.get("/manage/reports")
-    assert anonymous.status_code == 303 and anonymous.headers["location"] == "/manage/login"
+    assert anonymous.status_code == 303
+    assert anonymous.headers["location"] == "/manage/login?section=reports"
     assert (await client.get("/api/v1/analytics/reports")).status_code == 401
 
     await create_owner(client)

@@ -355,6 +355,7 @@ async def create_draft(
     request_id: UUID,
     title: str | None = None,
     image_storage: ImageStorage | None = None,
+    _material_verified: bool = False,
 ) -> Draft:
     authorize(principal, Action.CREATE_CONTENT)
     if origin.kind != MaterialKind.OWN:
@@ -371,7 +372,11 @@ async def create_draft(
     now = utc_now()
     origin = await _resolve_origin(session, origin, now=now)
     material = origin.material
-    if origin.kind is MaterialKind.EXTERNAL and origin.source_url is not None:
+    if (
+        origin.kind is MaterialKind.EXTERNAL
+        and origin.source_url is not None
+        and not _material_verified
+    ):
         material = await _resolve_material(origin.source_url, material)
     original = _draft_text(text, origin.reader_impact)
     records = await session.scalars(

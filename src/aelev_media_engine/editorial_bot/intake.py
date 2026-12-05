@@ -3,17 +3,19 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.api import DraftView, MaterialInput, TextInput, _draft_view
+from aelev_media_engine.editorial.forward_model_policy import forwarded_source_policy
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.service import (
@@ -21,17 +23,21 @@ from aelev_media_engine.editorial.service import (
     DraftNotFound,
     DraftOrigin,
     ExternalMaterial,
+    check_external_freshness,
     create_draft,
     external_expires_at,
 )
 from aelev_media_engine.editorial_bot.models import ForwardedPost
-from aelev_media_engine.jobs import as_utc
+from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.models import ExternalRelease, PublicationSchedule
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.source_adapters.contracts import text_value
+from aelev_media_engine.sources.schemas import SourceOperation
 from aelev_media_engine.worker import Clock
 
 _PUBLIC_USERNAME = re.compile(r"[A-Za-z0-9_]{1,32}")
+_FORWARD_LOCK_NAMESPACE = 0x46574444
 
 
 class ForwardedPostView(BaseModel):
@@ -40,11 +46,33 @@ class ForwardedPostView(BaseModel):
     source_name: str | None
     published_at: datetime
     received_at: datetime
-    status: Literal["awaiting_comment", "missing_link", "expired"]
+    status: Literal[
+        "awaiting_comment",
+        "missing_link",
+        "expired",
+        "queued",
+        "preparing",
+        "ready",
+        "blocked",
+        "unavailable",
+        "needs_editor",
+        "failed",
+    ]
 
 
 class ForwardedDraftInput(TextInput, MaterialInput):
     pass
+
+
+class ForwardedDraftExists(DraftConflict):
+    def __init__(self, draft_id: UUID) -> None:
+        self.draft_id = draft_id
+        super().__init__("Комментарий уже сохранён. Откройте существующий черновик.")
+
+
+async def lock_forwarded_post(session: AsyncSession, post_id: UUID) -> None:
+    key = int.from_bytes(sha256(post_id.bytes).digest()[:4], "big", signed=True)
+    await session.execute(select(func.pg_advisory_xact_lock(_FORWARD_LOCK_NAMESPACE, key)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +182,48 @@ async def list_forwarded_posts(
     return list(posts)
 
 
+async def find_forwarded_draft(
+    session: AsyncSession, principal: Principal, post: ForwardedPost
+) -> Draft | None:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    if post.url is None:
+        return None
+    started = select(ExternalRelease.draft_id).where(ExternalRelease.draft_id == Draft.id).exists()
+    queued = (
+        select(PublicationSchedule.draft_id)
+        .where(PublicationSchedule.draft_id == Draft.id)
+        .exists()
+    )
+    candidates = await session.scalars(
+        select(Draft)
+        .where(
+            Draft.kind == MaterialKind.EXTERNAL,
+            Draft.request_id == post.id,
+            Draft.source_url == post.url,
+        )
+        .order_by(started.desc(), queued.desc(), Draft.created_at, Draft.id)
+        .limit(1)
+    )
+    return candidates.one_or_none()
+
+
+def _check_comment_source(post: ForwardedPost, now: datetime) -> None:
+    check_external_freshness(MaterialKind.EXTERNAL, post.published_at, now)
+    if post.url is None:
+        raise DraftConflict("Перешлите сообщение с публичной ссылкой на оригинал.")
+
+
+async def get_forwarded_post_for_comment(
+    session: AsyncSession, principal: Principal, post_id: UUID, *, now: datetime
+) -> ForwardedPost:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    post = await session.get(ForwardedPost, post_id)
+    if post is None:
+        raise DraftNotFound("Пересылка не найдена")
+    _check_comment_source(post, now)
+    return post
+
+
 async def make_forwarded_draft(
     session: AsyncSession,
     principal: Principal,
@@ -164,13 +234,28 @@ async def make_forwarded_draft(
     title: str | None = None,
     material: ExternalMaterial | None = None,
     image_storage: ImageStorage | None = None,
+    require_new: bool = False,
+    _material_verified: bool = False,
 ) -> Draft:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
-    post = await session.get(ForwardedPost, post_id)
+    await lock_forwarded_post(session, post_id)
+    post = await session.get(ForwardedPost, post_id, populate_existing=True)
     if post is None:
         raise DraftNotFound("Пересылка не найдена")
-    if post.url is None:
-        raise DraftConflict("Добавьте материал по публичной ссылке на оригинал")
+    existing = await find_forwarded_draft(session, principal, post)
+    if existing is None:
+        _check_comment_source(post, utc_now())
+        if (
+            image_storage is not None
+            and post.url is not None
+            and await forwarded_source_policy(
+                session, post, post.url, operation=SourceOperation.STORE
+            )
+            is None
+        ):
+            image_storage = None
+    elif require_new or existing.owner_id != principal.actor_id:
+        raise ForwardedDraftExists(existing.id)
     return await create_draft(
         session,
         principal,
@@ -179,6 +264,7 @@ async def make_forwarded_draft(
         text=text,
         request_id=post.id,
         image_storage=image_storage,
+        _material_verified=_material_verified,
         origin=DraftOrigin(
             kind=MaterialKind.EXTERNAL,
             source_url=post.url,
@@ -240,10 +326,19 @@ def build_intake_router(
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     ) -> list[ForwardedPostView]:
+        from aelev_media_engine.editorial_bot.forward_preparation import read_forward_preparations
+
         async with editor(request, bearer) as (session, principal):
             posts = await list_forwarded_posts(session, principal, limit=limit, offset=offset)
             now = as_utc(clock())
-            return [_post_view(post, now) for post in posts]
+            states = await read_forward_preparations(session, posts)
+            result = []
+            for post in posts:
+                view = _post_view(post, now)
+                if view.status == "awaiting_comment" and post.id in states:
+                    view.status = states[post.id]
+                result.append(view)
+            return result
 
     @router.post(
         "/{post_id:uuid}/draft",

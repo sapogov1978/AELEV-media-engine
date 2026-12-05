@@ -1,31 +1,43 @@
 import hmac
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from typing import cast
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import JsonValue, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial_bot.dialog_keys import dialog_button
-from aelev_media_engine.editorial_bot.dialog_views import home
+from aelev_media_engine.editorial_bot.dialog_views import forwarded_card, home
 from aelev_media_engine.editorial_bot.dialog_views import reply as dialog_reply
-from aelev_media_engine.editorial_bot.intake import accept_forwarded_post, build_intake_router
+from aelev_media_engine.editorial_bot.forward_preparation import (
+    FORWARD_PREPARATION_KIND,
+    enqueue_forward_preparation,
+    read_forward_preparation,
+)
+from aelev_media_engine.editorial_bot.intake import (
+    accept_forwarded_post,
+    build_intake_router,
+    find_forwarded_draft,
+)
 from aelev_media_engine.editorial_bot.linking import (
     accept_invitation,
     build_linking_router,
     invitation_token,
 )
 from aelev_media_engine.editorial_bot.menu import SECTIONS
+from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     acknowledge_callback,
     edit_private_card,
+    send_private_notice,
 )
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import (
@@ -51,7 +63,7 @@ from aelev_media_engine.source_adapters.contracts import (
     json_value,
     object_value,
 )
-from aelev_media_engine.worker import Clock
+from aelev_media_engine.worker import Clock, JobHandler, run_batch
 
 type TelegramUpdate = dict[str, JsonValue]
 type TelegramAnswer = dict[str, JsonValue]
@@ -131,6 +143,45 @@ def _reply(chat_id: int, text: str) -> TelegramAnswer:
     return {"method": "sendMessage", "chat_id": chat_id, "text": text}
 
 
+async def _prepare_forward_in_background(
+    sessions: async_sessionmaker[AsyncSession],
+    handlers: Mapping[str, JobHandler],
+    *,
+    delivery_id: int,
+    user_id: int,
+    secret: bytes,
+    bot_token: SecretStr | None,
+) -> None:
+    # The scheduled worker can resume these jobs if the service stops after receipt.
+    result = await run_batch(sessions, handlers, max_jobs=2, max_seconds=45)
+    if bot_token is None or not result.succeeded:
+        return
+    async with sessions() as session:
+        principal = await _linked_editor(session, user_id)
+        if principal is None:
+            return
+        post = await session.scalar(
+            select(ForwardedPost).where(ForwardedPost.delivery_id == delivery_id)
+        )
+        if post is None:
+            return
+        draft = await find_forwarded_draft(session, principal, post)
+        if draft is None:
+            return
+        open_draft = dialog_button(
+            secret, principal.actor_id, "Открыть комментарий", "draft", draft.id
+        )
+    answer = dialog_reply(
+        user_id,
+        "Комментарий подготовлен. Откройте его, чтобы посмотреть проверку фактов.",
+        [[open_draft]],
+    )
+    try:
+        await send_private_notice(bot_token, user_id, answer)
+    except EditorialBotTransportError:
+        return
+
+
 async def _handle_private_update(
     session: AsyncSession,
     update_id: int,
@@ -172,16 +223,16 @@ async def _handle_private_update(
         post = await accept_forwarded_post(session, principal, update_id, forwarded, now=now)
         if post is None:
             return _reply(contact.user_id, "Не удалось определить источник пересылки.")
-        button = partial(dialog_button, secret, principal.actor_id)
-        rows = [[button("Входящие", "incoming")]]
-        if post.url is None:
-            return dialog_reply(
-                contact.user_id, "Пересылка сохранена. Нужна ссылка на оригинал.", rows
-            )
-        return dialog_reply(
+        draft = await find_forwarded_draft(session, principal, post)
+        if draft is None:
+            await enqueue_forward_preparation(session, post, now=now)
+        return forwarded_card(
             contact.user_id,
-            "Пересылка сохранена.",
-            [[button("Добавить комментарий", "commentf", post.id)], *rows],
+            post,
+            now,
+            draft.id if draft else None,
+            partial(dialog_button, secret, principal.actor_id),
+            preparation=await read_forward_preparation(session, post) if draft is None else None,
         )
     return None if command_handler is None else await command_handler(session, principal, update)
 
@@ -192,6 +243,7 @@ def build_editorial_bot_router(
     *,
     max_body_bytes: int = 1_048_576,
     command_handler: CommandHandler | None = None,
+    job_handlers: Mapping[str, JobHandler] | None = None,
     image_storage: ImageStorage | None = None,
     bot_token: SecretStr | None = None,
     clock: Clock = utc_now,
@@ -209,7 +261,7 @@ def build_editorial_bot_router(
         summary="Принять событие бота редакции",
     )
     async def telegram_editorial(
-        request: Request, response: Response
+        request: Request, response: Response, background_tasks: BackgroundTasks
     ) -> WebhookResponse | JSONResponse:
         secret = _configured_secret(settings.webhook_secret)
         supplied = _auth_header(request, "X-Telegram-Bot-Api-Secret-Token")
@@ -240,6 +292,29 @@ def build_editorial_bot_router(
         )
         callback = update.get("callback_query")
         contact = _private_contact(update)
+        if (
+            accepted
+            and answer is not None
+            and contact is not None
+            and contact.message is not None
+            and contact.message.get("forward_origin") is not None
+            and job_handlers is not None
+            and FORWARD_PREPARATION_KIND in job_handlers
+        ):
+            editorial_jobs = {
+                kind: job_handlers[kind]
+                for kind in (FORWARD_PREPARATION_KIND, FACT_CHECK_KIND)
+                if kind in job_handlers
+            }
+            background_tasks.add_task(
+                _prepare_forward_in_background,
+                sessions,
+                editorial_jobs,
+                delivery_id=update_id,
+                user_id=contact.user_id,
+                secret=secret,
+                bot_token=bot_token,
+            )
         if bot_token is not None and isinstance(callback, dict) and contact is not None:
             callback_id = callback.get("id")
             if isinstance(callback_id, str):

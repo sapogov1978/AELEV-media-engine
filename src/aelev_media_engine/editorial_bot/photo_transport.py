@@ -8,6 +8,8 @@ from uuid import uuid4
 import httpcore
 from pydantic import JsonValue, SecretStr
 
+from aelev_media_engine.adapters.telegram.formatting import RenderedTelegramPost
+from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.images import (
     IMAGE_MEDIA_TYPES,
     MAX_IMAGE_BYTES,
@@ -140,27 +142,40 @@ async def read_telegram_photo(token: SecretStr, file_id: str) -> tuple[bytes, st
     return result.body, _validated_photo(result.body, media_type)
 
 
-async def send_private_preview(
-    token: SecretStr, chat_id: int, content: bytes, media_type: str
-) -> int:
+def _require_private_chat(chat_id: int) -> None:
     if type(chat_id) is not int or not 0 < chat_id <= MAX_TELEGRAM_USER_ID:
         raise EditorialBotTransportError("Для предпросмотра нужен личный чат редактора")
-    extension = _EXTENSIONS[_validated_photo(content, media_type)]
+
+
+async def _send_private_photo(
+    token: SecretStr, parameters: dict[str, JsonValue], photo: TelegramPhoto
+) -> object:
+    extension = _EXTENSIONS[_validated_photo(photo.content, photo.media_type)]
     boundary = uuid4().hex
-    prefix = (
-        f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+    fields = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode("ascii")
+        + (value if isinstance(value, str) else json.dumps(value)).encode("utf-8")
+        + b"\r\n"
+        for name, value in parameters.items()
+    ]
+    file_header = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
-        f'filename="image.{extension}"\r\nContent-Type: {media_type}\r\n\r\n'
+        f'filename="image.{extension}"\r\nContent-Type: {photo.media_type}\r\n\r\n'
     ).encode("ascii")
-    result = _json_result(
+    return _json_result(
         await _exchange(
             token,
             method="POST",
             path="/sendPhoto",
-            content=prefix + content + f"\r\n--{boundary}--\r\n".encode("ascii"),
+            content=b"".join(
+                (*fields, file_header, photo.content, f"\r\n--{boundary}--\r\n".encode("ascii"))
+            ),
             content_type=f"multipart/form-data; boundary={boundary}",
         )
     )
+
+
+def _preview_message_id(result: object, chat_id: int, *, has_photo: bool) -> int:
     if isinstance(result, dict):
         chat, message_id, photos = result.get("chat"), result.get("message_id"), result.get("photo")
         if (
@@ -170,11 +185,59 @@ async def send_private_preview(
             and chat.get("type") == "private"
             and type(message_id) is int
             and message_id > 0
-            and isinstance(photos, list)
-            and photos
+            and (not has_photo or (isinstance(photos, list) and photos))
         ):
             return message_id
-    raise EditorialBotTransportError("Telegram не подтвердил показ изображения")
+    raise EditorialBotTransportError("Telegram не подтвердил показ предпросмотра")
+
+
+async def send_private_preview(
+    token: SecretStr, chat_id: int, content: bytes, media_type: str
+) -> int:
+    _require_private_chat(chat_id)
+    result = await _send_private_photo(
+        token, {"chat_id": chat_id}, TelegramPhoto(media_type, content)
+    )
+    return _preview_message_id(result, chat_id, has_photo=True)
+
+
+async def send_private_post_preview(
+    token: SecretStr,
+    chat_id: int,
+    post: RenderedTelegramPost,
+    *,
+    photo: TelegramPhoto | None = None,
+) -> int:
+    _require_private_chat(chat_id)
+    if post.has_photo != (photo is not None):
+        raise EditorialBotTransportError("Фото предпросмотра отличается от фото поста")
+    parameters = {"chat_id": chat_id, **post.parameters()}
+    if photo is not None:
+        result = await _send_private_photo(token, parameters, photo)
+    else:
+        result = _json_result(
+            await _exchange(
+                token, method="POST", path="/sendMessage", content=json.dumps(parameters).encode()
+            )
+        )
+    if not isinstance(result, dict) or not post.matches(result):
+        raise EditorialBotTransportError("Telegram вернул другой текст предпросмотра")
+    return _preview_message_id(result, chat_id, has_photo=post.has_photo)
+
+
+async def send_private_notice(
+    token: SecretStr, chat_id: int, answer: Mapping[str, JsonValue]
+) -> None:
+    _require_private_chat(chat_id)
+    if answer.get("method") != "sendMessage" or answer.get("chat_id") != chat_id:
+        raise EditorialBotTransportError("В личный чат можно отправить только его карточку")
+    parameters = {key: value for key, value in answer.items() if key != "method"}
+    result = _json_result(
+        await _exchange(
+            token, method="POST", path="/sendMessage", content=json.dumps(parameters).encode()
+        )
+    )
+    _preview_message_id(result, chat_id, has_photo=False)
 
 
 async def acknowledge_callback(token: SecretStr, callback_query_id: str) -> None:

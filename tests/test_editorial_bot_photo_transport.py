@@ -8,6 +8,8 @@ import pytest
 from PIL import Image
 from pydantic import JsonValue, SecretStr
 
+from aelev_media_engine.adapters.telegram.formatting import render_telegram_post
+from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.images import MAX_IMAGE_BYTES
 from aelev_media_engine.editorial_bot.menu import SECTIONS, configure_private_menu
 from aelev_media_engine.editorial_bot.photo_transport import (
@@ -15,6 +17,7 @@ from aelev_media_engine.editorial_bot.photo_transport import (
     acknowledge_callback,
     edit_private_card,
     read_telegram_photo,
+    send_private_post_preview,
     send_private_preview,
 )
 from aelev_media_engine.security import egress
@@ -189,6 +192,94 @@ async def test_preview_rejects_channel_and_missing_private_photo_receipt(
     with pytest.raises(EditorialBotTransportError):
         await send_private_preview(_TOKEN, 9, png, "image/png")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("has_photo", [False, True])
+async def test_private_post_preview_uses_the_publication_payload(
+    has_photo: bool,
+    png: bytes,
+    pinned_responses: tuple[list[httpcore.Response], list[dict[str, object]]],
+) -> None:
+    responses, requests = pinned_responses
+    post = render_telegram_post(
+        title="Рынок 📈",
+        text="Текст <с параметрами> https://example.org/method?a=1&b=2",
+        source_url="https://t.me/research/47",
+        tags=("#Research", "#Validation"),
+        has_photo=has_photo,
+    )
+    assert post is not None
+    expected_text = (
+        "Рынок 📈\n\nТекст <с параметрами> https://example.org/method?a=1&b=2"
+        "\n\nhttps://t.me/research/47\n\n#Research #Validation"
+    )
+    expected_bold = [{"type": "bold", "offset": 0, "length": 8}]
+    key = "caption" if has_photo else "text"
+    entities_key = "caption_entities" if has_photo else "entities"
+    response: dict[str, object] = {
+        "message_id": 15,
+        "chat": {"type": "private", "id": 9},
+        key: expected_text,
+        entities_key: expected_bold,
+    }
+    if has_photo:
+        response["photo"] = [{}]
+    responses.append(_response(response))
+    photo = TelegramPhoto("image/png", png) if has_photo else None
+    assert await send_private_post_preview(_TOKEN, 9, post, photo=photo) == 15
+    [request] = requests
+    body = request["content"]
+    assert isinstance(body, bytes)
+    if has_photo:
+        assert str(request["url"]).endswith("/sendPhoto")
+        assert b'name="caption"\r\n\r\n' + expected_text.encode() + b"\r\n" in body
+        assert b'name="caption_entities"\r\n\r\n' + json.dumps(expected_bold).encode() in body
+        assert (
+            b'name="photo"; filename="image.png"\r\nContent-Type: image/png\r\n\r\n' + png in body
+        )
+    else:
+        assert str(request["url"]).endswith("/sendMessage")
+        assert json.loads(body) == {
+            "chat_id": 9,
+            "text": expected_text,
+            "entities": expected_bold,
+            "link_preview_options": {"is_disabled": True},
+        }
+
+
+async def test_private_post_preview_checks_type_photo_and_bold_receipt(
+    png: bytes, pinned_responses: tuple[list[httpcore.Response], list[dict[str, object]]]
+) -> None:
+    responses, requests = pinned_responses
+    post = render_telegram_post(title="Заголовок", text="Содержание", has_photo=True)
+    assert post is not None
+    photo = TelegramPhoto("image/png", png)
+    with pytest.raises(EditorialBotTransportError):
+        await send_private_post_preview(_TOKEN, -9, post, photo=photo)
+    with pytest.raises(EditorialBotTransportError):
+        await send_private_post_preview(_TOKEN, 9, post)
+    assert not requests
+
+    responses.append(
+        _response(
+            {
+                "message_id": 16,
+                "chat": {"type": "private", "id": 9},
+                "caption": post.text,
+                "photo": [{}],
+            }
+        )
+    )
+    with pytest.raises(EditorialBotTransportError):
+        await send_private_post_preview(_TOKEN, 9, post, photo=photo)
+    assert len(requests) == 1
+
+
+def test_photo_preview_and_text_have_the_same_utf16_limits_as_publication() -> None:
+    assert render_telegram_post(title=None, text="📈" * 512, has_photo=True) is not None
+    assert render_telegram_post(title=None, text="📈" * 513, has_photo=True) is None
+    assert render_telegram_post(title=None, text="📈" * 2048) is not None
+    assert render_telegram_post(title=None, text="📈" * 2049) is None
 
 
 async def test_card_update_requires_a_private_message_and_matching_receipt(

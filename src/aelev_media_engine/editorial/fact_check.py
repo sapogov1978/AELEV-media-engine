@@ -24,6 +24,10 @@ from aelev_media_engine.editorial.fact_check_jobs import (
     enqueue_fact_check,
     parse_fact_check_job,
 )
+from aelev_media_engine.editorial.forward_model_policy import (
+    ForwardSourcePolicy,
+    draft_forwarded_source_policy,
+)
 from aelev_media_engine.editorial.model_admission import record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review import _VERDICT_PRIORITY, record_fact_check
@@ -131,7 +135,7 @@ class FactCheckProviderError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class _CheckInput:
     request: FactCheckRequest
-    source_policy: tuple[UUID, int] | None
+    source_policy: ForwardSourcePolicy
     expires_at: datetime | None
 
     def remaining_time(self, lease: Lease) -> float:
@@ -201,19 +205,30 @@ async def _input(
     session: AsyncSession, job: FactCheckJob, *, lock: bool = False
 ) -> _CheckInput | None:
     reference = (
-        await session.execute(select(Draft.source_revision_id).where(Draft.id == job.draft_id))
+        await session.execute(
+            select(Draft.source_revision_id, Draft.request_id, Draft.source_url).where(
+                Draft.id == job.draft_id
+            )
+        )
     ).one_or_none()
     if reference is None:
         return None
 
-    source_revision_id = reference[0]
+    source_revision_id, request_id, source_url = reference
     access = None
-    if source_revision_id is not None:
+    if source_revision_id is None:
+        policy = await draft_forwarded_source_policy(
+            session, request_id=request_id, source_url=source_url
+        )
+        if policy is None:
+            return None
+    else:
         # Связанные операции блокируют источник и учётную запись перед черновиком.
         try:
             access = await get_editorial_source_for_model(session, source_revision_id)
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
+        policy = ((access.source.id, access.policy_version),)
 
     draft = await session.get(
         Draft, job.draft_id, with_for_update={"read": not lock}, populate_existing=True
@@ -221,14 +236,14 @@ async def _input(
     if (
         draft is None
         or draft.source_revision_id != source_revision_id
+        or draft.request_id != request_id
+        or draft.source_url != source_url
         or (draft.kind is MaterialKind.DEVELOPMENT) != job.manual
         or (access is not None and access.source.kind.value != draft.kind.value)
     ):
         return None
     deadlines = [external_expires_at(draft.kind, draft.published_at)]
-    policy = None
     if access is not None:
-        policy = (access.source.id, access.policy_version)
         deadlines.extend((access.source.expires_at, access.credential_expires_at))
     expires_at = min((deadline for deadline in deadlines if deadline is not None), default=None)
     if expires_at is not None and expires_at <= utc_now():
