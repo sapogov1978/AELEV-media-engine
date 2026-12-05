@@ -156,6 +156,9 @@ async def test_signed_tick_activates_only_after_matching_lookup_without_resendin
         assert (await client.get(route_path)).json()["qualified_at"] is None
         expected = "reserved" if lose_lease else "accepted"
         assert (await client.get(result_path)).json()["attempt_state"] == expected
+        confirm = await client.post(f"{result_path}/confirm", headers=csrf(client))
+        assert confirm.status_code == 409, confirm.text
+        assert (await client.get(route_path)).json()["qualified_at"] is None
 
         await _pause(client, True)
         await _tick(client, database_sessions)
