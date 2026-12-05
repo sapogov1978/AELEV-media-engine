@@ -10,6 +10,7 @@ from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.adapters.discovery import adapter_modules
+from aelev_media_engine.analytics.contracts import MetricsProvider
 from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdapter,
     AutomaticDeliveryRequest,
@@ -65,6 +66,7 @@ class PublicationIntegration:
     automatic: AutomaticDeliveryAdapter | None = None
     validate_control: Callable[[str | None, str], str] | None = None
     control_lookup: bool = True
+    metrics: MetricsProvider | None = None
 
 
 type _DeliveryRequest = ControlDeliveryRequest | AutomaticDeliveryRequest

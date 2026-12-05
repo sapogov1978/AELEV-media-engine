@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.adapters.publication import PublicationAccountSetup, PublicationIntegration
+from aelev_media_engine.analytics.contracts import MetricsProvider
+from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND, build_metrics_handler
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
@@ -82,6 +84,7 @@ class PublicationRuntime:
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter]
     control_validators: Mapping[str, ControlValidator]
     controls_without_lookup: Set[str]
+    metrics_providers: Mapping[str, MetricsProvider]
     refresh: Callable[[], Awaitable[None]]
 
 
@@ -97,12 +100,14 @@ def configure_publication_runtime(
     automatic: dict[str, AutomaticDeliveryAdapter] = {}
     validators: dict[str, ControlValidator] = {}
     controls_without_lookup: set[str] = set()
+    metrics: dict[str, MetricsProvider] = {}
     configured = dict(handlers)
     refresh_lock = asyncio.Lock()
     control_handler = build_control_delivery_handler(
         control, without_lookup=controls_without_lookup
     )
     automatic_handler = build_automatic_delivery_handler(automatic, admit=admit_automatic_delivery)
+    configured[METRICS_COLLECTION_KIND] = build_metrics_handler(metrics)
 
     def load(stored: Mapping[str, list[_StoredAccount]]) -> None:
         integrations = (
@@ -128,6 +133,12 @@ def configure_publication_runtime(
         control.update(next_control)
         automatic.clear()
         automatic.update(next_automatic)
+        metrics.clear()
+        metrics.update(
+            (key, integration.metrics)
+            for key, integration in integrations.items()
+            if integration.metrics is not None
+        )
         validators.clear()
         controls_without_lookup.clear()
         if control_adapters is None:
@@ -172,5 +183,6 @@ def configure_publication_runtime(
         automatic,
         validators,
         controls_without_lookup,
+        metrics,
         refresh,
     )

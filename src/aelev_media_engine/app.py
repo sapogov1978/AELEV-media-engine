@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aelev_media_engine.ai.runtime import build_configured_job_handlers
+from aelev_media_engine.analytics.api import build_analytics_router
 from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import Base, create_engine, create_sessions
@@ -102,6 +103,7 @@ def create_app(
             {"name": "tags", "description": "Реестр хештегов публикаций."},
             {"name": "channels", "description": "Площадки и адреса на трёх языках."},
             {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
+            {"name": "analytics", "description": "История выпуска, метрики и отчёты."},
             {
                 "name": "distribution",
                 "description": "Расписание, автоматические отправки, пауза и сверка.",
@@ -110,6 +112,7 @@ def create_app(
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
     app.include_router(build_web_router(sessions))
+    app.include_router(build_analytics_router(sessions))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))
     app.include_router(build_development_news_router(sessions))
@@ -150,6 +153,7 @@ def create_app(
             inbound,
             job_handlers=publication.handlers,
             automatic_adapter_keys=publication.automatic_adapter_keys,
+            metrics_providers=publication.metrics_providers,
             refresh_adapters=publication.refresh,
         )
     )

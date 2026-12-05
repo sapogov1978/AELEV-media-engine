@@ -286,7 +286,8 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         assert len(not_dispatched) == 1 and not_dispatched[0]["cancelled_at"] is not None
         assert not_dispatched[0]["attempt_id"] is None
 
-        with pytest.raises(AssertionError, match="Нельзя убрать согласованный выбор"):
+        await _tick(client)
+        with pytest.raises(AssertionError, match="Откат удалит сохранённую историю публикаций"):
             run_cli(migrated_schema, "alembic", "downgrade", "0027_automatic_delivery")
         assert (await client.get(result_path)).json() == published
 

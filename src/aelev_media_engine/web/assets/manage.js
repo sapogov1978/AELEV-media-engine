@@ -2,6 +2,7 @@ import { action, api, bindForm } from "./ui.js";
 import { mountUsers } from "./users.js";
 import { mountSources } from "./sources.js";
 import { mountPlatforms, mountRequests } from "./platforms.js";
+import { mountReports } from "./reports.js";
 
 const page = document.body.dataset.page;
 const login = document.querySelector("#login-form");
@@ -32,5 +33,6 @@ const pages = {
   "external-sources": () => mountSources("external"),
   platforms: mountPlatforms,
   "adapter-requests": mountRequests,
+  reports: mountReports,
 };
 if (Object.hasOwn(pages, page)) void action(null, pages[page]);

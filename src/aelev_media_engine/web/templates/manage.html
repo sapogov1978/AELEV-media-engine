@@ -49,9 +49,13 @@
     <details class="card" id="add-platform">
       <summary>Добавить площадку</summary>
     </details>
+    {% elif page == "reports" %}
+    {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
+    {% if page != "reports" %}
     <div id="records" class="records"></div>
+    {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>
     {% endif %}
   </main>

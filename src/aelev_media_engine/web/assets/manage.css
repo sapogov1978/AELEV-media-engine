@@ -119,10 +119,37 @@ button.danger { color: #96343b; }
 .login .card { padding: 1.55rem; }
 .login h1, .login .status { margin: 0; }
 
+.report-filters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  gap: .85rem;
+  align-items: end;
+}
+.report-context { color: #455875; margin-bottom: .9rem; }
+.report-card h2, .report-card h3 { font-size: 1.05rem; margin: 0; overflow-wrap: anywhere; }
+.report-card p + details { margin-top: .7rem; }
+.report-table { margin-top: .75rem; overflow-x: auto; }
+.report-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.report-table th, .report-table td {
+  border-bottom: 1px solid var(--line);
+  padding: .45rem .65rem;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.report-table th { font-weight: 600; }
+.report-table thead th { background: #f3f5f9; }
+.report-table small { display: block; color: #455875; }
+.report-history { margin-top: 1.6rem; }
+.report-history > h2 { margin-bottom: .85rem; }
+.report-page { margin: .6rem 0; }
+.report-measurement { margin-top: .85rem; }
+.report-measurement + .report-measurement { border-top: 1px solid var(--line); padding-top: .85rem; }
+
 @media (max-width: 700px) {
   .layout { grid-template-columns: 1fr; }
   .sidebar { gap: .75rem; padding: .85rem 1rem; }
   .sidebar nav { display: flex; flex-wrap: wrap; gap: .25rem; }
   .sidebar nav a { padding: .35rem .55rem; }
   .fields { grid-template-columns: 1fr; }
+  .report-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

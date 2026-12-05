@@ -86,6 +86,7 @@ async def run_batch(
     clock: Clock = utc_now,
     schedule_due: ScheduleDue | None = None,
     checkpoint: Checkpoint | None = None,
+    background_kinds: frozenset[str] = frozenset(),
 ) -> BatchResult:
     """Обработать ограниченную порцию задач с транзакционным завершением."""
     if max_jobs < 1 or not isfinite(max_seconds) or max_seconds <= 0:
@@ -100,7 +101,11 @@ async def run_batch(
             for _ in range(max_jobs):
                 async with sessions.begin() as session:
                     claimed = await claim_next(
-                        session, now=clock(), lease_for=lease_for, kinds=tuple(handlers)
+                        session,
+                        now=clock(),
+                        lease_for=lease_for,
+                        kinds=tuple(handlers),
+                        background_kinds=background_kinds,
                     )
                     if checkpoint is not None:
                         if claimed is None:

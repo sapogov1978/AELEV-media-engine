@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.ai.runtime import build_configured_job_handlers
+from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND
 from aelev_media_engine.cli_support import CommandHandler, command_editor
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
@@ -51,7 +52,9 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
             sessions, build_configured_job_handlers(sessions), image_storage=storage
         )
         schedule_due = schedule_for(
-            publication.handlers, automatic_adapter_keys=publication.automatic_adapter_keys
+            publication.handlers,
+            automatic_adapter_keys=publication.automatic_adapter_keys,
+            metrics_providers=publication.metrics_providers,
         )
         while True:
             await publication.refresh()
@@ -62,6 +65,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
                 max_seconds=args.max_seconds,
                 lease_for=timedelta(seconds=args.lease_seconds),
                 schedule_due=schedule_due,
+                background_kinds=frozenset((METRICS_COLLECTION_KIND,)),
             )
             if args.once or result.claimed or result.exhausted or result.timed_out:
                 print(json.dumps(asdict(result)), flush=True)

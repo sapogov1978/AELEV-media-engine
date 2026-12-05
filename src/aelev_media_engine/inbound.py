@@ -20,6 +20,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
+from aelev_media_engine.analytics.contracts import MetricsProvider
+from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND
 from aelev_media_engine.inbound_adapters.discovery import inbound_adapter_modules
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
@@ -117,11 +119,16 @@ def build_inbound_router(
     webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
     job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
     automatic_adapter_keys: Set[str] = frozenset(),
+    metrics_providers: Mapping[str, MetricsProvider] | None = None,
     refresh_adapters: Callable[[], Awaitable[None] | None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     callbacks = dict(webhook_callbacks or {})
-    schedule_due = schedule_for(job_handlers, automatic_adapter_keys=automatic_adapter_keys)
+    schedule_due = schedule_for(
+        job_handlers,
+        automatic_adapter_keys=automatic_adapter_keys,
+        metrics_providers=metrics_providers,
+    )
 
     for module in inbound_adapter_modules():
         module.register_inbound(router, sessions, settings, clock=clock, callbacks=callbacks)
@@ -165,6 +172,7 @@ def build_inbound_router(
                 clock=clock,
                 schedule_due=schedule_due,
                 checkpoint=checkpoint,
+                background_kinds=frozenset((METRICS_COLLECTION_KIND,)),
             )
             if result.timed_out:
                 async with sessions.begin() as session:
