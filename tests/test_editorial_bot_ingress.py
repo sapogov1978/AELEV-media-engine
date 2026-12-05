@@ -66,6 +66,7 @@ async def editorial_bot_client(
 ) -> AsyncIterator[AsyncClient]:
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_USERNAME", _BOT)
     monkeypatch.setenv("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET", _SECRET)
+    monkeypatch.setenv("AELEV_MEDIA_PUBLIC_URL", "https://editor.test")
     monkeypatch.delenv("AELEV_MEDIA_EDITORIAL_BOT_TOKEN", raising=False)
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),

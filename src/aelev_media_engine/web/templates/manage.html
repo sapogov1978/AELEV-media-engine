@@ -49,6 +49,11 @@
     <details class="card" id="add-platform">
       <summary>Добавить площадку</summary>
     </details>
+    {% elif page == "tags" %}
+    <form class="card stack" id="add-tag" method="post">
+      <label>Хештег <input name="name" placeholder="#MarketIntelligence" maxlength="65" required></label>
+      <div><button type="submit" class="primary">Добавить тег</button></div>
+    </form>
     {% elif page == "reports" %}
     {% include "reports.html" %}
     {% endif %}

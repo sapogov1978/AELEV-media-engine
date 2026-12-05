@@ -28,6 +28,7 @@ _SECTIONS = {
     "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
     "platforms": ("Площадки", Action.MANAGE_DESTINATIONS),
     "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
+    "tags": ("Теги", Action.MANAGE_PUBLICATIONS),
     "reports": ("Отчёты", Action.VIEW_REPORTS),
 }
 _ROLES = {
@@ -41,9 +42,14 @@ _ASSETS = {
     "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),
     "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
+    "tags.js": (_ASSET_DIRECTORY / "tags.js", "text/javascript"),
     "reports.js": (_ASSET_DIRECTORY / "reports.js", "text/javascript"),
     "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
+
+
+def _login_url(section: str | None) -> str:
+    return f"/manage/login?section={section}" if section in _SECTIONS else "/manage/login"
 
 
 def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
@@ -63,11 +69,15 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
         )
 
     @router.get("/login")
-    async def login(request: Request) -> Response:
+    async def login(request: Request, section: str | None = None) -> Response:
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"title": "Вход", "page": "login"},
+            {
+                "title": "Вход",
+                "page": "login",
+                "login_destination": f"/manage/{section}" if section in _SECTIONS else "/manage",
+            },
             headers=_HEADERS,
         )
 
@@ -84,7 +94,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
         except HTTPException as error:
             if error.status_code != 401:
                 raise
-            return RedirectResponse("/manage/login", status_code=303, headers=_HEADERS)
+            return RedirectResponse(_login_url(section), status_code=303, headers=_HEADERS)
 
         sections = {}
         for name, (label, action) in _SECTIONS.items():
@@ -104,6 +114,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 "sections": sections,
                 "login": principal.login,
                 "roles": _ROLES,
+                "login_url": _login_url(section),
                 "csrf_cookie": CSRF_COOKIE,
                 "csrf_header": CSRF_HEADER,
             },

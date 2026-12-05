@@ -139,6 +139,7 @@ def create_app(
             editorial_bot,
             command_handler=build_command_handler(
                 editorial_bot.webhook_secret,
+                public_origin=editorial_bot.public_origin,
                 automatic_adapter_keys=publication.automatic_adapter_keys,
                 automatic_adapters=publication.automatic_adapters,
                 image_storage=image_storage or configured_storage,

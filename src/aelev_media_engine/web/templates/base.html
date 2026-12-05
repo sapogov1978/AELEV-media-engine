@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="/manage/assets/manage.css">
   <script type="module" src="/manage/assets/manage.js"></script>
 </head>
-<body data-page="{{ page }}"{% if csrf_cookie %} data-csrf-cookie="{{ csrf_cookie }}" data-csrf-header="{{ csrf_header }}"{% endif %}>
+<body data-page="{{ page }}"{% if csrf_cookie %} data-csrf-cookie="{{ csrf_cookie }}" data-csrf-header="{{ csrf_header }}" data-login-url="{{ login_url }}"{% endif %}>
   {% block content %}{% endblock %}
 </body>
 </html>

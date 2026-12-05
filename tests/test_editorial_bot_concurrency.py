@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -11,7 +12,9 @@ from test_publication_targets import Sessions, _approve_texts, _choose, _platfor
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial_bot import commands
+from aelev_media_engine.publication.approval import get_preview, set_selection
 from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
+from aelev_media_engine.publication.schemas import PublicationPreview
 
 pytestmark = pytest.mark.postgres
 
@@ -53,9 +56,8 @@ async def test_two_editors_can_approve_the_same_draft_concurrently(
         confirmations.append(chat.button_event(preview, "Согласовать выпуск", user=user))
 
     barrier = asyncio.Barrier(2)
-    get_preview = commands.get_preview
 
-    async def simultaneous_preview(*args, **kwargs):
+    async def simultaneous_preview(*args: Any, **kwargs: Any) -> PublicationPreview:
         if kwargs.get("lock_for_release"):
             await barrier.wait()
             return await get_preview(*args, **kwargs)
@@ -114,9 +116,8 @@ async def test_concurrent_platform_toggles_preserve_the_first_choice(
         toggles.append(chat.button_event(platforms, platform, user=user))
 
     barrier = asyncio.Barrier(2)
-    set_selection = commands.set_selection
 
-    async def simultaneous_selection(*args, **kwargs):
+    async def simultaneous_selection(*args: Any, **kwargs: Any) -> PublicationPreview:
         await barrier.wait()
         return await set_selection(*args, **kwargs)
 

@@ -2,7 +2,7 @@
 {% block content %}
 <main class="login">
   <div class="brand">AELEV Media Engine</div>
-  <form id="login-form" method="post" class="card stack">
+  <form id="login-form" method="post" class="card stack" data-destination="{{ login_destination }}">
     <h1>Вход</h1>
     <label>Логин <input name="login" autocomplete="username" maxlength="64" required></label>
     <label>Пароль <input name="password" type="password" autocomplete="current-password" maxlength="256" required></label>

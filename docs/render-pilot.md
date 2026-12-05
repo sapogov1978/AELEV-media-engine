@@ -198,7 +198,13 @@ curl -fsS "$render_url/readyz"
 
 Проверьте `getWebhookInfo` у бота редакции. Через `setWebhook` задайте URL приложения с путём `/webhooks/telegram-editorial`. Укажите секрет через `secret_token` и список событий `["message", "callback_query"]` через `allowed_updates`. Проверьте URL повторной командой `getWebhookInfo`. [Telegram Bot API](https://core.telegram.org/bots/api#setwebhook)
 
-Войдите в `/manage/users`. Создайте приглашение для редактора. Откройте приглашение в личном чате с ботом. Нажмите `Start`. Отправьте `/help`. Проверьте список команд в ответе. [Команды редактора](editorial-drafts.md#работа-редактора-в-telegram)
+Запустите команду регистрации меню в окружении бота. Она задаёт пункты для личных чатов и сверяет список в Telegram. Для ссылок на панель приложение берёт адрес сервиса из `RENDER_EXTERNAL_URL`. Если панель использует другой публичный адрес, задайте `AELEV_MEDIA_PUBLIC_URL`. [Регистрация команд](https://core.telegram.org/bots/api#setmycommands), [адрес Render](https://render.com/docs/environment-variables)
+
+```sh
+uv run --locked python -m aelev_media_engine.editorial_bot.menu
+```
+
+Войдите в `/manage/users`. Создайте приглашение для редактора. Откройте приглашение в личном чате с ботом. Нажмите **Start**. Проверьте, что системная кнопка **Меню** открывает разделы редакции. [Команды редактора](editorial-drafts.md#работа-редактора-в-telegram)
 
 ## 4. Настройка планировщика через Workers Free
 

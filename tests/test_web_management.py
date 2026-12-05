@@ -21,6 +21,7 @@ async def test_panel_uses_browser_session_and_private_pages(
     entrance = await client.get("/manage/login")
     assert entrance.status_code == 200
     assert "Вход" in entrance.text and 'autocomplete="current-password"' in entrance.text
+    assert 'data-destination="/manage"' in entrance.text
     assert "/manage/assets/manage.js" in entrance.text
     assert "'unsafe-inline'" not in entrance.headers["content-security-policy"]
     assert "frame-ancestors 'none'" in entrance.headers["content-security-policy"]
@@ -36,6 +37,7 @@ async def test_panel_uses_browser_session_and_private_pages(
         "external-sources",
         "platforms",
         "adapter-requests",
+        "tags",
     ):
         assert f'href="/manage/{section}"' in page.text
     assert page.headers["cache-control"] == "no-store"
@@ -47,7 +49,29 @@ async def test_panel_uses_browser_session_and_private_pages(
     monkeypatch.setattr(web, "utc_now", lambda: expired)
     session_expired = await client.get("/manage/users")
     assert session_expired.status_code == 303
-    assert session_expired.headers["location"] == "/manage/login"
+    assert session_expired.headers["location"] == "/manage/login?section=users"
+
+
+async def test_panel_login_returns_to_a_known_section(client: AsyncClient) -> None:
+    anonymous = await client.get("/manage/tags")
+    assert anonymous.status_code == 303
+    assert anonymous.headers["location"] == "/manage/login?section=tags"
+    entrance = await client.get(anonymous.headers["location"])
+    assert 'data-destination="/manage/tags"' in entrance.text
+    for section in ("unknown", "/manage/tags", "https://example.org"):
+        invalid = await client.get("/manage/login", params={"section": section})
+        assert 'data-destination="/manage"' in invalid.text
+        assert section not in invalid.text
+
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    page = await client.get("/manage/tags")
+    assert page.status_code == 200
+    assert 'data-login-url="/manage/login?section=tags"' in page.text
+    assert 'href="/manage/tags" aria-current="page"' in page.text
+    assert 'id="add-tag"' in page.text
+    asset = await client.get("/manage/assets/tags.js")
+    assert asset.status_code == 200 and "export async function mountTags" in asset.text
 
 
 async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: AsyncClient) -> None:
@@ -91,3 +115,34 @@ async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: Async
 
     assert (await client.post("/api/v1/auth/logout", headers=csrf(client))).status_code == 204
     assert (await client.get("/manage/platforms")).status_code == 303
+
+
+async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: AsyncClient) -> None:
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    for login_name, role in (("editor", "editor"), ("author", "author")):
+        created = await client.post(
+            "/api/v1/auth/actors",
+            headers=csrf(client),
+            json={"login": login_name, "password": _AUTHOR_PASSWORD, "roles": [role]},
+        )
+        assert created.status_code == 201, created.text
+    tags_url = "/api/v1/tags"
+    await login(client, "author", _AUTHOR_PASSWORD)
+    assert (await client.get("/manage/tags")).status_code == 403
+    tag_input = {"name": "#EditorialPanel"}
+    assert (await client.post(tags_url, headers=csrf(client), json=tag_input)).status_code == 403
+
+    await login(client, "editor", _AUTHOR_PASSWORD)
+    assert (await client.get("/manage/tags")).status_code == 200
+    assert (await client.post(tags_url, json=tag_input)).status_code == 403
+    added = await client.post(tags_url, headers=csrf(client), json=tag_input)
+    assert added.status_code == 201, added.text
+    tag = added.json()
+    assert tag in (await client.get(tags_url)).json()
+    item_url = f"{tags_url}/{tag['id']}"
+    renamed = await client.patch(item_url, headers=csrf(client), json={"name": "#UpdatedTag"})
+    assert renamed.status_code == 200
+    assert (await client.get(item_url)).json()["name"] == "#UpdatedTag"
+    assert (await client.delete(item_url, headers=csrf(client))).status_code == 204
+    assert (await client.get(item_url)).status_code == 404

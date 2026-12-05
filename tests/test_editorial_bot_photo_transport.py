@@ -9,6 +9,7 @@ from PIL import Image
 from pydantic import JsonValue, SecretStr
 
 from aelev_media_engine.editorial.images import MAX_IMAGE_BYTES
+from aelev_media_engine.editorial_bot.menu import SECTIONS, configure_private_menu
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
     acknowledge_callback,
@@ -60,6 +61,29 @@ def pinned_responses(
     monkeypatch.setattr(egress, "_addresses", addresses)
     monkeypatch.setattr(egress, "_pinned_exchange", exchange)
     return responses, requests
+
+
+async def test_menu_publishes_and_verifies_sections_in_private_chats(
+    pinned_responses: tuple[list[httpcore.Response], list[dict[str, object]]],
+) -> None:
+    responses, requests = pinned_responses
+    commands = [
+        {"command": name, "description": section.title} for name, section in SECTIONS.items()
+    ]
+    responses.extend([_response(True), _response(commands)])
+    await configure_private_menu(_TOKEN)
+
+    assert [str(request["url"]).rsplit("/", 1)[-1] for request in requests] == [
+        "setMyCommands",
+        "getMyCommands",
+    ]
+    bodies = []
+    for request in requests:
+        body = request["content"]
+        assert isinstance(body, bytes)
+        bodies.append(json.loads(body))
+    scope = {"type": "all_private_chats"}
+    assert bodies == [{"scope": scope, "commands": commands}, {"scope": scope}]
 
 
 async def test_photo_download_requires_fixed_bot_api_and_valid_image(

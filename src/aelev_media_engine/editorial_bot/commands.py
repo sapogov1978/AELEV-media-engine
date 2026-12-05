@@ -52,6 +52,7 @@ from aelev_media_engine.editorial_bot.input_state import (
     current_input,
     lock_editorial_input,
 )
+from aelev_media_engine.editorial_bot.menu import SECTIONS
 from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
@@ -153,6 +154,7 @@ class _Dialog:
         automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
         image_storage: ImageStorage | None,
         bot_token: SecretStr | None,
+        public_origin: str | None,
     ) -> None:
         if principal.telegram_user_id is None:
             raise AuthorizationError("Для работы нужен личный чат редактора")
@@ -163,6 +165,7 @@ class _Dialog:
         self.secret = secret
         self.image_storage = image_storage
         self.bot_token = bot_token
+        self.public_origin = public_origin
         self.adapters: _Adapters = {
             "automatic_adapter_keys": automatic_adapter_keys,
             "automatic_adapters": automatic_adapters,
@@ -210,6 +213,40 @@ class _Dialog:
 
     def stale(self, draft: UUID | None = None) -> TelegramAnswer:
         return self.message("Кнопка устарела. Откройте актуальную карточку.", draft=draft)
+
+    async def open_section(self, name: str, page: int = 0) -> TelegramAnswer:
+        section = SECTIONS[name]
+        authorize(self.principal, section.permission)
+        if section.page is not None:
+            if self.public_origin is None:
+                return self.message(f"{section.title}\nОткройте этот раздел в панели управления.")
+            buttons: list[dict[str, JsonValue]] = [
+                {"text": "Открыть раздел", "url": f"{self.public_origin}/manage/{section.page}"}
+            ]
+            rows = [buttons]
+            if name == "platforms":
+                rows.append(
+                    [
+                        {
+                            "text": "Заявки на адаптеры",
+                            "url": f"{self.public_origin}/manage/adapter-requests",
+                        }
+                    ]
+                )
+            return self.message(section.title, *rows)
+        if name == "approvals":
+            return await drafts(
+                self.session, self.principal, page=page, button=self.button, for_release=True
+            )
+        if name == "distribution":
+            return await plan(
+                self.session, self.principal, page=page, button=self.button, **self.adapters
+            )
+        return self.message(
+            "Посты",
+            [self.button("Новый пост", "new"), self.button("Черновики", "drafts")],
+            [self.button("Входящие", "incoming")],
+        )
 
     async def begin(self, action: str, **data: JsonValue) -> UUID:
         return await begin_input(
@@ -730,6 +767,8 @@ class _Dialog:
             return await self.composition.start("own")
         if name == "drafts":
             return await drafts(self.session, self.principal, page=page, button=self.button)
+        if name == "approvals":
+            return await self.open_section(name, page)
         if name == "search":
             await self.begin("search_entry")
             return self.message(
@@ -1039,6 +1078,9 @@ class _Dialog:
     async def receive(self, text: str | None, photo_id: str | None) -> TelegramAnswer:
         text = text.strip() if text else None
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text and photo_id is None else ""
+        if command.startswith("/") and command[1:] in SECTIONS:
+            await self.clear()
+            return await self.open_section(command[1:])
         if command in {
             "/start",
             "/help",
@@ -1168,6 +1210,7 @@ def build_command_handler(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
     image_storage: ImageStorage | None = None,
     bot_token: SecretStr | None = None,
+    public_origin: str | None = None,
 ) -> CommandHandler | None:
     if webhook_secret is None:
         return None
@@ -1192,6 +1235,7 @@ def build_command_handler(
             automatic_adapters=automatic_adapters,
             image_storage=image_storage,
             bot_token=bot_token,
+            public_origin=public_origin,
         )
         await lock_editorial_input(session, principal.actor_id)
         try:

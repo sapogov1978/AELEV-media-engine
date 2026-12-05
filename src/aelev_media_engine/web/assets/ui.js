@@ -58,7 +58,7 @@ export async function api(path, method = "GET", body) {
   const result = await response.json().catch(() => undefined);
   if (!response.ok) {
     if (response.status === 401 && document.body.dataset.page !== "login") {
-      window.location.assign("/manage/login");
+      window.location.assign(document.body.dataset.loginUrl || "/manage/login");
     }
     const explanation = result?.detail;
     throw new Error(typeof explanation === "string" ? explanation : "Не удалось выполнить запрос.");

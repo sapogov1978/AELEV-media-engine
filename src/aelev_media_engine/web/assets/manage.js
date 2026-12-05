@@ -3,6 +3,7 @@ import { mountUsers } from "./users.js";
 import { mountSources } from "./sources.js";
 import { mountPlatforms, mountRequests } from "./platforms.js";
 import { mountReports } from "./reports.js";
+import { mountTags } from "./tags.js";
 
 const page = document.body.dataset.page;
 const login = document.querySelector("#login-form");
@@ -16,7 +17,7 @@ if (login) {
       password: fields.get("password"),
     });
     node.reset();
-    window.location.assign("/manage");
+    window.location.assign(node.dataset.destination);
   });
 }
 
@@ -33,6 +34,7 @@ const pages = {
   "external-sources": () => mountSources("external"),
   platforms: mountPlatforms,
   "adapter-requests": mountRequests,
+  tags: mountTags,
   reports: mountReports,
 };
 if (Object.hasOwn(pages, page)) void action(null, pages[page]);
