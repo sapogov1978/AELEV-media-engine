@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from test_editorial_bot_commands import EditorChat
 from test_editorial_bot_ingress import _EDITOR, _actor
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
-from test_publication_targets import Sessions, _approve_texts
+from test_publication_targets import Sessions, _approve_texts, _choose, _platform, _register
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial_bot import commands
@@ -81,3 +81,52 @@ async def test_two_editors_can_approve_the_same_draft_concurrently(
         schedule = await session.get(PublicationSchedule, draft_id)
         assert approvals == 1 and schedule is not None
         assert schedule.scheduled_at is not None
+
+
+async def test_concurrent_platform_toggles_preserve_the_first_choice(
+    editorial_bot_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor-one", "editor", _EDITOR)
+    await _actor(client, "editor-two", "editor", _EDITOR + 1)
+    for name in ("base", "first", "second"):
+        await _register(client, _platform(name, name))
+    draft = await client.post(
+        "/api/v1/content",
+        headers=csrf(client),
+        json={"language": "ru", "title": "Выбор площадок", "text": "Проверяем выбор редакторов."},
+    )
+    assert draft.status_code == 201, draft.text
+    draft_id = draft.json()["id"]
+    first_selection = await _choose(client, draft_id, 0, ["base"])
+
+    chat = EditorChat(client)
+    toggles = []
+    for user, platform in ((_EDITOR, "first"), (_EDITOR + 1, "second")):
+        drafts = await chat.type("/drafts", user=user)
+        label = drafts["reply_markup"]["inline_keyboard"][0][0]["text"]
+        card = await chat.press(drafts, label, user=user)
+        preview = await chat.press(card, "Подготовить выпуск", user=user)
+        platforms = await chat.press(preview, "Выбрать площадки", user=user)
+        toggles.append(chat.button_event(platforms, platform, user=user))
+
+    barrier = asyncio.Barrier(2)
+    set_selection = commands.set_selection
+
+    async def simultaneous_selection(*args, **kwargs):
+        await barrier.wait()
+        return await set_selection(*args, **kwargs)
+
+    # Оба редактора получают прежний выбор до записи первого изменения.
+    monkeypatch.setattr(commands, "set_selection", simultaneous_selection)
+    async with asyncio.timeout(10):
+        answers = await asyncio.gather(*(chat.deliver(event) for event in toggles))
+    assert sum("Выбор площадок изменился" in answer["text"] for answer in answers) == 1
+    assert sum("Площадки выпуска" in answer["text"] for answer in answers) == 1
+
+    current = (await client.get(f"/api/v1/approvals/{draft_id}")).json()
+    assert current["selection_version"] == first_selection["selection_version"] + 1
+    assert set(current["selected_platform_names"]) in ({"base", "first"}, {"base", "second"})
