@@ -28,7 +28,6 @@ _SECTIONS = {
     "internal-sources": ("Внутренние источники", Action.MANAGE_SOURCES),
     "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
     "posts": ("Посты", Action.MANAGE_PUBLICATIONS),
-    "approvals": ("Согласование", Action.APPROVE_PUBLICATION),
     "distribution": ("Выпуск и расписание", Action.MANAGE_PUBLICATIONS),
     "platforms": ("Площадки", Action.MANAGE_DESTINATIONS),
     "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
@@ -79,6 +78,8 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
 
     @router.get("/login")
     async def login(request: Request, section: str | None = None) -> Response:
+        if section == "approvals":
+            section = "posts"
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -93,6 +94,10 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
     @router.get("")
     @router.get("/{section}")
     async def manage(request: Request, section: str | None = None) -> Response:
+        if section == "approvals":
+            query = request.url.query
+            destination = f"/manage/posts?{query}" if query else "/manage/posts"
+            return RedirectResponse(destination, status_code=303, headers=_HEADERS)
         if section is not None and section not in _SECTIONS:
             raise HTTPException(404, "Раздел панели не найден")
         try:

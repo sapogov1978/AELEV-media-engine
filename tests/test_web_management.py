@@ -1,4 +1,5 @@
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
@@ -39,10 +40,10 @@ async def test_panel_uses_browser_session_and_private_pages(
         "adapter-requests",
         "tags",
         "posts",
-        "approvals",
         "distribution",
     ):
         assert f'href="/manage/{section}"' in page.text
+    assert 'href="/manage/approvals"' not in page.text
     assert page.headers["cache-control"] == "no-store"
     assert client.cookies[SESSION_COOKIE] not in page.text
     assert client.cookies[CSRF_COOKIE] not in page.text
@@ -66,8 +67,21 @@ async def test_panel_login_returns_to_a_known_section(client: AsyncClient) -> No
         assert 'data-destination="/manage"' in invalid.text
         assert section not in invalid.text
 
+    previous_login = await client.get("/manage/login?section=approvals")
+    assert 'data-destination="/manage/posts"' in previous_login.text
+    previous_page = await client.get("/manage/approvals", follow_redirects=True)
+    assert 'data-destination="/manage/posts"' in previous_page.text
+
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
+    draft_id = uuid4()
+    previous_link = await client.get(f"/manage/approvals?post={draft_id}")
+    assert previous_link.status_code == 303
+    assert previous_link.headers["location"] == f"/manage/posts?post={draft_id}"
+    posts = await client.get(previous_link.headers["location"])
+    assert posts.status_code == 200
+    assert "<h1>Посты</h1>" in posts.text
+
     page = await client.get("/manage/tags")
     assert page.status_code == 200
     assert 'data-login-url="/manage/login?section=tags"' in page.text

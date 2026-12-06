@@ -393,7 +393,7 @@ function releasePanel(draft, review, preview, refresh, timeZone) {
   return area;
 }
 
-export async function mountEditorial(page) {
+export async function mountEditorial() {
   const area = records();
   let generation = 0;
 
@@ -453,7 +453,6 @@ export async function mountEditorial(page) {
   }
 
   function tabs() {
-    if (page === "approvals") return actions(button("Черновики", () => list()));
     return actions(
       button("Черновики", () => list()), button("Рекомендации", () => inbox("editorial")),
       button("Ручной разбор", () => inbox("manual")), button("Пересылки", () => forwards()),
@@ -476,7 +475,7 @@ export async function mountEditorial(page) {
         actions(button("Открыть черновик", () => open(item.id))));
       return line;
     });
-    area.replaceChildren(tabs(), ...(page === "posts" ? [create()] : []), searchForm,
+    area.replaceChildren(tabs(), create(), searchForm,
       ...(rows.length ? rows : [copy("Черновиков пока нет.")]),
       counter(items, offset, (next) => list(next, search)));
   }

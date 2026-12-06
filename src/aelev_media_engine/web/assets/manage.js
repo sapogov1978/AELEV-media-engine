@@ -32,8 +32,7 @@ if (logout) {
 }
 
 const pages = {
-  posts: () => mountEditorial("posts"),
-  approvals: () => mountEditorial("approvals"),
+  posts: mountEditorial,
   distribution: mountDistribution,
   users: mountUsers,
   profile: mountProfile,
