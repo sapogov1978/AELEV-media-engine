@@ -40,7 +40,9 @@ _MENU = (
     (("users", "Пользователи", Action.MANAGE_ACTORS),),
     (("profile", "Личный кабинет", None),),
 )
-_SECTIONS = {name for group in _MENU for name, _, _ in group}
+_SECTION_PATHS = {name: f"/manage/{name}" for group in _MENU for name, _, _ in group}
+_LOGIN_PATH = "/manage/login"
+_SECTION_LOGIN_PATHS = {name: f"{_LOGIN_PATH}?section={name}" for name in _SECTION_PATHS}
 _ROLES = {
     Role.AUTHOR.value: "Автор",
     Role.EDITOR.value: "Редактор",
@@ -64,7 +66,7 @@ _ASSETS = {
 
 
 def _login_url(section: str | None) -> str:
-    return f"/manage/login?section={section}" if section in _SECTIONS else "/manage/login"
+    return _SECTION_LOGIN_PATHS.get(section or "", _LOGIN_PATH)
 
 
 def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
@@ -93,7 +95,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
             {
                 "title": "Вход",
                 "page": "login",
-                "login_destination": f"/manage/{section}" if section in _SECTIONS else "/manage",
+                "login_destination": _SECTION_PATHS.get(section or "", "/manage"),
             },
             headers=_HEADERS,
         )
@@ -105,7 +107,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
             query = request.url.query
             destination = f"/manage/posts?{query}" if query else "/manage/posts"
             return RedirectResponse(destination, status_code=303, headers=_HEADERS)
-        if section is not None and section not in _SECTIONS:
+        if section is not None and section not in _SECTION_PATHS:
             raise HTTPException(404, "Раздел панели не найден")
         try:
             async with sessions() as session:

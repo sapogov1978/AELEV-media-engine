@@ -17,6 +17,7 @@ from aelev_media_engine.source_adapters.github.source import (
     GitHubWebReader,
     github_changelog_push,
     github_push_identity,
+    github_repository_address,
 )
 from aelev_media_engine.source_adapters.pages.source import read_web_page
 from aelev_media_engine.source_adapters.telegram.source import (
@@ -66,6 +67,27 @@ def _head(sha: str, *, public: bool = True, repository_id: int = 15) -> AdapterR
 
 def _file(document: str, sha: str, *, path: str = SOURCE.path) -> AdapterResponse:
     return AdapterResponse(200, {}, document.encode(), f"{RAW_REPO}/{sha}/{path}")
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://github.com/example/project",
+        "github.com/example/project",
+        "GitHub.com/example/project.git/",
+    ],
+)
+def test_github_repository_address_preserves_supported_forms(address: str) -> None:
+    assert github_repository_address(address) == ("example", "project")
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["https://github.com.example.org/example/project", "https://example.org/github.com/project"],
+)
+def test_github_repository_address_requires_the_github_host(address: str) -> None:
+    with pytest.raises(SourceAdapterError):
+        github_repository_address(address)
 
 
 async def test_github_uses_immutable_snapshot_and_preserves_unchanged_entries() -> None:
