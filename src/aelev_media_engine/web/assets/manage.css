@@ -42,6 +42,7 @@ dd + dt { margin-top: .65rem; }
 .overview > section { min-width: 0; align-content: start; }
 .overview-total { font-size: 1.45rem; font-weight: 700; }
 .overview details { margin-top: .65rem; }
+.audience-table :is(th, td):last-child { text-align: right; white-space: nowrap; }
 
 .card {
   background: #fff;
