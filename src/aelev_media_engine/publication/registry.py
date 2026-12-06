@@ -1,6 +1,8 @@
+import json
 from collections.abc import Collection, Sequence
 from uuid import UUID, uuid4
 
+from pydantic import SecretStr, TypeAdapter
 from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +12,12 @@ from aelev_media_engine.adapters.publication import PublicationAccountSetup, acc
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.control_route_models import ControlRoute
-from aelev_media_engine.publication.models import Destination, Platform, PublicationAccountBinding
+from aelev_media_engine.publication.models import (
+    CredentialMode,
+    Destination,
+    Platform,
+    PublicationAccountBinding,
+)
 from aelev_media_engine.publication.schemas import (
     AccountCredentials,
     AdapterFieldView,
@@ -25,11 +32,14 @@ from aelev_media_engine.publication.schemas import (
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 from aelev_media_engine.security.credentials import (
     CredentialConfigurationError,
+    CredentialScope,
     CredentialUnavailable,
     CredentialVault,
 )
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.security.models import Credential
+
+_SHARED_ACCESS = TypeAdapter(dict[str, str])
 
 
 class PublicationConflict(ValueError):
@@ -99,13 +109,19 @@ def _current_binding(
     if candidate is None:
         return None
     binding, available = candidate
-    if (
-        available
-        and binding.adapter_key == platform.adapter_key
-        and binding.destination_url == destination.url
-    ):
+    if available and _binding_matches(binding, platform, destination):
         return binding
     return None
+
+
+def _binding_matches(
+    binding: PublicationAccountBinding, platform: Platform, destination: Destination
+) -> bool:
+    return (
+        binding.adapter_key == platform.adapter_key
+        and binding.destination_url == destination.url
+        and binding.credential_generation == platform.credential_generation
+    )
 
 
 async def platform_views(
@@ -165,6 +181,7 @@ async def platform_views(
                 enabled=platform.enabled,
                 version=platform.version,
                 adapter=platform.adapter_key,
+                credential_mode=platform.credential_mode,
                 destinations=destinations,
             )
         )
@@ -267,19 +284,69 @@ async def _save_platform(
         raise PublicationConflict("Площадка с этим названием уже существует") from None
 
 
+def _credential_mode(data: PlatformInput, current: CredentialMode | None = None) -> CredentialMode:
+    separate = any(item.credentials is not None for item in data.destinations)
+    shared = data.credentials is not None
+    if shared and separate:
+        raise InvalidPlatformAccount("Укажите общий доступ или доступ по языкам")
+    provided: CredentialMode | None = "shared" if shared else "separate" if separate else None
+    selected = data.credential_mode or current or provided or "shared"
+    if provided is not None and provided != selected:
+        raise InvalidPlatformAccount("Заполните поля выбранного режима доступа")
+    return selected
+
+
 def _credential_updates(data: PlatformInput) -> dict[Language, AccountCredentials]:
     updates = {}
     for item in data.destinations:
-        fields = (
-            item.credentials
-            if item.credentials is not None
-            else (data.credentials if item.enabled else None)
-        )
-        if fields is not None:
+        if item.credentials is not None:
             if item.url is None:
                 raise InvalidPlatformAccount("Укажите адрес назначения для настройки доступа")
-            updates[item.language] = fields
+            updates[item.language] = item.credentials
     return updates
+
+
+def _validate_account_fields(setup: PublicationAccountSetup, fields: AccountCredentials) -> None:
+    allowed = {field.name for field in setup.fields}
+    required = {field.name for field in setup.fields if field.required}
+    if (
+        set(fields) - allowed
+        or required - set(fields)
+        or any(not fields[name].get_secret_value() for name in required)
+    ):
+        raise InvalidPlatformAccount("Проверьте поля доступа по схеме адаптера")
+
+
+def _shared_scope(adapter_key: str, platform_id: UUID) -> CredentialScope:
+    return CredentialScope.for_hashed_account(adapter_key, str(platform_id), "shared_account_setup")
+
+
+async def _apply_shared_credentials(
+    session: AsyncSession,
+    principal: Principal,
+    platform: Platform,
+    setup: PublicationAccountSetup,
+    vault: CredentialVault,
+    provided: AccountCredentials | None,
+    destinations: Sequence[Destination],
+) -> dict[Language, AccountCredentials]:
+    scope = _shared_scope(setup.key, platform.id)
+    if provided is not None:
+        _validate_account_fields(setup, provided)
+        secret = SecretStr(
+            json.dumps({key: value.get_secret_value() for key, value in provided.items()})
+        )
+        platform.shared_credential_id = await vault.store(
+            session, scope, secret, actor_id=principal.actor_id
+        )
+        fields = provided
+    else:
+        assert platform.shared_credential_id is not None
+        secret = await vault.resolve(session, platform.shared_credential_id, scope)
+        decoded = _SHARED_ACCESS.validate_json(secret.get_secret_value(), strict=True)
+        fields = {key: SecretStr(value) for key, value in decoded.items()}
+        _validate_account_fields(setup, fields)
+    return {item.language: fields for item in destinations}
 
 
 async def _configure_platform_accounts(
@@ -293,32 +360,42 @@ async def _configure_platform_accounts(
     from aelev_media_engine.publication.control_routes import propose_control_route
 
     updates = _credential_updates(data)
+    supplied = bool(updates) or data.credentials is not None
     adapter_key = platform.adapter_key
     if adapter_key is None:
-        if updates:
+        if supplied:
             raise InvalidPlatformAccount("Выберите адаптер для настройки доступа")
         return
-    setup = None
-    if updates or "adapter" in data.model_fields_set:
-        setup = _account_setups().get(adapter_key)
-        if setup is None:
-            raise InvalidPlatformAccount("Выберите адаптер из списка")
-    if not updates and not refresh_routes:
+    if not supplied and not refresh_routes and "adapter" not in data.model_fields_set:
         return
 
     bindings = await _latest_bindings(session, [item.id for item in platform.destinations])
-    if setup is not None and updates:
-        allowed = {field.name for field in setup.fields}
-        required = {field.name for field in setup.fields if field.required}
-        for requested_fields in updates.values():
-            if (
-                set(requested_fields) - allowed
-                or required - set(requested_fields)
-                or any(not requested_fields[name].get_secret_value() for name in required)
+    shared_targets = []
+    if data.credentials is not None or platform.shared_credential_id is not None:
+        for item in platform.destinations:
+            previous = bindings.get(item.id)
+            if item.enabled and (
+                data.credentials is not None
+                or previous is None
+                or not _binding_matches(previous[0], platform, item)
             ):
-                raise InvalidPlatformAccount("Проверьте поля доступа по схеме адаптера")
+                shared_targets.append(item)
+    setup = None
+    if supplied or shared_targets or "adapter" in data.model_fields_set:
+        setup = _account_setups().get(adapter_key)
+        if setup is None:
+            raise InvalidPlatformAccount("Выберите адаптер из списка")
+    if supplied or shared_targets:
         try:
+            assert setup is not None
             vault = CredentialVault.from_environment()
+            if data.credentials is not None or shared_targets:
+                updates = await _apply_shared_credentials(
+                    session, principal, platform, setup, vault, data.credentials, shared_targets
+                )
+            else:
+                for requested_fields in updates.values():
+                    _validate_account_fields(setup, requested_fields)
             for destination in platform.destinations:
                 fields = updates.get(destination.language)
                 if fields is None:
@@ -342,6 +419,7 @@ async def _configure_platform_accounts(
                     adapter_key=adapter_key,
                     destination_url=destination.url,
                     version=1 if previous is None else previous[0].version + 1,
+                    credential_generation=platform.credential_generation,
                     options=prepared.options,
                 )
                 session.add(new_binding)
@@ -381,6 +459,7 @@ async def create_platform(
         enabled=data.enabled,
         version=1,
         adapter_key=data.adapter,
+        credential_mode=_credential_mode(data),
         destinations=[
             Destination(id=uuid4(), language=item.language, url=item.url, enabled=item.enabled)
             for item in sorted(data.destinations, key=lambda item: item.language.value)
@@ -409,23 +488,47 @@ async def update_platform(
 
     requested = {item.language: item for item in data.destinations}
     adapter_key = data.adapter if "adapter" in data.model_fields_set else platform.adapter_key
-    changed = (platform.name, platform.enabled, platform.adapter_key) != (
-        data.name,
-        data.enabled,
-        adapter_key,
-    ) or any(
-        (current.url, current.enabled)
-        != (requested[current.language].url, requested[current.language].enabled)
-        for current in platform.destinations
+    credential_mode = _credential_mode(data, platform.credential_mode)
+    reset_access = (
+        credential_mode != platform.credential_mode
+        or adapter_key != platform.adapter_key
+        or data.credentials is not None
+    )
+    retired_shared = None
+    if reset_access:
+        if platform.shared_credential_id is not None:
+            assert platform.adapter_key is not None
+            retired_shared = (
+                platform.shared_credential_id,
+                _shared_scope(platform.adapter_key, platform.id),
+            )
+        platform.shared_credential_id = None
+        platform.credential_generation += 1
+    changed = (
+        reset_access
+        or (platform.name, platform.enabled) != (data.name, data.enabled)
+        or any(
+            (current.url, current.enabled)
+            != (requested[current.language].url, requested[current.language].enabled)
+            for current in platform.destinations
+        )
     )
     if changed:
         platform.name = data.name
         platform.enabled = data.enabled
         platform.adapter_key = adapter_key
+        platform.credential_mode = credential_mode
         platform.version += 1
         for current in platform.destinations:
             desired = requested[current.language]
             current.url, current.enabled = desired.url, desired.enabled
         await _save_platform(session, principal, platform, "publication.platform_updated")
     await _configure_platform_accounts(session, principal, platform, data, refresh_routes=changed)
+    if retired_shared is not None:
+        try:
+            await CredentialVault.from_environment().revoke(
+                session, *retired_shared, actor_id=principal.actor_id
+            )
+        except (CredentialConfigurationError, CredentialUnavailable):
+            raise PlatformAccountUnavailable("Не удалось заменить общий доступ") from None
     return platform

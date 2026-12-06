@@ -203,18 +203,20 @@ def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) ->
                 )
             ]
         )
-    if platform.adapter and any(item.enabled and item.url for item in platform.destinations):
-        rows.append(
-            [
-                dialog.button(
-                    "Задать общий доступ",
-                    "mpaccess",
-                    platform.id,
-                    _COMMON,
-                    version=_version(platform),
-                )
-            ]
-        )
+    if platform.adapter:
+        rows.append([dialog.button("Режим доступа", "mpmode", platform.id)])
+        if platform.credential_mode == "shared":
+            rows.append(
+                [
+                    dialog.button(
+                        "Задать общий доступ",
+                        "mpaccess",
+                        platform.id,
+                        _COMMON,
+                        version=_version(platform),
+                    )
+                ]
+            )
     rows.append([dialog.button("К площадкам", "mplist")])
     text = "\n".join((platform.name, state, adapter))
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
@@ -254,7 +256,7 @@ def _destination_card(
                 ),
             ]
         )
-        if platform.adapter:
+        if platform.adapter and platform.credential_mode == "separate":
             rows.append(
                 [
                     dialog.button(
@@ -310,12 +312,36 @@ def _access_fields(dialog: _Dialog, platform: PlatformView) -> PlatformAdapterVi
     return next((item for item in _adapter_choices(dialog) if item.key == platform.adapter), None)
 
 
+_ACCESS_MODES = ("shared", "separate")
+_ACCESS_LABELS = ("Один доступ для всех языков", "Отдельный доступ для каждого языка")
+
+
+def _access_mode_card(dialog: _Dialog, platform: PlatformView) -> TelegramAnswer:
+    rows = [
+        [
+            dialog.button(
+                ("✓ " if mode == platform.credential_mode else "") + label,
+                "mpsetmode",
+                platform.id,
+                index,
+                version=_version(platform),
+            )
+        ]
+        for index, (mode, label) in enumerate(zip(_ACCESS_MODES, _ACCESS_LABELS, strict=True))
+    ]
+    return dialog.message(
+        f"{platform.name}\n\nВыберите режим доступа. После смены режима настройте доступ заново.",
+        *rows,
+        [dialog.button("К площадке", "mpcard", platform.id)],
+    )
+
+
 async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> TelegramAnswer:
     fields = _access_fields(dialog, platform)
     if fields is None or not fields.fields:
         return _card(dialog, platform, "Сначала подключите подходящий адаптер.")
-    if index == _COMMON and not any(item.enabled and item.url for item in platform.destinations):
-        return _card(dialog, platform, "Включите назначения с адресом.")
+    if (index == _COMMON) != (platform.credential_mode == "shared"):
+        return _card(dialog, platform, "Откройте текущий режим доступа.")
     if index != _COMMON and _destination(platform, _LANGUAGES[index]).url is None:
         return _destination_card(dialog, platform, index, "Сначала задайте адрес аккаунта.")
     await dialog.begin(
@@ -717,7 +743,7 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
         return _card(
             dialog, await _update(dialog, platform, adapter=adapter), "Настройки сохранены."
         )
-    navigation = operation in {"mpcard", "mpdest", "mpadapters"}
+    navigation = operation in {"mpcard", "mpdest", "mpadapters", "mpmode"}
     if not dialog.verifies(action, supplied, "navigation" if navigation else _version(platform)):
         return dialog.stale()
     await dialog.clear()
@@ -725,6 +751,11 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
         return _card(dialog, platform)
     if operation == "mpadapters":
         return _adapter_card(dialog, platform, action.position)
+    if operation == "mpmode":
+        return _access_mode_card(dialog, platform)
+    if operation == "mpsetmode" and 0 <= action.position < len(_ACCESS_MODES):
+        changed = await _update(dialog, platform, credential_mode=_ACCESS_MODES[action.position])
+        return _card(dialog, changed, "Режим доступа сохранён.")
     if operation == "mptoggle":
         return _card(dialog, await _update(dialog, platform, enabled=not platform.enabled))
     if operation == "mprename":

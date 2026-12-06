@@ -373,10 +373,12 @@ async def test_added_platform_dispatches_through_installed_adapter(
                 **payload,
                 "expected_version": platform["version"],
                 "adapter": key,
-                "credentials": {"token": "test-shared-token"},
+                "credential_mode": "separate",
                 "destinations": [
                     {**item, "credentials": {"token": "test-english-token"}}
                     if item["language"] == "en"
+                    else {**item, "credentials": {"token": "test-shared-token"}}
+                    if item["language"] == "ru"
                     else item
                     for item in payload["destinations"]
                 ],

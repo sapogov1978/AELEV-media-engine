@@ -12,7 +12,7 @@ function accessInputs(title, schema) {
       type: field.secret ? "password" : "text", autocomplete: "off",
     });
     fields.set(field.name, { input, label: field.label, required: field.required });
-    panel.append(label(field.required ? `${field.label} (обязательно)` : field.label, input));
+    panel.append(label(field.label, input));
   }
   return { panel, fields };
 }
@@ -75,6 +75,23 @@ function platformForm(platform, adapters, refresh, openRoute) {
   const accounts = Object.keys(languages).map((language) => destinationFields(
     language, platform?.destinations.find((item) => item.language === language), openRoute,
   ));
+  const mode = element("fieldset", undefined, { className: "credential-mode" });
+  mode.append(element("legend", "Доступ к площадке"));
+  for (const [value, title] of [
+    ["shared", "Один доступ для всех языков"],
+    ["separate", "Отдельный доступ для каждого языка"],
+  ]) {
+    const option = element("input", undefined, {
+      type: "radio", name: "credential-mode", value,
+      checked: value === (platform?.credential_mode ?? "shared"),
+    });
+    const group = element("label");
+    group.append(option, title);
+    mode.append(group);
+  }
+  const selectedMode = () => mode.querySelector("input:checked").value;
+  const modeNote = element("p", "После смены режима нужно настроить доступ заново.", { hidden: true });
+  mode.append(modeNote);
 
   function initializeAccess() {
     const schema = adapters.find((adapter) => adapter.key === select.value)?.fields ?? [];
@@ -84,10 +101,16 @@ function platformForm(platform, adapters, refresh, openRoute) {
       account.access.replaceChildren();
       account.fields = new Map();
     }
-    if (!schema.length) return;
-    const shared = accessInputs("Общие данные доступа", schema);
-    commonFields = shared.fields;
-    common.append(shared.panel);
+    mode.hidden = !schema.length;
+    if (mode.hidden) return;
+    modeNote.hidden = selectedMode() === platform?.credential_mode
+      || !platform?.destinations.some((item) => item.credentials_configured);
+    if (selectedMode() === "shared") {
+      const shared = accessInputs("Общие данные доступа", schema);
+      commonFields = shared.fields;
+      common.append(shared.panel);
+      return;
+    }
     for (const account of accounts) {
       const access = accessInputs("Данные доступа для этого назначения", schema);
       account.fields = access.fields;
@@ -96,6 +119,7 @@ function platformForm(platform, adapters, refresh, openRoute) {
   }
 
   select.addEventListener("change", initializeAccess);
+  mode.addEventListener("change", initializeAccess);
   initializeAccess();
   const metadata = element("div", undefined, { className: "fields" });
   metadata.append(label("Название площадки", name), label("Адаптер", select));
@@ -103,11 +127,12 @@ function platformForm(platform, adapters, refresh, openRoute) {
   destinations.append(...accounts.map((account) => account.group));
   const actions = element("div", undefined, { className: "actions" });
   actions.append(submitButton(platform ? "Сохранить площадку" : "Добавить"));
-  node.append(metadata, label("Площадка включена", enabled), common, destinations, actions);
+  node.append(metadata, label("Площадка включена", enabled), mode, common, destinations, actions);
   bindForm(node, async () => {
     const payload = {
       name: name.value.trim(),
       enabled: enabled.checked,
+      credential_mode: mode.hidden ? undefined : selectedMode(),
       credentials: accessValues(commonFields),
       destinations: accounts.map((account) => ({
         language: account.language,

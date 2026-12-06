@@ -80,8 +80,8 @@ details > form { margin-top: 1rem; }
 .chip.active { background: #e4f1e9; color: #235739; }
 
 label { display: flex; flex-direction: column; gap: .3rem; font-size: .92rem; font-weight: 600; }
-label:has(input[type="checkbox"]) { flex-direction: row; align-items: center; gap: .48rem; }
-input:not([type="checkbox"]), select {
+label:has(input:is([type="checkbox"], [type="radio"])) { flex-direction: row; align-items: center; gap: .48rem; }
+input:not([type="checkbox"], [type="radio"]), select {
   width: 100%;
   min-width: 0;
   border: 1px solid #9ba9bc;
@@ -92,13 +92,14 @@ input:not([type="checkbox"]), select {
   font: inherit;
   font-weight: 400;
 }
-input[type="checkbox"] { accent-color: var(--accent); margin: 0; inline-size: 1rem; block-size: 1rem; }
+input:is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); margin: 0; inline-size: 1rem; block-size: 1rem; }
 fieldset { min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: .5rem; padding: .75rem 1rem; }
 legend { padding: 0 .28rem; font-size: .9rem; font-weight: 700; }
 .roles { display: flex; flex-wrap: wrap; gap: .85rem; }
 .access { border: 1px solid var(--line); border-radius: .38rem; padding: .55rem; }
 .access summary { font-size: .87rem; }
 .access label { margin-top: .6rem; }
+.credential-mode label + label { margin-top: .35rem; }
 button {
   border: 1px solid #9ba9bc;
   border-radius: .39rem;

@@ -23,6 +23,7 @@ from aelev_media_engine.db import Base
 from aelev_media_engine.editorial.models import _LANGUAGE_TYPE, Language
 
 DELIVERY_CONTROL_ID = UUID("b6cda75b-fad4-4680-9826-9cc4dce286cf")
+type CredentialMode = Literal["shared", "separate"]
 
 
 class PublicationDeliveryControl(Base):
@@ -45,6 +46,9 @@ class Platform(Base):
     __table_args__ = (
         UniqueConstraint("name", name="uq_publication_platform_name"),
         CheckConstraint("version > 0", name="ck_publication_platform_version"),
+        CheckConstraint(
+            "credential_mode IN ('shared', 'separate')", name="ck_publication_platform_access_mode"
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -52,6 +56,11 @@ class Platform(Base):
     enabled: Mapped[bool]
     version: Mapped[int]
     adapter_key: Mapped[str | None] = mapped_column(String(64))
+    credential_mode: Mapped[CredentialMode] = mapped_column(String(8), server_default="shared")
+    credential_generation: Mapped[int] = mapped_column(server_default="1")
+    shared_credential_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("credentials.id", name="fk_publication_platform_shared_credential")
+    )
     destinations: Mapped[list[Destination]] = relationship(
         lazy="selectin", order_by="Destination.language"
     )
@@ -93,6 +102,7 @@ class PublicationAccountBinding(Base):
     adapter_key: Mapped[str] = mapped_column(String(64))
     destination_url: Mapped[str] = mapped_column(String(2048))
     version: Mapped[int]
+    credential_generation: Mapped[int] = mapped_column(server_default="1")
     options: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
 
 

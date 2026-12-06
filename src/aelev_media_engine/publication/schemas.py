@@ -21,7 +21,7 @@ from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
-from aelev_media_engine.publication.models import ManualDeliveryState
+from aelev_media_engine.publication.models import CredentialMode, ManualDeliveryState
 from aelev_media_engine.sources.schemas import Label, WebURL
 
 
@@ -83,6 +83,9 @@ class PlatformInput(Input):
     adapter: AdapterKey | None = Field(
         default=None, description="Ключ из GET /api/v1/channels/adapters."
     )
+    credential_mode: CredentialMode | None = Field(
+        default=None, description="Общий доступ `shared` или отдельный `separate`."
+    )
     credentials: AccountCredentials | None = Field(
         default=None, repr=False, description="Общий доступ для активных языковых назначений."
     )
@@ -134,6 +137,7 @@ class PlatformView(BaseModel):
     enabled: bool
     version: int
     adapter: str | None = None
+    credential_mode: CredentialMode = "shared"
     destinations: list[DestinationView]
 
 
