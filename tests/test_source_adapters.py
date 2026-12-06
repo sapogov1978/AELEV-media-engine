@@ -13,8 +13,6 @@ from aelev_media_engine.source_adapters.contracts import (
 )
 from aelev_media_engine.source_adapters.feeds.source import read_feed
 from aelev_media_engine.source_adapters.github.source import (
-    API_ORIGIN,
-    GitHubAdapter,
     GitHubSource,
     GitHubWebReader,
     github_changelog_push,
@@ -29,7 +27,6 @@ from aelev_media_engine.source_adapters.telegram.source import (
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
-REPO = f"{API_ORIGIN}/repos/example/project"
 BRANCH_PAGE = "https://github.com/example/project/tree/refs/heads/release/stable"
 RAW_REPO = "https://raw.githubusercontent.com/example/project"
 FEED_URL = "https://publisher.example/feed"
@@ -48,20 +45,6 @@ class Responses:
     ) -> AdapterResponse:
         self.requests.append((url, dict(headers), max_bytes))
         return next(self._responses)
-
-
-def _json(value: object, url: str, *, headers: Mapping[str, str] | None = None) -> AdapterResponse:
-    return AdapterResponse(200, headers or {}, json.dumps(value).encode(), url)
-
-
-def _repo(*, private: bool = False, owner: str = "example") -> dict[str, object]:
-    return {
-        "id": 15,
-        "name": "project",
-        "owner": {"login": owner},
-        "private": private,
-        "default_branch": "release/stable",
-    }
 
 
 def _head(sha: str, *, public: bool = True, repository_id: int = 15) -> AdapterResponse:
@@ -83,43 +66,6 @@ def _head(sha: str, *, public: bool = True, repository_id: int = 15) -> AdapterR
 
 def _file(document: str, sha: str, *, path: str = SOURCE.path) -> AdapterResponse:
     return AdapterResponse(200, {}, document.encode(), f"{RAW_REPO}/{sha}/{path}")
-
-
-async def test_github_discovery_uses_bounded_public_pagination() -> None:
-    endpoint = f"{API_ORIGIN}/users/example/repos"
-    numbered_endpoint = f"{API_ORIGIN}/user/583231/repos"
-    response = _json(
-        [_repo(), _repo(private=True), _repo(owner="another-user")],
-        endpoint,
-        headers={
-            "Link": (
-                f'<{numbered_endpoint}?type=owner&per_page=100&page=2>; rel="next", '
-                f'<{numbered_endpoint}?type=owner&per_page=100&page=2>; rel="last"'
-            )
-        },
-    )
-    fetch = Responses(response)
-    page = await GitHubAdapter(fetch).discover("example")
-
-    assert page.next_page == 2
-    assert [(item.repository_id, item.url, item.default_branch) for item in page.candidates] == [
-        (15, "https://github.com/example/project", "release/stable")
-    ]
-    url, headers, byte_limit = fetch.requests[0]
-    assert url == endpoint + "?type=owner&per_page=100&page=1"
-    assert headers == {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2026-03-10",
-    }
-    assert byte_limit < 3_000_000
-
-
-async def test_github_discovery_rejects_unrelated_next_page() -> None:
-    endpoint = f"{API_ORIGIN}/users/example/repos"
-    fetch = Responses(_json([], endpoint, headers={"Link": f'<{REPO}?page=2>; rel="next"'}))
-    with pytest.raises(SourceAdapterError, match="следующей страницы"):
-        await GitHubAdapter(fetch).discover("example")
-    assert len(fetch.requests) == 1
 
 
 async def test_github_uses_immutable_snapshot_and_preserves_unchanged_entries() -> None:

@@ -26,7 +26,6 @@ from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
-from aelev_media_engine.source_adapters.github.budget import GitHubBudgetState
 from aelev_media_engine.source_adapters.runtime import RepositoryLocation, source_adapters
 from aelev_media_engine.sources import api as source_api
 from aelev_media_engine.sources.models import SourceHistory
@@ -43,6 +42,7 @@ from aelev_media_engine.sources.service import (
     SOURCE_CREDENTIAL_OPERATION,
     get_source,
     read_source_revisions,
+    register_source,
     revoke_source_access,
     update_source,
 )
@@ -641,7 +641,7 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
 
 
 @pytest.mark.postgres
-async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
+async def test_confirm_existing_repository_and_poll_public_changelog_by_immutable_sha(
     source_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     database_sessions: async_sessionmaker[AsyncSession],
@@ -671,9 +671,10 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         headers: Mapping[str, str],
         max_body_bytes: int,
         before_request: Callable[[], Awaitable[None]] | None = None,
-        adapter_headers: tuple[str, ...] = (),
+        **_: object,
     ) -> ExternalResponse:
         assert operation.provider == "github" and operation.operation == "read"
+        assert before_request is None
         calls.append(endpoint)
         address = urlsplit(endpoint)
         if limited:
@@ -684,21 +685,8 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
                 url=endpoint,
                 content_type=None,
             )
-        if address.path == "/users/AELEV/repos":
-            assert allowed_origins == ("https://api.github.com",)
-            assert "application/json" in allowed_content_types
-            assert headers["Accept"] == "application/vnd.github+json"
-            assert "X-GitHub-Api-Version" in adapter_headers and before_request is not None
-            await before_request()
-            body = json.dumps(
-                [
-                    repository,
-                    {**repository, "id": 107, "private": True, "visibility": "private"},
-                ]
-            ).encode()
-            media = "application/json"
-        elif address.hostname == "github.com":
-            assert allowed_origins == ("https://github.com",) and before_request is None
+        if address.hostname == "github.com":
+            assert allowed_origins == ("https://github.com",)
             assert headers["Accept"] == "text/html"
             assert address.path in {"/AELEV/Example", "/AELEV/Example/tree/refs/heads/main"}
             if revoke_during_read:
@@ -722,11 +710,12 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
             media = "text/html"
         else:
             assert allowed_origins == ("https://raw.githubusercontent.com",)
-            assert before_request is None and headers["Accept"] == "text/plain"
+            assert headers["Accept"] == "text/plain"
             assert address.path == f"/AELEV/Example/{head}/CHANGELOG.md" and not address.query
             body = changelog.encode()
             media = "text/plain"
         assert len(body) <= max_body_bytes
+        assert allowed_content_types == (media,)
         return ExternalResponse(
             status_code=200,
             headers={"content-type": media},
@@ -737,12 +726,19 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
 
     monkeypatch.setattr(source_sync, "request_external", transport)
     headers = await _editor(source_client)
-    candidates, next_page = await source_sync.discover_repositories(
-        database_sessions, "AELEV", adapter="github"
-    )
-    (candidate,) = candidates
-    assert candidate.status == "candidate" and candidate.external_id == "106" and next_page is None
-    source_id = str(candidate.id)
+    async with database_sessions.begin() as session:
+        existing = await register_source(
+            session,
+            SourceDraft(
+                adapter="github",
+                external_id="106",
+                display_name="AELEV/Example",
+                url="https://github.com/AELEV/Example/blob/main/CHANGELOG.md",
+                kind=SourceKind.DEVELOPMENT,
+            ),
+        )
+        assert existing.status == "candidate"
+        source_id = str(existing.id)
     source_url = f"{INTERNAL_API}/{source_id}"
     assert (await source_client.get(source_url)).json()["enabled"] is False
     waiting = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
@@ -828,8 +824,6 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         assert job is not None
         assert job.available_at >= limited_at + timedelta(seconds=60)
         job.available_at = datetime.now(UTC)
-        budget = await session.get(GitHubBudgetState, 1)
-        assert budget is not None and budget.blocked_until is None
 
     recovered = await source_client.post(
         "/internal/tick", headers=tick_headers(uuid4(), int(time()))

@@ -16,7 +16,7 @@
 
 Перед регулярным импортом редактор подтверждает источник. Адаптер проверяет публичное чтение, определяет ветку и путь ченджлога. Снимок и ссылка на запись используют полный SHA GitHub. [Реестр источников](source-registry.md)
 
-Опрос публичного файла поддерживает GitHub Contents API, а при использовании GitHub App достаточно разрешения чтения содержимого. Приложение проверяет подпись из заголовка `X-Hub-Signature-256` по исходному телу запроса. [GitHub Contents API](https://docs.github.com/en/rest/repos/contents#get-repository-content), [проверка webhook GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
+Опрос открывает публичную страницу ветки и получает исходный файл по SHA. Приложение проверяет подпись вебхука из заголовка `X-Hub-Signature-256` по исходному телу запроса. [Чтение GitHub](source-adapters.md#github), [проверка webhook GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
 
 Контроль охватывал записи с датой, без даты и с совпадающими датами. Тесты также проверяют выпуск из готового источника во время первого импорта другого и объединение события из вебхука и опроса. [Тест очереди разработки](../tests/test_development_release.py), [тест событий GitHub](../tests/test_source_provider_flow.py)
 

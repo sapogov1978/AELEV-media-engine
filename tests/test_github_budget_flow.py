@@ -15,18 +15,14 @@ from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalResponse
-from aelev_media_engine.source_adapters.contracts import SourceRateLimited
-from aelev_media_engine.source_adapters.github.budget import (
-    MAX_PUBLIC_GITHUB_REQUESTS_PER_HOUR,
-    GitHubRequestBudget,
-)
+from aelev_media_engine.source_adapters.github.legacy_budget import LegacyGitHubBudget
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.sources.service import get_source
 from aelev_media_engine.worker import run_batch
 
 
 @pytest.mark.postgres
-async def test_public_source_registration_and_poll_run_during_github_api_limit(
+async def test_public_source_registration_and_poll_work_with_legacy_budget_row(
     source_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -42,15 +38,13 @@ async def test_public_source_registration_and_poll_run_during_github_api_limit(
         **_options: object,
     ) -> ExternalResponse:
         assert scope.provider == "github"
-        if before_request is not None:
-            await before_request()
+        assert before_request is None
         calls.append(endpoint)
         address = urlsplit(endpoint)
         if address.hostname == "raw.githubusercontent.com":
-            assert before_request is None
             changelog = b"# Changelog\n\n## 2026-12-01\n\nInitial release\n"
             return ExternalResponse(200, "text/plain", {}, changelog, endpoint)
-        assert address.hostname == "github.com" and before_request is None
+        assert address.hostname == "github.com"
         _, owner, name, *branch = address.path.split("/")
         page = github_repository_html(
             120 if name == "existing" else 121,
@@ -75,11 +69,10 @@ async def test_public_source_registration_and_poll_run_during_github_api_limit(
     )
     assert enabled.status_code == 200, enabled.text
 
-    budget = GitHubRequestBudget(database_sessions)
-    for _ in range(MAX_PUBLIC_GITHUB_REQUESTS_PER_HOUR):
-        await budget.reserve()
-    pause = utc_now() + timedelta(hours=1)
-    await budget.defer_until(pause)
+    now = utc_now()
+    pause = now + timedelta(hours=1)
+    async with database_sessions.begin() as session:
+        session.add(LegacyGitHubBudget(id=1, attempt_times=[now] * 30, blocked_until=pause))
 
     added = await source_client.post(
         INTERNAL_API, headers=headers, json={"url": "https://github.com/aelev/new-repository"}
@@ -89,9 +82,6 @@ async def test_public_source_registration_and_poll_run_during_github_api_limit(
     listed = (await source_client.get(INTERNAL_API)).json()
     assert {item["id"] for item in listed} == {source_id, added.json()["id"]}
 
-    with pytest.raises(SourceRateLimited) as discovery:
-        await source_sync.discover_repositories(database_sessions, "aelev", adapter="github")
-    assert discovery.value.retry_at == pause
     result = await run_batch(
         database_sessions, JOB_HANDLERS, max_jobs=1, schedule_due=enqueue_due_polls
     )
@@ -107,3 +97,6 @@ async def test_public_source_registration_and_poll_run_during_github_api_limit(
     async with database_sessions() as session:
         source = await get_source(session, UUID(source_id))
         assert source.cursor == sha and source.initial_completed_at is not None
+        budget = await session.get(LegacyGitHubBudget, 1)
+        assert budget is not None and budget.blocked_until == pause
+        assert budget.attempt_times == [now] * 30

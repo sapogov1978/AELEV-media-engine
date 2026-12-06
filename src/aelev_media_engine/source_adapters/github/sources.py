@@ -1,31 +1,15 @@
 import re
-from collections.abc import Mapping
-from datetime import timedelta
 from urllib.parse import quote, unquote, urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.security.access import Action, Principal, authorize
-from aelev_media_engine.source_adapters.contracts import (
-    AdapterResponse,
-    SourceAdapterError,
-    SourceBatch,
-    SourceRateLimited,
-)
-from aelev_media_engine.source_adapters.github.budget import GitHubRequestBudget
+from aelev_media_engine.source_adapters.contracts import SourceAdapterError, SourceBatch
 from aelev_media_engine.source_adapters.github.source import (
-    API_HEADERS,
-    API_ORIGIN,
     RAW_ORIGIN,
     WEB_ORIGIN,
-    GitHubAdapter,
-    GitHubCandidate,
     GitHubSource,
     GitHubWebReader,
-    github_rate_limited,
     github_repository_address,
-    github_reset_at,
-    github_retry_at,
 )
 from aelev_media_engine.source_adapters.runtime import (
     SourceAdapter,
@@ -34,43 +18,9 @@ from aelev_media_engine.source_adapters.runtime import (
 )
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceDraft, SourceKind
-from aelev_media_engine.sources.service import register_source
 
-GITHUB_CONTENT_TYPES = ("application/json", "application/vnd.github+json")
 DEFAULT_CHANGELOG = "CHANGELOG.md"
-_GITHUB_RATE_LIMIT_FALLBACK = timedelta(minutes=1)
 _COMMIT = re.compile(r"[0-9a-f]{40}")
-
-
-def _github_discovery_adapter(
-    sessions: async_sessionmaker[AsyncSession], account: str, transport: SourceTransport
-) -> GitHubAdapter:
-    budget = GitHubRequestBudget(sessions)
-    fetch = transport.fetch_for(
-        "github",
-        account,
-        API_ORIGIN,
-        GITHUB_CONTENT_TYPES,
-        before_request=budget.reserve,
-        adapter_headers=tuple(name for name in API_HEADERS if name.lower().startswith("x-")),
-    )
-
-    async def read(url: str, *, headers: Mapping[str, str], max_bytes: int) -> AdapterResponse:
-        result = await fetch(url, headers=headers, max_bytes=max_bytes)
-        now = transport.clock()
-        if github_rate_limited(result):
-            retry_at = github_retry_at(result, now=now)
-            if retry_at is None or retry_at <= now:
-                retry_at = now + _GITHUB_RATE_LIMIT_FALLBACK
-            await budget.defer_until(retry_at)
-            raise SourceRateLimited(retry_at)
-        if 200 <= result.status_code < 300 and result.header("x-ratelimit-remaining") == "0":
-            reset_at = github_reset_at(result)
-            if reset_at is not None and reset_at > now:
-                await budget.defer_until(reset_at)
-        return result
-
-    return GitHubAdapter(read)
 
 
 def _github_web_reader(account: str, transport: SourceTransport) -> GitHubWebReader:
@@ -130,25 +80,6 @@ def _github_evidence_matches(source: Source, snapshot: dict[str, object], link: 
     )
 
 
-async def discover_github_sources(
-    sessions: async_sessionmaker[AsyncSession],
-    account: str,
-    *,
-    transport: SourceTransport,
-    path: str = DEFAULT_CHANGELOG,
-    page: int = 1,
-    principal: Principal | None = None,
-) -> tuple[list[Source], int | None]:
-    if principal is not None:
-        authorize(principal, Action.MANAGE_SOURCES)
-    adapter = _github_discovery_adapter(sessions, account, transport)
-    found = await adapter.discover(account, page=page)
-    drafts = [_development_draft(candidate, path) for candidate in found.candidates]
-    async with sessions.begin() as session:
-        sources = [await register_source(session, draft, principal=principal) for draft in drafts]
-    return sources, found.next_page
-
-
 async def resolve_github_source(
     owner: str,
     repository: str,
@@ -157,25 +88,22 @@ async def resolve_github_source(
     transport: SourceTransport,
 ) -> SourceDraft:
     reader = _github_web_reader(owner, transport)
-    candidate, sha = await reader.repository(owner, repository)
-    draft = _development_draft(candidate, DEFAULT_CHANGELOG)
-    await reader.verify_changelog(github_changelog(draft.url, draft.external_id), sha)
-    return draft
-
-
-def _development_draft(candidate: GitHubCandidate, path: str) -> SourceDraft:
+    current, sha = await reader.repository(owner, repository)
     config = GitHubSource(
-        candidate.owner,
-        candidate.repository,
-        candidate.default_branch,
-        path,
-        candidate.repository_id,
+        current.owner,
+        current.repository,
+        current.default_branch,
+        DEFAULT_CHANGELOG,
+        current.repository_id,
     )
+    await reader.verify_changelog(config, sha)
+    branch = quote(config.branch, safe="")
+    path = quote(config.path, safe="/")
     return SourceDraft(
         adapter="github",
-        external_id=str(candidate.repository_id),
+        external_id=str(current.repository_id),
         display_name=f"{config.owner}/{config.repository}",
-        url=f"{candidate.url}/blob/{quote(config.branch, safe='')}/{quote(config.path, safe='/')}",
+        url=f"{current.url}/blob/{branch}/{path}",
         kind=SourceKind.DEVELOPMENT,
     )
 
@@ -206,7 +134,6 @@ SOURCE_ADAPTER = SourceAdapter(
     verify_evidence=_github_evidence_matches,
     find_repository=_find_repository,
     resolve_repository=resolve_github_source,
-    discover_repositories=discover_github_sources,
     repository_url=_repository_url,
     public_development_address=_public_development_address,
     repository_prefix=_repository_prefix,
