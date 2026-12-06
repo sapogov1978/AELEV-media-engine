@@ -1,15 +1,19 @@
+import re
 from datetime import timedelta
 from typing import Annotated, Literal, Self
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic.json_schema import SkipJsonSchema
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body
 from aelev_media_engine.editorial_bot.linking import (
     InvitationResponse,
+    find_verified_telegram_request,
     issue_telegram_invitation,
     notify_telegram_access,
     take_telegram_access_request,
@@ -25,6 +29,7 @@ from aelev_media_engine.security.api import (
     LoginName,
     Password,
     Roles,
+    TelegramUsername,
     _actor_response,
     _rate_limit,
     _read_json,
@@ -49,19 +54,33 @@ _EMAIL_INVITATION_LIFETIME = timedelta(hours=24)
 class AccountInvitation(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    login: LoginName
+    login: LoginName | None = None
     email: Email | None = None
+    telegram_username: TelegramUsername | None = None
     roles: Roles
-    channel: Literal["email", "telegram"]
-    telegram_request_id: UUID | None = None
+    # Older clients can finish invitations from a page that was already open.
+    channel: SkipJsonSchema[Literal["email", "telegram"] | None] = None
+    telegram_request_id: SkipJsonSchema[UUID | None] = None
+
+    @property
+    def email_requested(self) -> bool:
+        return self.email is not None and (
+            self.channel != "telegram" or self.telegram_username is not None
+        )
+
+    @property
+    def telegram_requested(self) -> bool:
+        return self.telegram_username is not None or (
+            self.channel == "telegram" and self.telegram_request_id is not None
+        )
 
     @model_validator(mode="after")
     def require_recipient(self) -> Self:
-        if self.channel == "email" and self.email is None:
-            raise ValueError("Укажите email для доступа к веб-панели")
-        if self.channel == "email" and self.telegram_request_id is not None:
+        if not self.email_requested and not self.telegram_requested:
+            raise ValueError("Укажите email или имя пользователя Telegram")
+        if not self.telegram_requested and self.telegram_request_id is not None:
             raise ValueError("Запрос Telegram относится к приглашению в бот")
-        if self.channel == "telegram" and not self.roles & {Role.EDITOR, Role.ADMINISTRATOR}:
+        if self.telegram_requested and not self.roles & {Role.EDITOR, Role.ADMINISTRATOR}:
             raise ValueError("Для бота нужна роль редактора или администратора")
         return self
 
@@ -71,6 +90,20 @@ class AccountInvitationResult(BaseModel):
     email_accepted: bool | None = None
     telegram: InvitationResponse | None = None
     telegram_accepted: bool | None = None
+    email_error: str | None = None
+    telegram_error: str | None = None
+
+
+async def _invitation_login(session: AsyncSession, data: AccountInvitation) -> str:
+    if data.login is not None:
+        return data.login
+    contact = data.telegram_username or (data.email or "").partition("@")[0]
+    base = re.sub(r"[^a-z0-9._-]", "-", contact).lstrip("._-")[:64]
+    if len(base) < 3:
+        base = "user"
+    if await session.scalar(select(Actor.id).where(Actor.login == base)) is None:
+        return base
+    return f"{base[:55]}-{uuid4().hex[:8]}"
 
 
 class ProfileResponse(BaseModel):
@@ -78,6 +111,7 @@ class ProfileResponse(BaseModel):
     email: str | None
     roles: list[Role]
     telegram_user_id: str | None
+    telegram_username: str | None
 
 
 def _profile_response(account: Actor, roles: frozenset[Role]) -> ProfileResponse:
@@ -86,6 +120,7 @@ def _profile_response(account: Actor, roles: frozenset[Role]) -> ProfileResponse
         email=account.email,
         roles=sorted(roles),
         telegram_user_id=str(account.telegram_user_id) if account.telegram_user_id else None,
+        telegram_username=account.telegram_username,
     )
 
 
@@ -118,10 +153,23 @@ def build_accounts_router(
         data = await _read_json(request, AccountInvitation)
         telegram = None
         telegram_id = None
+        request_id = data.telegram_request_id if data.telegram_username is None else None
+        bot_available = bot.bot_username is not None and bot.webhook_secret is not None
         async with sessions() as probe:
-            await _require_administrator(probe, request, bearer, now=utc_now(), mutation=True)
-        mailer = InvitationMailer.configured() if data.channel == "email" else None
-        if data.telegram_request_id is not None and bot_token is None:
+            now = utc_now()
+            await _require_administrator(probe, request, bearer, now=now, mutation=True)
+            if data.telegram_username is not None and bot_available and bot_token is not None:
+                request_id = await find_verified_telegram_request(
+                    probe, data.telegram_username, bot_token, now=now
+                )
+        mailer = None
+        email_error = None
+        if data.email_requested:
+            try:
+                mailer = InvitationMailer.configured()
+            except HTTPException as error:
+                email_error = str(error.detail)
+        if request_id is not None and not (bot_available and bot_token is not None):
             raise HTTPException(503, "Отправка сообщений бота редакции ещё не настроена")
         try:
             async with sessions.begin() as session:
@@ -130,22 +178,33 @@ def build_accounts_router(
                 admin = await _require_administrator(
                     session, request, bearer, now=now, mutation=True
                 )
+                if (
+                    data.telegram_username
+                    and await session.scalar(
+                        select(Actor.id)
+                        .where(Actor.enabled, Actor.telegram_username == data.telegram_username)
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    raise HTTPException(409, "Пользователь с этим именем Telegram уже добавлен")
                 code, marker = password_setup_code(now, lifetime=_EMAIL_INVITATION_LIFETIME)
-                if data.telegram_request_id is not None:
+                if request_id is not None:
                     telegram_id = await take_telegram_access_request(
-                        session, data.telegram_request_id, now=now
+                        session, request_id, now=now, username=data.telegram_username
                     )
                 actor = await create_actor_account(
                     session,
                     admin,
-                    login=data.login,
+                    login=await _invitation_login(session, data),
                     email=data.email,
+                    telegram_username=data.telegram_username,
                     hashed_password=marker if mailer else "",
                     telegram_user_id=telegram_id,
                     roles=data.roles,
                     now=now,
                 )
-                if data.channel == "telegram" and telegram_id is None:
+                if data.telegram_requested and bot_available and telegram_id is None:
                     telegram = await issue_telegram_invitation(
                         session, admin, actor.actor_id, bot, now=now
                     )
@@ -163,8 +222,14 @@ def build_accounts_router(
         return AccountInvitationResult(
             actor=actor,
             email_accepted=accepted,
+            email_error=email_error,
             telegram=telegram,
             telegram_accepted=telegram_accepted,
+            telegram_error=(
+                "Бот редакции ещё не настроен."
+                if data.telegram_requested and not bot_available
+                else None
+            ),
         )
 
     @router.post("/actors/{actor_id}/email-invitation", summary="Повторно пригласить по email")

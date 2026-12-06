@@ -221,7 +221,14 @@ async def _handle_private_update(
     text = message.get("text")
     token = invitation_token(text) if forwarded is None else None
     if token is not None:
-        status = await accept_invitation(session, contact.user_id, token, now=now)
+        sender = message.get("from")
+        status = await accept_invitation(
+            session,
+            contact.user_id,
+            token,
+            now=now,
+            sender_username=sender.get("username") if isinstance(sender, dict) else None,
+        )
         linked = await _linked_operator(session, contact.user_id)
         if linked is None:
             return _reply(contact.user_id, status)

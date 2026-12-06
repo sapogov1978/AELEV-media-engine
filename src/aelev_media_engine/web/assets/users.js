@@ -1,5 +1,5 @@
 import {
-  action, api, bindForm, button, chip, element, externalLink, form, label, records, showStatus, submitButton,
+  api, bindForm, button, chip, element, externalLink, form, label, records, showStatus, submitButton,
 } from "./ui.js";
 
 const roleLabels = {
@@ -41,12 +41,9 @@ function showInvitation(actor, invitation) {
   if (address.protocol !== "https:" || address.hostname !== "t.me") {
     throw new Error("Не удалось получить ссылку Telegram.");
   }
-  const link = externalLink(address.href);
-  link.textContent = "Открыть ссылку приглашения";
   panel.replaceChildren(
-    element("h2", `Приглашение для ${actor.login}`),
+    element("h2", `Приглашение для ${actor.telegram_username ? "@" + actor.telegram_username : actor.login}`),
     element("p", "Передайте ссылку пользователю лично."),
-    link,
     element("p", `Действует до ${new Date(invitation.expires_at).toLocaleString("ru")}`),
     button("Скопировать ссылку", async () => {
       await navigator.clipboard.writeText(address.href);
@@ -54,22 +51,27 @@ function showInvitation(actor, invitation) {
     }),
     button("Скрыть ссылку", clearInvitation),
   );
+  if (actor.telegram_username) {
+    const chat = new URL(`https://t.me/${encodeURIComponent(actor.telegram_username)}`);
+    chat.searchParams.set("text", `Приглашение в AELEV Media Engine\n${address.href}`);
+    const link = externalLink(chat.href);
+    link.textContent = `Открыть чат с @${actor.telegram_username}`;
+    panel.insertBefore(link, panel.querySelector("button"));
+  }
   panel.hidden = false;
   panel.scrollIntoView({ block: "nearest" });
 }
 
-function showEmailResult(accepted) {
-  showStatus(accepted
+function emailResult(accepted) {
+  return accepted
     ? "Почтовый сервис принял приглашение."
-    : "Почтовый сервис не подтвердил отправку. Повторите отправку из карточки пользователя.",
-  !accepted);
+    : "Почтовый сервис не подтвердил отправку. Повторите отправку из карточки пользователя.";
 }
 
-function showTelegramResult(accepted) {
-  showStatus(accepted
+function telegramResult(accepted) {
+  return accepted
     ? "Telegram принял уведомление о доступе."
-    : "Telegram не подтвердил отправку. Уведомление можно отправить из карточки пользователя.",
-  !accepted);
+    : "Telegram не подтвердил отправку. Уведомление можно отправить из карточки пользователя.";
 }
 
 function actorCard(actor) {
@@ -92,10 +94,16 @@ function actorCard(actor) {
   const email = element("input", undefined, {
     name: "email", type: "email", value: actor.email || "", maxLength: 254,
   });
+  const telegramUsername = element("input", undefined, {
+    name: "telegram_username", value: actor.telegram_username ? `@${actor.telegram_username}` : "",
+    maxLength: 33, pattern: "@?[A-Za-z0-9_]{1,32}", readOnly: actor.telegram_user_id !== null,
+    placeholder: "@username",
+  });
   editor.append(
     roleInputs(actor.roles),
     label("Учётная запись включена", enabled),
     label("Email", email),
+    label("Имя пользователя Telegram", telegramUsername),
     label("Новый пароль", password),
   );
   const buttons = element("div", undefined, { className: "actions" });
@@ -104,7 +112,7 @@ function actorCard(actor) {
   if (actor.enabled && actor.password_pending && actor.email) {
     buttons.append(button("Пригласить в веб-панель", async () => {
       const invitation = await api(`${path}/email-invitation`, "POST");
-      showEmailResult(invitation.email_accepted);
+      showStatus(emailResult(invitation.email_accepted), !invitation.email_accepted);
     }));
   }
 
@@ -114,7 +122,7 @@ function actorCard(actor) {
         const result = await api(
           `/telegram/accounts/${encodeURIComponent(actor.actor_id)}/notification`, "POST",
         );
-        showTelegramResult(result.accepted);
+        showStatus(telegramResult(result.accepted), !result.accepted);
       }));
     }
     buttons.append(button("Отвязать Telegram", async () => {
@@ -140,6 +148,7 @@ function actorCard(actor) {
   bindForm(editor, async (node) => {
     const fields = new FormData(node);
     const changes = { roles: selectedRoles(fields), enabled: enabled.checked, email: email.value.trim() || null };
+    if (!telegramUsername.readOnly) changes.telegram_username = telegramUsername.value.trim() || null;
     if (password.value) changes.password = password.value;
     await api(path, "PATCH", changes);
     password.value = "";
@@ -158,52 +167,34 @@ async function refresh() {
 
 export async function mountUsers() {
   const add = document.querySelector("#add-actor");
-  const channel = add.elements.channel;
-  const candidates = document.querySelector("#telegram-candidates");
-  const selector = add.elements.telegram_request_id;
-  async function loadRequests() {
-    const pending = await api("/telegram/access-requests");
-    selector.replaceChildren(
-      element("option", "Создать ссылку, если пользователь ещё не открыл бот", { value: "" }),
-      ...pending.map((item) => element("option",
-        item.username ? `${item.display_name} (@${item.username})` : item.display_name,
-        { value: item.id })),
-    );
-  }
-  const refreshRequests = document.querySelector("#refresh-telegram-candidates");
-  refreshRequests.addEventListener("click", () => void action(refreshRequests, loadRequests));
-  channel.addEventListener("change", () => {
-    add.elements.email.required = channel.value === "email";
-    candidates.hidden = channel.value === "email";
-    if (!candidates.hidden) void action(refreshRequests, loadRequests);
-  });
   bindForm(add, async (node) => {
     const fields = new FormData(node);
+    const email = String(fields.get("email")).trim() || null;
+    const username = String(fields.get("telegram_username")).trim() || null;
+    if (!email && !username) throw new Error("Укажите email или имя пользователя Telegram.");
     const roles = selectedRoles(fields);
-    if (channel.value === "telegram" && !roles.some((role) => role === "editor" || role === "administrator")) {
+    if (username && !roles.some((role) => role === "editor" || role === "administrator")) {
       throw new Error("Для бота выберите роль редактора или администратора.");
     }
     const result = await api("/auth/actors/invitations", "POST", {
-      login: String(fields.get("login")).trim(),
-      email: String(fields.get("email")).trim() || null,
+      email,
+      telegram_username: username,
       roles,
-      channel: channel.value,
-      ...(channel.value === "telegram" && selector.value
-        ? { telegram_request_id: selector.value } : {}),
     });
     node.reset();
-    node.elements.email.required = true;
-    candidates.hidden = true;
     clearInvitation();
     await refresh();
+    const notices = ["Пользователь добавлен."];
+    if (result.email_error) notices.push(result.email_error);
+    if (result.telegram_error) notices.push(result.telegram_error);
+    if (result.email_accepted !== null) notices.push(emailResult(result.email_accepted));
+    if (result.telegram_accepted !== null) notices.push(telegramResult(result.telegram_accepted));
     if (result.telegram) {
       showInvitation(result.actor, result.telegram);
-      showStatus("Пользователь добавлен. Передайте ему ссылку на бот.");
-    } else if (result.telegram_accepted !== null) {
-      showTelegramResult(result.telegram_accepted);
-    } else {
-      showEmailResult(result.email_accepted);
+      notices.push("Передайте приглашение в личном чате Telegram.");
     }
+    showStatus(notices.join(" "), Boolean(result.email_error || result.telegram_error)
+      || result.email_accepted === false || result.telegram_accepted === false);
   });
   await refresh();
 }

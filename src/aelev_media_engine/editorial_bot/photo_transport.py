@@ -243,6 +243,24 @@ async def send_private_notice(
     _preview_message_id(result, chat_id, has_photo=False)
 
 
+async def read_private_chat_username(token: SecretStr, chat_id: int) -> str | None:
+    _require_private_chat(chat_id)
+    result = _json_result(
+        await _exchange(
+            token, method="POST", path="/getChat", content=json.dumps({"chat_id": chat_id}).encode()
+        )
+    )
+    if (
+        not isinstance(result, dict)
+        or type(result.get("id")) is not int
+        or result.get("id") != chat_id
+        or result.get("type") != "private"
+    ):
+        raise EditorialBotTransportError("Telegram не подтвердил личный чат")
+    username = result.get("username")
+    return username if isinstance(username, str) else None
+
+
 async def acknowledge_callback(token: SecretStr, callback_query_id: str) -> None:
     result = _json_result(
         await _exchange(

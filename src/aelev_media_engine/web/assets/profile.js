@@ -16,7 +16,9 @@ export async function mountProfile() {
     telegram.replaceChildren(element("h2", "Telegram"));
     if (profile.telegram_user_id !== null) {
       telegram.append(
-        element("p", `Подключён · ID ${profile.telegram_user_id}`),
+        element("p", profile.telegram_username
+          ? `Подключён · @${profile.telegram_username}`
+          : `Подключён · ID ${profile.telegram_user_id}`),
         button("Отвязать Telegram", async () => {
           if (!window.confirm("Отвязать Telegram от вашей учётной записи?")) return;
           await api("/telegram/profile", "DELETE");

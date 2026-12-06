@@ -1,3 +1,4 @@
+import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -88,6 +89,26 @@ _ROLE_REPLACEMENT = (
 type LoginName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")]
 type Password = Annotated[SecretStr, Field(min_length=12, max_length=256)]
 type TelegramID = Annotated[int, Field(gt=0, le=MAX_TELEGRAM_USER_ID)]
+
+
+def normalize_telegram_username(value: object) -> str | None:
+    if isinstance(value, str):
+        name = value.strip().removeprefix("@")
+        if re.fullmatch(r"[A-Za-z0-9_]{1,32}", name):
+            return name.lower()
+    return None
+
+
+def _validate_telegram_username(value: str) -> str:
+    name = normalize_telegram_username(value)
+    if name is None:
+        raise ValueError("Укажите имя пользователя Telegram в формате @username")
+    return name
+
+
+type TelegramUsername = Annotated[
+    str, StringConstraints(max_length=33), AfterValidator(_validate_telegram_username)
+]
 type Email = Annotated[str, StringConstraints(max_length=254), AfterValidator(normalize_email)]
 type Roles = Annotated[frozenset[Role], Field(min_length=1, description=_ROLE_CHOICES)]
 BearerCredentials = Annotated[
@@ -134,6 +155,7 @@ class ActorUpdateRequest(BaseModel):
     enabled: bool | SkipJsonSchema[None] = None
     telegram_user_id: TelegramID | None = None
     email: Email | None = None
+    telegram_username: TelegramUsername | None = None
 
     @model_validator(mode="after")
     def validate_patch(self) -> Self:
@@ -152,6 +174,7 @@ class ActorResponse(BaseModel):
     roles: list[Role]
     enabled: bool
     email: str | None = None
+    telegram_username: str | None = None
     password_pending: bool = False
 
 
@@ -245,6 +268,7 @@ def _actor_response(principal: Principal, *, account: Actor) -> ActorResponse:
         roles=sorted(principal.roles),
         enabled=account.enabled,
         email=account.email,
+        telegram_username=account.telegram_username,
         password_pending=password_pending(account.password_hash),
     )
 
@@ -259,6 +283,7 @@ async def _create_actor(
     created_by: UUID | None,
     now: datetime,
     email: str | None = None,
+    telegram_username: str | None = None,
 ) -> ActorResponse:
     actor_id = uuid4()
     account = Actor(
@@ -267,6 +292,7 @@ async def _create_actor(
         email=email,
         password_hash=hashed_password,
         telegram_user_id=telegram_user_id,
+        telegram_username=telegram_username,
         enabled=True,
         created_at=now,
     )
@@ -322,6 +348,7 @@ async def create_actor_account(
     roles: frozenset[Role],
     telegram_user_id: int | None = None,
     email: str | None = None,
+    telegram_username: str | None = None,
     now: datetime,
 ) -> ActorResponse:
     authorize(principal, Action.MANAGE_ACTORS)
@@ -334,6 +361,7 @@ async def create_actor_account(
         created_by=principal.actor_id,
         now=now,
         email=email,
+        telegram_username=telegram_username,
     )
 
 
@@ -377,8 +405,15 @@ async def update_actor_account(
             subject.password_hash = ""
     if (not subject.enabled or roles != before.roles) and password_pending(subject.password_hash):
         subject.password_hash = ""
+    telegram_name_changed = (
+        "telegram_username" in data.model_fields_set
+        and data.telegram_username != subject.telegram_username
+    )
+    if telegram_name_changed and subject.telegram_user_id is not None:
+        raise HTTPException(409, "Сначала отвяжите текущий аккаунт Telegram")
     if (
         "telegram_user_id" in data.model_fields_set
+        or telegram_name_changed
         or not subject.enabled
         or not roles.intersection((Role.EDITOR, Role.ADMINISTRATOR))
     ):
@@ -387,6 +422,9 @@ async def update_actor_account(
         )
     if "telegram_user_id" in data.model_fields_set:
         subject.telegram_user_id = data.telegram_user_id
+        subject.telegram_username = None
+    if telegram_name_changed:
+        subject.telegram_username = data.telegram_username
     if hashed_password is not None:
         subject.password_hash = hashed_password
     if hashed_password is not None or not subject.enabled:
