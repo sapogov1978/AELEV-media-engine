@@ -18,6 +18,16 @@ from sqlalchemy.orm import Mapped, mapped_column
 from aelev_media_engine.db import Base
 
 
+class TelegramAccessRequest(Base):
+    __tablename__ = "telegram_access_requests"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    display_name: Mapped[str] = mapped_column(String(160))
+    username: Mapped[str | None] = mapped_column(String(32))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class TelegramInvitation(Base):
     __tablename__ = "telegram_invitations"
     __table_args__ = (

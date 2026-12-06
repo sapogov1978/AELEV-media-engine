@@ -26,7 +26,7 @@
       <form class="stack" id="add-actor" method="post">
         <div class="fields">
           <label>Логин <input name="login" autocomplete="off" minlength="3" maxlength="64" required></label>
-          <label>Пароль <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+          <label>Email <input name="email" type="email" autocomplete="off" maxlength="254" required></label>
         </div>
         <fieldset class="roles">
           <legend>Роли</legend>
@@ -34,10 +34,34 @@
           <label><input type="checkbox" name="role" value="{{ key }}"> {{ label }}</label>
           {% endfor %}
         </fieldset>
-        <div><button type="submit" class="primary">Добавить</button></div>
+        <label>Куда пригласить
+          <select name="channel">
+            <option value="email">Веб-панель · по email</option>
+            <option value="telegram">Бот · через Telegram</option>
+          </select>
+        </label>
+        <div class="stack" id="telegram-candidates" hidden>
+          <label>Кто запросил доступ в боте
+            <select name="telegram_request_id"></select>
+          </label>
+          <button type="button" id="refresh-telegram-candidates">Обновить список</button>
+        </div>
+        <div><button type="submit" class="primary">Добавить и пригласить</button></div>
       </form>
     </details>
     <div id="invitation" class="card stack" hidden></div>
+    {% elif page == "profile" %}
+    <form class="card stack" id="profile-form" method="post" hidden>
+      <p id="profile-roles"></p>
+      <div class="fields">
+        <label>Логин <input name="login" autocomplete="username" minlength="3" maxlength="64" required></label>
+        <label>Email <input name="email" type="email" autocomplete="email" maxlength="254"></label>
+        <label>Текущий пароль <input name="current_password" type="password" autocomplete="current-password" maxlength="256" required></label>
+        <label>Новый пароль <input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="256"></label>
+      </div>
+      <div><button type="submit" class="primary">Сохранить</button></div>
+    </form>
+    <section class="card stack" id="profile-telegram" hidden></section>
     {% elif page in ("internal-sources", "external-sources") %}
     <form class="card stack" id="add-source" method="post">
       <label>Адрес {{ "репозитория" if page == "internal-sources" else "источника" }}

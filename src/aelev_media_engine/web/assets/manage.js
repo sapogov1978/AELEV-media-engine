@@ -1,5 +1,6 @@
 import { action, api, bindForm } from "./ui.js";
 import { mountUsers } from "./users.js";
+import { mountProfile } from "./profile.js";
 import { mountSources } from "./sources.js";
 import { mountPlatforms, mountRequests } from "./platforms.js";
 import { mountReports } from "./reports.js";
@@ -35,6 +36,7 @@ const pages = {
   approvals: () => mountEditorial("approvals"),
   distribution: mountDistribution,
   users: mountUsers,
+  profile: mountProfile,
   "internal-sources": () => mountSources("internal"),
   "external-sources": () => mountSources("external"),
   platforms: mountPlatforms,
