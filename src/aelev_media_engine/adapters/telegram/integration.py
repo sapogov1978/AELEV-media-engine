@@ -71,11 +71,19 @@ def load_publication(
     if not channels:
         return None
     vault = CredentialVault.from_environment()
-    adapters = AccountPublishers(
-        "Telegram",
-        {
-            str(channel.credential_id): TelegramPublisher(channel, vault, sessions, image_storage)
+    publishers = {
+        str(channel.credential_id): TelegramPublisher(channel, vault, sessions, image_storage)
+        for channel in channels
+    }
+    adapters = AccountPublishers("Telegram", publishers)
+    return PublicationIntegration(
+        TELEGRAM_ADAPTER_KEY,
+        control=adapters,
+        automatic=adapters,
+        audience={
+            (str(channel.credential_id), channel.channel_url): publishers[
+                str(channel.credential_id)
+            ].read_subscribers
             for channel in channels
         },
     )
-    return PublicationIntegration(TELEGRAM_ADAPTER_KEY, control=adapters, automatic=adapters)

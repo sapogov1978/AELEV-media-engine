@@ -15,6 +15,7 @@ class ViberChannel:
     id: str
     name: str
     sender_ids: tuple[str, ...] = field(repr=False)
+    subscribers: int | None = None
 
     @property
     def scope(self) -> CredentialScope:
@@ -59,4 +60,6 @@ async def discover_viber_channel(token: SecretStr) -> ViberChannel:
     )
     if not sender_ids:
         raise ValueError("Viber не подтвердил отправителя с ролью суперадминистратора")
-    return ViberChannel(channel_id, name, sender_ids)
+    count = result.get("subscribers_count")
+    subscribers = count if type(count) is int and 0 <= count < 2**63 else None
+    return ViberChannel(channel_id, name, sender_ids, subscribers)

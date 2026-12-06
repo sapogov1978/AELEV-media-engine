@@ -17,11 +17,18 @@ from aelev_media_engine.security.egress import (
     ExternalResponse,
 )
 
-type TelegramMethod = Literal["getChat", "getMe", "getChatMember", "sendMessage", "sendPhoto"]
+type TelegramMethod = Literal[
+    "getChat", "getMe", "getChatMember", "getChatMemberCount", "sendMessage", "sendPhoto"
+]
 
 TELEGRAM_BOT_ORIGIN = "https://api.telegram.org"
 _TELEGRAM_SEND_METHODS = frozenset({"sendMessage", "sendPhoto"})
-_TELEGRAM_METHODS = _TELEGRAM_SEND_METHODS | {"getChat", "getMe", "getChatMember"}
+_TELEGRAM_METHODS = _TELEGRAM_SEND_METHODS | {
+    "getChat",
+    "getMe",
+    "getChatMember",
+    "getChatMemberCount",
+}
 _MAX_TELEGRAM_PHOTO_BYTES = 5 * 1024 * 1024
 _TELEGRAM_PHOTO_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg"}
 _TELEGRAM_TOKEN = re.compile(r"[1-9][0-9]{0,18}:[A-Za-z0-9_-]{20,128}")

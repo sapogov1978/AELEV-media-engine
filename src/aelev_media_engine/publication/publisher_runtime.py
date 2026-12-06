@@ -11,7 +11,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.discovery import adapter_modules
-from aelev_media_engine.adapters.publication import PublicationAccountSetup, PublicationIntegration
+from aelev_media_engine.adapters.publication import (
+    AudienceReader,
+    AudienceReaders,
+    PublicationAccountSetup,
+    PublicationIntegration,
+)
 from aelev_media_engine.analytics.contracts import MetricsProvider
 from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND, build_metrics_handler
 from aelev_media_engine.editorial.image_storage import ImageStorage
@@ -85,6 +90,7 @@ class PublicationRuntime:
     control_validators: Mapping[str, ControlValidator]
     controls_without_lookup: Set[str]
     metrics_providers: Mapping[str, MetricsProvider]
+    audience: AudienceReaders
     refresh: Callable[[], Awaitable[None]]
 
 
@@ -101,6 +107,7 @@ def configure_publication_runtime(
     validators: dict[str, ControlValidator] = {}
     controls_without_lookup: set[str] = set()
     metrics: dict[str, MetricsProvider] = {}
+    audience: dict[tuple[str, str], AudienceReader] = {}
     configured = dict(handlers)
     refresh_lock = asyncio.Lock()
     control_handler = build_control_delivery_handler(
@@ -138,6 +145,12 @@ def configure_publication_runtime(
             (key, integration.metrics)
             for key, integration in integrations.items()
             if integration.metrics is not None
+        )
+        audience.clear()
+        audience.update(
+            (target, reader)
+            for integration in integrations.values()
+            for target, reader in integration.audience.items()
         )
         validators.clear()
         controls_without_lookup.clear()
@@ -184,5 +197,6 @@ def configure_publication_runtime(
         validators,
         controls_without_lookup,
         metrics,
+        audience,
         refresh,
     )

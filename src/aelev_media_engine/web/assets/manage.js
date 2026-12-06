@@ -7,6 +7,7 @@ import { mountReports } from "./reports.js";
 import { mountTags } from "./tags.js";
 import { mountEditorial } from "./editorial.js";
 import { mountDistribution } from "./distribution.js";
+import { mountOverview } from "./overview.js";
 
 const page = document.body.dataset.page;
 const login = document.querySelector("#login-form");
@@ -32,6 +33,7 @@ if (logout) {
 }
 
 const pages = {
+  overview: mountOverview,
   posts: mountEditorial,
   distribution: mountDistribution,
   users: mountUsers,
