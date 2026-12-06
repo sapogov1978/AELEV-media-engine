@@ -12,16 +12,6 @@ CHANGELOG = "CHANGELOG.md"
 UNRELEASED = "## Не выпущено"
 NOTE_ENV = "AELEV_MEDIA_CHANGELOG_ENTRY"
 STATE_NAME = "aelev-changelog-before-commit.json"
-AREAS = (
-    ("src/aelev_media_engine/sources/", "реестр источников"),
-    ("src/aelev_media_engine/source_", "сбор материалов"),
-    ("src/aelev_media_engine/security/", "авторизация и безопасность"),
-    ("src/", "приложение"),
-    ("migrations/", "миграции PostgreSQL"),
-    ("tests/", "тесты"),
-    ((".githooks/", "tools/"), "инструменты разработки"),
-    (("docs/", "README.md", "SPEC.md", "INDEX.md", "AGENTS.md", "GOALS.md"), "документация"),
-)
 
 
 def git(*args: str, data: bytes | None = None) -> bytes:
@@ -36,22 +26,6 @@ def staged_paths() -> list[str]:
     ]
 
 
-def note_for(paths: list[str]) -> str:
-    supplied = os.environ.get(NOTE_ENV, "").strip().removeprefix("- ").strip()
-    if supplied:
-        if len(supplied.splitlines()) != 1:
-            raise ValueError(f"{NOTE_ENV} должен содержать одну строку.")
-        return supplied
-    areas = dict.fromkeys(
-        next(
-            (area for prefix, area in AREAS if path.startswith(prefix)),
-            "конфигурация репозитория",
-        )
-        for path in paths
-    )
-    return "Технические изменения (" + ", ".join(areas) + ")."
-
-
 def add_note(original: bytes, note: str) -> bytes:
     text = original.decode("utf-8")
     lines = text.splitlines(keepends=True)
@@ -62,6 +36,11 @@ def add_note(original: bytes, note: str) -> bytes:
         after = "".join(lines[heading:])
         suffix = f"\n{after}" if after else ""
         return f"{before}\n\n{UNRELEASED}\n\n- {note}\n{suffix}".encode()
+    for line in lines[header + 1 :]:
+        if line.startswith("## "):
+            break
+        if line.rstrip() == f"- {note}":
+            return original
     position = header + 1
     while position < len(lines) and not lines[position].strip():
         position += 1
@@ -93,12 +72,20 @@ def update() -> None:
         print("[pre-commit] Используется подготовленная запись CHANGELOG.md.")
         return
 
+    note = os.environ.get(NOTE_ENV, "").strip().removeprefix("- ").strip()
+    if not note:
+        return
+    if len(note.splitlines()) != 1:
+        raise ValueError(f"{NOTE_ENV} должен содержать одну строку.")
+
     entry = indexed_file()
     if entry is None:
         raise ValueError("CHANGELOG.md должен быть обычным файлом в индексе.")
     mode, before = entry
     original = git("cat-file", "blob", before)
-    updated = add_note(original, note_for(paths))
+    updated = add_note(original, note)
+    if updated == original:
+        return
     after = git("hash-object", "-w", "--stdin", data=updated).decode().strip()
     git("update-index", "--cacheinfo", mode, after, CHANGELOG)
     state_path().write_text(json.dumps({"before": before, "after": after}), encoding="utf-8")
