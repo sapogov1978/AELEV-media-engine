@@ -6,6 +6,7 @@ import pytest
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
     SourceAdapterError,
+    SourcePreview,
     SourceRateLimited,
     SourceUnavailable,
 )
@@ -60,6 +61,8 @@ def _page(
         else ""
     )
     return _response(
+        '<meta property="og:title" content="MQL5 Алготрейдинг">'
+        '<meta property="og:description" content="Торговые системы &amp; исследования">'
         '<link rel="canonical" href="/s/mql5ru?before=123">'
         '<section class="tgme_channel_history js-message_history">'
         f"{next_page}{cards}</section>",
@@ -72,6 +75,12 @@ async def test_initial_preview_and_repeat_keep_metadata_only_and_a_stable_revisi
     first = await read_telegram_preview(fetch, "MQL5RU")
     repeated = await read_telegram_preview(fetch, "mql5ru")
     assert first == repeated and first.initial_complete and first.advance_cursor
+    assert first.preview == SourcePreview(
+        "MQL5 Алготрейдинг",
+        "Торговые системы & исследования",
+        "https://t.me/mql5ru/101",
+        datetime.fromisoformat(_DATE),
+    )
     assert [record.external_id for record in first.records] == ["@mql5ru:100", "@mql5ru:101"]
     assert [record.url for record in first.records] == [
         "https://t.me/mql5ru/100",

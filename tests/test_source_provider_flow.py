@@ -197,7 +197,7 @@ async def test_source_crud_is_scoped_in_api(
     feed = {"url": feed["url"]}
     created = await source_client.post(external, headers=headers, json=feed)
     assert created.status_code == 201 and not created.json()["enabled"]
-    assert set(created.json()) == {"id", "url", "enabled"}
+    assert set(created.json()) == {"id", "url", "enabled", "display_name"}
     page = await source_client.post(
         external, headers=headers, json={"url": "news.example.test/analysis"}
     )
@@ -345,7 +345,12 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     )
     assert candidate.status_code == 201, candidate.text
     source_id = candidate.json()["id"]
-    assert candidate.json() == {"id": source_id, "url": "https://t.me/testchan", "enabled": False}
+    assert candidate.json() == {
+        "id": source_id,
+        "url": "https://t.me/testchan",
+        "enabled": False,
+        "display_name": "@testchan",
+    }
     waiting = await source_client.put(
         f"{SOURCE_API}/{source_id}/enabled", headers=headers, json={"enabled": True}
     )
@@ -591,7 +596,12 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
     new_url = "https://t.me/finalchan"
     recheck = await source_client.patch(source_path, headers=headers, json={"url": new_url})
     assert recheck.status_code == 200, recheck.text
-    assert recheck.json() == {"id": str(source_id), "url": new_url, "enabled": False}
+    assert recheck.json() == {
+        "id": str(source_id),
+        "url": new_url,
+        "enabled": False,
+        "display_name": "@testchan",
+    }
 
     assert await channel_post(303, username="finalchan") == 200
     assert await channel_post(304, username="finalchan", chat_id=-1001234567899) == 202

@@ -60,9 +60,20 @@
       <div><button type="submit" class="primary">Сохранить</button></div>
     </form>
     <section class="card stack" id="profile-telegram" hidden></section>
-    {% elif page in ("internal-sources", "external-sources") %}
+    {% elif page == "external-sources" %}
+    <details class="card">
+      <summary>Добавить источник</summary>
+      <form class="stack" id="add-source" method="post">
+        <label>Имя канала в Telegram или ссылка
+          <input name="url" type="text" placeholder="@mql5ru или https://example.org" maxlength="2048" required>
+        </label>
+        <div id="source-preview" class="source-preview stack" role="status" hidden></div>
+        <div><button type="submit" class="primary">Проверить</button></div>
+      </form>
+    </details>
+    {% elif page == "internal-sources" %}
     <form class="card stack" id="add-source" method="post">
-      <label>Адрес {{ "репозитория" if page == "internal-sources" else "источника" }}
+      <label>Адрес репозитория
         <input name="url" type="url" placeholder="https://" maxlength="2048" required>
       </label>
       <div><button type="submit" class="primary">Добавить</button></div>

@@ -40,11 +40,20 @@ class SourceRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class SourcePreview:
+    title: str | None = None
+    description: str | None = None
+    latest_post_url: str | None = None
+    latest_post_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SourceBatch:
     records: tuple[SourceRecord, ...]
     next_cursor: str | None
     advance_cursor: bool = False
     initial_complete: bool = False
+    preview: SourcePreview | None = None
 
 
 @dataclass(frozen=True, slots=True)

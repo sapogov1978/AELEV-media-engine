@@ -4,7 +4,11 @@ from urllib.parse import urlsplit
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.security.egress import ExternalRequestError
-from aelev_media_engine.source_adapters.contracts import SourceAdapterError, SourceBatch
+from aelev_media_engine.source_adapters.contracts import (
+    SourceAdapterError,
+    SourceBatch,
+    SourcePreview,
+)
 from aelev_media_engine.source_adapters.runtime import (
     OriginalPhotoReader,
     SourceAdapter,
@@ -12,6 +16,7 @@ from aelev_media_engine.source_adapters.runtime import (
     SourceTransport,
 )
 from aelev_media_engine.source_adapters.telegram.address import (
+    CHANNEL_USERNAME,
     TELEGRAM_PUBLIC_ORIGIN,
     telegram_channel_address,
 )
@@ -31,7 +36,10 @@ _WEB_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 
 
 def _find_address(address: str) -> SourceDraft | None:
-    username = telegram_channel_address(address)
+    alias = address.removeprefix("@")
+    username = (
+        alias.lower() if CHANNEL_USERNAME.fullmatch(alias) else telegram_channel_address(address)
+    )
     if username is None:
         return None
     return SourceDraft(
@@ -61,12 +69,12 @@ async def _read(
     return await _read_preview(transport, username, cursor=source.cursor)
 
 
-async def _probe_address(draft: SourceDraft, transport: SourceTransport) -> bool:
+async def _probe_address(draft: SourceDraft, transport: SourceTransport) -> bool | SourcePreview:
     try:
-        await _read_preview(transport, draft.external_id.removeprefix("@"), cursor=None)
+        batch = await _read_preview(transport, draft.external_id.removeprefix("@"), cursor=None)
     except (ExternalRequestError, SourceAdapterError):
         return False
-    return True
+    return batch.preview or True
 
 
 def _requires_signed_binding(external_id: str) -> bool:

@@ -8,6 +8,7 @@ from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
 from aelev_media_engine.source_adapters.runtime import RepositoryLocation
+from aelev_media_engine.source_sync import ExternalSourceResolution
 from aelev_media_engine.sources import api as sources_api
 from aelev_media_engine.sources.schemas import SourceDraft, SourceKind
 
@@ -51,10 +52,10 @@ async def test_bot_manages_each_source_registry(
             kind=SourceKind.DEVELOPMENT,
         )
 
-    async def external(url: str) -> tuple[SourceDraft, bool]:
+    async def external(url: str) -> ExternalSourceResolution:
         assert url == _EXTERNAL
         lookups.append(url)
-        return (
+        return ExternalSourceResolution(
             SourceDraft(adapter="web", external_id="42", display_name="News", url=url),
             True,
         )

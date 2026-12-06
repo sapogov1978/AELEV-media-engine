@@ -9,6 +9,7 @@ from aelev_media_engine.source_adapters.contracts import (
     Fetch,
     SourceAdapterError,
     SourceBatch,
+    SourcePreview,
     SourceRateLimited,
     SourceRecord,
     SourceUnavailable,
@@ -26,6 +27,13 @@ _MAX_PAGES = 4
 _ANCHORS = 8
 _POST_NUMBER = re.compile(r"[1-9][0-9]{0,9}\Z")
 _IGNORED = {"script", "style", "template", "noscript"}
+
+
+def _brief(value: str | None, limit: int) -> str | None:
+    clean = " ".join((value or "").replace("\x00", "").split())
+    if len(clean) > limit:
+        clean = clean[: limit - 1].rstrip() + "…"
+    return clean or None
 
 
 def _post_id(value: str) -> int:
@@ -48,6 +56,8 @@ class _Preview(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.username = username
         self.canonical = ""
+        self.title: str | None = None
+        self.description: str | None = None
         self.before: int | None = None
         self.posts: dict[int, datetime] = {}
         self.stub = False
@@ -68,6 +78,11 @@ class _Preview(HTMLParser):
         classes = (fields.get("class") or "").split()
         if tag == "link" and fields.get("rel") == "canonical":
             self.canonical = fields.get("href") or ""
+        if tag == "meta" and not self._history:
+            if fields.get("property") == "og:title":
+                self.title = _brief(fields.get("content"), 300)
+            if fields.get("property") == "og:description":
+                self.description = _brief(fields.get("content"), 360)
         if "tgme_page" in classes:
             self._saw_stub_page = True
         if "tgme_page_action" in classes and self._saw_stub_page:
@@ -211,6 +226,7 @@ async def read_telegram_preview(
         raise SourceAdapterError("Ожидается имя публичного канала Telegram")
     anchors = _cursor_anchors(username, cursor)
     posts: dict[int, datetime] = {}
+    preview = None
     before = None
     for _ in range(_MAX_PAGES):
         try:
@@ -219,6 +235,14 @@ async def read_telegram_preview(
             if before is None:
                 raise
             raise SourceAdapterError("Telegram не вернул предыдущую страницу канала") from error
+        if before is None:
+            latest_post = max(page.posts)
+            preview = SourcePreview(
+                title=page.title,
+                description=page.description,
+                latest_post_url=_post_url(username, latest_post),
+                latest_post_at=page.posts[latest_post],
+            )
         common = anchors.keys() & page.posts.keys()
         if any(anchors[number] != page.posts[number] for number in common):
             raise SourceAdapterError("Предпросмотр Telegram не совпадает с историей источника")
@@ -250,5 +274,9 @@ async def read_telegram_preview(
         [f"v1:{username}", *(f"{key}={latest[key].isoformat()}" for key in known)]
     )
     return SourceBatch(
-        tuple(records), next_cursor, advance_cursor=True, initial_complete=not anchors
+        tuple(records),
+        next_cursor,
+        advance_cursor=True,
+        initial_complete=not anchors,
+        preview=preview,
     )

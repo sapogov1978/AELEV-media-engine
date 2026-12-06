@@ -160,6 +160,11 @@ async def test_source_sections_mount_crud_and_enable_switch() -> None:
         for endpoint in (root, root + "/{source_id}", toggle):
             assert all(op["tags"] == [f"{section}-sources"] for op in paths[endpoint].values())
 
+    preview = prefix + "/external/preview"
+    expected[preview] = {"post"}
+    assert paths[preview]["post"]["tags"] == ["external-sources"]
+    schema = paths[preview]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    assert set(schema["properties"]) == {"url"}
     assert {path: set(methods) for path, methods in paths.items() if path.startswith(prefix)} == (
         expected
     )

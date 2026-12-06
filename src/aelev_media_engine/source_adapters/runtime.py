@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import aelev_media_engine.source_adapters as package
 from aelev_media_engine.adapter_discovery import discover_components
-from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch
+from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourcePreview
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceDraft
 
@@ -51,7 +51,7 @@ type Reader = Callable[
 ]
 type ProbeContent = Callable[[Fetch, str], Awaitable[SourceBatch]]
 type FindAddress = Callable[[str], SourceDraft | None]
-type ProbeAddress = Callable[[SourceDraft, SourceTransport], Awaitable[bool]]
+type ProbeAddress = Callable[[SourceDraft, SourceTransport], Awaitable[bool | SourcePreview]]
 type VerifyEvidence = Callable[[Source, dict[str, object], str], bool]
 type VerifyForward = Callable[[Source, dict[str, object], str, str], bool]
 type RepositoryAddress = Callable[[str], tuple[str, str, str]]
