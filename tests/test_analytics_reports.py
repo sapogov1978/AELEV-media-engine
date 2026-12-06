@@ -194,4 +194,4 @@ async def test_report_api_uses_view_reports_permission(
     )
     assert created.status_code == 201, created.text
     await login(client, "author", _AUTHOR_PASSWORD)
-    assert (await client.get("/api/v1/analytics/reports")).status_code == 403
+    assert (await client.get("/api/v1/analytics/reports")).status_code == 200

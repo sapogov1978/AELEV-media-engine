@@ -21,6 +21,7 @@ class Action(StrEnum):
     MANAGE_ACTORS = "manage_actors"
     MANAGE_SETTINGS = "manage_settings"
     VIEW_REPORTS = "view_reports"
+    VIEW_OPERATIONAL_METRICS = "view_operational_metrics"
 
 
 @dataclass(frozen=True)
@@ -41,33 +42,49 @@ class AuthorizationError(PermissionError):
 
 
 _CONTENT_ACTIONS = {Action.READ_CONTENT, Action.EDIT_CONTENT, Action.PREVIEW_CONTENT}
-_EDITOR_ACTIONS = _CONTENT_ACTIONS | {
-    Action.CREATE_CONTENT,
+_PUBLICATION_ACTIONS = {
     Action.APPROVE_PUBLICATION,
     Action.MANAGE_PUBLICATIONS,
-    Action.MANAGE_SOURCES,
     Action.MANAGE_DESTINATIONS,
-    Action.VIEW_REPORTS,
+    Action.VIEW_OPERATIONAL_METRICS,
 }
-_ADMINISTRATOR_ACTIONS = {Action.MANAGE_ACTORS, Action.MANAGE_SETTINGS, Action.VIEW_REPORTS}
+_EDITOR_ACTIONS = (
+    _CONTENT_ACTIONS
+    | _PUBLICATION_ACTIONS
+    | {
+        Action.CREATE_CONTENT,
+        Action.MANAGE_SOURCES,
+    }
+)
+_ADMINISTRATOR_ACTIONS = _PUBLICATION_ACTIONS | {
+    Action.READ_CONTENT,
+    Action.PREVIEW_CONTENT,
+    Action.MANAGE_ACTORS,
+    Action.MANAGE_SETTINGS,
+}
 MAX_TELEGRAM_USER_ID = (1 << 63) - 1
 
 
-def authorize(principal: Principal, action: Action, resource: Resource | None = None) -> None:
+def permits(principal: Principal, action: Action, resource: Resource | None = None) -> bool:
+    if action is Action.VIEW_REPORTS:
+        return True
     if Role.ADMINISTRATOR in principal.roles and action in _ADMINISTRATOR_ACTIONS:
-        return
+        return True
     if Role.EDITOR in principal.roles and action in _EDITOR_ACTIONS:
-        return
-    if Role.AUTHOR in principal.roles:
-        if action == Action.CREATE_CONTENT:
-            return
-        if (
+        return True
+    return Role.AUTHOR in principal.roles and (
+        action is Action.CREATE_CONTENT
+        or (
             action in _CONTENT_ACTIONS
             and resource is not None
             and resource.owner_id == principal.actor_id
-        ):
-            return
-    raise AuthorizationError("Недостаточно полномочий")
+        )
+    )
+
+
+def authorize(principal: Principal, action: Action, resource: Resource | None = None) -> None:
+    if not permits(principal, action, resource):
+        raise AuthorizationError("Недостаточно полномочий")
 
 
 async def principal_for_actor(session: AsyncSession, actor: Actor) -> Principal:

@@ -1,5 +1,5 @@
 import {
-  api, bindForm, button, chip, element, externalLink, form, label, records, showStatus, submitButton,
+  api, bindForm, button, can, chip, element, externalLink, form, label, records, showStatus, submitButton,
 } from "./ui.js";
 
 const PAGE_SIZE = 30;
@@ -23,6 +23,7 @@ function showPreview(panel, preview) {
 export async function mountSources(section) {
   const path = `/sources/${section}`;
   const external = section === "external";
+  const editable = can("manage_sources");
   let offset = 0;
 
   async function refresh() {
@@ -47,12 +48,15 @@ export async function mountSources(section) {
 
   function sourceCard(source) {
     const sourcePath = `${path}/${encodeURIComponent(source.id)}`;
-    const card = element("details", undefined, { className: "card" });
-    const header = element("summary", source.display_name, { className: "source-summary" });
+    const card = element(editable ? "details" : "article", undefined, { className: "card" });
+    const header = element(editable ? "summary" : "div", source.display_name, { className: "source-summary" });
     header.append(
       " ", externalLink(source.url),
       " ", chip(source.enabled ? "Включён" : "Выключен", source.enabled),
     );
+    card.append(header);
+    if (!editable) return card;
+
     const editor = form();
     const url = element("input", undefined, {
       name: "url", type: external ? "text" : "url", value: source.url, maxLength: 2048, required: true,
@@ -78,11 +82,12 @@ export async function mountSources(section) {
       await refresh();
       showStatus("Адрес обновлён.");
     });
-    card.append(header, editor);
+    card.append(editor);
     return card;
   }
 
   const addForm = document.querySelector("#add-source");
+  if (!addForm) return refresh();
   const address = addForm.elements.namedItem("url");
   const previewPanel = addForm.querySelector("#source-preview");
   const submit = addForm.querySelector("button[type=submit]");

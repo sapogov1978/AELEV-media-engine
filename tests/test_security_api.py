@@ -98,12 +98,13 @@ def test_role_permissions_require_resource_for_an_author() -> None:
     administrator = Principal(uuid4(), "admin", None, frozenset({Role.ADMINISTRATOR}))
     authorize(author, Action.EDIT_CONTENT, Resource(owner))
     authorize(administrator, Action.MANAGE_ACTORS)
+    authorize(administrator, Action.APPROVE_PUBLICATION)
     with pytest.raises(AuthorizationError):
         authorize(author, Action.EDIT_CONTENT)
     with pytest.raises(AuthorizationError):
         authorize(author, Action.EDIT_CONTENT, Resource(uuid4()))
     with pytest.raises(AuthorizationError):
-        authorize(administrator, Action.APPROVE_PUBLICATION)
+        authorize(author, Action.APPROVE_PUBLICATION)
 
 
 async def test_invalid_password_hash_rejects_sign_in() -> None:
@@ -301,7 +302,7 @@ async def test_bearer_respects_roles_expiry_and_password_change(
         "login"
     ] == "writer"
     assert (await client.get(_BASE + "/actors", headers=headers)).status_code == 403
-    assert (await client.get("/api/v1/sources/external", headers=headers)).status_code == 403
+    assert (await client.get("/api/v1/sources/external", headers=headers)).status_code == 200
 
     engine = create_engine(migrated_schema)
     try:

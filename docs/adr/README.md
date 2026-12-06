@@ -36,3 +36,4 @@
 | [0031](20261205-0031-independent-editorial-interfaces.md) | Самостоятельные редакционные интерфейсы | Принят. Заменяет разделение работы из [0003](20261201-0003-editorial-workflow.md) |
 | [0032](20261206-0032-independent-fact-check.md) | Независимые доказательства, отчёт редактора и согласование без ссылок | Принят. Уточняет проверку и согласование из [0003](20261201-0003-editorial-workflow.md), [0008](20261201-0008-editorial-streams-and-scheduling.md) и [0030](20261205-0030-primary-report-in-forwarded-material.md) |
 | [0033](20261206-0033-manual-development-sources.md) | Ручное подключение репозиториев AELEV | Принят. Заменяет обнаружение репозиториев по аккаунту из [0002](20261201-0002-source-registry-and-provenance.md) |
+| [0034](20261206-0034-editorial-access.md) | Доступ к разделам веб-панели и согласованию | Принят. Уточняет роли из [0004](20261201-0004-publication-approval-and-delivery.md) и [0031](20261205-0031-independent-editorial-interfaces.md) |

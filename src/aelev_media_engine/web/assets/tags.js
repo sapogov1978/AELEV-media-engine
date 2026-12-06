@@ -1,8 +1,9 @@
 import {
-  api, bindForm, button, element, form, label, records, showStatus, submitButton,
+  api, bindForm, button, can, element, form, label, records, showStatus, submitButton,
 } from "./ui.js";
 
 function tagCard(tag) {
+  if (!can("manage_publications")) return element("p", tag.name, { className: "card" });
   const path = `/tags/${encodeURIComponent(tag.id)}`;
   const card = element("details", undefined, { className: "card" });
   const editor = form();
@@ -36,7 +37,9 @@ async function refresh() {
 }
 
 export async function mountTags() {
-  bindForm(document.querySelector("#add-tag"), async (node) => {
+  const addTag = document.querySelector("#add-tag");
+  if (!addTag) return refresh();
+  bindForm(addTag, async (node) => {
     const fields = new FormData(node);
     await api("/tags", "POST", { name: fields.get("name") });
     node.reset();

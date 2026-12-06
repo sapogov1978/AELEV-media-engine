@@ -202,7 +202,7 @@ def build_source_router(
     router = APIRouter(prefix=f"/api/v1/sources/{section}", tags=[f"{section}-sources"])
 
     @asynccontextmanager
-    async def editor(
+    async def actor(
         request: Request, bearer: BearerCredentials, *, mutation: bool = False
     ) -> AsyncIterator[tuple[AsyncSession, Principal]]:
         try:
@@ -210,7 +210,8 @@ def build_source_router(
                 _, principal = await require_api_session(
                     session, request, bearer, now=utc_now(), mutation=mutation
                 )
-                authorize(principal, Action.MANAGE_SOURCES)
+                if mutation:
+                    authorize(principal, Action.MANAGE_SOURCES)
                 yield session, principal
         except (AuthorizationError, SourcePermissionDenied) as error:
             raise HTTPException(403, str(error)) from None
@@ -223,13 +224,13 @@ def build_source_router(
     async def list_sources(
         request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
     ) -> list[SourceView]:
-        async with editor(request, bearer) as (session, _):
+        async with actor(request, bearer) as (session, _):
             sources = await list_registered_sources(session, kind, limit=limit, offset=offset)
             return [source_view(source) for source in sources]
 
     @router.get("/{source_id:uuid}", summary="Получить источник")
     async def show(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer) as (session, _):
+        async with actor(request, bearer) as (session, _):
             source = await get_registered_source(session, source_id, kind)
             return source_view(source)
 
@@ -253,7 +254,7 @@ def build_source_router(
         async def preview_source(
             request: Request, bearer: BearerCredentials
         ) -> ExternalSourcePreview:
-            async with editor(request, bearer, mutation=True):
+            async with actor(request, bearer, mutation=True):
                 data = await read_json_request(
                     request, SourceAddress, invalid_detail=_INVALID_REQUEST
                 )
@@ -289,7 +290,7 @@ def build_source_router(
         responses=rate_limit_responses if internal else None,
     )
     async def register(request: Request, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, mutation=True) as (session, _):
+        async with actor(request, bearer, mutation=True) as (session, _):
             address = await read_json_request(
                 request, SourceAddress, invalid_detail=_INVALID_REQUEST
             )
@@ -297,7 +298,7 @@ def build_source_router(
             if existing is not None:
                 return source_view(existing)
         discovered = await discover_source(sessions, kind, address.url)
-        async with editor(request, bearer, mutation=True) as (session, principal):
+        async with actor(request, bearer, mutation=True) as (session, principal):
             source = await register_discovered_source(session, discovered, principal)
             return source_view(source)
 
@@ -310,14 +311,14 @@ def build_source_router(
         responses=rate_limit_responses if internal else None,
     )
     async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
-        async with editor(request, bearer, mutation=True) as (session, _):
+        async with actor(request, bearer, mutation=True) as (session, _):
             source = await get_registered_source(session, source_id, kind)
             version = source.policy_version
             address = await read_json_request(
                 request, SourceAddress, invalid_detail=_INVALID_REQUEST
             )
         discovered = await discover_source(sessions, kind, address.url)
-        async with editor(request, bearer, mutation=True) as (session, principal):
+        async with actor(request, bearer, mutation=True) as (session, principal):
             source = await update_discovered_source(
                 session, source_id, discovered, principal, expected_version=version
             )
@@ -338,7 +339,7 @@ def build_source_router(
     async def set_enabled(
         request: Request, source_id: UUID, bearer: BearerCredentials
     ) -> SourceView:
-        async with editor(request, bearer, mutation=True) as (session, principal):
+        async with actor(request, bearer, mutation=True) as (session, principal):
             data = await read_json_request(
                 request, SourceEnabledUpdate, invalid_detail=_INVALID_REQUEST
             )
@@ -349,7 +350,7 @@ def build_source_router(
 
     @router.delete("/{source_id:uuid}", status_code=204, summary="Удалить источник")
     async def remove(request: Request, source_id: UUID, bearer: BearerCredentials) -> Response:
-        async with editor(request, bearer, mutation=True) as (session, principal):
+        async with actor(request, bearer, mutation=True) as (session, principal):
             await archive_source(session, source_id, principal, kind=kind)
         return Response(status_code=204)
 
