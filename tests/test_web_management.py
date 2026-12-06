@@ -79,6 +79,8 @@ async def test_panel_login_returns_to_a_known_section(client: AsyncClient) -> No
     assert 'data-destination="/manage/posts"' in previous_login.text
     previous_page = await client.get("/manage/approvals", follow_redirects=True)
     assert 'data-destination="/manage/posts"' in previous_page.text
+    unknown_route = await client.get("/manage/unknown")
+    assert unknown_route.status_code == 404 and "location" not in unknown_route.headers
 
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)

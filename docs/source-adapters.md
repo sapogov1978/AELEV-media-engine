@@ -36,7 +36,7 @@
 
 ## GitHub
 
-Редактор добавляет репозиторий по адресу. Приложение открывает публичную страницу GitHub и получает ID репозитория, имя, основную ветку и SHA коммита. Затем приложение читает `CHANGELOG.md` по этому SHA на `raw.githubusercontent.com`. Оба запроса используют публичный HTTPS. [Исходный текст файла](https://docs.github.com/en/repositories/working-with-files/using-files/viewing-and-understanding-files#viewing-or-copying-the-raw-file-content)
+Редактор добавляет репозиторий по адресу. Он может опустить `https://`. Приложение разбирает полученный HTTPS-адрес и проверяет точное имя узла `github.com`. На публичной странице оно получает ID репозитория, имя, основную ветку и SHA коммита. Затем приложение читает `CHANGELOG.md` по этому SHA на `raw.githubusercontent.com`. [Исходный текст файла](https://docs.github.com/en/repositories/working-with-files/using-files/viewing-and-understanding-files#viewing-or-copying-the-raw-file-content)
 
 Адаптер разбирает секции второго уровня и верхние пункты с начальной датой ISO. Он сохраняет начало суток этой даты в UTC. Раздел «Не выпущено» и записи с неизвестной датой поступают на редакционный разбор без даты. Ссылка включает SHA, путь и строки записи.
 

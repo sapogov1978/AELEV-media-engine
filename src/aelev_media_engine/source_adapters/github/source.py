@@ -37,8 +37,9 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
 def github_repository_address(url: str) -> tuple[str, str]:
-    if url.lower().startswith("github.com/"):
-        url = f"https://{url}"
+    host, separator, path = url.partition("/")
+    if host.lower() == "github.com" and separator:
+        url = f"{WEB_ORIGIN}/{path}"
     parsed = urlsplit(https_url(url))
     parts = parsed.path.removesuffix("/").split("/")
     if parsed.netloc.lower() != "github.com" or len(parts) != 3:
