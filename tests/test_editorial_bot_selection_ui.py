@@ -6,7 +6,7 @@ from test_editorial_bot_commands import EditorChat
 from test_editorial_bot_ingress import _EDITOR, _actor, _bot_buttons
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
 from test_publication_targets import Sessions, _approve_texts, _new_draft, _platform, _register
-from test_security_api import _OWNER_PASSWORD, create_owner, login
+from test_security_api import _AUTHOR_PASSWORD, _OWNER_PASSWORD, create_owner, login
 
 pytestmark = pytest.mark.postgres
 
@@ -56,6 +56,7 @@ async def test_platform_buttons_toggle_current_selection_and_allow_an_empty_queu
 ) -> None:
     client = editorial_bot_client
     chat, draft_id, card = await _open_draft(client)
+    await login(client, "editor", _AUTHOR_PASSWORD)
     await _approve_texts(client, database_sessions, draft_id)
     preview_url = f"/api/v1/approvals/{draft_id}"
     release = await chat.press(card, "Подготовить выпуск")

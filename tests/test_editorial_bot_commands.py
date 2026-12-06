@@ -29,6 +29,7 @@ from test_editorial_translation import TranslationFixture, _record_passed
 from test_inbound import TICK_SECRET
 from test_publication_targets import Sessions
 from test_security_api import (
+    _AUTHOR_PASSWORD,
     _BOOTSTRAP_TOKEN,
     _OWNER_PASSWORD,
     _TELEGRAM_USER,
@@ -335,6 +336,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     await _actor(client, "editor", "editor", _EDITOR)
     await _actor(client, "editor-two", "editor", _EDITOR + 1)
     await _actor(client, "author", "author", _EDITOR + 2)
+    await login(client, "editor", _AUTHOR_PASSWORD)
     chat = EditorChat(client)
 
     home = await chat.type("/start")
