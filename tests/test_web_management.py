@@ -1,7 +1,10 @@
+import re
 from datetime import timedelta
+from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
+from test_publication_targets import Sessions, _approve_texts
 from test_security_api import _AUTHOR_PASSWORD, _OWNER_PASSWORD, create_owner, csrf, login
 from test_security_api import client as client
 from test_security_api import web_app as web_app
@@ -39,14 +42,19 @@ async def test_panel_uses_browser_session_and_private_pages(
         "adapter-requests",
         "tags",
         "posts",
-        "approvals",
         "distribution",
     ):
         assert f'href="/manage/{section}"' in page.text
+    assert 'href="/manage/approvals"' not in page.text
+    assert '<a href="/manage/distribution">Медиаплан</a>' in page.text
     assert page.headers["cache-control"] == "no-store"
     assert client.cookies[SESSION_COOKIE] not in page.text
     assert client.cookies[CSRF_COOKIE] not in page.text
     assert _OWNER_PASSWORD not in page.text
+
+    media_plan = await client.get("/manage/distribution")
+    assert media_plan.status_code == 200
+    assert "<h1>Медиаплан</h1>" in media_plan.text
 
     expired = utc_now() + SESSION_LIFETIME + timedelta(seconds=1)
     monkeypatch.setattr(web, "utc_now", lambda: expired)
@@ -66,8 +74,21 @@ async def test_panel_login_returns_to_a_known_section(client: AsyncClient) -> No
         assert 'data-destination="/manage"' in invalid.text
         assert section not in invalid.text
 
+    previous_login = await client.get("/manage/login?section=approvals")
+    assert 'data-destination="/manage/posts"' in previous_login.text
+    previous_page = await client.get("/manage/approvals", follow_redirects=True)
+    assert 'data-destination="/manage/posts"' in previous_page.text
+
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
+    draft_id = uuid4()
+    previous_link = await client.get(f"/manage/approvals?post={draft_id}")
+    assert previous_link.status_code == 303
+    assert previous_link.headers["location"] == f"/manage/posts?post={draft_id}"
+    posts = await client.get(previous_link.headers["location"])
+    assert posts.status_code == 200
+    assert "<h1>Посты</h1>" in posts.text
+
     page = await client.get("/manage/tags")
     assert page.status_code == 200
     assert 'data-login-url="/manage/login?section=tags"' in page.text
@@ -136,7 +157,8 @@ async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: Asy
         assert created.status_code == 201, created.text
     tags_url = "/api/v1/tags"
     await login(client, "author", _AUTHOR_PASSWORD)
-    assert (await client.get("/manage/tags")).status_code == 403
+    tag_page = await client.get("/manage/tags")
+    assert tag_page.status_code == 200 and 'id="add-tag"' not in tag_page.text
     tag_input = {"name": "#EditorialPanel"}
     assert (await client.post(tags_url, headers=csrf(client), json=tag_input)).status_code == 403
 
@@ -153,3 +175,99 @@ async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: Asy
     assert (await client.get(item_url)).json()["name"] == "#UpdatedTag"
     assert (await client.delete(item_url, headers=csrf(client))).status_code == 204
     assert (await client.get(item_url)).status_code == 404
+
+
+async def test_panel_menu_and_post_approval_follow_roles(
+    client: AsyncClient, database_sessions: Sessions
+) -> None:
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    for role in ("administrator", "editor", "author"):
+        created = await client.post(
+            "/api/v1/auth/actors",
+            headers=csrf(client),
+            json={"login": role, "password": _AUTHOR_PASSWORD, "roles": [role]},
+        )
+        assert created.status_code == 201, created.text
+
+    common = ["internal-sources", "external-sources", "tags", "posts"]
+    scenarios = {
+        "administrator": [
+            [*common, "platforms", "distribution"],
+            ["reports", "adapter-requests"],
+            ["users"],
+            ["profile"],
+        ],
+        "editor": [
+            [*common, "platforms", "distribution"],
+            ["reports", "adapter-requests"],
+            ["profile"],
+        ],
+        "author": [common, ["reports"], ["profile"]],
+    }
+    for role, expected_menu in scenarios.items():
+        await login(client, role, _AUTHOR_PASSWORD)
+        page = await client.get("/manage")
+        nav = page.text.split('<nav aria-label="Управление">', 1)[1].split("</nav>", 1)[0]
+        assert [re.findall(r'href="/manage/([^"]+)"', group) for group in nav.split("<hr>")] == (
+            expected_menu
+        )
+        visible = {name for group in expected_menu for name in group}
+        for section in (
+            *common,
+            "platforms",
+            "distribution",
+            "reports",
+            "adapter-requests",
+            "users",
+        ):
+            response = await client.get(f"/manage/{section}")
+            assert response.status_code == (200 if section in visible else 403)
+        assert (await client.get("/api/v1/sources/internal")).status_code == 200
+        assert (await client.get("/api/v1/sources/external")).status_code == 200
+        for path in ("/channels", "/channels/adapter-requests", "/content/media-plan"):
+            response = await client.get(f"/api/v1{path}")
+            assert response.status_code == (403 if role == "author" else 200)
+
+    created = await client.post(
+        "/api/v1/content",
+        headers=csrf(client),
+        json={"language": "ru", "title": "Проверка роли автора", "text": "Черновик автора."},
+    )
+    assert created.status_code == 201, created.text
+    restricted = await client.post(
+        "/api/v1/sources/external/preview",
+        headers=csrf(client),
+        json={"url": "https://t.me/mql5ru"},
+    )
+    assert restricted.status_code == 403
+    draft = created.json()
+    assert draft["can_edit"]
+    review_path = f"/api/v1/content/{draft['id']}/review"
+    review = (await client.get(review_path)).json()
+    rejected = await client.post(
+        review_path,
+        headers=csrf(client),
+        json={
+            "expected_version": review["version"],
+            "expected_review_token": review["review_token"],
+            "decision": "accepted",
+        },
+    )
+    assert rejected.status_code == 403
+
+    await login(client, "editor", _AUTHOR_PASSWORD)
+    await _approve_texts(client, database_sessions, draft["id"])
+    approval_path = f"/api/v1/approvals/{draft['id']}"
+    preview = (await client.get(approval_path)).json()
+    approval = {"expected_preview_token": preview["preview_token"]}
+
+    await login(client, "author", _AUTHOR_PASSWORD)
+    assert (
+        await client.post(approval_path, headers=csrf(client), json=approval)
+    ).status_code == 403
+    await login(client, "administrator", _AUTHOR_PASSWORD)
+    shown = (await client.get(f"/api/v1/content/{draft['id']}")).json()
+    assert shown["id"] == draft["id"] and not shown["can_edit"]
+    approved = await client.post(approval_path, headers=csrf(client), json=approval)
+    assert approved.status_code == 200, approved.text

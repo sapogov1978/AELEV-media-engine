@@ -1,4 +1,4 @@
-import { api, bindForm, button, element, externalLink, form, label, languages, records, showStatus, submitButton } from "./ui.js";
+import { api, bindForm, button, can, element, externalLink, form, label, languages, records, showStatus, submitButton } from "./ui.js";
 import { deliveryDetails, editorialInstant, timeText } from "./distribution.js";
 
 const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость AELEV" };
@@ -258,7 +258,7 @@ function reviewPanel(draft, review, refresh, versions, hasReport) {
   if (hasReport) area.append(element("a", "Смотреть проверку фактов", { href: "#fact-report" }));
   const decision = review.decision || review.original_decision;
   if (decision?.decision === "rejected") area.append(copy(`На доработке. ${decision.reason}`));
-  if (review.decision?.decision === "accepted") return area;
+  if (!can("approve_publication") || review.decision?.decision === "accepted") return area;
   const ready = versions.every(([, item]) => ["optional", "passed", "warning"].includes(item.state))
     && (draft.kind !== "external" || draft.material_language);
   const warning = versions.some(([, item]) => item.state === "warning");
@@ -393,7 +393,7 @@ function releasePanel(draft, review, preview, refresh, timeZone) {
   return area;
 }
 
-export async function mountEditorial(page) {
+export async function mountEditorial() {
   const area = records();
   let generation = 0;
 
@@ -401,23 +401,28 @@ export async function mountEditorial(page) {
     const current = ++generation;
     const encoded = encodeURIComponent(id);
     const draft = await api(`/content/${encoded}`);
+    const canApprove = can("approve_publication");
     const [review, preview, tagItems, quota] = await Promise.all([
-      api(`/content/${encoded}/review`), api(`/approvals/${encoded}`), api("/tags"),
-      api("/distribution/external-quota"),
+      api(`/content/${encoded}/review`),
+      canApprove ? api(`/approvals/${encoded}`) : null,
+      draft.can_edit ? api("/tags") : [],
+      canApprove ? api("/distribution/external-quota") : null,
     ]);
     if (current !== generation) return;
     const refresh = () => open(id);
     const info = card(draft.title || "Черновик без заголовка");
     info.append(copy(kinds[draft.kind]));
     if (draft.source_url) info.append(externalLink(draft.source_url));
-    const versions = Object.entries(review.languages);
-    for (const [language, item] of versions) {
-      if (item.text === null && language !== draft.language && review.stage === "original") continue;
-      const title = item.text === null ? "Добавить перевод" : "Изменить текст";
-      info.append(textForm(`${title} · ${languages[language]}`, "Сохранить", async (body) => {
-        await api(`/content/${encoded}`, "PATCH", { ...body, version: draft.version });
-        await refresh();
-      }, { ...item, language }));
+    if (draft.can_edit) {
+      for (const [language, item] of Object.entries(review.languages)) {
+        if (item.text === null && language !== draft.language && review.stage === "original") continue;
+        const title = item.text === null ? "Добавить перевод" : "Изменить текст";
+        info.append(textForm(`${title} · ${languages[language]}`, "Сохранить", async (body) => {
+          await api(`/content/${encoded}`, "PATCH", { ...body, version: draft.version });
+          await refresh();
+        }, { ...item, language }));
+      }
+      info.append(...materialControls(draft, refresh));
     }
     if (tagItems.length) info.append(choiceForm("Хештеги", tagItems.map((tag) => label(
       tag.name, fieldInput("tag", tag.name, { type: "checkbox", checked: draft.tags.includes(tag.name) }),
@@ -427,18 +432,17 @@ export async function mountEditorial(page) {
       });
       await refresh();
     }));
-    if (draft.kind === "development") info.append(actions(button("Проверить факты", async () => {
+    if (canApprove && draft.kind === "development") info.append(actions(button("Проверить факты", async () => {
       await api(`/content/${encoded}/fact-check`, "POST");
       await refresh();
     })));
-    info.append(...materialControls(draft, refresh));
     const visibleVersions = reviewVersions(draft, review);
     const factReport = factReportPanel(visibleVersions);
     const panels = [actions(button("К списку", () => list())), info,
       reviewPanel(draft, review, refresh, visibleVersions, Boolean(factReport))];
     if (factReport) panels.push(factReport);
-    panels.push(releasePanel(draft, review, preview, refresh, quota.timezone));
-    if (preview.approval) {
+    if (preview) panels.push(releasePanel(draft, review, preview, refresh, quota.timezone));
+    if (preview?.approval) {
       panels.push(await deliveryDetails(draft.id, refresh, draft.kind === "own", quota.timezone));
       if (current !== generation) return;
     }
@@ -453,12 +457,15 @@ export async function mountEditorial(page) {
   }
 
   function tabs() {
-    if (page === "approvals") return actions(button("Черновики", () => list()));
-    return actions(
-      button("Черновики", () => list()), button("Рекомендации", () => inbox("editorial")),
-      button("Ручной разбор", () => inbox("manual")), button("Пересылки", () => forwards()),
-      button("Новости разработки", () => queue("development")), button("Внешняя очередь", () => queue("external")),
+    const items = [button("Черновики", () => list())];
+    if (can("manage_sources")) items.push(
+      button("Рекомендации", () => inbox("editorial")), button("Ручной разбор", () => inbox("manual")),
     );
+    if (can("manage_publications")) items.push(
+      button("Пересылки", () => forwards()), button("Новости разработки", () => queue("development")),
+      button("Внешняя очередь", () => queue("external")),
+    );
+    return actions(...items);
   }
 
   async function list(offset = 0, search = "") {
@@ -476,7 +483,7 @@ export async function mountEditorial(page) {
         actions(button("Открыть черновик", () => open(item.id))));
       return line;
     });
-    area.replaceChildren(tabs(), ...(page === "posts" ? [create()] : []), searchForm,
+    area.replaceChildren(tabs(), ...(can("create_content") ? [create()] : []), searchForm,
       ...(rows.length ? rows : [copy("Черновиков пока нет.")]),
       counter(items, offset, (next) => list(next, search)));
   }
@@ -513,19 +520,20 @@ export async function mountEditorial(page) {
     const path = "/content/inbox/telegram";
     const items = await api(`${path}?limit=${PAGE + 1}&offset=${offset}`);
     if (current !== generation) return;
-    const add = choiceForm("Добавить сообщение Telegram", [
+    const canCreate = can("create_content");
+    const add = canCreate ? [choiceForm("Добавить сообщение Telegram", [
       label("Ссылка на сообщение", fieldInput("url", "", { type: "url", required: true })),
     ], "Взять в работу", async (node) => {
       await api(path, "POST", { url: field(node, "url") });
       await forwards();
       showStatus("Материал принят.");
-    });
+    })] : [];
     const cards = items.slice(0, PAGE).map((item) => {
       const row = card(item.source_name || "Сообщение Telegram");
       row.append(copy(forwardStates[item.status]), copy(timeText(item.published_at)));
       if (item.url) row.append(externalLink(item.url));
       if (item.draft_id) row.append(actions(button("Открыть черновик", () => open(item.draft_id))));
-      else if (item.url && item.status !== "expired") row.append(textForm(
+      else if (canCreate && item.url && item.status !== "expired") row.append(textForm(
         "Написать свой комментарий", "Сохранить и проверить", async (body) => {
           const draft = await api(`${path}/${encodeURIComponent(item.id)}/draft`, "POST", body);
           await open(draft.id);
@@ -533,7 +541,7 @@ export async function mountEditorial(page) {
       ));
       return row;
     });
-    area.replaceChildren(tabs(), add, actions(button("Обновить", () => forwards(offset))),
+    area.replaceChildren(tabs(), ...add, actions(button("Обновить", () => forwards(offset))),
       ...(cards.length ? cards : [copy("Пересылок пока нет.")]), counter(items, offset, forwards));
   }
 

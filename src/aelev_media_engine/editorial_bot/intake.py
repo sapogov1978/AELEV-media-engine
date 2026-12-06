@@ -476,6 +476,6 @@ def build_intake_router(
                 material=data.material(),
                 image_storage=image_storage,
             )
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     return router

@@ -50,6 +50,5 @@ async def test_report_panel_uses_authenticated_report_api(client: AsyncClient) -
     assert (await client.get("/api/v1/analytics/publications")).json() == []
 
     await login(client, "author", _AUTHOR_PASSWORD)
-    forbidden = await client.get("/manage/reports")
-    assert forbidden.status_code == 403 and 'href="/manage/reports"' not in forbidden.text
-    assert (await client.get("/api/v1/analytics/reports")).status_code == 403
+    assert (await client.get("/manage/reports")).status_code == 200
+    assert (await client.get("/api/v1/analytics/reports")).status_code == 200

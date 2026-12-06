@@ -204,7 +204,7 @@ def build_monitoring_router(
                 _, principal = await require_api_session(
                     session, request, bearer, now=now, mutation=False
                 )
-                authorize(principal, Action.VIEW_REPORTS)
+                authorize(principal, Action.VIEW_OPERATIONAL_METRICS)
                 queue = await _queue_metrics(session, now)
                 deliveries = await _delivery_metrics(session)
                 costs = await _budget_metrics(session, now, budget)

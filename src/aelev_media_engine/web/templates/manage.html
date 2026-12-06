@@ -3,10 +3,13 @@
 <div class="layout">
   <aside class="sidebar">
     <a class="brand" href="/manage">AELEV Media Engine</a>
-    {% if sections %}
+    {% if menu %}
     <nav aria-label="Управление">
-      {% for key, label in sections.items() %}
+      {% for group in menu %}
+      {% if not loop.first %}<hr>{% endif %}
+      {% for key, label in group.items() %}
       <a href="/manage/{{ key }}"{% if page == key %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
       {% endfor %}
     </nav>
     {% endif %}
@@ -60,7 +63,7 @@
       <div><button type="submit" class="primary">Сохранить</button></div>
     </form>
     <section class="card stack" id="profile-telegram" hidden></section>
-    {% elif page in ("internal-sources", "external-sources") %}
+    {% elif page in ("internal-sources", "external-sources") and "manage_sources" in permissions %}
     {% set external = page == "external-sources" %}
     <details class="card">
       <summary>{{ "Добавить источник" if external else "Добавить репозиторий" }}</summary>
@@ -82,7 +85,7 @@
     <details class="card" id="add-platform">
       <summary>Добавить площадку</summary>
     </details>
-    {% elif page == "tags" %}
+    {% elif page == "tags" and "manage_publications" in permissions %}
     <form class="card stack" id="add-tag" method="post">
       <label>Хештег <input name="name" placeholder="#MarketIntelligence" maxlength="65" required></label>
       <div><button type="submit" class="primary">Добавить тег</button></div>

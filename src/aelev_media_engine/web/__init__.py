@@ -6,7 +6,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.security.access import Action, AuthorizationError, authorize
+from aelev_media_engine.security.access import Action, permits
 from aelev_media_engine.security.api import require_api_session
 from aelev_media_engine.security.models import Role
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
@@ -23,19 +23,23 @@ _HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
-_SECTIONS = {
-    "users": ("Пользователи", Action.MANAGE_ACTORS),
-    "internal-sources": ("Внутренние источники", Action.MANAGE_SOURCES),
-    "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
-    "posts": ("Посты", Action.MANAGE_PUBLICATIONS),
-    "approvals": ("Согласование", Action.APPROVE_PUBLICATION),
-    "distribution": ("Выпуск и расписание", Action.MANAGE_PUBLICATIONS),
-    "platforms": ("Площадки", Action.MANAGE_DESTINATIONS),
-    "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
-    "tags": ("Теги", Action.MANAGE_PUBLICATIONS),
-    "reports": ("Отчёты", Action.VIEW_REPORTS),
-    "profile": ("Личный кабинет", None),
-}
+_MENU = (
+    (
+        ("internal-sources", "Внутренние источники", None),
+        ("external-sources", "Внешние источники", None),
+        ("tags", "Теги", None),
+        ("posts", "Посты", None),
+        ("platforms", "Площадки", Action.MANAGE_DESTINATIONS),
+        ("distribution", "Медиаплан", Action.MANAGE_PUBLICATIONS),
+    ),
+    (
+        ("reports", "Отчеты", Action.VIEW_REPORTS),
+        ("adapter-requests", "Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
+    ),
+    (("users", "Пользователи", Action.MANAGE_ACTORS),),
+    (("profile", "Личный кабинет", None),),
+)
+_SECTIONS = {name for group in _MENU for name, _, _ in group}
 _ROLES = {
     Role.AUTHOR.value: "Автор",
     Role.EDITOR.value: "Редактор",
@@ -79,6 +83,8 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
 
     @router.get("/login")
     async def login(request: Request, section: str | None = None) -> Response:
+        if section == "approvals":
+            section = "posts"
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -93,6 +99,10 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
     @router.get("")
     @router.get("/{section}")
     async def manage(request: Request, section: str | None = None) -> Response:
+        if section == "approvals":
+            query = request.url.query
+            destination = f"/manage/posts?{query}" if query else "/manage/posts"
+            return RedirectResponse(destination, status_code=303, headers=_HEADERS)
         if section is not None and section not in _SECTIONS:
             raise HTTPException(404, "Раздел панели не найден")
         try:
@@ -105,14 +115,16 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 raise
             return RedirectResponse(_login_url(section), status_code=303, headers=_HEADERS)
 
-        sections = {}
-        for name, (label, action) in _SECTIONS.items():
-            try:
-                if action is not None:
-                    authorize(principal, action)
-            except AuthorizationError:
-                continue
-            sections[name] = label
+        permissions = [action for action in Action if permits(principal, action)]
+        menu = [
+            {
+                name: label
+                for name, label, action in group
+                if action is None or action in permissions
+            }
+            for group in _MENU
+        ]
+        sections = {name: label for group in menu for name, label in group.items()}
         page = section or next(iter(sections), None)
         allowed = page in sections
         return templates.TemplateResponse(
@@ -121,7 +133,8 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
             {
                 "title": sections[page] if page is not None and allowed else "Доступ к управлению",
                 "page": page if allowed else "forbidden",
-                "sections": sections,
+                "menu": [group for group in menu if group],
+                "permissions": permissions,
                 "login": principal.login,
                 "roles": _ROLES,
                 "login_url": _login_url(section),

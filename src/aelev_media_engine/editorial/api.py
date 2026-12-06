@@ -47,7 +47,9 @@ from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
     Principal,
+    Resource,
     authorize,
+    permits,
 )
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.sources.editorial import (
@@ -178,6 +180,7 @@ class RevisionView(BaseModel):
 class DraftView(DraftSummary):
     image: DraftImageView | None
     revisions: list[RevisionView]
+    can_edit: bool = Field(description="Пользователь может изменить этот черновик.")
 
 
 class InboxItem(BaseModel):
@@ -227,12 +230,13 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
     )
 
 
-async def _draft_view(session: AsyncSession, draft: Draft) -> DraftView:
+async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal) -> DraftView:
     revisions = await current_revisions(session, draft.id)
     original = next(item for item in revisions if item.language == draft.language)
     image = await get_draft_image(session, draft.id)
     return DraftView(
         image=image_view(image) if image is not None else None,
+        can_edit=permits(principal, Action.EDIT_CONTENT, Resource(draft.owner_id)),
         **DraftSummary.model_validate(draft)
         .model_copy(update={"title": original.title, "release_languages": release_languages(draft)})
         .model_dump(),
@@ -317,7 +321,7 @@ def build_editorial_router(
                 origin=DraftOrigin(kind=MaterialKind.OWN),
                 request_id=request_key or uuid4(),
             )
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     @router.post(
         "/external",
@@ -364,7 +368,7 @@ def build_editorial_router(
                     material=data.material(),
                 ),
             )
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     @router.get(
         "/development",
@@ -469,7 +473,7 @@ def build_editorial_router(
                     material=data.material(),
                 )
                 if previous is not None:
-                    return await _draft_view(session, previous)
+                    return await _draft_view(session, previous, principal)
             item = await get_editorial_source(session, data.source_revision_id)
             development = item.kind is SourceKind.DEVELOPMENT
             if development and data.reader_impact is None:
@@ -497,7 +501,7 @@ def build_editorial_router(
                     material=data.material(),
                 ),
             )
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     @router.put(
         "/{draft_id:uuid}/material",
@@ -519,7 +523,7 @@ def build_editorial_router(
                 expected_version=data.version,
                 material=data.material(),
             )
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     @router.put(
         "/{draft_id:uuid}/tags",
@@ -535,13 +539,13 @@ def build_editorial_router(
         async with actor(request, bearer, mutation=True) as (session, principal):
             choice = await read_json_request(request, TagSelection, invalid_detail=_INVALID_REQUEST)
             draft = await set_draft_tags(session, principal, draft_id, choice)
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     @router.get("/{draft_id:uuid}", summary="Открыть черновик")
     async def show_draft(request: Request, draft_id: UUID, bearer: BearerCredentials) -> DraftView:
         async with actor(request, bearer) as (session, principal):
             draft = await get_draft(session, principal, draft_id)
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     @router.patch(
         "/{draft_id:uuid}",
@@ -563,6 +567,6 @@ def build_editorial_router(
                 text=data.text,
                 replace_title="title" in data.model_fields_set,
             )
-            return await _draft_view(session, draft)
+            return await _draft_view(session, draft, principal)
 
     return router

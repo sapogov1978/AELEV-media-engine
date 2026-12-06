@@ -1,3 +1,7 @@
+export function can(action) {
+  return (document.body.dataset.permissions || "").split(" ").includes(action);
+}
+
 export function element(tag, text, properties = {}) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
