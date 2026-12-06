@@ -109,8 +109,8 @@ function actorCard(actor) {
   const buttons = element("div", undefined, { className: "actions" });
   const canUseBot = actor.roles.some((role) => role === "editor" || role === "administrator");
   buttons.append(submitButton("Сохранить"));
-  if (actor.enabled && actor.password_pending && actor.email) {
-    buttons.append(button("Пригласить в веб-панель", async () => {
+  if (actor.enabled && !actor.password_pending && actor.email) {
+    buttons.append(button("Уведомить по email", async () => {
       const invitation = await api(`${path}/email-invitation`, "POST");
       showStatus(emailResult(invitation.email_accepted), !invitation.email_accepted);
     }));
@@ -177,6 +177,8 @@ export async function mountUsers() {
       throw new Error("Для бота выберите роль редактора или администратора.");
     }
     const result = await api("/auth/actors/invitations", "POST", {
+      login: String(fields.get("login")).trim(),
+      password: fields.get("password"),
       email,
       telegram_username: username,
       roles,
@@ -184,7 +186,7 @@ export async function mountUsers() {
     node.reset();
     clearInvitation();
     await refresh();
-    const notices = ["Пользователь добавлен."];
+    const notices = [`Пользователь ${result.actor.login} добавлен. Передайте ему логин и пароль лично.`];
     if (result.email_error) notices.push(result.email_error);
     if (result.telegram_error) notices.push(result.telegram_error);
     if (result.email_accepted !== null) notices.push(emailResult(result.email_accepted));

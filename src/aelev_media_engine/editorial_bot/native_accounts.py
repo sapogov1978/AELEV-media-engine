@@ -213,7 +213,8 @@ def _setup_notice(dialog: _Dialog, login: str, code: SecretStr) -> TelegramAnswe
     return dialog.message(
         f"Логин · {login}\n"
         f"Одноразовый код · {code.get_secret_value()}\n\n"
-        "Передайте код пользователю лично. Код действует 15 минут.",
+        "Задайте пароль в форме. Код действует 15 минут. "
+        "Передайте пользователю логин и пароль лично.",
         *rows,
     )
 

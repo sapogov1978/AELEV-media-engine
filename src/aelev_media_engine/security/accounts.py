@@ -1,11 +1,8 @@
-import re
-from datetime import timedelta
-from typing import Annotated, Literal, Self
-from uuid import UUID, uuid4
+from typing import Annotated, Self
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
-from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -37,7 +34,6 @@ from aelev_media_engine.security.api import (
     create_actor_account,
     lock_actor_administration,
     password_pending,
-    password_setup_code,
     require_api_session,
 )
 from aelev_media_engine.security.models import Actor, Role
@@ -48,39 +44,24 @@ from aelev_media_engine.security.sessions import (
     verify_password,
 )
 
-_EMAIL_INVITATION_LIFETIME = timedelta(hours=24)
-
 
 class AccountInvitation(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    login: LoginName | None = None
+    login: LoginName
+    password: Password
     email: Email | None = None
     telegram_username: TelegramUsername | None = None
     roles: Roles
-    # Older clients can finish invitations from a page that was already open.
-    channel: SkipJsonSchema[Literal["email", "telegram"] | None] = None
-    telegram_request_id: SkipJsonSchema[UUID | None] = None
-
-    @property
-    def email_requested(self) -> bool:
-        return self.email is not None and (
-            self.channel != "telegram" or self.telegram_username is not None
-        )
-
-    @property
-    def telegram_requested(self) -> bool:
-        return self.telegram_username is not None or (
-            self.channel == "telegram" and self.telegram_request_id is not None
-        )
 
     @model_validator(mode="after")
     def require_recipient(self) -> Self:
-        if not self.email_requested and not self.telegram_requested:
+        if self.email is None and self.telegram_username is None:
             raise ValueError("Укажите email или имя пользователя Telegram")
-        if not self.telegram_requested and self.telegram_request_id is not None:
-            raise ValueError("Запрос Telegram относится к приглашению в бот")
-        if self.telegram_requested and not self.roles & {Role.EDITOR, Role.ADMINISTRATOR}:
+        if self.telegram_username is not None and not self.roles & {
+            Role.EDITOR,
+            Role.ADMINISTRATOR,
+        }:
             raise ValueError("Для бота нужна роль редактора или администратора")
         return self
 
@@ -92,18 +73,6 @@ class AccountInvitationResult(BaseModel):
     telegram_accepted: bool | None = None
     email_error: str | None = None
     telegram_error: str | None = None
-
-
-async def _invitation_login(session: AsyncSession, data: AccountInvitation) -> str:
-    if data.login is not None:
-        return data.login
-    contact = data.telegram_username or (data.email or "").partition("@")[0]
-    base = re.sub(r"[^a-z0-9._-]", "-", contact).lstrip("._-")[:64]
-    if len(base) < 3:
-        base = "user"
-    if await session.scalar(select(Actor.id).where(Actor.login == base)) is None:
-        return base
-    return f"{base[:55]}-{uuid4().hex[:8]}"
 
 
 class ProfileResponse(BaseModel):
@@ -153,7 +122,8 @@ def build_accounts_router(
         data = await _read_json(request, AccountInvitation)
         telegram = None
         telegram_id = None
-        request_id = data.telegram_request_id if data.telegram_username is None else None
+        request_id = None
+        telegram_requested = data.telegram_username is not None
         bot_available = bot.bot_username is not None and bot.webhook_secret is not None
         async with sessions() as probe:
             now = utc_now()
@@ -164,13 +134,12 @@ def build_accounts_router(
                 )
         mailer = None
         email_error = None
-        if data.email_requested:
+        if data.email is not None:
             try:
                 mailer = InvitationMailer.configured()
             except HTTPException as error:
                 email_error = str(error.detail)
-        if request_id is not None and not (bot_available and bot_token is not None):
-            raise HTTPException(503, "Отправка сообщений бота редакции ещё не настроена")
+        password_hash = await hash_password(data.password)
         try:
             async with sessions.begin() as session:
                 await lock_actor_administration(session)
@@ -188,7 +157,6 @@ def build_accounts_router(
                     is not None
                 ):
                     raise HTTPException(409, "Пользователь с этим именем Telegram уже добавлен")
-                code, marker = password_setup_code(now, lifetime=_EMAIL_INVITATION_LIFETIME)
                 if request_id is not None:
                     telegram_id = await take_telegram_access_request(
                         session, request_id, now=now, username=data.telegram_username
@@ -196,15 +164,15 @@ def build_accounts_router(
                 actor = await create_actor_account(
                     session,
                     admin,
-                    login=await _invitation_login(session, data),
+                    login=data.login,
                     email=data.email,
                     telegram_username=data.telegram_username,
-                    hashed_password=marker if mailer else "",
+                    hashed_password=password_hash,
                     telegram_user_id=telegram_id,
                     roles=data.roles,
                     now=now,
                 )
-                if data.telegram_requested and bot_available and telegram_id is None:
+                if telegram_requested and bot_available and telegram_id is None:
                     telegram = await issue_telegram_invitation(
                         session, admin, actor.actor_id, bot, now=now
                     )
@@ -212,12 +180,12 @@ def build_accounts_router(
             raise HTTPException(409, "Логин, email или аккаунт Telegram уже используется") from None
         accepted = None
         if mailer is not None and data.email is not None:
-            accepted = await mailer.send(
-                email=data.email, login=actor.login, roles=actor.roles, code=code.get_secret_value()
-            )
+            accepted = await mailer.send(email=data.email, login=actor.login, roles=actor.roles)
         telegram_accepted = None
         if telegram_id is not None and bot_token is not None:
-            telegram_accepted = await notify_telegram_access(bot_token, telegram_id, actor.roles)
+            telegram_accepted = await notify_telegram_access(
+                bot_token, telegram_id, actor.roles, login=actor.login
+            )
         response.headers["Cache-Control"] = "no-store"
         return AccountInvitationResult(
             actor=actor,
@@ -227,7 +195,7 @@ def build_accounts_router(
             telegram_accepted=telegram_accepted,
             telegram_error=(
                 "Бот редакции ещё не настроен."
-                if data.telegram_requested and not bot_available
+                if telegram_requested and not bot_available
                 else None
             ),
         )
@@ -249,17 +217,10 @@ def build_accounts_router(
             account = await session.get(Actor, actor_id, with_for_update=True)
             if account is None:
                 raise HTTPException(404, "Учётная запись не найдена")
-            if (
-                not account.enabled
-                or not password_pending(account.password_hash)
-                or not account.email
-            ):
-                raise HTTPException(
-                    409, "Для приглашения нужна активная учётная запись с email и без пароля"
-                )
-            code, account.password_hash = password_setup_code(
-                now, lifetime=_EMAIL_INVITATION_LIFETIME
-            )
+            if not account.enabled or not account.email:
+                raise HTTPException(409, "Для уведомления нужна активная учётная запись с email")
+            if password_pending(account.password_hash):
+                raise HTTPException(409, "Сначала задайте пароль в карточке пользователя")
             actor = _actor_response(await principal_for_actor(session, account), account=account)
             record_audit(
                 session,
@@ -268,9 +229,7 @@ def build_accounts_router(
                 action="actor.email_invited",
                 now=now,
             )
-        accepted = await mailer.send(
-            email=account.email, login=actor.login, roles=actor.roles, code=code.get_secret_value()
-        )
+        accepted = await mailer.send(email=account.email, login=actor.login, roles=actor.roles)
         response.headers["Cache-Control"] = "no-store"
         return AccountInvitationResult(actor=actor, email_accepted=accepted)
 
