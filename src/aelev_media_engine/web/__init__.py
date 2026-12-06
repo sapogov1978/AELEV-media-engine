@@ -25,7 +25,7 @@ _HEADERS = {
 }
 _SECTIONS = {
     "users": ("Пользователи", Action.MANAGE_ACTORS),
-    "internal-sources": ("Репозитории", Action.MANAGE_SOURCES),
+    "internal-sources": ("Внутренние источники", Action.MANAGE_SOURCES),
     "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
     "posts": ("Посты", Action.MANAGE_PUBLICATIONS),
     "approvals": ("Согласование", Action.APPROVE_PUBLICATION),
