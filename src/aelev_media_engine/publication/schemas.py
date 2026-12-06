@@ -81,7 +81,8 @@ class PlatformInput(Input):
     destinations: tuple[DestinationInput, DestinationInput, DestinationInput]
     enabled: bool = True
     adapter: AdapterKey | None = Field(
-        default=None, description="Ключ из GET /api/v1/channels/adapters."
+        default=None,
+        description="Ключ из GET /api/v1/channels/adapters. По умолчанию подбор по адресам.",
     )
     credentials: AccountCredentials | None = Field(
         default=None, repr=False, description="Общий доступ для активных языковых назначений."
@@ -123,6 +124,7 @@ class AdapterFieldView(BaseModel):
 
 class PlatformAdapterView(BaseModel):
     key: str
+    display_name: str
     fields: list[AdapterFieldView]
 
 

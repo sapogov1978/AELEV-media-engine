@@ -28,6 +28,14 @@ _CONFIGURATION = "AELEV_MEDIA_VIBER_CHANNELS_JSON"
 _CHANNELS = TypeAdapter(list[ViberControlAccount])
 
 
+def _matches_destination(url: str) -> bool:
+    try:
+        viber_channel_url(url)
+    except ValueError:
+        return False
+    return True
+
+
 async def _prepare_account(
     session: AsyncSession,
     vault: CredentialVault,
@@ -51,11 +59,13 @@ async def _prepare_account(
 
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=VIBER_ADAPTER_KEY,
+    display_name="Viber",
     fields=(
         CredentialField("token", "Токен канала Viber"),
         CredentialField("channel_name", "Название канала Viber", secret=False),
     ),
     prepare=_prepare_account,
+    matches_destination=_matches_destination,
 )
 
 

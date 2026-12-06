@@ -35,7 +35,7 @@ _MENU = (
     ),
     (
         ("reports", "Отчеты", Action.VIEW_REPORTS),
-        ("adapter-requests", "Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
+        ("adapter-requests", "Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
     ),
     (("users", "Пользователи", Action.MANAGE_ACTORS),),
     (("profile", "Личный кабинет", None),),

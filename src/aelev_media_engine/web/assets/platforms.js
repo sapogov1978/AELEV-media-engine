@@ -66,8 +66,8 @@ function platformForm(platform, adapters, refresh, openRoute) {
     type: "checkbox", checked: platform?.enabled ?? true,
   });
   const select = element("select");
-  select.append(new Option("Без адаптера", ""));
-  for (const adapter of adapters) select.append(new Option(adapter.key, adapter.key));
+  select.append(new Option("Автоматически", ""));
+  for (const adapter of adapters) select.append(new Option(adapter.display_name ?? adapter.key, adapter.key));
   if (platform?.adapter && !adapters.some((adapter) => adapter.key === platform.adapter)) {
     select.append(new Option(`${platform.adapter} (нет в реестре)`, platform.adapter));
   }
@@ -262,10 +262,11 @@ export async function mountPlatforms() {
     records().replaceChildren(...platforms.map((platform) => {
       const card = element("details", undefined, { className: "card" });
       const summary = element("summary");
+      const adapter = catalog.find((item) => item.key === platform.adapter);
       summary.append(
         element("span", platform.name),
         chip(platform.enabled ? "Включена" : "Выключена", platform.enabled),
-        chip(platform.adapter || "Нужен адаптер", Boolean(platform.adapter)),
+        chip(adapter?.display_name || platform.adapter || "Адаптер не выбран", Boolean(adapter)),
       );
       const control = element("section", undefined, {
         className: "stack", hidden: true, tabIndex: -1,
@@ -282,22 +283,42 @@ export async function mountPlatforms() {
   }
 }
 
-export async function mountRequests() {
+async function showRequests() {
+  const area = document.querySelector("#adapter-requests");
   const requests = await api("/channels/adapter-requests");
-  records().replaceChildren(...requests.map((request) => {
-    const card = element("article", undefined, { className: "card stack" });
+  area.replaceChildren(...requests.map((request) => {
+    const card = element("article", undefined, { className: "adapter-request stack" });
     const destinations = element("dl");
     for (const destination of request.destinations) {
       const address = element("dd");
       address.append(externalLink(destination.url));
       destinations.append(element("dt", languages[destination.language]), address);
     }
-    card.append(element("h2", request.name));
+    card.append(element("h3", request.name));
     if (request.destinations.length) card.append(destinations);
     else card.append(element("p", "Назначения выключены."));
     return card;
   }));
   if (!requests.length) {
-    records().append(element("p", "Заявок на адаптеры нет.", { className: "empty" }));
+    area.replaceChildren(element("p", "Заявок на адаптеры нет."));
   }
+}
+
+async function showAdapters() {
+  const area = document.querySelector("#adapter-catalog");
+  const catalog = await api("/channels/adapters");
+  if (!catalog.length) {
+    area.replaceChildren(element("p", "Готовых адаптеров пока нет."));
+    return;
+  }
+  const list = element("ul");
+  list.append(...catalog.map((adapter) => element("li", adapter.display_name ?? adapter.key)));
+  area.replaceChildren(list);
+}
+
+export async function mountAdapterCatalog() {
+  await Promise.all([
+    showRequests().catch((error) => { document.querySelector("#adapter-requests").textContent = error.message; }),
+    showAdapters().catch((error) => { document.querySelector("#adapter-catalog").textContent = error.message; }),
+  ]);
 }
