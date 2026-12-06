@@ -28,7 +28,7 @@ _SECTIONS = {
     "internal-sources": ("Внутренние источники", Action.MANAGE_SOURCES),
     "external-sources": ("Внешние источники", Action.MANAGE_SOURCES),
     "posts": ("Посты", Action.MANAGE_PUBLICATIONS),
-    "distribution": ("Выпуск и расписание", Action.MANAGE_PUBLICATIONS),
+    "distribution": ("Медиаплан", Action.MANAGE_PUBLICATIONS),
     "platforms": ("Площадки", Action.MANAGE_DESTINATIONS),
     "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
     "tags": ("Теги", Action.MANAGE_PUBLICATIONS),

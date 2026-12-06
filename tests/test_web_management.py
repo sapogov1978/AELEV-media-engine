@@ -44,10 +44,15 @@ async def test_panel_uses_browser_session_and_private_pages(
     ):
         assert f'href="/manage/{section}"' in page.text
     assert 'href="/manage/approvals"' not in page.text
+    assert '<a href="/manage/distribution">Медиаплан</a>' in page.text
     assert page.headers["cache-control"] == "no-store"
     assert client.cookies[SESSION_COOKIE] not in page.text
     assert client.cookies[CSRF_COOKIE] not in page.text
     assert _OWNER_PASSWORD not in page.text
+
+    media_plan = await client.get("/manage/distribution")
+    assert media_plan.status_code == 200
+    assert "<h1>Медиаплан</h1>" in media_plan.text
 
     expired = utc_now() + SESSION_LIFETIME + timedelta(seconds=1)
     monkeypatch.setattr(web, "utc_now", lambda: expired)
