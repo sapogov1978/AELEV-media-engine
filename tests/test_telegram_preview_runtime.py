@@ -79,6 +79,8 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
 ) -> None:
     published_at = utc_now().replace(microsecond=0) - timedelta(minutes=5)
     checkpoint = "first-telegram-preview"
+    title = "MQL5 Алготрейдинг"
+    channel_preview = None
     post = SourceRecord(
         external_id="@mql5ru:123",
         revision="preview:123",
@@ -91,7 +93,7 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
         requested.append((username, cursor))
         if cursor == checkpoint:
             raise SourceUnavailable("Предпросмотр больше недоступен")
-        return SourceBatch((post,), checkpoint, advance_cursor=True)
+        return SourceBatch((post,), checkpoint, advance_cursor=True, preview=channel_preview)
 
     monkeypatch.setattr(telegram_sources, "read_telegram_preview", preview)
     headers = await _editor(source_client)
@@ -120,14 +122,18 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
         f"{source_url}/enabled", headers=headers, json={"enabled": True}
     )
     assert enabled.status_code == 200 and enabled.json()["enabled"]
+    channel_preview = SourcePreview(title=title)
     first_tick_headers = tick_headers(uuid4(), int(time()))
     first_tick = await source_client.post("/internal/tick", headers=first_tick_headers)
     assert first_tick.status_code == 200
     assert first_tick.json()["claimed"] == first_tick.json()["succeeded"] == 2
     assert requested == [("mql5ru", None), ("mql5ru", None)]
+    refreshed = (await source_client.get(source_url)).json()
+    assert refreshed == {**enabled.json(), "display_name": title}
 
     (only_revision,) = await _source_revisions(database_sessions, str(source_id))
     assert only_revision.source_id == source_id
+    assert only_revision.source_name == title
     assert only_revision.external_id == post.external_id and only_revision.url == post.url
     assert only_revision.published_at == published_at and only_revision.prepared_at is not None
     assert only_revision.title is None and only_revision.text is None
@@ -172,4 +178,5 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
         assert source is not None
         assert source.status == SourceStatus.PAUSED and source.access == SourceAccess.REVOKED
         assert source.cursor == checkpoint
+        assert source.display_name == title
     assert await _source_revisions(database_sessions, str(source_id)) == [only_revision]
