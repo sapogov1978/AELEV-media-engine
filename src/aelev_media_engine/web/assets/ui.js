@@ -42,12 +42,12 @@ function cookieValue(name) {
     .find((entry) => entry.startsWith(key)) || "").slice(key.length);
 }
 
-export async function api(path, method = "GET", body, extraHeaders = {}) {
+export async function api(path, method = "GET", body, extraHeaders = {}, { keepalive = false } = {}) {
   const headers = { Accept: "application/json", ...extraHeaders };
   if (method !== "GET" && document.body.dataset.csrfHeader) {
     headers[document.body.dataset.csrfHeader] = cookieValue(document.body.dataset.csrfCookie);
   }
-  const options = { method, headers, credentials: "same-origin", cache: "no-store" };
+  const options = { method, headers, credentials: "same-origin", cache: "no-store", keepalive };
   if (body instanceof FormData) {
     options.body = body;
   } else if (body !== undefined) {
