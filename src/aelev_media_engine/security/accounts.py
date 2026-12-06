@@ -168,7 +168,7 @@ def build_accounts_router(
         )
 
     @router.post("/actors/{actor_id}/email-invitation", summary="Повторно пригласить по email")
-    async def resend_email(
+    async def repeat_email_invitation(
         actor_id: UUID, request: Request, response: Response, bearer: BearerCredentials
     ) -> AccountInvitationResult:
         now = utc_now()

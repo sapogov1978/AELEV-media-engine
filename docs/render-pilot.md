@@ -205,9 +205,20 @@ uv run --locked python -m aelev_media_engine.editorial_bot.menu
 
 ### Настроить приглашения по email
 
-Добавьте домен отправителя в Resend. Подтвердите его с помощью записей DNS из Resend. Создайте ключ с правом отправки. Оставьте отслеживание переходов по ссылкам выключенным для приглашений. [Подтверждение домена Resend](https://resend.com/docs/dashboard/domains/introduction)
+Откройте **Environment** сервиса Render. Возьмите параметры подключения у администратора SMTP-сервера.
 
-В разделе **Environment** сервиса Render задайте `AELEV_MEDIA_RESEND_API_KEY` и `AELEV_MEDIA_EMAIL_FROM`. В `AELEV_MEDIA_EMAIL_FROM` укажите адрес на подтверждённом домене. Для ссылок приложение использует `AELEV_MEDIA_PUBLIC_URL` или `RENDER_EXTERNAL_URL`.
+| Переменная | Значение |
+| --- | --- |
+| `AELEV_MEDIA_SMTP_HOST` | Имя SMTP-сервера, например `smtp.example.org` |
+| `AELEV_MEDIA_SMTP_PORT` | Порт SMTP-сервера |
+| `AELEV_MEDIA_SMTP_SECURITY` | `starttls` для STARTTLS или `tls` для TLS с начала соединения |
+| `AELEV_MEDIA_SMTP_USERNAME` | Имя пользователя SMTP |
+| `AELEV_MEDIA_SMTP_PASSWORD` | Пароль SMTP |
+| `AELEV_MEDIA_EMAIL_FROM` | Адрес отправителя, разрешённый SMTP-сервером |
+
+Если сервер допускает отправку без входа, оставьте имя пользователя и пароль пустыми. Приложение использует STARTTLS по умолчанию. Если порт не задан, STARTTLS использует `587`, а TLS с начала соединения использует `465`. Для ссылок приложение берёт адрес из `AELEV_MEDIA_PUBLIC_URL` или `RENDER_EXTERNAL_URL`.
+
+Бесплатный Render блокирует исходящие соединения на портах `25`, `465` и `587`. Укажите порт, который поддерживает ваш SMTP-сервер и разрешает Render, например `2525`. [Ограничения SMTP на Render](https://render.com/articles/can-i-send-email-over-smtp-from-render)
 
 После выкладки пригласите тестового пользователя из панели. Откройте письмо и установите пароль. Проверьте вход и откройте `/manage/profile`. Отдельно запросите доступ у бота и проверьте уведомление с назначенными ролями. [Доступ к панели и боту](editorial-drafts.md#доступ-к-панели-и-боту)
 

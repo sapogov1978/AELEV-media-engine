@@ -1,8 +1,10 @@
-import json
+import smtplib
+from email.message import EmailMessage
+from ssl import CERT_REQUIRED, SSLContext
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
+from httpx import ASGITransport, AsyncClient
 from pydantic import JsonValue, SecretStr
 from test_editorial_bot_ingress import _EDITOR, _SECRET, _TELEGRAM, _WEBHOOK, _actor, _message
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
@@ -20,30 +22,57 @@ from test_security_api import web_app as web_app
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial_bot import linking
-from aelev_media_engine.security import account_email
 
 pytestmark = pytest.mark.postgres
 _AUTH = "/api/v1/auth"
 
 
-async def test_email_invitation_resend_and_personal_profile(
+async def test_email_invitation_retry_and_personal_profile(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("AELEV_MEDIA_RESEND_API_KEY", "email-provider-test-key")
+    monkeypatch.setenv("AELEV_MEDIA_SMTP_HOST", "smtp.example.org")
+    monkeypatch.setenv("AELEV_MEDIA_SMTP_PORT", "2525")
+    monkeypatch.setenv("AELEV_MEDIA_SMTP_SECURITY", "starttls")
+    monkeypatch.setenv("AELEV_MEDIA_SMTP_USERNAME", "editorial")
+    monkeypatch.setenv("AELEV_MEDIA_SMTP_PASSWORD", "local-smtp-test-password")
     monkeypatch.setenv("AELEV_MEDIA_EMAIL_FROM", "editorial@example.org")
     monkeypatch.setenv("AELEV_MEDIA_PUBLIC_URL", "https://editor.test")
-    mail = []
+    mail: list[str] = []
 
-    def respond(request: Request) -> Response:
-        assert str(request.url) == "https://api.resend.com/emails"
-        assert request.headers["authorization"] == "Bearer email-provider-test-key"
-        mail.append(json.loads(request.content))
-        return Response(503 if len(mail) == 1 else 200)
+    class TestSMTP:
+        def __init__(self, host: str, port: int, *, timeout: float):
+            assert (host, port, timeout) == ("smtp.example.org", 2525, 8)
+            self.secure = False
+            self.authenticated = False
 
-    def mocked_client(**_settings: object) -> AsyncClient:
-        return AsyncClient(transport=MockTransport(respond))
+        def starttls(self, *, context: SSLContext) -> None:
+            assert context.check_hostname and context.verify_mode == CERT_REQUIRED
+            self.secure = True
 
-    monkeypatch.setattr(account_email, "AsyncClient", mocked_client)
+        def login(self, user: str, password: str) -> None:
+            assert self.secure and (user, password) == ("editorial", "local-smtp-test-password")
+            self.authenticated = True
+
+        def send_message(
+            self, message: EmailMessage, *, from_addr: str, to_addrs: list[str]
+        ) -> dict[str, tuple[int, bytes]]:
+            assert self.authenticated
+            assert from_addr == "editorial@example.org" and to_addrs == ["editor@example.org"]
+            assert str(message["To"]) == "editor@example.org"
+            body = message.get_content()
+            assert isinstance(body, str)
+            mail.append(body)
+            if len(mail) == 1:
+                raise smtplib.SMTPDataError(451, b"temporary failure")
+            return {}
+
+        def quit(self) -> None:
+            raise smtplib.SMTPServerDisconnected
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(smtplib, "SMTP", TestSMTP)
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     created = await client.post(
@@ -61,10 +90,9 @@ async def test_email_invitation_resend_and_personal_profile(
     actor_id = created.json()["actor"]["actor_id"]
     sent = await client.post(f"{_AUTH}/actors/{actor_id}/email-invitation", headers=csrf(client))
     assert sent.status_code == 200 and sent.json()["email_accepted"] is True
-    assert all(message["to"] == ["editor@example.org"] for message in mail)
-    assert all("Редактор" in message["text"] for message in mail)
+    assert all("Редактор" in message for message in mail)
     previous, current = (
-        parse_qs(urlsplit(message["text"].splitlines()[-1]).fragment)["code"][0] for message in mail
+        parse_qs(urlsplit(message.splitlines()[-1]).fragment)["code"][0] for message in mail
     )
     assert previous != current and current not in sent.text
     form = await client.get(f"{_AUTH}/password-setup")
