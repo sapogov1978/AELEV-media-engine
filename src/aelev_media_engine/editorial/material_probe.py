@@ -16,6 +16,9 @@ from aelev_media_engine.source_adapters.markup import parse_html
 _TELEGRAM_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31}/[1-9][0-9]{0,9})/?")
 _TELEGRAM_DOMAINS = {"t.me", "telegram.me"}
 _HTML = ("text/html", "application/xhtml+xml")
+_ESCAPED_TRACKING_SEPARATOR = re.compile(
+    r"&(?:amp;)+(?=(?:utm_[^=&;]+|fbclid|gclid)(?:[=&]|$))", re.IGNORECASE
+)
 _ARTICLE_MARKER = re.compile(
     r"(?:\b(?:(?:explore|read|see|view|open|download)\s+(?:the\s+)?(?:full\s+)?"
     r"(?:report|article|recap|study|research)|full\s+(?:report|article|recap|study))"
@@ -414,12 +417,11 @@ class _ArticleProse(HTMLParser):
 
 def _article_identity(url: str) -> tuple[str, str, tuple[tuple[str, str], ...]]:
     address = urlsplit(https_url(url))
+    query = _ESCAPED_TRACKING_SEPARATOR.sub("&", address.query)
     arguments = tuple(
-        sorted(
-            (name, value)
-            for name, value in parse_qsl(address.query, keep_blank_values=True)
-            if not name.casefold().startswith("utm_") and name.casefold() not in {"fbclid", "gclid"}
-        )
+        (name, value)
+        for name, value in parse_qsl(query, keep_blank_values=True)
+        if not name.casefold().startswith("utm_") and name.casefold() not in {"fbclid", "gclid"}
     )
     return address.hostname or "", address.path.rstrip("/"), arguments
 

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from html import escape
 from typing import Literal
 
 import pytest
@@ -122,6 +123,54 @@ async def test_article_reader_checks_canonical_identity_and_uses_only_report_pro
     html = html.replace("</main>", f"<article>{_ARTICLE_TEXT}</article></main>")
     with pytest.raises(material_probe.LinkedArticleUnavailable):
         await material_probe.read_linked_article(_ARTICLE)
+
+
+@pytest.mark.parametrize(
+    ("query", "canonical_path", "canonical_query", "accepted"),
+    [
+        ("?utm_source=tg&amp;utm_medium=message&amp;amp;utm_campaign=article", "/23911", "", True),
+        ("?edition=full&amp;utm_medium=message", "/23911", "?edition=full", True),
+        ("?edition=full&amp;utm_medium=message", "/23911", "?edition=summary", False),
+        ("?utm_source=tg&amp;edition=full", "/23911", "", False),
+        ("?utm_source=tg&amp%3Butm_medium=message", "/23911", "", False),
+        ("?edition=a&edition=b&amp;utm_medium=message", "/23911", "?edition=b&edition=a", False),
+        ("?utm_source=tg&amp;utm_medium=message", "/23912", "", False),
+    ],
+)
+async def test_forwarded_article_preserves_identity_with_escaped_tracking_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    canonical_path: str,
+    canonical_query: str,
+    accepted: bool,
+) -> None:
+    published = datetime(2026, 12, 5, 10, tzinfo=UTC)
+    base = "https://research.example/articles"
+    original = f"{base}/23911{query}"
+    canonical = f"{base}{canonical_path}{canonical_query}"
+
+    async def post_page(url: str) -> str:
+        assert url == f"{_URL}?embed=1"
+        return _widget(187, published, f'<a href="{escape(original)}">Читать статью</a>')
+
+    async def article_page(url: str) -> str:
+        assert url == original
+        return (
+            '<html lang="en"><head><title>Market Report</title>'
+            f'<link rel="canonical" href="{escape(canonical)}"></head>'
+            f"<article>{_ARTICLE_TEXT}</article></html>"
+        )
+
+    monkeypatch.setattr(material_probe, "fetch_material_page", post_page)
+    monkeypatch.setattr(material_probe, "fetch_linked_article_page", article_page)
+    material = await material_probe.read_forwarded_telegram_material(_URL, published)
+    assert material is not None and material.primary_article_url == original
+    if accepted:
+        article = await material_probe.read_linked_article(material.primary_article_url)
+        assert article.title == "Market Report" and article.text == _ARTICLE_TEXT
+    else:
+        with pytest.raises(material_probe.LinkedArticleUnavailable):
+            await material_probe.read_linked_article(material.primary_article_url)
 
 
 async def test_forward_material_requires_the_exact_card_and_original_date(
