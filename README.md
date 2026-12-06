@@ -18,3 +18,7 @@ AELEV Media Engine помогает редакции AELEV готовить и �
 - [Карта репозитория](INDEX.md)
 - [Цели и результаты проверок](GOALS.md)
 - [История изменений](CHANGELOG.md)
+
+## Лицензия
+
+Проект распространяется по GNU Affero General Public License версии 3. Идентификатор SPDX — `AGPL-3.0-only`. [Текст лицензии](LICENSE)
