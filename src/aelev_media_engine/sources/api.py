@@ -86,7 +86,7 @@ async def _resolve_repository(
         delay = (error.retry_at - utc_now()).total_seconds() if error.retry_at is not None else 60
         raise HTTPException(
             503,
-            "Лимит запросов к источнику исчерпан. Попробуйте позже.",
+            "GitHub временно ограничил запросы. Попробуйте позже.",
             headers={"Retry-After": str(max(1, ceil(delay)))},
         ) from None
     except TimeoutError:
@@ -229,7 +229,7 @@ def build_source_router(
     address_body = json_request_body(SourceAddress, examples=examples)
     rate_limit_responses: dict[int | str, dict[str, JsonValue]] = {
         503: {
-            "description": "Лимит запросов к источнику исчерпан.",
+            "description": "GitHub временно ограничил запросы.",
             "headers": {
                 "Retry-After": {
                     "description": "Через сколько секунд можно повторить запрос.",

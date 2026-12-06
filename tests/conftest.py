@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -20,6 +21,41 @@ from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
 from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
+
+
+def github_repository_html(
+    repository_id: int,
+    owner: str,
+    name: str,
+    branch: str,
+    sha: str,
+    *,
+    explicit_branch: bool = False,
+    public: bool = True,
+) -> bytes:
+    data = {
+        "payload": {
+            "codeViewLayoutRoute": {
+                "repo": {
+                    "id": repository_id,
+                    "ownerLogin": owner,
+                    "name": name,
+                    "defaultBranch": branch,
+                    "public": public,
+                    "private": not public,
+                },
+                "refInfo": {
+                    "name": f"refs/heads/{branch}" if explicit_branch else branch,
+                    "currentOid": sha,
+                },
+            },
+        },
+    }
+    return (
+        '<script type="application/json" data-target="react-app.embeddedData">'
+        + json.dumps(data)
+        + "</script>"
+    ).encode()
 
 
 @pytest.fixture(autouse=True)

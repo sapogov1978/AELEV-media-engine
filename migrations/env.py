@@ -22,7 +22,7 @@ from aelev_media_engine.publication import (
 )
 from aelev_media_engine.publication import models as publication_models  # noqa: F401
 from aelev_media_engine.security import models  # noqa: F401
-from aelev_media_engine.source_adapters.github import budget as source_budget  # noqa: F401
+from aelev_media_engine.source_adapters.github import legacy_budget as source_budget  # noqa: F401
 from aelev_media_engine.sources import models as source_models  # noqa: F401
 
 metadata = Base.metadata

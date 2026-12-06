@@ -6,7 +6,6 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.jobs import Lease, utc_now
-from aelev_media_engine.security.access import Principal
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import request_external
 from aelev_media_engine.source_adapters.contracts import (
@@ -260,23 +259,6 @@ async def prepare_source_refresh(
             await _import_read(session, snapshot, batch)
 
     return apply
-
-
-async def discover_repositories(
-    sessions: async_sessionmaker[AsyncSession],
-    account: str,
-    *,
-    adapter: str,
-    path: str = "CHANGELOG.md",
-    page: int = 1,
-    principal: Principal | None = None,
-) -> tuple[list[Source], int | None]:
-    registered = source_adapters().get(adapter)
-    if registered is None or registered.discover_repositories is None:
-        raise SourceAdapterError("Адаптер не поддерживает поиск репозиториев")
-    return await registered.discover_repositories(
-        sessions, account, transport=_transport(), path=path, page=page, principal=principal
-    )
 
 
 async def resolve_repository(

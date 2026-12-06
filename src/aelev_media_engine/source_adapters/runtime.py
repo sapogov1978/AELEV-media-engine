@@ -8,7 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import aelev_media_engine.source_adapters as package
 from aelev_media_engine.adapter_discovery import discover_components
-from aelev_media_engine.security.access import Principal
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceDraft
@@ -84,19 +83,6 @@ class ResolveRepository(Protocol):
     ) -> SourceDraft: ...
 
 
-class DiscoverRepositories(Protocol):
-    async def __call__(
-        self,
-        sessions: async_sessionmaker[AsyncSession],
-        account: str,
-        *,
-        transport: SourceTransport,
-        path: str,
-        page: int,
-        principal: Principal | None,
-    ) -> tuple[list[Source], int | None]: ...
-
-
 @dataclass(frozen=True, slots=True)
 class SourceAdapter:
     key: str
@@ -115,7 +101,6 @@ class SourceAdapter:
     unverified_message: str | None = None
     find_repository: RepositoryAddress | None = None
     resolve_repository: ResolveRepository | None = None
-    discover_repositories: DiscoverRepositories | None = None
     repository_url: Callable[[str], str] | None = None
     public_development_address: Callable[[str], bool] | None = None
     repository_prefix: Callable[[str, str], str] | None = None
