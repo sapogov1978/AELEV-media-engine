@@ -93,7 +93,8 @@ async def test_panel_login_returns_to_a_known_section(client: AsyncClient) -> No
     assert page.status_code == 200
     assert 'data-login-url="/manage/login?section=tags"' in page.text
     assert 'href="/manage/tags" aria-current="page"' in page.text
-    assert 'id="add-tag"' in page.text
+    assert 'id="new-tag"' in page.text
+    assert 'type="submit"' not in page.text
     asset = await client.get("/manage/assets/tags.js")
     assert asset.status_code == 200 and "export async function mountTags" in asset.text
 
@@ -158,7 +159,7 @@ async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: Asy
     tags_url = "/api/v1/tags"
     await login(client, "author", _AUTHOR_PASSWORD)
     tag_page = await client.get("/manage/tags")
-    assert tag_page.status_code == 200 and 'id="add-tag"' not in tag_page.text
+    assert tag_page.status_code == 200 and 'id="new-tag"' not in tag_page.text
     tag_input = {"name": "#EditorialPanel"}
     assert (await client.post(tags_url, headers=csrf(client), json=tag_input)).status_code == 403
 
