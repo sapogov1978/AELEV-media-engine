@@ -34,6 +34,7 @@ _SECTIONS = {
     "adapter-requests": ("Заявки на адаптеры", Action.MANAGE_DESTINATIONS),
     "tags": ("Теги", Action.MANAGE_PUBLICATIONS),
     "reports": ("Отчёты", Action.VIEW_REPORTS),
+    "profile": ("Личный кабинет", None),
 }
 _ROLES = {
     Role.AUTHOR.value: "Автор",
@@ -46,6 +47,8 @@ _ASSETS = {
     "editorial.js": (_ASSET_DIRECTORY / "editorial.js", "text/javascript"),
     "distribution.js": (_ASSET_DIRECTORY / "distribution.js", "text/javascript"),
     "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),
+    "profile.js": (_ASSET_DIRECTORY / "profile.js", "text/javascript"),
+    "password-setup.js": (_ASSET_DIRECTORY / "password-setup.js", "text/javascript"),
     "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
     "tags.js": (_ASSET_DIRECTORY / "tags.js", "text/javascript"),
@@ -105,7 +108,8 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
         sections = {}
         for name, (label, action) in _SECTIONS.items():
             try:
-                authorize(principal, action)
+                if action is not None:
+                    authorize(principal, action)
             except AuthorizationError:
                 continue
             sections[name] = label

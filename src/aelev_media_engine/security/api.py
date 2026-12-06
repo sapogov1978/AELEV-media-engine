@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, Security
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -36,6 +37,7 @@ from aelev_media_engine.security.access import (
     principal_for_actor,
     record_audit,
 )
+from aelev_media_engine.security.account_email import normalize_email
 from aelev_media_engine.security.models import Actor, ActorRole, Role, SessionKind, WebSession
 from aelev_media_engine.security.sessions import (
     BEARER_LIFETIME,
@@ -63,7 +65,8 @@ _SETUP_LIFETIME = timedelta(minutes=15)
 _SETUP_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
-        "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
     ),
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
@@ -85,6 +88,7 @@ _ROLE_REPLACEMENT = (
 type LoginName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")]
 type Password = Annotated[SecretStr, Field(min_length=12, max_length=256)]
 type TelegramID = Annotated[int, Field(gt=0, le=MAX_TELEGRAM_USER_ID)]
+type Email = Annotated[str, StringConstraints(max_length=254), AfterValidator(normalize_email)]
 type Roles = Annotated[frozenset[Role], Field(min_length=1, description=_ROLE_CHOICES)]
 BearerCredentials = Annotated[
     HTTPAuthorizationCredentials | None,
@@ -129,6 +133,7 @@ class ActorUpdateRequest(BaseModel):
     roles: Roles | SkipJsonSchema[None] = Field(default=None, description=_ROLE_REPLACEMENT)
     enabled: bool | SkipJsonSchema[None] = None
     telegram_user_id: TelegramID | None = None
+    email: Email | None = None
 
     @model_validator(mode="after")
     def validate_patch(self) -> Self:
@@ -146,6 +151,8 @@ class ActorResponse(BaseModel):
     telegram_user_id: int | None
     roles: list[Role]
     enabled: bool
+    email: str | None = None
+    password_pending: bool = False
 
 
 class SessionResponse(BaseModel):
@@ -226,13 +233,19 @@ async def _require_administrator(
     return principal
 
 
-def _actor_response(principal: Principal, *, enabled: bool) -> ActorResponse:
+def password_pending(hashed_password: str) -> bool:
+    return not hashed_password or hashed_password.startswith(_SETUP_PREFIX + "$")
+
+
+def _actor_response(principal: Principal, *, account: Actor) -> ActorResponse:
     return ActorResponse(
         actor_id=principal.actor_id,
         login=principal.login,
         telegram_user_id=principal.telegram_user_id,
         roles=sorted(principal.roles),
-        enabled=enabled,
+        enabled=account.enabled,
+        email=account.email,
+        password_pending=password_pending(account.password_hash),
     )
 
 
@@ -245,18 +258,19 @@ async def _create_actor(
     telegram_user_id: int | None,
     created_by: UUID | None,
     now: datetime,
+    email: str | None = None,
 ) -> ActorResponse:
     actor_id = uuid4()
-    session.add(
-        Actor(
-            id=actor_id,
-            login=login,
-            password_hash=hashed_password,
-            telegram_user_id=telegram_user_id,
-            enabled=True,
-            created_at=now,
-        )
+    account = Actor(
+        id=actor_id,
+        login=login,
+        email=email,
+        password_hash=hashed_password,
+        telegram_user_id=telegram_user_id,
+        enabled=True,
+        created_at=now,
     )
+    session.add(account)
     await session.flush()
     session.add_all(ActorRole(actor_id=actor_id, role=role) for role in roles)
     record_audit(
@@ -266,7 +280,7 @@ async def _create_actor(
         action="actor.created",
         now=now,
     )
-    return _actor_response(Principal(actor_id, login, telegram_user_id, roles), enabled=True)
+    return _actor_response(Principal(actor_id, login, telegram_user_id, roles), account=account)
 
 
 async def lock_actor_administration(session: AsyncSession) -> None:
@@ -279,7 +293,7 @@ async def read_actor_accounts(
     authorize(principal, Action.MANAGE_ACTORS)
     actors = await session.scalars(select(Actor).order_by(Actor.login).offset(offset).limit(limit))
     return [
-        _actor_response(await principal_for_actor(session, actor), enabled=actor.enabled)
+        _actor_response(await principal_for_actor(session, actor), account=actor)
         for actor in actors
     ]
 
@@ -307,6 +321,7 @@ async def create_actor_account(
     hashed_password: str,
     roles: frozenset[Role],
     telegram_user_id: int | None = None,
+    email: str | None = None,
     now: datetime,
 ) -> ActorResponse:
     authorize(principal, Action.MANAGE_ACTORS)
@@ -318,6 +333,7 @@ async def create_actor_account(
         telegram_user_id=telegram_user_id,
         created_by=principal.actor_id,
         now=now,
+        email=email,
     )
 
 
@@ -355,6 +371,12 @@ async def update_actor_account(
         session.add_all(ActorRole(actor_id=subject.id, role=role) for role in roles)
     if data.enabled is not None:
         subject.enabled = data.enabled
+    if "email" in data.model_fields_set and subject.email != data.email:
+        subject.email = data.email
+        if password_pending(subject.password_hash):
+            subject.password_hash = ""
+    if (not subject.enabled or roles != before.roles) and password_pending(subject.password_hash):
+        subject.password_hash = ""
     if (
         "telegram_user_id" in data.model_fields_set
         or not subject.enabled
@@ -378,16 +400,18 @@ async def update_actor_account(
     )
     return _actor_response(
         Principal(subject.id, subject.login, subject.telegram_user_id, roles),
-        enabled=subject.enabled,
+        account=subject,
     )
 
 
-def password_setup_code(now: datetime) -> tuple[SecretStr, str]:
+def password_setup_code(
+    now: datetime, *, lifetime: timedelta = _SETUP_LIFETIME
+) -> tuple[SecretStr, str]:
     """Выдать одноразовый код для установки пароля."""
     code = secrets.token_urlsafe(32)
     digest = token_digest(code)
     assert digest is not None
-    expires = int((now + _SETUP_LIFETIME).timestamp())
+    expires = int((now + lifetime).timestamp())
     return SecretStr(code), f"{_SETUP_PREFIX}${expires}${digest.hex()}"
 
 
@@ -441,7 +465,8 @@ async def _set_password_from_code(
         )
 
 
-_SETUP_FORM = """<form method="post" action="/api/v1/auth/password-setup" class="stack">
+_SETUP_FORM = """<form id="password-setup" method="post"
+action="/api/v1/auth/password-setup" class="stack">
 <label>Логин <input name="login" required autocomplete="username" maxlength="64"></label>
 <label>Одноразовый код
 <input name="setup_code" required autocomplete="one-time-code" minlength="43" maxlength="43">
@@ -450,7 +475,7 @@ _SETUP_FORM = """<form method="post" action="/api/v1/auth/password-setup" class=
 <input name="password" required type="password" autocomplete="new-password"
 minlength="12" maxlength="256"></label>
 <button type="submit" class="primary">Установить пароль</button>
-</form>"""
+</form><script src="/manage/assets/password-setup.js" defer></script>"""
 
 
 def _password_setup_page(message: str, *, done: bool = False, status: int = 200) -> HTMLResponse:
@@ -584,7 +609,7 @@ def build_security_router(
             principal = await principal_for_actor(session, actor)
         _session_cookies(response, token, csrf)
         return SessionResponse(
-            actor=_actor_response(principal, enabled=True), expires_at=now + SESSION_LIFETIME
+            actor=_actor_response(principal, account=actor), expires_at=now + SESSION_LIFETIME
         )
 
     @router.get("/password-setup", response_class=HTMLResponse, include_in_schema=False)
@@ -639,9 +664,11 @@ def build_security_router(
             active_session, principal = await require_api_session(
                 session, request, bearer, now=utc_now(), mutation=False
             )
+            actor = await session.get(Actor, principal.actor_id)
+            assert actor is not None
         response.headers["Cache-Control"] = "no-store"
         return SessionResponse(
-            actor=_actor_response(principal, enabled=True), expires_at=active_session.expires_at
+            actor=_actor_response(principal, account=actor), expires_at=active_session.expires_at
         )
 
     @router.post("/logout", status_code=204)
@@ -767,6 +794,6 @@ def build_security_router(
                     session, principal, subject, data, hashed_password=password, now=now
                 )
         except IntegrityError:
-            raise HTTPException(409, "Идентификатор Telegram уже используется") from None
+            raise HTTPException(409, "Email или аккаунт Telegram уже используется") from None
 
     return router

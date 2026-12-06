@@ -24,10 +24,14 @@ class Role(StrEnum):
     ADMINISTRATOR = "administrator"
 
 
+ROLE_LABELS = {Role.AUTHOR: "Автор", Role.EDITOR: "Редактор", Role.ADMINISTRATOR: "Администратор"}
+
+
 class Actor(Base):
     __tablename__ = "actors"
     __table_args__ = (
         UniqueConstraint("login", name="uq_actors_login"),
+        UniqueConstraint("email", name="uq_actors_email"),
         UniqueConstraint("telegram_user_id", name="uq_actors_telegram_user_id"),
         CheckConstraint("login ~ '^[a-z0-9][a-z0-9._-]{2,63}$'", name="ck_actors_login"),
         CheckConstraint("telegram_user_id > 0", name="ck_actors_telegram_user_id"),
@@ -35,6 +39,7 @@ class Actor(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     login: Mapped[str] = mapped_column(String(64))
+    email: Mapped[str | None] = mapped_column(String(254))
     password_hash: Mapped[str] = mapped_column(String(160))
     telegram_user_id: Mapped[int | None] = mapped_column(BigInteger)
     enabled: Mapped[bool]

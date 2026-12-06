@@ -28,9 +28,11 @@ from aelev_media_engine.editorial_bot.intake import (
     find_forwarded_draft,
 )
 from aelev_media_engine.editorial_bot.linking import (
+    ACCESS_REQUEST_CALLBACK,
     accept_invitation,
     build_linking_router,
     invitation_token,
+    request_telegram_access,
 )
 from aelev_media_engine.editorial_bot.menu import SECTIONS
 from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
@@ -232,15 +234,25 @@ async def _handle_private_update(
     )
     principal = await _linked_operator(session, contact.user_id, lock=not account_update)
     if principal is None:
+        callback = update.get("callback_query")
+        if isinstance(callback, dict) and callback.get("data") == ACCESS_REQUEST_CALLBACK:
+            sender = callback.get("from")
+            if isinstance(sender, dict):
+                await request_telegram_access(session, contact.user_id, sender, now=now)
+                return _reply(
+                    contact.user_id,
+                    "Запрос доступа отправлен. Бот сообщит, когда администратор добавит вас.",
+                )
         command = text.strip().partition(" ")[0].partition("@")[0] if isinstance(text, str) else ""
         opens_menu = command in ("/start", "/help", "/menu") or (
             command.startswith("/") and command[1:] in SECTIONS
         )
         if forwarded is None and opens_menu:
-            return _reply(
+            return dialog_reply(
                 contact.user_id,
-                "Для работы с ботом нужен доступ редактора. Откройте ссылку из приглашения "
-                "и нажмите Start. За новым приглашением обратитесь к администратору.",
+                "Нажмите «Запросить доступ». Если администратор уже прислал приглашение, "
+                "откройте ссылку из приглашения.",
+                [[{"text": "Запросить доступ", "callback_data": ACCESS_REQUEST_CALLBACK}]],
             )
         return None
     if forwarded is not None:
@@ -279,7 +291,9 @@ def build_editorial_bot_router(
     clock: Clock = utc_now,
 ) -> APIRouter:
     router = APIRouter()
-    router.include_router(build_linking_router(sessions, settings, clock=clock))
+    router.include_router(
+        build_linking_router(sessions, settings, clock=clock, bot_token=bot_token)
+    )
     router.include_router(build_intake_router(sessions, clock=clock, image_storage=image_storage))
 
     @router.post(

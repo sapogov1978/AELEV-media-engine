@@ -36,6 +36,7 @@ from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_transport import ControlDeliveryAdapter
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
+from aelev_media_engine.security.accounts import build_accounts_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.sources.api import build_source_router
 from aelev_media_engine.sources.schemas import SourceKind
@@ -116,6 +117,9 @@ def create_app(
         ],
     )
     app.include_router(build_security_router(sessions, bootstrap_token=configured.bootstrap_token))
+    app.include_router(
+        build_accounts_router(sessions, editorial_bot, bot_token=editorial_bot_token)
+    )
     app.include_router(build_web_router(sessions))
     app.include_router(build_analytics_router(sessions))
     app.include_router(build_monitoring_router(sessions))

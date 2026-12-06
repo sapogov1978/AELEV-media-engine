@@ -12,7 +12,7 @@ from conftest import run_cli
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from test_publication_targets import Sessions
 from test_security_api import (
@@ -566,15 +566,13 @@ async def test_editorial_bot_migration_keeps_existing_telegram_binding(
     try:
         sessions = create_sessions(engine)
         async with sessions.begin() as session:
-            session.add(
-                Actor(
-                    id=actor_id,
-                    login="existing-editor",
-                    password_hash="unused",
-                    telegram_user_id=_TELEGRAM_USER,
-                    enabled=True,
-                    created_at=utc_now(),
-                )
+            await session.execute(
+                text("""
+                    INSERT INTO actors (
+                        id, login, password_hash, telegram_user_id, enabled, created_at
+                    ) VALUES (:id, 'existing-editor', 'unused', :telegram_id, true, :created_at)
+                """),
+                {"id": actor_id, "telegram_id": _TELEGRAM_USER, "created_at": utc_now()},
             )
         run_cli(postgres_schema, "alembic", "upgrade", "head")
         run_cli(postgres_schema, "alembic", "check")

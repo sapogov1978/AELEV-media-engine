@@ -4,7 +4,7 @@ import json
 import secrets
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from conftest import run_cli
@@ -30,6 +30,7 @@ from aelev_media_engine.security.sessions import (
     CSRF_COOKIE,
     CSRF_HEADER,
     SESSION_COOKIE,
+    hash_password,
     verify_password,
 )
 
@@ -373,13 +374,30 @@ async def test_bearer_migration_preserves_browser_sessions(postgres_schema: Sett
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="https://editor.test") as browser,
     ):
-        actor_id = UUID(await create_owner(browser))
+        actor_id = uuid4()
         previous = secrets.token_urlsafe(32)
         digest = hashlib.sha256(previous.encode()).digest()
         now = utc_now()
         engine = create_engine(postgres_schema)
         try:
             async with create_sessions(engine).begin() as session:
+                await session.execute(
+                    text("""
+                        INSERT INTO actors (id, login, password_hash, enabled, created_at)
+                        VALUES (:actor, 'owner', :password, true, :created_at)
+                    """),
+                    {
+                        "actor": actor_id,
+                        "password": await hash_password(SecretStr(_OWNER_PASSWORD)),
+                        "created_at": now,
+                    },
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO actor_roles (actor_id, role) VALUES (:actor, 'administrator')"
+                    ),
+                    {"actor": actor_id},
+                )
                 await session.execute(
                     text("""
                         INSERT INTO web_sessions
