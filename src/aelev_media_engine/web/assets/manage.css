@@ -56,6 +56,9 @@ summary .chip { margin-left: .65rem; vertical-align: middle; }
 .source-summary a { margin-inline-start: .65rem; font-size: .875rem; font-weight: 400; }
 .source-preview { border-inline-start: .2rem solid var(--line); padding-inline-start: .8rem; gap: .35rem; }
 .source-preview p { margin: 0; }
+#tag-help { margin-bottom: .85rem; }
+.tag-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: .65rem; }
+.tag-fields input[aria-invalid="true"] { border-color: #a62944; }
 details > form { margin-top: 1rem; }
 .stack { display: grid; gap: .9rem; }
 .stack[hidden] { display: none; }

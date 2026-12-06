@@ -95,6 +95,7 @@ async def test_panel_login_returns_to_a_known_section(client: AsyncClient) -> No
     assert 'data-login-url="/manage/login?section=tags"' in page.text
     assert 'href="/manage/tags" aria-current="page"' in page.text
     assert 'id="add-tag"' in page.text
+    assert 'type="submit" class="primary">Добавить тег</button>' in page.text
     asset = await client.get("/manage/assets/tags.js")
     assert asset.status_code == 200 and "export async function mountTags" in asset.text
 

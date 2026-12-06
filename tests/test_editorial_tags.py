@@ -71,10 +71,20 @@ async def test_catalog_seeds_tags_and_limits_mutation_to_editors(
     assert (await client.patch(url, headers=author, json={"name": "NewTag"})).status_code == 403
     assert (await client.delete(url, headers=author)).status_code == 403
     assert (await client.patch(url, headers=owner, json={"name": "RESEARCH"})).status_code == 409
-    renamed = await client.patch(url, headers=owner, json={"name": "#PriceFormation"})
+    renamed = await client.patch(
+        url, headers=owner, json={"name": "#PriceFormation", "expected_name": tag["name"]}
+    )
     assert renamed.status_code == 200, renamed.text
     assert renamed.json() == {"id": tag["id"], "name": "#PriceFormation"}
-    assert (await client.delete(url, headers=owner)).status_code == 204
+    stale_rename = await client.patch(
+        url, headers=owner, json={"name": "#OrderFlow", "expected_name": tag["name"]}
+    )
+    assert stale_rename.status_code == 409
+    stale_delete = await client.delete(url, headers=owner, params={"expected_name": tag["name"]})
+    assert stale_delete.status_code == 409
+    assert (await client.get(url)).json() == renamed.json()
+    deleted = await client.delete(url, headers=owner, params={"expected_name": "#PriceFormation"})
+    assert deleted.status_code == 204
     assert (await client.get(url)).status_code == 404
     long_tag = "ΐ" * 64
     maximum = await client.post(_TAGS, headers=owner, json={"name": long_tag})

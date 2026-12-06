@@ -47,6 +47,10 @@ class TagInput(BaseModel):
     )
 
 
+class TagRenameInput(TagInput):
+    expected_name: TagName | None = Field(default=None, description="Имя хештега до правки.")
+
+
 class TagView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -232,16 +236,29 @@ def build_tags_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
         async with actor(request, bearer) as (session, _):
             return TagView.model_validate(await get_tag(session, tag_id))
 
-    @router.patch("/{tag_id:uuid}", summary="Переименовать хештег", openapi_extra=openapi)
+    @router.patch(
+        "/{tag_id:uuid}",
+        summary="Переименовать хештег",
+        openapi_extra=json_request_body(TagRenameInput),
+    )
     async def rename(tag_id: UUID, request: Request, bearer: BearerCredentials) -> TagView:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            data = await read_json_request(request, TagInput, invalid_detail="Укажите имя хештега")
-            return TagView.model_validate(await rename_tag(session, principal, tag_id, data))
+            data = await read_json_request(
+                request, TagRenameInput, invalid_detail="Укажите имя хештега"
+            )
+            return TagView.model_validate(
+                await rename_tag(session, principal, tag_id, data, expected_name=data.expected_name)
+            )
 
     @router.delete("/{tag_id:uuid}", status_code=204, summary="Удалить хештег")
-    async def remove(tag_id: UUID, request: Request, bearer: BearerCredentials) -> Response:
+    async def remove(
+        tag_id: UUID,
+        request: Request,
+        bearer: BearerCredentials,
+        expected_name: TagName | None = None,
+    ) -> Response:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            await delete_tag(session, principal, tag_id)
+            await delete_tag(session, principal, tag_id, expected_name=expected_name)
         return Response(status_code=204)
 
     return router

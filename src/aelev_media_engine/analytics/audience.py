@@ -5,13 +5,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.adapters.publication import AudienceReader, AudienceReaders
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.control_route_models import ControlRoute
-from aelev_media_engine.publication.models import Destination, Platform, PublicationAccountBinding
+from aelev_media_engine.publication.models import Destination, Platform
+from aelev_media_engine.publication.registry import _current_binding, _latest_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -24,24 +25,13 @@ class AudienceTarget:
 
 
 async def audience_targets(session: AsyncSession) -> tuple[AudienceTarget, ...]:
-    binding = (
-        select(PublicationAccountBinding.credential_id)
-        .where(
-            PublicationAccountBinding.destination_id == Destination.id,
-            PublicationAccountBinding.destination_url == Destination.url,
-            PublicationAccountBinding.adapter_key == Platform.adapter_key,
-        )
-        .order_by(PublicationAccountBinding.version.desc())
-        .limit(1)
-        .correlate(Platform, Destination)
-        .scalar_subquery()
-    )
     route = (
         select(ControlRoute.credential_ref)
         .where(
             ControlRoute.destination_id == Destination.id,
             ControlRoute.destination_url == Destination.url,
             ControlRoute.platform_version == Platform.version,
+            or_(Platform.adapter_key.is_(None), ControlRoute.adapter_key == Platform.adapter_key),
         )
         .order_by(ControlRoute.version.desc())
         .limit(1)
@@ -49,16 +39,24 @@ async def audience_targets(session: AsyncSession) -> tuple[AudienceTarget, ...]:
         .scalar_subquery()
     )
     rows = await session.execute(
-        select(Platform.name, Destination.url, binding, route)
+        select(Platform, Destination, route)
         .join(Destination, Destination.platform_id == Platform.id)
         .where(and_(Platform.enabled, Destination.enabled))
         .order_by(func.lower(Platform.name), Destination.url)
     )
-    return tuple(
-        AudienceTarget(name, url, str(credential) if credential is not None else route_ref)
-        for name, url, credential, route_ref in rows
-        if url is not None
-    )
+    targets = rows.tuples().all()
+    bindings = await _latest_bindings(session, {destination.id for _, destination, _ in targets})
+    result = []
+    for platform, destination, route_ref in targets:
+        if destination.url is None:
+            continue
+        candidate = bindings.get(destination.id)
+        binding = _current_binding(candidate, platform, destination)
+        credential = str(binding.credential_id) if binding is not None else None
+        if candidate is None:
+            credential = route_ref
+        result.append(AudienceTarget(platform.name, destination.url, credential))
+    return tuple(result)
 
 
 class AudienceOverview:
