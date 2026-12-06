@@ -21,6 +21,7 @@ type MetricCount = Annotated[StrictInt, Field(ge=-(2**63), le=2**63 - 1)]
 
 
 class Metric(StrEnum):
+    VIEWS = "views"
     IMPRESSIONS = "impressions"
     REACH = "reach"
     REACTIONS = "reactions"

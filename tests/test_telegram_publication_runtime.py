@@ -60,7 +60,7 @@ def test_runtime_separates_control_and_automatic_adapters(
     empty = configure_publication_runtime(sessions, {})
     assert not empty.control_adapter_keys
     assert not empty.automatic_adapter_keys
-    assert not empty.metrics_providers
+    assert set(empty.metrics_providers) == {"telegram"}
     assert set(empty.handlers) == {METRICS_COLLECTION_KIND}
     credential_id = uuid4()
     telegram_configuration = {
