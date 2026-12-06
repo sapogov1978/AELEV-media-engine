@@ -24,7 +24,7 @@ from aelev_media_engine.security.models import Credential
 pytestmark = pytest.mark.postgres
 
 
-async def test_private_platform_menu_configures_language_and_adapter_request(
+async def test_private_platform_menu_picks_adapter_from_account_address(
     editorial_bot_client: AsyncClient,
 ) -> None:
     await create_owner(editorial_bot_client)
@@ -48,19 +48,17 @@ async def test_private_platform_menu_configures_language_and_adapter_request(
 
     menu = await chat.type("/platforms")
     requests = await chat.press(menu, "Заявки на адаптеры")
-    request_card = await chat.press(requests, "Редакция")
-    assert _bot_buttons(request_card)["Русский"]["url"] == "https://t.me/fixture_editorial_ru"
-    platform = await chat.press(request_card, "Открыть площадку")
+    assert "Заявок на адаптеры нет" in requests["text"]
+    platform = await chat.press(menu, "Редакция")
+    assert "Адаптер — telegram" in platform["text"]
     stale = chat.button_event(platform, "Выключить площадку")
     await chat.press(platform, "Переименовать")
     changed = await chat.type("Новая редакция")
     assert "Название сохранено" in changed["text"]
     assert "Кнопка устарела" in (await chat.deliver(stale))["text"]
 
-    adapters = await chat.press(changed, "Выбрать адаптер")
-    adapted = await chat.press(adapters, "telegram")
-    assert "Адаптер — telegram" in adapted["text"]
-    modes = await chat.press(adapted, "Режим доступа")
+    assert "Адаптер — telegram" in changed["text"]
+    modes = await chat.press(changed, "Режим доступа")
     assert "✓ Один доступ для всех языков" in _bot_buttons(modes)
     configured = await chat.press(modes, "Отдельный доступ для каждого языка")
     assert "Задать общий доступ" not in _bot_buttons(configured)

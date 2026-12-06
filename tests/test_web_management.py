@@ -127,7 +127,16 @@ async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: Async
 
     page = await client.get("/manage/platforms")
     assert page.status_code == 200 and "Добавить площадку" in page.text
-    assert (await client.get("/manage/adapter-requests")).status_code == 200
+    adapters_page = await client.get("/manage/adapter-requests")
+    assert adapters_page.status_code == 200
+    assert "<h1>Адаптеры к площадкам</h1>" in adapters_page.text
+    assert adapters_page.text.index(">Заявки</h2>") < adapters_page.text.index(
+        ">Готовые адаптеры</h2>"
+    )
+    catalog = (await client.get("/api/v1/channels/adapters")).json()
+    names = {item["key"]: item["display_name"] for item in catalog}
+    assert names["telegram"] == "Telegram"
+    assert names["viber"] == "Viber"
     data = {
         "name": "Редакционная площадка",
         "destinations": [

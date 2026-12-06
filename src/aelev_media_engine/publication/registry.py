@@ -69,11 +69,60 @@ def _account_setups() -> dict[str, PublicationAccountSetup]:
         raise PlatformAccountUnavailable("Схема доступа адаптера недоступна") from None
 
 
+def _compatible_adapters(
+    setups: dict[str, PublicationAccountSetup], urls: Collection[str]
+) -> list[str]:
+    if not urls:
+        return []
+    return [
+        key
+        for key, setup in setups.items()
+        if (matches := setup.matches_destination) is not None and all(map(matches, urls))
+    ]
+
+
+def _unique_adapter(matches: list[str]) -> str | None:
+    return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_platform_adapter(data: PlatformInput, current: str | None = None) -> str | None:
+    chosen = data.adapter if "adapter" in data.model_fields_set else current
+    if chosen is not None:
+        return chosen
+    urls = [item.url for item in data.destinations if item.url is not None]
+    return _unique_adapter(_compatible_adapters(_account_setups(), urls)) if urls else None
+
+
+async def attach_available_adapters(session: AsyncSession) -> None:
+    setups = account_setups()
+    if not any(setup.matches_destination is not None for setup in setups.values()):
+        return
+    platforms = await session.scalars(
+        select(Platform)
+        .where(Platform.enabled, Platform.adapter_key.is_(None))
+        .order_by(Platform.id)
+        .with_for_update(skip_locked=True)
+    )
+    for platform in platforms:
+        urls = [item.url for item in platform.destinations if item.url is not None]
+        if adapter := _unique_adapter(_compatible_adapters(setups, urls)):
+            # A detected adapter does not change existing destinations or control routes.
+            platform.adapter_key = adapter
+            record_audit(
+                session,
+                actor_id=None,
+                subject_id=platform.id,
+                action="publication.adapter_detected",
+                now=utc_now(),
+            )
+
+
 def list_platform_adapters(principal: Principal) -> list[PlatformAdapterView]:
     authorize(principal, Action.MANAGE_DESTINATIONS)
     return [
         PlatformAdapterView(
             key=key,
+            display_name=setup.display_name or key,
             fields=[AdapterFieldView.model_validate(field) for field in setup.fields],
         )
         for key, setup in sorted(_account_setups().items())
@@ -197,10 +246,15 @@ async def list_adapter_requests(
     session: AsyncSession, principal: Principal
 ) -> list[AdapterRequestView]:
     authorize(principal, Action.MANAGE_DESTINATIONS)
+    setups = _account_setups()
     platforms = await session.scalars(
         select(Platform)
         .options(joinedload(Platform.destinations))
-        .where(Platform.enabled, Platform.adapter_key.is_(None))
+        .where(
+            Platform.enabled,
+            Platform.adapter_key.is_(None),
+            Platform.destinations.any(and_(Destination.enabled, Destination.url.is_not(None))),
+        )
         .order_by(Platform.name, Platform.id)
     )
     return [
@@ -215,6 +269,9 @@ async def list_adapter_requests(
             ],
         )
         for platform in platforms.unique()
+        if not _compatible_adapters(
+            setups, [item.url for item in platform.destinations if item.url is not None]
+        )
     ]
 
 
@@ -458,7 +515,7 @@ async def create_platform(
         name=data.name,
         enabled=data.enabled,
         version=1,
-        adapter_key=data.adapter,
+        adapter_key=_resolve_platform_adapter(data),
         credential_mode=_credential_mode(data),
         destinations=[
             Destination(id=uuid4(), language=item.language, url=item.url, enabled=item.enabled)
@@ -487,7 +544,7 @@ async def update_platform(
         raise PublicationConflict("Площадка изменилась. Перечитайте её настройки.")
 
     requested = {item.language: item for item in data.destinations}
-    adapter_key = data.adapter if "adapter" in data.model_fields_set else platform.adapter_key
+    adapter_key = _resolve_platform_adapter(data, platform.adapter_key)
     credential_mode = _credential_mode(data, platform.credential_mode)
     reset_access = (
         credential_mode != platform.credential_mode

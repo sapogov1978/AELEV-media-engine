@@ -100,6 +100,8 @@ legend { padding: 0 .28rem; font-size: .9rem; font-weight: 700; }
 .access summary { font-size: .87rem; }
 .access label { margin-top: .6rem; }
 .credential-mode label + label { margin-top: .35rem; }
+.adapter-request h3 { font-size: 1rem; margin: 0; }
+.adapter-request + .adapter-request { border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .8rem; }
 button {
   border: 1px solid #9ba9bc;
   border-radius: .39rem;

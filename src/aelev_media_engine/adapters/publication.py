@@ -45,6 +45,8 @@ class PublicationAccountSetup:
         [AsyncSession, CredentialVault, UUID, str, Mapping[str, SecretStr]],
         Awaitable[PreparedAccount],
     ]
+    display_name: str | None = None
+    matches_destination: Callable[[str], bool] | None = None
 
 
 def account_setups() -> dict[str, PublicationAccountSetup]:

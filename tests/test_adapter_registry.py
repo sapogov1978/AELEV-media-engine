@@ -4,6 +4,7 @@ import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -21,9 +22,12 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings, _store_event
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import automatic_worker, control_worker
+from aelev_media_engine.publication.control_routes import propose_control_route
+from aelev_media_engine.publication.models import Platform
 
 _PACKAGE = """
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import TypeAdapter
@@ -60,6 +64,7 @@ async def prepare(session, vault, actor_id, url, fields):
 
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=KEY, fields=(CredentialField("token", "Токен"),), prepare=prepare,
+    matches_destination=lambda url: urlsplit(url).hostname == "registry.test",
 )
 
 
@@ -135,6 +140,7 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key="request-fixture",
     fields=(CredentialField("token", "Токен"),),
     prepare=uncalled_prepare,
+    matches_destination=lambda url: url.startswith("https://t.me/overlap_"),
 )
 """
 
@@ -180,7 +186,10 @@ assert len(list(adapter_modules('cli'))) == 2
 
 @pytest.mark.postgres
 async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
-    migrated_schema: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migrated_schema: Settings,
+    database_sessions: Sessions,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     packages = tmp_path / "plugins"
     package = packages / "request_fixture"
@@ -205,6 +214,48 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         initial = await client.get(queue_path)
         assert initial.status_code == 200 and initial.json() == []
 
+        def supported_platform(name: str, url: str) -> dict[str, object]:
+            return {
+                "name": name,
+                "destinations": [
+                    {"language": "ru", "url": url},
+                    {"language": "en", "enabled": False},
+                    {"language": "sr-Latn", "enabled": False},
+                ],
+            }
+
+        telegram = await _register(
+            client, supported_platform("Новости", "https://t.me/FixtureChannel")
+        )
+        assert telegram["adapter"] == "telegram"
+        viber = await _register(
+            client, supported_platform("Объявления", "https://invite.viber.com/?g2=demo1234")
+        )
+        assert viber["adapter"] == "viber"
+        ambiguous = await _register(
+            client, supported_platform("Два адаптера", "https://t.me/overlap_channel")
+        )
+        assert ambiguous["adapter"] is None
+        assert all(
+            not item["credentials_configured"]
+            for platform in (telegram, viber)
+            for item in platform["destinations"]
+        )
+
+        async with database_sessions.begin() as session:
+            legacy = await session.get(Platform, UUID(telegram["id"]))
+            assert legacy is not None
+            legacy.adapter_key = None
+            destination = next(item for item in legacy.destinations if item.enabled)
+            route = await propose_control_route(
+                session,
+                destination.id,
+                adapter_key="telegram",
+                credential_ref="legacy-telegram",
+                now=utc_now(),
+            )
+        assert (await client.get(queue_path)).json() == []
+
         pending_payload = _platform("Новая площадка", "pending")
         for destination in pending_payload["destinations"]:
             destination["enabled"] = destination["language"] != "sr-Latn"
@@ -212,14 +263,8 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         no_targets = _platform("Площадка без назначений", "empty")
         for destination in no_targets["destinations"]:
             destination["enabled"] = False
-        inactive = await _register(client, no_targets)
+        await _register(client, no_targets)
         await _register(client, {**_platform("Отключённая площадка", "disabled"), "enabled": False})
-        expected_inactive = {
-            "platform_id": inactive["id"],
-            "name": inactive["name"],
-            "version": inactive["version"],
-            "destinations": [],
-        }
         expected = {
             pending["id"]: {
                 "platform_id": pending["id"],
@@ -230,7 +275,6 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
                     for language in ("en", "ru")
                 ],
             },
-            inactive["id"]: expected_inactive,
         }
         queued = await client.get(queue_path)
         assert queued.status_code == 200, queued.text
@@ -247,6 +291,12 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         kept = await client.get(queue_path)
         assert kept.status_code == 200, kept.text
         assert {item["platform_id"]: item for item in kept.json()} == expected
+        platforms = (await client.get(channels_path)).json()
+        [legacy_view] = [item for item in platforms if item["id"] == telegram["id"]]
+        assert legacy_view["adapter"] == "telegram"
+        assert legacy_view["version"] == telegram["version"]
+        legacy_route = await client.get(f"{channels_path}/control-routes/{route.id}")
+        assert legacy_route.status_code == 200 and legacy_route.json()["current"]
         available = await client.get(channels_path + "/adapters")
         assert available.status_code == 200, available.text
         assert "request-fixture" in {item["key"] for item in available.json()}
@@ -262,7 +312,7 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         assert attached.status_code == 200, attached.text
         assert attached.json()["adapter"] == "request-fixture"
         remaining = await client.get(queue_path)
-        assert remaining.status_code == 200 and remaining.json() == [expected_inactive]
+        assert remaining.status_code == 200 and remaining.json() == []
 
 
 @pytest.mark.postgres
@@ -365,14 +415,20 @@ async def test_added_platform_dispatches_through_installed_adapter(
         [adapter] = [
             item for item in (await client.get(f"{channels}/adapters")).json() if item["key"] == key
         ]
+        assert adapter["display_name"] == key
         assert adapter["fields"][0]["name"] == "token"
+        assert (await client.get(requests)).json() == []
+        await _tick(client)
+        [detected] = (await client.get(channels)).json()
+        assert detected["id"] == platform["id"]
+        assert detected["adapter"] == key
+        assert detected["version"] == platform["version"]
         saved = await client.put(
             f"{channels}/{platform['id']}",
             headers=csrf(client),
             json={
                 **payload,
                 "expected_version": platform["version"],
-                "adapter": key,
                 "credential_mode": "separate",
                 "destinations": [
                     {**item, "credentials": {"token": "test-english-token"}}

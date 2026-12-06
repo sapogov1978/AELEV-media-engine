@@ -184,7 +184,7 @@ async def _update(dialog: _Dialog, platform: PlatformView, **changes: object) ->
 
 def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) -> TelegramAnswer:
     state = "Площадка включена" if platform.enabled else "Площадка выключена"
-    adapter = f"Адаптер — {platform.adapter}" if platform.adapter else "Площадка ждёт адаптер."
+    adapter = f"Адаптер — {platform.adapter}" if platform.adapter else "Адаптер ещё не выбран."
     label = "Выключить площадку" if platform.enabled else "Включить площадку"
     rows = [
         [
@@ -292,7 +292,7 @@ def _adapter_card(dialog: _Dialog, platform: PlatformView, page: int) -> Telegra
     version = _adapter_version(platform, adapters)
     rows = []
     for index, key in enumerate(options[start : start + _PAGE_SIZE], start=start):
-        label = key or "Без адаптера"
+        label = key or "Автоматически"
         mark = "✓ " if key == platform.adapter else ""
         rows.append(
             [dialog.button(f"{mark}{label}", "mpsetadapter", platform.id, index, version=version)]
