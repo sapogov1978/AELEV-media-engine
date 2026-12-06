@@ -26,6 +26,13 @@ from aelev_media_engine.editorial.queues import (
     read_development_queue,
     read_external_queue,
 )
+from aelev_media_engine.editorial.review_presence import (
+    ReviewPresence,
+    ReviewSession,
+    end_review_session,
+    list_review_presence,
+    start_review_session,
+)
 from aelev_media_engine.editorial.selection_models import CandidateDecision
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TITLE,
@@ -137,6 +144,10 @@ class EditInput(TextInput):
         description="Если поле пропущено, текущий заголовок сохраняется. null удаляет его.",
     )
     version: Annotated[int, Field(ge=1)]
+
+
+class ReviewSessionInput(BaseModel):
+    workspace_id: UUID
 
 
 class DraftSummary(BaseModel):
@@ -270,17 +281,30 @@ def build_editorial_router(
         except (DraftNotFound, SourceNotFound) as error:
             raise HTTPException(404, str(error)) from None
 
-    @router.get("", summary="Список черновиков")
+    @router.get("", summary="Список черновиков и согласованных постов")
     async def drafts(
         request: Request,
         bearer: BearerCredentials,
         limit: PageSize = 30,
         offset: PageOffset = 0,
         search: Annotated[str | None, Query(max_length=120)] = None,
+        source_group: Annotated[
+            Literal["internal", "external"] | None,
+            Query(description="Новости из внутренних источников или внешние материалы."),
+        ] = None,
+        release_approved: Annotated[
+            bool | None, Query(description="Есть согласование выпуска для текущей версии поста.")
+        ] = None,
     ) -> list[DraftSummary]:
         async with actor(request, bearer) as (session, principal):
             drafts = await list_drafts(
-                session, principal, limit=limit, offset=offset, search=search
+                session,
+                principal,
+                limit=limit,
+                offset=offset,
+                search=search,
+                source_group=source_group,
+                release_approved=release_approved,
             )
             return [
                 DraftSummary.model_validate(draft).model_copy(
@@ -288,6 +312,31 @@ def build_editorial_router(
                 )
                 for draft, title in drafts
             ]
+
+    @router.get("/review-sessions", summary="Кто просматривает черновики")
+    async def review_sessions(
+        request: Request,
+        bearer: BearerCredentials,
+        draft_id: Annotated[list[UUID], Query(max_length=100)],
+    ) -> list[ReviewPresence]:
+        async with actor(request, bearer) as (session, principal):
+            return await list_review_presence(session, principal, draft_id)
+
+    @router.put("/{draft_id:uuid}/review-session", summary="Начать или продлить обзор черновика")
+    async def claim_review_session(
+        draft_id: UUID, data: ReviewSessionInput, request: Request, bearer: BearerCredentials
+    ) -> ReviewSession:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            return await start_review_session(session, principal, draft_id, data.workspace_id)
+
+    @router.delete(
+        "/{draft_id:uuid}/review-session", status_code=204, summary="Завершить обзор черновика"
+    )
+    async def release_review_session(
+        draft_id: UUID, workspace_id: UUID, request: Request, bearer: BearerCredentials
+    ) -> None:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            await end_review_session(session, principal, draft_id, workspace_id)
 
     @router.post(
         "",

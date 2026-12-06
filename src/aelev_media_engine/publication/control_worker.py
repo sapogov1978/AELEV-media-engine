@@ -178,7 +178,9 @@ def build_control_delivery_handler(
             observation = unknown
         if publish and observation.state in {"published", "absent"}:
             state = "accepted" if observation.state == "published" else "unknown"
-            observation = observation.model_copy(update={"state": state, "provider_post_id": None})
+            observation = observation.model_copy(
+                update={"state": state, "provider_post_id": None, "published_at": None}
+            )
 
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):

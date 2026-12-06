@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +16,7 @@ from aelev_media_engine.jobs import as_utc
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
-    AutomaticDeliveryObservation,
+    automatic_publication_time,
 )
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.models import PublicationApproval
@@ -80,21 +80,13 @@ def _approved_target(
 async def materialize_publication(
     session: AsyncSession, attempt_id: UUID
 ) -> tuple[AnalyticsPublication, PublicationProof]:
-    confirmed = (
-        select(func.min(AutomaticDeliveryObservation.observed_at))
-        .where(
-            AutomaticDeliveryObservation.attempt_id == AutomaticDeliveryAttempt.id,
-            AutomaticDeliveryObservation.send_number == AutomaticDeliveryAttempt.send_number,
-            AutomaticDeliveryObservation.state == "published",
-            AutomaticDeliveryObservation.provider_reference
-            == AutomaticDeliveryAttempt.provider_reference,
-        )
-        .correlate(AutomaticDeliveryAttempt)
-        .scalar_subquery()
-    )
     result = await session.execute(
         select(
-            AutomaticDeliveryAttempt, AutomaticDeliveryIntent, PublicationApproval, Draft, confirmed
+            AutomaticDeliveryAttempt,
+            AutomaticDeliveryIntent,
+            PublicationApproval,
+            Draft,
+            automatic_publication_time(),
         )
         .join(
             AutomaticDeliveryIntent,

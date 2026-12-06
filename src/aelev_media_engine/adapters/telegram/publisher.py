@@ -372,4 +372,5 @@ class TelegramPublisher:
             state="published",
             provider_reference=_reference(request, message_id, int(post.published_at.timestamp())),
             provider_post_id=str(message_id),
+            published_at=post.published_at,
         )

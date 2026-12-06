@@ -29,7 +29,13 @@ async def queue_overview(session: AsyncSession) -> dict[str, object]:
     control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
     rows = (
         await session.execute(
-            select(Draft, PublicationSchedule.approval_id, Source.id, Source.display_name)
+            select(
+                Draft,
+                PublicationSchedule.approval_id,
+                PublicationSchedule.requeued_at,
+                Source.id,
+                Source.display_name,
+            )
             .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
             .outerjoin(SourceRevision, SourceRevision.id == Draft.source_revision_id)
             .outerjoin(Source, Source.id == SourceRevision.source_id)
@@ -47,13 +53,13 @@ async def queue_overview(session: AsyncSession) -> dict[str, object]:
     now = utc_now()
     groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     total: Counter[str] = Counter()
-    for draft, approval_id, source_id, source_name in rows:
+    for draft, approval_id, requeued_at, source_id, source_name in rows:
         approval = approvals[approval_id]
         destinations = _destinations(approval, deliveries.get(draft.id, {}), approvals, {})
         if not destinations and approval.targets:
             continue
         states = {destination.state for destination in destinations}
-        expires = external_expires_at(draft.kind, draft.published_at)
+        expires = external_expires_at(draft.kind, draft.published_at, requeued_at=requeued_at)
         if states & {"started", "reserved", "accepted", "unknown"}:
             stage = QueueStage.SENDING
         elif expires is not None and expires <= now:

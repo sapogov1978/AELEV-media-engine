@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from test_editorial_api import _author
 from test_publication_targets import (
     PUBLICATION_FIXTURE_KEY,
@@ -26,14 +27,20 @@ from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial import review, service
+from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.publication import (
     approval,
     automatic_worker,
+    expired,
     external_quota,
     media_plan,
     schedule,
 )
+from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
     ManualDeliveryState,
@@ -57,6 +64,7 @@ def _set_clock(monkeypatch: pytest.MonkeyPatch, clock: Clock) -> None:
         schedule,
         media_plan,
         automatic_worker,
+        expired,
     ):
         monkeypatch.setattr(module, "utc_now", clock)
 
@@ -131,6 +139,112 @@ async def _deliver(
             runtime.handlers, automatic_adapter_keys=runtime.automatic_adapter_keys
         ),
     )
+
+
+async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
+    publication_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = publication_client
+    now = datetime(2026, 12, 7, 22, 49, 30, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    _set_clock(monkeypatch, clock)
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    read_only = await _author(client, "another-author")
+    platform = await _register_platform(client, database_sessions, "Площадка ленты", "feed")
+    other = await _register_platform(client, database_sessions, "Другая площадка", "other")
+    original = now - timedelta(days=14) + timedelta(minutes=5)
+    draft_id = await _external(client, database_sessions, "истёкший", original)
+    approval_id = await _schedule(client, draft_id, platform)
+    payload = {"approval_id": str(approval_id)}
+    requeue_path = f"/api/v1/content/{draft_id}/requeue"
+    archives = "/api/v1/content/expired"
+    feed = "/api/v1/content/feed"
+    approved_posts = "/api/v1/content?source_group=external&release_approved=true"
+    assert (await client.get(archives)).json() == []
+    assert (await client.post(requeue_path, headers=csrf(client), json=payload)).status_code == 409
+
+    async with database_sessions.begin() as session:
+        await enqueue_due_automatic_deliveries(
+            session, now, 20, adapter_keys={PUBLICATION_FIXTURE_KEY}
+        )
+    now += timedelta(minutes=10)
+
+    class TimedPublisher(PublicationFixturePublisher):
+        async def lookup(
+            self, request: AutomaticDeliveryRequest, provider_reference: str | None
+        ) -> ControlObservation:
+            observed = await super().lookup(request, provider_reference)
+            if request.language == "en":
+                return observed.model_copy(update={"published_at": now - timedelta(seconds=45)})
+            return observed
+
+    publisher = TimedPublisher()
+    await _deliver(database_sessions, publisher, clock)
+    async with database_sessions() as session:
+        states = await session.scalars(
+            select(Job.state).where(Job.kind == automatic_worker.AUTOMATIC_DELIVERY_KIND)
+        )
+        assert list(states) == [JobState.DEAD_LETTER] * 3
+    assert not publisher.sent
+    assert (await client.get(approved_posts)).json() == []
+    [item] = (await client.get(archives)).json()
+    assert item["id"] == draft_id
+    assert datetime.fromisoformat(item["expires_at"]) == original + timedelta(days=14)
+    assert (await client.get(archives, headers=read_only)).json() == []
+    assert (await client.post(requeue_path, headers=read_only, json=payload)).status_code == 403
+    wrong = await client.post(
+        requeue_path, headers=csrf(client), json={"approval_id": str(uuid4())}
+    )
+    assert wrong.status_code == 409, wrong.text
+    restored = await client.post(requeue_path, headers=csrf(client), json=payload)
+    assert restored.status_code == 204, restored.text
+    assert (await client.post(requeue_path, headers=csrf(client), json=payload)).status_code == 409
+    assert (await client.get(archives)).json() == []
+    assert [item["id"] for item in (await client.get(approved_posts)).json()] == [draft_id]
+    schedule_path = f"/api/v1/distribution/{draft_id}/schedule"
+    saved = (await client.get(schedule_path)).json()
+    assert saved["approval_id"] == str(approval_id) and saved["approval_current"]
+    assert datetime.fromisoformat(saved["expires_at"]) == now + timedelta(days=14)
+    async with database_sessions() as session:
+        assert (await session.get_one(Draft, UUID(draft_id))).published_at == original
+    forecast = (await client.get(_PLAN)).json()
+    assert any(
+        entry["draft_id"] == draft_id for day in forecast["days"] for entry in day["entries"]
+    )
+
+    await _deliver(database_sessions, publisher, clock)
+    assert len(publisher.sent) == 3
+    assert (await client.get(feed)).json()["posts"] == []
+    now += timedelta(minutes=1)
+    await _deliver(database_sessions, publisher, clock)
+    posts = (await client.get(feed)).json()["posts"]
+    assert len(posts) == 3
+    assert {item["platform_name"] for item in posts} == {platform["name"]}
+    assert posts[-1]["language"] == "en"
+    assert (await client.get(feed, params={"platform_id": other["id"]})).json()["posts"] == []
+    filters = {
+        "platform_id": platform["id"],
+        "from_date": "2026-12-08",
+        "to_date": "2026-12-08",
+        "search": "РАЗБОР",
+    }
+    [published] = (await client.get(feed, params=filters)).json()["posts"]
+    assert published["language"] == "ru" and "истёкший" in published["text"]
+    [previous_day] = (await client.get(feed, params={"to_date": "2026-12-07"})).json()["posts"]
+    assert previous_day == posts[-1]
+    assert (await client.get(feed, params={"search": "%"})).json()["posts"] == []
+    assert (
+        await client.get(feed, params={"from_date": "2026-12-08", "to_date": "2026-12-07"})
+    ).status_code == 422
+    now += timedelta(days=15)
+    assert (await client.get(archives)).json() == []
+    assert (await client.post(requeue_path, headers=csrf(client), json=payload)).status_code == 409
 
 
 @asynccontextmanager

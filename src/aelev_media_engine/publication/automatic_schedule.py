@@ -22,6 +22,7 @@ from aelev_media_engine.publication.automatic_worker import (
     enqueue_automatic_delivery,
 )
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.freshness import publication_deadline
 from aelev_media_engine.publication.models import (
     Destination,
     Platform,
@@ -136,6 +137,21 @@ async def enqueue_due_automatic_deliveries(
         .where(AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id)
         .exists()
     )
+    has_delivery_for_window = (
+        select(Job.id)
+        .where(
+            Job.kind == AUTOMATIC_DELIVERY_KIND,
+            Job.payload["intent_id"].as_string() == cast(AutomaticDeliveryIntent.id, String),
+            Job.payload["publication_url"].as_string().is_(None),
+            or_(
+                Job.created_at >= PublicationSchedule.requeued_at,
+                Job.state.in_((JobState.QUEUED, JobState.RUNNING)),
+            ),
+        )
+        .correlate(AutomaticDeliveryIntent, PublicationSchedule)
+        .exists()
+    )
+    needs_requeue = PublicationSchedule.requeued_at.is_not(None) & ~has_delivery_for_window
     rows = await session.execute(
         select(
             PublicationSchedule.draft_id,
@@ -144,6 +160,7 @@ async def enqueue_due_automatic_deliveries(
             ControlRoute.id,
             ControlRoute.version,
             AutomaticDeliveryIntent.id,
+            needs_requeue.label("needs_requeue"),
         )
         .select_from(PublicationSchedule)
         .join(
@@ -189,9 +206,10 @@ async def enqueue_due_automatic_deliveries(
             ),
             or_(Draft.kind == MaterialKind.OWN, Draft.published_at.is_not(None)),
             or_(Draft.kind != MaterialKind.EXTERNAL, Draft.material_language.is_not(None)),
+            or_(Draft.kind != MaterialKind.EXTERNAL, publication_deadline() > now),
             or_(
                 AutomaticDeliveryIntent.id.is_(None),
-                (AutomaticDeliveryIntent.route_id != ControlRoute.id)
+                or_(AutomaticDeliveryIntent.route_id != ControlRoute.id, needs_requeue)
                 & AutomaticDeliveryIntent.cancelled_at.is_(None)
                 & ~has_attempt,
             ),
@@ -210,7 +228,7 @@ async def enqueue_due_automatic_deliveries(
         .limit(limit)
         .with_for_update(of=Draft, skip_locked=True)
     )
-    for draft_id, approval_id, values, route_id, route_version, prior_intent_id in rows:
+    for draft_id, approval_id, values, route_id, route_version, prior_intent_id, requeue in rows:
         current = await session.get(PublicationSchedule, draft_id, populate_existing=True)
         if current is None or current.approval_id != approval_id:
             continue
@@ -233,4 +251,7 @@ async def enqueue_due_automatic_deliveries(
                 intent.id,
                 scheduled_at=current.scheduled_at or now,
                 route_id=route_id if prior_intent_id is not None else None,
+                requeued_at=current.requeued_at
+                if prior_intent_id is not None and requeue
+                else None,
             )

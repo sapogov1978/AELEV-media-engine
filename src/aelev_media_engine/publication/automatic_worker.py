@@ -163,11 +163,15 @@ async def enqueue_automatic_delivery(
     *,
     scheduled_at: datetime | None,
     route_id: UUID | None = None,
+    requeued_at: datetime | None = None,
 ) -> None:
+    key = str(intent_id) if route_id is None else f"{intent_id}:route:{route_id}"
+    if requeued_at is not None:
+        key = f"{key}:requeue:{as_utc(requeued_at).isoformat()}"
     await enqueue(
         session,
         kind=AUTOMATIC_DELIVERY_KIND,
-        idempotency_key=str(intent_id) if route_id is None else f"{intent_id}:route:{route_id}",
+        idempotency_key=key,
         payload={"intent_id": str(intent_id)},
         now=utc_now(),
         available_at=scheduled_at,
@@ -425,6 +429,9 @@ async def _observe(
             state=observation.state,
             provider_reference=observation.provider_reference,
             observed_at=now,
+            published_at=observation.published_at
+            if observation.published_at is not None and observation.published_at <= now
+            else None,
         )
     )
     attempt.state = observation.state
@@ -564,7 +571,9 @@ def build_automatic_delivery_handler(
             raise RetryJob(utc_now() + _RECONCILE_DELAY)
         if publish and observation.state in {"published", "absent"}:
             state = "accepted" if observation.state == "published" else "unknown"
-            observation = observation.model_copy(update={"state": state, "provider_post_id": None})
+            observation = observation.model_copy(
+                update={"state": state, "provider_post_id": None, "published_at": None}
+            )
 
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):

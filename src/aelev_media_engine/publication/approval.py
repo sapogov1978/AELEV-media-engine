@@ -19,6 +19,7 @@ from aelev_media_engine.editorial.service import (
     DraftConflict,
     _authorized_draft,
     check_external_freshness,
+    get_draft_for_change,
 )
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.automatic_content import (
@@ -27,6 +28,7 @@ from aelev_media_engine.publication.automatic_content import (
 )
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.freshness import expired_unpublished
 from aelev_media_engine.publication.models import (
     Destination,
     Platform,
@@ -275,6 +277,7 @@ def _editorial_block(
     review: ReviewSnapshot,
     targets: list[Target],
     source: _SourcePolicy,
+    requeued_at: datetime | None,
 ) -> ApprovalBlock | None:
     if review.draft.kind is MaterialKind.EXTERNAL and review.draft.material_language is None:
         return "material_language_required"
@@ -285,7 +288,9 @@ def _editorial_block(
     ):
         return "review_pending"
     try:
-        check_external_freshness(review.draft.kind, review.draft.published_at, utc_now())
+        check_external_freshness(
+            review.draft.kind, review.draft.published_at, utc_now(), requeued_at=requeued_at
+        )
     except DraftConflict:
         return "expired"
     if not source.available:
@@ -363,7 +368,14 @@ async def _preview(
         if not has_active_destination(platform, selected_languages)
     )
     unavailable_names = sorted(unavailable)
-    editorial_block = _editorial_block(review, targets, source)
+    schedule = (
+        await session.get(PublicationSchedule, draft.id)
+        if draft.kind is MaterialKind.EXTERNAL
+        else None
+    )
+    editorial_block = _editorial_block(
+        review, targets, source, schedule.requeued_at if schedule else None
+    )
     delivery_block = _delivery_block(
         targets,
         unavailable_names,
@@ -514,7 +526,7 @@ async def set_selection(
 ) -> PublicationPreview:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     source = await _publication_source_policy(session, draft_id)
-    draft = await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    draft = await get_draft_for_change(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     selected_languages = release_languages(draft)
     selection = await session.get(PublicationSelection, draft_id, populate_existing=True)
     version = selection.version if selection is not None else 0
@@ -626,7 +638,7 @@ async def approve(
 ) -> ApprovalView:
     authorize(principal, Action.APPROVE_PUBLICATION)
     source = await _publication_source_policy(session, draft_id)
-    await _authorized_draft(session, principal, draft_id, Action.APPROVE_PUBLICATION)
+    await get_draft_for_change(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     review = await get_review(session, principal, draft_id)
     preview = await _preview(
         session,
@@ -639,7 +651,14 @@ async def approve(
         raise PublicationConflict(
             "Тексты, источник или назначения изменились. Перечитайте предпросмотр."
         )
-    editorial_block = _editorial_block(review, preview.targets, source)
+    schedule = (
+        await session.get(PublicationSchedule, draft_id)
+        if review.draft.kind is MaterialKind.EXTERNAL
+        else None
+    )
+    editorial_block = _editorial_block(
+        review, preview.targets, source, schedule.requeued_at if schedule else None
+    )
     if editorial_block == "source_unavailable":
         raise PublicationConflict("Источник недоступен или ограничивает пересылку")
     if editorial_block == "material_language_required":
@@ -649,6 +668,54 @@ async def approve(
     if editorial_block is not None or review.decision is None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
     return await _save_approval(session, principal, review, preview, scheduled_at=scheduled_at)
+
+
+async def requeue_expired_post(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    approval_id: UUID,
+    *,
+    automatic_adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+) -> None:
+    authorize(principal, Action.APPROVE_PUBLICATION)
+    source = await _publication_source_policy(session, draft_id)
+    await get_draft_for_change(session, principal, draft_id, Action.APPROVE_PUBLICATION)
+    now = utc_now()
+    schedule = await session.scalar(
+        select(PublicationSchedule)
+        .join(Draft, Draft.id == PublicationSchedule.draft_id)
+        .where(
+            Draft.id == draft_id,
+            PublicationSchedule.approval_id == approval_id,
+            expired_unpublished(now),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if schedule is None:
+        raise PublicationConflict("Пост уже вернулся в очередь или недоступен для возврата")
+    schedule.requeued_at = now
+    preview = await _preview(
+        session,
+        await get_review(session, principal, draft_id),
+        source,
+        automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
+    )
+    if (
+        preview.approval is None
+        or not preview.approval.current
+        or preview.approval.id != approval_id
+    ):
+        raise PublicationConflict("Согласование или источник изменились. Проверьте пост.")
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=draft_id,
+        action="publication.expired_requeued",
+        now=now,
+    )
 
 
 async def _save_approval(

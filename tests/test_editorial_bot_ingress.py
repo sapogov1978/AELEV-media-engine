@@ -278,6 +278,7 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
     assert post["url"] == "https://t.me/markets/187" and post["source_name"] == "Рынки"
     assert post["status"] == "queued"
     assert datetime.fromisoformat(post["published_at"]) == published
+    assert (await client.get(_INBOX, params={"without_draft": True})).json() == [post]
 
     draft_path = f"{_INBOX}/{post['id']}/draft"
     draft_request = {"language": "ru", "material_language": "en", "text": "Комментарий редактора"}
@@ -287,6 +288,11 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
     assert repeated.status_code == 201 and repeated.json()["id"] == draft.json()["id"]
     assert draft.json()["source_url"] == post["url"]
     assert draft.json()["published_at"] == post["published_at"]
+    assert (await client.get(_INBOX, params={"without_draft": True})).json() == []
+    board = await client.get(
+        "/api/v1/content", params={"source_group": "external", "release_approved": False}
+    )
+    assert [item["id"] for item in board.json()] == [draft.json()["id"]]
 
     sources = "/api/v1/sources/external"
     candidate = await client.post(
@@ -407,6 +413,60 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
     assert "Рынки" in card["text"]
     assert _bot_buttons(card)["Открыть оригинал"]["url"] == "https://t.me/markets/187"
     assert "Написать свой комментарий" in _bot_buttons(card)
+
+
+async def test_telegram_and_web_share_the_draft_review_session(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "first-editor", "editor", _EDITOR)
+    created = await client.post(
+        "/api/v1/content",
+        headers=csrf(client),
+        json={"language": "ru", "title": "Обзор рынка", "text": "Текст черновика."},
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    draft_path = f"/api/v1/content/{draft_id}"
+    presence_path = f"/api/v1/content/review-sessions?draft_id={draft_id}"
+    workspace = str(uuid4())
+
+    async def deliver(event: dict[str, object]) -> dict[str, Any]:
+        response = await client.post(_WEBHOOK, headers=_TELEGRAM, json=event)
+        assert response.status_code == 200, response.text
+        answer: dict[str, Any] = response.json()
+        return answer
+
+    claimed = await client.put(
+        f"{draft_path}/review-session", headers=csrf(client), json={"workspace_id": workspace}
+    )
+    assert claimed.json()["acquired"]
+    home = await deliver(_message(101, text="/start"))
+    listing = await deliver(_callback(102, _button_payload(home, "Черновики")))
+    assert "🟠 В работе у owner" in listing["text"]
+    [label] = [name for name in _bot_buttons(listing) if name.startswith("Обзор рынка")]
+    draft_button = _button_payload(listing, label)
+    busy = await deliver(_callback(103, draft_button))
+    assert "Черновик в работе у owner" in busy["text"]
+    assert "Изменить текст" not in _bot_buttons(busy)
+
+    released = await client.delete(
+        f"{draft_path}/review-session", headers=csrf(client), params={"workspace_id": workspace}
+    )
+    assert released.status_code == 204
+    opened = await deliver(_callback(104, draft_button))
+    [presence] = (await client.get(presence_path)).json()
+    assert presence["editor"] == "first-editor"
+    update = await client.patch(
+        draft_path,
+        headers=csrf(client),
+        json={"language": "ru", "text": "Другая правка.", "version": 1},
+    )
+    assert update.status_code == 409
+    await deliver(_callback(105, _button_payload(opened, "Завершить обзор")))
+    assert (await client.get(presence_path)).json() == []
 
 
 async def test_public_web_link_and_chat_forward_use_the_same_intake(

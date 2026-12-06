@@ -50,6 +50,7 @@ from aelev_media_engine.editorial.service import (
     DraftNotFound,
     _checked_text,
     _current_revision,
+    ensure_draft_review_available,
     external_expires_at,
 )
 from aelev_media_engine.editorial_bot.models import ForwardedPost
@@ -232,6 +233,7 @@ async def request_development_fact_check(
     draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None or draft.source_revision_id != source_revision_id:
         raise DraftConflict("Источник черновика изменился. Откройте новость заново")
+    await ensure_draft_review_available(session, principal, draft_id)
     revision = await _current_revision(session, draft_id, draft.language)
     if revision is None:
         raise DraftConflict("Исходный текст новости отсутствует")
