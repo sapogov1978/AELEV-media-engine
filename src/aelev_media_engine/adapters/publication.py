@@ -1,6 +1,6 @@
 import os
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
@@ -59,6 +59,10 @@ def account_setups() -> dict[str, PublicationAccountSetup]:
     return setups
 
 
+type AudienceReader = Callable[[], Awaitable[int | None]]
+type AudienceReaders = Mapping[tuple[str, str], AudienceReader]
+
+
 @dataclass(frozen=True, slots=True)
 class PublicationIntegration:
     key: str
@@ -67,6 +71,7 @@ class PublicationIntegration:
     validate_control: Callable[[str | None, str], str] | None = None
     control_lookup: bool = True
     metrics: MetricsProvider | None = None
+    audience: AudienceReaders = field(default_factory=dict)
 
 
 type _DeliveryRequest = ControlDeliveryRequest | AutomaticDeliveryRequest

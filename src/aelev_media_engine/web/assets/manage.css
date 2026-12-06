@@ -38,6 +38,10 @@ dd + dt { margin-top: .65rem; }
 .account button { background: transparent; border-color: #879bb6; color: #fff; }
 .account button:hover { background: #2b4465; }
 .workspace { width: 100%; max-width: 77rem; padding: clamp(1.25rem, 3.5vw, 3rem); }
+.overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1rem; }
+.overview > section { min-width: 0; align-content: start; }
+.overview-total { font-size: 1.45rem; font-weight: 700; }
+.overview details { margin-top: .65rem; }
 
 .card {
   background: #fff;

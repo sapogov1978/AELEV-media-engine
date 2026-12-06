@@ -23,6 +23,17 @@
     <p id="status" class="status" role="status" hidden></p>
     {% if page == "forbidden" %}
     <p>У вашей учётной записи нет доступа к этому разделу.</p>
+    {% elif page == "overview" %}
+    <div class="overview">
+      <section class="card stack">
+        <h2>Очередь выпуска</h2>
+        <div id="overview-queue" aria-live="polite">Загружаем очередь…</div>
+      </section>
+      <section class="card stack">
+        <h2>Подписчики</h2>
+        <div id="overview-audience" aria-live="polite">Загружаем данные…</div>
+      </section>
+    </div>
     {% elif page == "users" %}
     <details class="card">
       <summary>Добавить пользователя</summary>
@@ -94,7 +105,7 @@
     {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
-    {% if page != "reports" %}
+    {% if page not in ("overview", "reports") %}
     <div id="records" class="records"></div>
     {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>

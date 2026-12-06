@@ -1,5 +1,6 @@
 """Выпуск и независимая сверка поста в публичном канале Telegram."""
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from aelev_media_engine.adapters.telegram.formatting import (
     render_telegram_post,
 )
 from aelev_media_engine.adapters.telegram.post import read_telegram_post
-from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
+from aelev_media_engine.adapters.telegram.transport import TelegramPhoto, request_telegram_bot
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import read_image
@@ -39,7 +40,7 @@ from aelev_media_engine.security.credentials import (
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import CredentialReference
+from aelev_media_engine.security.egress import CredentialReference, ExternalRequestError
 
 TELEGRAM_ADAPTER_KEY = "telegram"
 _PUBLIC_POST_URL = re.compile(r"https://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/([1-9][0-9]{0,9})")
@@ -223,6 +224,27 @@ class TelegramPublisher:
         if _channel(chat, self._account.username) != self._account.chat_id:
             return None
         return credential
+
+    async def read_subscribers(self) -> int | None:
+        credential = await self._verified_credential()
+        if credential is None:
+            return None
+        try:
+            response = await request_telegram_bot(
+                "getChatMemberCount",
+                json.dumps({"chat_id": self._account.chat_id}).encode(),
+                scope=self._scope,
+                credential_ref=credential,
+                vault=self._vault,
+                credential_sessions=self._sessions,
+            )
+            result = json.loads(response.body) if response.status_code == 200 else None
+        except (ExternalRequestError, SQLAlchemyError, ValueError, RecursionError):
+            return None
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return None
+        count = result.get("result")
+        return count if type(count) is int and 0 <= count < 2**63 else None
 
     async def _read_photo(self, image: DraftImageView) -> TelegramPhoto | None:
         if self._image_storage is None:

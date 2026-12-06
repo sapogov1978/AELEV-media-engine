@@ -30,6 +30,7 @@ from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_transport import ControlDeliveryRequest
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
 from aelev_media_engine.security.credentials import CredentialVault
+from aelev_media_engine.security.egress import ExternalResponse
 
 _CHANNEL = "https://t.me/aelev_channel"
 _CHAT = {"id": -1001234567890, "type": "channel", "username": "AELEV_channel"}
@@ -64,6 +65,34 @@ async def test_telegram_setup_resolves_the_id_and_checks_publishing_rights(
     assert [call.args[0] for call in api.await_args_list] == ["getChat", "getMe", "getChatMember"]
     assert api.await_args_list[0].args[1] == {"chat_id": "@aelev_channel"}
     assert api.await_args_list[2].args[1] == {"chat_id": _CHAT["id"], "user_id": 22}
+
+
+@pytest.mark.postgres
+async def test_subscriber_count_uses_the_verified_telegram_channel(
+    monkeypatch: pytest.MonkeyPatch, database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    vault = CredentialVault({"test": b"a" * 32}, "test")
+    account = TelegramAccount(uuid4(), _CHANNEL, -1001234567890)
+    async with database_sessions.begin() as session:
+        credential_id = await vault.store(session, account.scope, _TOKEN, actor_id=None)
+    publisher = TelegramPublisher(
+        replace(account, credential_id=credential_id), vault, database_sessions
+    )
+    chat = AsyncMock(return_value=_CHAT)
+    count = AsyncMock(
+        return_value=ExternalResponse(
+            200, "application/json", {}, b'{"ok":true,"result":23}', "https://api.telegram.org"
+        )
+    )
+    monkeypatch.setattr(telegram_publisher, "call_telegram_bot", chat)
+    monkeypatch.setattr(telegram_publisher, "request_telegram_bot", count)
+    assert await publisher.read_subscribers() == 23
+    assert count.await_args is not None
+    method, body = count.await_args.args
+    assert method == "getChatMemberCount" and json.loads(body) == {"chat_id": account.chat_id}
+    chat.return_value = {**_CHAT, "id": account.chat_id - 1}
+    assert await publisher.read_subscribers() is None
+    assert count.await_count == 1
 
 
 @pytest.mark.postgres

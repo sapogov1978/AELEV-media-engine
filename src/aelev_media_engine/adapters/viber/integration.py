@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from functools import partial
 from uuid import UUID, uuid4
 
 from pydantic import JsonValue, SecretStr, TypeAdapter
@@ -72,9 +73,16 @@ def load_publication(
     channels = merge_stored_accounts(_CONFIGURATION, _CHANNELS, channels, stored_accounts)
     if not channels:
         return None
+    publisher = ViberControlPublisher(channels, CredentialVault.from_environment(), sessions)
     return PublicationIntegration(
         VIBER_ADAPTER_KEY,
-        control=ViberControlPublisher(channels, CredentialVault.from_environment(), sessions),
+        control=publisher,
         validate_control=viber_control_text,
         control_lookup=False,
+        audience={
+            (str(channel.credential_id), channel.channel_url): partial(
+                publisher.read_subscribers, channel
+            )
+            for channel in channels
+        },
     )

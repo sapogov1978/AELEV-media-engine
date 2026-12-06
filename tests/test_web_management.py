@@ -34,6 +34,7 @@ async def test_panel_uses_browser_session_and_private_pages(
     await login(client, "owner", _OWNER_PASSWORD)
     page = await client.get("/manage")
     assert page.status_code == 200, page.text
+    assert "<h1>Обзор</h1>" in page.text
     for section in (
         "users",
         "internal-sources",
@@ -111,6 +112,8 @@ async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: Async
     page = await client.get("/manage")
     assert page.status_code == 200
     assert 'href="/manage/users"' not in page.text
+    assert "<h1>Обзор</h1>" in page.text
+    page = await client.get("/manage/internal-sources")
     assert "<h1>Внутренние источники</h1>" in page.text
     internal_link = 'href="/manage/internal-sources" aria-current="page">Внутренние источники</a>'
     assert internal_link in page.text
@@ -193,17 +196,19 @@ async def test_panel_menu_and_post_approval_follow_roles(
     common = ["internal-sources", "external-sources", "tags", "posts"]
     scenarios = {
         "administrator": [
+            ["overview"],
             [*common, "platforms", "distribution"],
             ["reports", "adapter-requests"],
             ["users"],
             ["profile"],
         ],
         "editor": [
+            ["overview"],
             [*common, "platforms", "distribution"],
             ["reports", "adapter-requests"],
             ["profile"],
         ],
-        "author": [common, ["reports"], ["profile"]],
+        "author": [["overview"], common, ["reports"], ["profile"]],
     }
     for role, expected_menu in scenarios.items():
         await login(client, role, _AUTHOR_PASSWORD)

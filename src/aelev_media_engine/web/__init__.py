@@ -24,6 +24,7 @@ _HEADERS = {
     "X-Content-Type-Options": "nosniff",
 }
 _MENU = (
+    (("overview", "Обзор", None),),
     (
         ("internal-sources", "Внутренние источники", None),
         ("external-sources", "Внешние источники", None),
@@ -57,6 +58,7 @@ _ASSETS = {
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
     "tags.js": (_ASSET_DIRECTORY / "tags.js", "text/javascript"),
     "reports.js": (_ASSET_DIRECTORY / "reports.js", "text/javascript"),
+    "overview.js": (_ASSET_DIRECTORY / "overview.js", "text/javascript"),
     "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
 

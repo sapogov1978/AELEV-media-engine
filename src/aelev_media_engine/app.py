@@ -41,6 +41,7 @@ from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.sources.api import build_source_router
 from aelev_media_engine.sources.schemas import SourceKind
 from aelev_media_engine.web import build_web_router
+from aelev_media_engine.web.overview import build_overview_router
 
 
 def create_app(
@@ -110,6 +111,7 @@ def create_app(
             {"name": "channels", "description": "Площадки и адреса на трёх языках."},
             {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
             {"name": "analytics", "description": "История выпуска, метрики и отчёты."},
+            {"name": "overview", "description": "Очередь выпуска и число подписчиков."},
             {
                 "name": "distribution",
                 "description": "Расписание, автоматические отправки, пауза и сверка.",
@@ -121,6 +123,7 @@ def create_app(
         build_accounts_router(sessions, editorial_bot, bot_token=editorial_bot_token)
     )
     app.include_router(build_web_router(sessions))
+    app.include_router(build_overview_router(sessions, publication.audience))
     app.include_router(build_analytics_router(sessions))
     app.include_router(build_monitoring_router(sessions))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):

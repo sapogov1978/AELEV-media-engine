@@ -98,6 +98,18 @@ class ViberControlPublisher:
         account = self._accounts.get(request.credential_ref)
         return account is not None and account.channel_url == request.destination_url
 
+    async def read_subscribers(self, account: ViberControlAccount) -> int | None:
+        try:
+            async with self._sessions() as session:
+                revision = await self._vault.revision(session, account.credential_id, account.scope)
+                token = await self._vault.resolve(
+                    session, account.credential_id, account.scope, expected_revision=revision
+                )
+            channel = await discover_viber_channel(token)
+        except (CredentialUnavailable, SQLAlchemyError, ValueError):
+            return None
+        return channel.subscribers if channel.id == account.channel_id else None
+
     async def publish(self, request: ControlDeliveryRequest) -> ControlObservation:
         outcome = ControlObservation(
             attempt_id=request.attempt_id, destination_url=request.destination_url, state="unknown"
