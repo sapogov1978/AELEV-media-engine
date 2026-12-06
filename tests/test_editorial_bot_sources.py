@@ -129,7 +129,7 @@ async def test_source_provider_limit_preserves_an_open_bot_input(
 
     monkeypatch.setattr(sources_api, "resolve_repository", repository)
     await chat.press(await chat.type("/internal_sources"), "Добавить источник")
-    assert "Лимит запросов" in (await chat.type(_REPOSITORY))["text"]
+    assert "GitHub временно ограничил запросы" in (await chat.type(_REPOSITORY))["text"]
     assert "Источник добавлен" in (await chat.type(_REPOSITORY))["text"]
     assert calls == 2
 

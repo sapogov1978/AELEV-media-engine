@@ -16,9 +16,12 @@ from aelev_media_engine.source_adapters.github.budget import GitHubRequestBudget
 from aelev_media_engine.source_adapters.github.source import (
     API_HEADERS,
     API_ORIGIN,
+    RAW_ORIGIN,
+    WEB_ORIGIN,
     GitHubAdapter,
     GitHubCandidate,
     GitHubSource,
+    GitHubWebReader,
     github_rate_limited,
     github_repository_address,
     github_reset_at,
@@ -39,7 +42,7 @@ _GITHUB_RATE_LIMIT_FALLBACK = timedelta(minutes=1)
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
-def _github_adapter(
+def _github_discovery_adapter(
     sessions: async_sessionmaker[AsyncSession], account: str, transport: SourceTransport
 ) -> GitHubAdapter:
     budget = GitHubRequestBudget(sessions)
@@ -70,12 +73,19 @@ def _github_adapter(
     return GitHubAdapter(read)
 
 
+def _github_web_reader(account: str, transport: SourceTransport) -> GitHubWebReader:
+    return GitHubWebReader(
+        transport.fetch_for("github", account, WEB_ORIGIN, ("text/html",)),
+        transport.fetch_for("github", account, RAW_ORIGIN, ("text/plain",)),
+    )
+
+
 async def _read(
-    source: SourceSnapshot, sessions: async_sessionmaker[AsyncSession], transport: SourceTransport
+    source: SourceSnapshot, _sessions: async_sessionmaker[AsyncSession], transport: SourceTransport
 ) -> SourceBatch:
     changelog = github_changelog(source.url, source.external_id)
-    adapter = _github_adapter(sessions, str(source.id), transport)
-    return await adapter.read_changelog(
+    reader = _github_web_reader(str(source.id), transport)
+    return await reader.read_changelog(
         changelog, cursor=source.cursor, include_content=source.may_store
     )
 
@@ -131,7 +141,7 @@ async def discover_github_sources(
 ) -> tuple[list[Source], int | None]:
     if principal is not None:
         authorize(principal, Action.MANAGE_SOURCES)
-    adapter = _github_adapter(sessions, account, transport)
+    adapter = _github_discovery_adapter(sessions, account, transport)
     found = await adapter.discover(account, page=page)
     drafts = [_development_draft(candidate, path) for candidate in found.candidates]
     async with sessions.begin() as session:
@@ -146,10 +156,10 @@ async def resolve_github_source(
     sessions: async_sessionmaker[AsyncSession],
     transport: SourceTransport,
 ) -> SourceDraft:
-    adapter = _github_adapter(sessions, owner, transport)
-    candidate = await adapter.public_repository(owner, repository)
+    reader = _github_web_reader(owner, transport)
+    candidate, sha = await reader.repository(owner, repository)
     draft = _development_draft(candidate, DEFAULT_CHANGELOG)
-    await adapter.verify_changelog(github_changelog(draft.url, draft.external_id))
+    await reader.verify_changelog(github_changelog(draft.url, draft.external_id), sha)
     return draft
 
 

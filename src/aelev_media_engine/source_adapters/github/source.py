@@ -1,11 +1,10 @@
-import base64
-import binascii
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
@@ -23,13 +22,15 @@ from aelev_media_engine.source_adapters.contracts import (
 )
 
 API_ORIGIN = "https://api.github.com"
+WEB_ORIGIN = "https://github.com"
+RAW_ORIGIN = "https://raw.githubusercontent.com"
 API_HEADERS = {
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2026-03-10",
 }
 _MAX_LIST_BYTES = 2 * 1024 * 1024
+_MAX_REPOSITORY_PAGE_BYTES = 2 * 1024 * 1024
 _MAX_FILE_BYTES = 1024 * 1024
-_MAX_ENCODED_FILE_BYTES = 2 * _MAX_FILE_BYTES
 _MAX_RECORDS = 200
 _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
@@ -116,16 +117,73 @@ class GitHubAdapter:
             _next_page(response.header("link"), endpoint=endpoint, current=page),
         )
 
-    async def public_repository(self, owner: str, name: str) -> GitHubCandidate:
-        repository = _repository_endpoint(owner, name)
-        info = object_value(json_value((await self._get(repository)).body))
-        if not _is_public(info):
-            raise SourceUnavailable("Репозиторий GitHub недоступен публично")
-        return _candidate(info)
+    async def _get(self, endpoint: str, *, max_bytes: int) -> AdapterResponse:
+        response = await self._fetch(
+            f"{API_ORIGIN}{endpoint}", headers=API_HEADERS, max_bytes=max_bytes
+        )
+        if github_rate_limited(response):
+            raise SourceRateLimited(github_retry_at(response))
+        if response.status_code in (401, 404, 410, 451):
+            raise SourceUnavailable("Публичный ресурс GitHub недоступен")
+        if response.status_code != 200 or len(response.body) > max_bytes:
+            raise SourceAdapterError("Не удалось прочитать ответ GitHub")
+        return response
 
-    async def verify_changelog(self, source: GitHubSource) -> None:
+
+class _RepositoryPage(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._capture = False
+        self.payloads: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            fields = dict(attrs)
+            self._capture = (
+                fields.get("type") == "application/json"
+                and fields.get("data-target") == "react-app.embeddedData"
+            )
+
+    def handle_data(self, data: str) -> None:
+        if self._capture:
+            self.payloads.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._capture = False
+
+
+class GitHubWebReader:
+    def __init__(self, page_fetch: Fetch, raw_fetch: Fetch) -> None:
+        self._page_fetch = page_fetch
+        self._raw_fetch = raw_fetch
+
+    async def repository(
+        self, owner: str, name: str, *, branch: str | None = None
+    ) -> tuple[GitHubCandidate, str]:
+        path = _repository_endpoint(owner, name).removeprefix("/repos")
+        if branch is not None:
+            path += f"/tree/refs/heads/{_encoded_path(branch)}"
+        response = await self._get(
+            self._page_fetch,
+            WEB_ORIGIN + path,
+            accept="text/html",
+            max_bytes=_MAX_REPOSITORY_PAGE_BYTES,
+        )
+        page = _RepositoryPage()
+        page.feed(response.body.decode("utf-8", errors="replace"))
+        page.close()
+        for embedded in page.payloads:
+            document = object_value(json_value(embedded.encode()))
+            payload = object_value(document.get("payload", {}))
+            layout = object_value(payload.get("codeViewLayoutRoute", payload))
+            if "repo" in layout:
+                return _web_repository(layout, response.url, branch)
+        raise SourceAdapterError("Страница GitHub не содержит данных репозитория")
+
+    async def verify_changelog(self, source: GitHubSource, sha: str) -> None:
         try:
-            await self._read_changelog_file(source, source.branch)
+            await self._read_changelog_file(source, sha)
         except SourceUnavailable:
             raise SourceUnavailable("В основной ветке репозитория не найден CHANGELOG.md") from None
 
@@ -136,8 +194,7 @@ class GitHubAdapter:
         cursor: str | None = None,
         include_content: bool = False,
     ) -> SourceBatch:
-        repository = _repository_endpoint(source.owner, source.repository)
-        current = await self.public_repository(source.owner, source.repository)
+        current, sha = await self.repository(source.owner, source.repository, branch=source.branch)
         if (
             current.owner.casefold() != source.owner.casefold()
             or current.repository.casefold() != source.repository.casefold()
@@ -145,13 +202,6 @@ class GitHubAdapter:
         ):
             raise SourceUnavailable("Репозиторий GitHub не совпадает с подтверждённым")
 
-        branch = _encoded_path(source.branch)
-        response = await self._get(f"{repository}/git/ref/heads/{branch}")
-        ref = object_value(json_value(response.body))
-        head = object_value(ref.get("object"))
-        if ref.get("ref") != f"refs/heads/{source.branch}" or head.get("type") != "commit":
-            raise SourceAdapterError("GitHub не подтвердил ожидаемую ветку")
-        sha = _commit_sha(head.get("sha"))
         if sha == cursor:
             return SourceBatch((), sha)
 
@@ -164,25 +214,64 @@ class GitHubAdapter:
         return SourceBatch(records, sha, advance_cursor=True, initial_complete=True)
 
     async def _read_changelog_file(self, source: GitHubSource, ref: str) -> str:
-        repository = _repository_endpoint(source.owner, source.repository)
+        repository = _repository_endpoint(source.owner, source.repository).removeprefix("/repos")
         path = _encoded_path(source.path)
-        query = urlencode({"ref": ref})
+        address = f"{RAW_ORIGIN}{repository}/{_commit_sha(ref)}/{path}"
         file = await self._get(
-            f"{repository}/contents/{path}?{query}", max_bytes=_MAX_ENCODED_FILE_BYTES
+            self._raw_fetch, address, accept="text/plain", max_bytes=_MAX_FILE_BYTES
         )
-        return _decode_file(file.body, source.path)
+        if file.url != address:
+            raise SourceAdapterError("GitHub изменил адрес файла ченджлога")
+        try:
+            return file.body.decode("utf-8-sig")
+        except UnicodeError:
+            raise SourceAdapterError("Некорректная кодировка ченджлога GitHub") from None
 
-    async def _get(self, endpoint: str, *, max_bytes: int = _MAX_FILE_BYTES) -> AdapterResponse:
-        response = await self._fetch(
-            f"{API_ORIGIN}{endpoint}", headers=API_HEADERS, max_bytes=max_bytes
-        )
+    @staticmethod
+    async def _get(fetch: Fetch, url: str, *, accept: str, max_bytes: int) -> AdapterResponse:
+        response = await fetch(url, headers={"Accept": accept}, max_bytes=max_bytes)
         if github_rate_limited(response):
-            raise SourceRateLimited(github_retry_at(response))
+            now = datetime.now(UTC)
+            retry = github_retry_at(response, now=now)
+            raise SourceRateLimited(retry if retry and retry > now else now + timedelta(minutes=1))
         if response.status_code in (401, 404, 410, 451):
             raise SourceUnavailable("Публичный ресурс GitHub недоступен")
+        if urlsplit(response.url).path == "/login":
+            raise SourceUnavailable("Репозиторий GitHub недоступен публично")
         if response.status_code != 200 or len(response.body) > max_bytes:
             raise SourceAdapterError("Не удалось прочитать ответ GitHub")
         return response
+
+
+def _web_repository(
+    layout: Mapping[str, object], final_url: str, branch: str | None
+) -> tuple[GitHubCandidate, str]:
+    repository = object_value(layout["repo"])
+    if repository.get("public") is not True or repository.get("private") is not False:
+        raise SourceUnavailable("Репозиторий GitHub недоступен публично")
+    if repository.get("isEmpty") is True:
+        raise SourceUnavailable("В основной ветке репозитория не найден CHANGELOG.md")
+    candidate = _candidate(
+        {
+            "id": repository.get("id"),
+            "owner": {"login": repository.get("ownerLogin")},
+            "name": repository.get("name"),
+            "default_branch": repository.get("defaultBranch"),
+        }
+    )
+    expected_path = urlsplit(candidate.url).path
+    redirect = urlsplit(final_url)
+    final_path = unquote(redirect.path).removesuffix("/")
+    final_repository = "/".join(final_path.split("/")[:3])
+    if (redirect.scheme, redirect.netloc) != ("https", "github.com") or (
+        final_repository.casefold() != expected_path.casefold()
+    ):
+        raise SourceAdapterError("GitHub вернул страницу другого репозитория")
+    ref = object_value(layout.get("refInfo"))
+    expected_ref = f"refs/heads/{branch}" if branch is not None else candidate.default_branch
+    if ref.get("name") != expected_ref:
+        raise SourceAdapterError("GitHub не подтвердил ожидаемую ветку")
+    return candidate, _commit_sha(ref.get("currentOid"))
 
 
 def github_push_identity(payload: bytes) -> int:
@@ -332,29 +421,6 @@ def github_retry_at(response: AdapterResponse, *, now: datetime | None = None) -
             return max(reset_at, retry_at)
         return retry_at
     return reset_at
-
-
-def _decode_file(body: bytes, path: str) -> str:
-    file = object_value(json_value(body))
-    encoded = file.get("content")
-    size = file.get("size")
-    if (
-        file.get("type") != "file"
-        or file.get("path") != path
-        or file.get("encoding") != "base64"
-        or not isinstance(encoded, str)
-        or not isinstance(size, int)
-        or isinstance(size, bool)
-        or not 0 <= size <= _MAX_FILE_BYTES
-    ):
-        raise SourceAdapterError("GitHub вернул неподдерживаемый формат ченджлога")
-    try:
-        decoded = base64.b64decode("".join(encoded.split()), validate=True)
-        if len(decoded) != size:
-            raise ValueError
-        return decoded.decode("utf-8-sig")
-    except (ValueError, UnicodeError, binascii.Error) as error:
-        raise SourceAdapterError("Некорректная кодировка ченджлога GitHub") from error
 
 
 @dataclass(frozen=True, slots=True)

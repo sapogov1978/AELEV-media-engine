@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import hmac
 import json
@@ -10,7 +9,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import editor_principal, run_cli
+from conftest import editor_principal, github_repository_html, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
@@ -128,33 +127,27 @@ async def test_source_crud_is_scoped_in_api(
             content = b"<rss><channel/></rss>" if feed else b"<html><title>Source</title></html>"
             return ExternalResponse(200, media, {"content-type": media}, content, endpoint)
         assert scope.provider == "github"
-        assert options["allowed_origins"] == ("https://api.github.com",)
         address = urlsplit(endpoint)
-        owner, name, *file = address.path.removeprefix("/repos/").split("/")
+        owner, name, *file = address.path.lstrip("/").split("/")
         assert owner.casefold() == "aelev"
         calls.append(endpoint)
-        changelog = b"# Changelog"
-        status = 200
+        sha = "a" * 40
         if file:
-            assert file == ["contents", "CHANGELOG.md"] and address.query == "ref=stable"
-            if name == "absent":
-                status = 404
-            data = {
-                "type": "file",
-                "path": "CHANGELOG.md",
-                "encoding": "base64",
-                "size": len(changelog),
-                "content": base64.b64encode(changelog).decode(),
-            }
-        else:
-            data = {
-                "id": 106 if name.casefold() == "example" else 107,
-                "name": "Example" if name.casefold() == "example" else name,
-                "owner": {"login": "AELEV"},
-                "private": name == "private",
-                "default_branch": "stable",
-            }
-        return ExternalResponse(status, "application/json", {}, json.dumps(data).encode(), endpoint)
+            assert options["allowed_origins"] == ("https://raw.githubusercontent.com",)
+            assert file == [sha, "CHANGELOG.md"] and not address.query
+            status = 404 if name == "absent" else 200
+            return ExternalResponse(status, "text/plain", {}, b"# Changelog", endpoint)
+        assert options["allowed_origins"] == ("https://github.com",)
+        example = name.casefold() == "example"
+        body = github_repository_html(
+            106 if example else 107,
+            "AELEV",
+            "Example" if example else name,
+            "stable",
+            sha,
+            public=name != "private",
+        )
+        return ExternalResponse(200, "text/html", {}, body, endpoint)
 
     monkeypatch.setattr(source_sync, "request_external", transport)
     repository = {"url": "github.com/aelev/example.git/?tab=readme-ov-file"}
@@ -680,13 +673,7 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         before_request: Callable[[], Awaitable[None]] | None = None,
         adapter_headers: tuple[str, ...] = (),
     ) -> ExternalResponse:
-        if before_request is not None:
-            await before_request()
         assert operation.provider == "github" and operation.operation == "read"
-        assert allowed_origins == ("https://api.github.com",)
-        assert "application/json" in allowed_content_types
-        assert headers["Accept"] == "application/vnd.github+json"
-        assert "X-GitHub-Api-Version" in adapter_headers
         calls.append(endpoint)
         address = urlsplit(endpoint)
         if limited:
@@ -697,13 +684,23 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
                 url=endpoint,
                 content_type=None,
             )
-        value: object
         if address.path == "/users/AELEV/repos":
-            value = [
-                repository,
-                {**repository, "id": 107, "private": True, "visibility": "private"},
-            ]
-        elif address.path == "/repos/AELEV/Example":
+            assert allowed_origins == ("https://api.github.com",)
+            assert "application/json" in allowed_content_types
+            assert headers["Accept"] == "application/vnd.github+json"
+            assert "X-GitHub-Api-Version" in adapter_headers and before_request is not None
+            await before_request()
+            body = json.dumps(
+                [
+                    repository,
+                    {**repository, "id": 107, "private": True, "visibility": "private"},
+                ]
+            ).encode()
+            media = "application/json"
+        elif address.hostname == "github.com":
+            assert allowed_origins == ("https://github.com",) and before_request is None
+            assert headers["Accept"] == "text/html"
+            assert address.path in {"/AELEV/Example", "/AELEV/Example/tree/refs/heads/main"}
             if revoke_during_read:
                 payload = json.dumps(
                     {"action": "privatized", "repository": {"id": 106, "private": True}}
@@ -714,28 +711,28 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
                     headers=_github_headers(payload, "repository"),
                 )
                 assert received.status_code == 202
-            value = repository
-        elif address.path == "/repos/AELEV/Example/git/ref/heads/main":
-            value = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": head}}
+            body = github_repository_html(
+                106,
+                "AELEV",
+                "Example",
+                "main",
+                head,
+                explicit_branch="/tree/" in address.path,
+            )
+            media = "text/html"
         else:
-            assert address.path == "/repos/AELEV/Example/contents/CHANGELOG.md"
-            assert address.query in {"ref=main", f"ref={head}"}
-            encoded = changelog.encode()
-            value = {
-                "type": "file",
-                "path": "CHANGELOG.md",
-                "encoding": "base64",
-                "size": len(encoded),
-                "content": base64.b64encode(encoded).decode(),
-            }
-        body = json.dumps(value).encode()
+            assert allowed_origins == ("https://raw.githubusercontent.com",)
+            assert before_request is None and headers["Accept"] == "text/plain"
+            assert address.path == f"/AELEV/Example/{head}/CHANGELOG.md" and not address.query
+            body = changelog.encode()
+            media = "text/plain"
         assert len(body) <= max_body_bytes
         return ExternalResponse(
             status_code=200,
-            headers={"content-type": "application/json"},
+            headers={"content-type": media},
             body=body,
             url=endpoint,
-            content_type="application/json",
+            content_type=media,
         )
 
     monkeypatch.setattr(source_sync, "request_external", transport)
@@ -832,14 +829,13 @@ async def test_discover_and_poll_github_public_changelog_by_immutable_sha(
         assert job.available_at >= limited_at + timedelta(seconds=60)
         job.available_at = datetime.now(UTC)
         budget = await session.get(GitHubBudgetState, 1)
-        assert budget is not None and budget.blocked_until is not None
-        budget.blocked_until = None
+        assert budget is not None and budget.blocked_until is None
 
     recovered = await source_client.post(
         "/internal/tick", headers=tick_headers(uuid4(), int(time()))
     )
     assert recovered.json()["claimed"] == recovered.json()["succeeded"] == 2
-    assert calls[-1].endswith(f"/contents/CHANGELOG.md?ref={head}")
+    assert calls[-1] == f"https://raw.githubusercontent.com/AELEV/Example/{head}/CHANGELOG.md"
     async with database_sessions() as session:
         assert (await get_source(session, UUID(source_id))).cursor == head
     revisions = await _source_revisions(database_sessions, source_id)

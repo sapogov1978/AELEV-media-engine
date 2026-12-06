@@ -1,9 +1,9 @@
-import base64
 import json
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
+from conftest import github_repository_html
 
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
@@ -16,6 +16,7 @@ from aelev_media_engine.source_adapters.github.source import (
     API_ORIGIN,
     GitHubAdapter,
     GitHubSource,
+    GitHubWebReader,
     github_changelog_push,
     github_push_identity,
 )
@@ -29,6 +30,8 @@ from aelev_media_engine.source_adapters.telegram.source import (
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 REPO = f"{API_ORIGIN}/repos/example/project"
+BRANCH_PAGE = "https://github.com/example/project/tree/refs/heads/release/stable"
+RAW_REPO = "https://raw.githubusercontent.com/example/project"
 FEED_URL = "https://publisher.example/feed"
 PAGE_URL = "https://publisher.example/bulletin"
 CHANNEL = TelegramBotChannel(-1001234567890, "publisher_alpha")
@@ -61,25 +64,25 @@ def _repo(*, private: bool = False, owner: str = "example") -> dict[str, object]
     }
 
 
-def _head(sha: str) -> AdapterResponse:
-    return _json(
-        {"ref": "refs/heads/release/stable", "object": {"type": "commit", "sha": sha}},
-        f"{REPO}/git/ref/heads/release/stable",
+def _head(sha: str, *, public: bool = True, repository_id: int = 15) -> AdapterResponse:
+    return AdapterResponse(
+        200,
+        {},
+        github_repository_html(
+            repository_id,
+            "example",
+            "project",
+            "release/stable",
+            sha,
+            explicit_branch=True,
+            public=public,
+        ),
+        BRANCH_PAGE,
     )
 
 
 def _file(document: str, sha: str, *, path: str = SOURCE.path) -> AdapterResponse:
-    content = document.encode()
-    return _json(
-        {
-            "type": "file",
-            "encoding": "base64",
-            "path": path,
-            "size": len(content),
-            "content": base64.encodebytes(content).decode(),
-        },
-        f"{REPO}/contents/{path}?ref={sha}",
-    )
+    return AdapterResponse(200, {}, document.encode(), f"{RAW_REPO}/{sha}/{path}")
 
 
 async def test_github_discovery_uses_bounded_public_pagination() -> None:
@@ -128,16 +131,13 @@ async def test_github_uses_immutable_snapshot_and_preserves_unchanged_entries() 
         "## Unreleased\n\n- Обработка\n"
     )
     fetch = Responses(
-        _json(_repo(), REPO),
         _head(SHA_A),
         _file(text, SHA_A),
-        _json(_repo(), REPO),
         _head(SHA_B),
         _file(text.replace("# История", "# История\n"), SHA_B),
-        _json(_repo(), REPO),
         _head(SHA_B),
     )
-    adapter = GitHubAdapter(fetch)
+    adapter = GitHubWebReader(fetch, fetch)
     first = await adapter.read_changelog(SOURCE, include_content=True)
     second = await adapter.read_changelog(SOURCE, cursor=first.next_cursor, include_content=True)
     unchanged = await adapter.read_changelog(
@@ -164,7 +164,13 @@ async def test_github_uses_immutable_snapshot_and_preserves_unchanged_entries() 
     assert [(item.external_id, item.revision) for item in first.records] == [
         (item.external_id, item.revision) for item in second.records
     ]
-    assert fetch.requests[2][0] == f"{REPO}/contents/docs/CHANGELOG.md?ref={SHA_A}"
+    assert [request[0] for request in fetch.requests] == [
+        BRANCH_PAGE,
+        f"{RAW_REPO}/{SHA_A}/docs/CHANGELOG.md",
+        BRANCH_PAGE,
+        f"{RAW_REPO}/{SHA_B}/docs/CHANGELOG.md",
+        BRANCH_PAGE,
+    ]
 
 
 async def test_github_metadata_stays_within_import_contract() -> None:
@@ -173,8 +179,8 @@ async def test_github_metadata_stays_within_import_contract() -> None:
         f"## 2026-12-02 — {'з' * 450}\nНовая запись\n"
         "## Unreleased — после 2026-11-19\nбудущая запись\n"
     )
-    fetch = Responses(_json(_repo(), REPO), _head(SHA_A), _file(text, SHA_A))
-    result = await GitHubAdapter(fetch).read_changelog(SOURCE)
+    fetch = Responses(_head(SHA_A), _file(text, SHA_A))
+    result = await GitHubWebReader(fetch, fetch).read_changelog(SOURCE)
     first, heading, unreleased = result.records
 
     assert first.title == "Запись ченджлога 2026-11-28"
@@ -195,9 +201,9 @@ async def test_github_metadata_stays_within_import_contract() -> None:
 @pytest.mark.parametrize(
     "response",
     [
-        _json(_repo(private=True), REPO),
-        AdapterResponse(404, {}, b"", REPO),
-        _json(_repo() | {"id": 16}, REPO),
+        _head(SHA_A, public=False),
+        AdapterResponse(404, {}, b"", BRANCH_PAGE),
+        _head(SHA_A, repository_id=16),
     ],
 )
 async def test_github_rechecks_public_identity_before_cursor_reuse(
@@ -205,27 +211,29 @@ async def test_github_rechecks_public_identity_before_cursor_reuse(
 ) -> None:
     fetch = Responses(response)
     with pytest.raises(SourceUnavailable):
-        await GitHubAdapter(fetch).read_changelog(SOURCE, cursor=SHA_A)
-    assert [request[0] for request in fetch.requests] == [REPO]
+        await GitHubWebReader(fetch, fetch).read_changelog(SOURCE, cursor=SHA_A)
+    assert [request[0] for request in fetch.requests] == [BRANCH_PAGE]
 
 
 async def test_github_exposes_rate_limit_without_advancing() -> None:
+    retry_at = (datetime.now(UTC) + timedelta(minutes=10)).replace(microsecond=0)
     fetch = Responses(
         AdapterResponse(
-            403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1796140800"}, b"", REPO
+            403,
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(retry_at.timestamp()))},
+            b"",
+            BRANCH_PAGE,
         )
     )
     with pytest.raises(SourceRateLimited) as outcome:
-        await GitHubAdapter(fetch).read_changelog(SOURCE)
-    assert outcome.value.retry_at == datetime.fromtimestamp(1796140800, UTC)
+        await GitHubWebReader(fetch, fetch).read_changelog(SOURCE)
+    assert outcome.value.retry_at == retry_at
 
 
 async def test_github_does_not_import_different_file() -> None:
-    fetch = Responses(
-        _json(_repo(), REPO), _head(SHA_A), _file("- 2026-11-29 — Правка", SHA_A, path="README.md")
-    )
-    with pytest.raises(SourceAdapterError, match="формат ченджлога"):
-        await GitHubAdapter(fetch).read_changelog(SOURCE)
+    fetch = Responses(_head(SHA_A), _file("- 2026-11-29 — Правка", SHA_A, path="README.md"))
+    with pytest.raises(SourceAdapterError, match="адрес файла ченджлога"):
+        await GitHubWebReader(fetch, fetch).read_changelog(SOURCE)
 
 
 def _push(**overrides: object) -> bytes:
