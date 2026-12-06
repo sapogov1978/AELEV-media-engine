@@ -60,24 +60,24 @@
       <div><button type="submit" class="primary">Сохранить</button></div>
     </form>
     <section class="card stack" id="profile-telegram" hidden></section>
-    {% elif page == "external-sources" %}
+    {% elif page in ("internal-sources", "external-sources") %}
+    {% set external = page == "external-sources" %}
     <details class="card">
-      <summary>Добавить источник</summary>
+      <summary>{{ "Добавить источник" if external else "Добавить репозиторий" }}</summary>
       <form class="stack" id="add-source" method="post">
+        {% if external %}
         <label>Имя канала в Telegram или ссылка
           <input name="url" type="text" placeholder="@mql5ru или https://example.org" maxlength="2048" required>
         </label>
         <div id="source-preview" class="source-preview stack" role="status" hidden></div>
-        <div><button type="submit" class="primary">Проверить</button></div>
+        {% else %}
+        <label>Адрес репозитория
+          <input name="url" type="url" placeholder="https://github.com/" maxlength="2048" required>
+        </label>
+        {% endif %}
+        <div><button type="submit" class="primary">{{ "Проверить" if external else "Добавить" }}</button></div>
       </form>
     </details>
-    {% elif page == "internal-sources" %}
-    <form class="card stack" id="add-source" method="post">
-      <label>Адрес репозитория
-        <input name="url" type="url" placeholder="https://" maxlength="2048" required>
-      </label>
-      <div><button type="submit" class="primary">Добавить</button></div>
-    </form>
     {% elif page == "platforms" %}
     <details class="card" id="add-platform">
       <summary>Добавить площадку</summary>

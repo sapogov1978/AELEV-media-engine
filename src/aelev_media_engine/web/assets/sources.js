@@ -47,13 +47,12 @@ export async function mountSources(section) {
 
   function sourceCard(source) {
     const sourcePath = `${path}/${encodeURIComponent(source.id)}`;
-    const card = element(external ? "details" : "article", undefined, {
-      className: external ? "card" : "card stack",
-    });
-    const header = external
-      ? element("summary", source.display_name, { className: "source-summary" })
-      : element("div", undefined, { className: "actions" });
-    header.append(externalLink(source.url), chip(source.enabled ? "Включён" : "Выключен", source.enabled));
+    const card = element("details", undefined, { className: "card" });
+    const header = element("summary", source.display_name, { className: "source-summary" });
+    header.append(
+      " ", externalLink(source.url),
+      " ", chip(source.enabled ? "Включён" : "Выключен", source.enabled),
+    );
     const editor = form();
     const url = element("input", undefined, {
       name: "url", type: external ? "text" : "url", value: source.url, maxLength: 2048, required: true,
@@ -109,13 +108,12 @@ export async function mountSources(section) {
     }
     const saved = await api(path, "POST", { url: external ? checked.url : input });
     node.reset();
-    if (external) {
-      clearPreview();
-      node.closest("details").open = false;
-    }
+    if (external) clearPreview();
+    node.closest("details").open = false;
     offset = 0;
     await refresh();
-    showStatus(external ? `Источник «${saved.display_name}» добавлен.` : "Источник добавлен.");
+    const subject = external ? "Источник" : "Репозиторий";
+    showStatus(`${subject} «${saved.display_name}» добавлен.`);
   });
   await refresh();
 }

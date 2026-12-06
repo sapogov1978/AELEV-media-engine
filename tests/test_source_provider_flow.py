@@ -171,7 +171,12 @@ async def test_source_crud_is_scoped_in_api(
     created = await source_client.post(internal, headers=headers, json=repository)
     assert created.status_code == 201, created.text
     internal_id = created.json()["id"]
-    canonical = {"id": internal_id, "url": "https://github.com/AELEV/Example", "enabled": False}
+    canonical = {
+        "id": internal_id,
+        "url": "https://github.com/AELEV/Example",
+        "display_name": "AELEV/Example",
+        "enabled": False,
+    }
     assert created.json() == canonical
     assert (await source_client.get(internal)).json() == [canonical]
     repository_calls = len(calls)

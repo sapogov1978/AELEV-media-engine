@@ -32,7 +32,6 @@ from aelev_media_engine.source_sync import (
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
     ExternalSourcePreview,
-    ExternalSourceView,
     SourceAccess,
     SourceAddress,
     SourceDraft,
@@ -64,16 +63,16 @@ _REPOSITORY_EXAMPLE = "https://github.com/sapogov1978/AELEV-translation-provider
 
 def source_view(source: Source) -> SourceView:
     url = source.url
-    enabled = source.status == SourceStatus.ACTIVE
-    if source.kind == SourceKind.EXTERNAL:
-        return ExternalSourceView(
-            id=source.id, url=url, enabled=enabled, display_name=source.display_name
-        )
     if source.kind == SourceKind.DEVELOPMENT:
         adapter = source_adapters().get(source.adapter)
         if adapter is not None and adapter.repository_url is not None:
             url = adapter.repository_url(url)
-    return SourceView(id=source.id, url=url, enabled=enabled)
+    return SourceView(
+        id=source.id,
+        url=url,
+        display_name=source.display_name,
+        enabled=source.status == SourceStatus.ACTIVE,
+    )
 
 
 def _repository_coordinates(address: str) -> RepositoryLocation:
@@ -200,7 +199,6 @@ def build_source_router(
 ) -> APIRouter:
     internal = kind is SourceKind.DEVELOPMENT
     section = "internal" if internal else "external"
-    view_model = SourceView if internal else ExternalSourceView
     router = APIRouter(prefix=f"/api/v1/sources/{section}", tags=[f"{section}-sources"])
 
     @asynccontextmanager
@@ -221,11 +219,7 @@ def build_source_router(
         except SourceConflict as error:
             raise HTTPException(409, str(error)) from None
 
-    @router.get(
-        "",
-        summary="Список источников",
-        response_model=list[SourceView] if internal else list[ExternalSourceView],
-    )
+    @router.get("", summary="Список источников")
     async def list_sources(
         request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
     ) -> list[SourceView]:
@@ -233,7 +227,7 @@ def build_source_router(
             sources = await list_registered_sources(session, kind, limit=limit, offset=offset)
             return [source_view(source) for source in sources]
 
-    @router.get("/{source_id:uuid}", summary="Получить источник", response_model=view_model)
+    @router.get("/{source_id:uuid}", summary="Получить источник")
     async def show(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer) as (session, _):
             source = await get_registered_source(session, source_id, kind)
@@ -293,7 +287,6 @@ def build_source_router(
         summary="Добавить репозиторий" if internal else "Добавить внешний источник",
         openapi_extra=address_body,
         responses=rate_limit_responses if internal else None,
-        response_model=view_model,
     )
     async def register(request: Request, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, _):
@@ -315,7 +308,6 @@ def build_source_router(
         description="Укажите актуальный адрес этого же источника.",
         openapi_extra=address_body,
         responses=rate_limit_responses if internal else None,
-        response_model=view_model,
     )
     async def update(request: Request, source_id: UUID, bearer: BearerCredentials) -> SourceView:
         async with editor(request, bearer, mutation=True) as (session, _):
@@ -335,7 +327,6 @@ def build_source_router(
         "/{source_id:uuid}/enabled",
         summary="Включить или выключить источник",
         description="Включение требует подтверждённого доступа.",
-        response_model=view_model,
         openapi_extra=json_request_body(
             SourceEnabledUpdate,
             examples={

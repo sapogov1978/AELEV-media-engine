@@ -120,7 +120,7 @@ async def test_swagger_serves_login_form_script_and_describes_bearer_api() -> No
     for path, method in expected_json.items():
         assert paths[path][method]["requestBody"]["required"]
     models = schema["components"]["schemas"]
-    assert set(models["SourceView"]["properties"]) == {"id", "url", "enabled"}
+    assert set(models["SourceView"]["properties"]) == {"id", "url", "display_name", "enabled"}
     assert "x-aelev-request-definitions" not in json.dumps(schema)
 
 

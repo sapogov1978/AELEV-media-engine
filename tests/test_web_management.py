@@ -93,6 +93,7 @@ async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: Async
     assert "<h1>Внутренние источники</h1>" in page.text
     internal_link = 'href="/manage/internal-sources" aria-current="page">Внутренние источники</a>'
     assert internal_link in page.text
+    assert "<summary>Добавить репозиторий</summary>" in page.text
     assert "Адрес репозитория" in page.text
     assert (await client.get("/manage/users")).status_code == 403
     assert (await client.get("/api/v1/auth/actors")).status_code == 403

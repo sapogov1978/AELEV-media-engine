@@ -192,11 +192,8 @@ class ManualImport(InputModel):
 class SourceView(BaseModel):
     id: UUID
     url: str
-    enabled: bool
-
-
-class ExternalSourceView(SourceView):
     display_name: str
+    enabled: bool
 
 
 class ExternalSourcePreview(BaseModel):
