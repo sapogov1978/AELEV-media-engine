@@ -24,9 +24,13 @@
     <details class="card">
       <summary>Добавить пользователя</summary>
       <form class="stack" id="add-actor" method="post">
+        <p id="invitation-contacts">Укажите хотя бы один контакт.</p>
         <div class="fields">
-          <label>Логин <input name="login" autocomplete="off" minlength="3" maxlength="64" required></label>
-          <label>Email <input name="email" type="email" autocomplete="off" maxlength="254" required></label>
+          <label>Email <input name="email" type="email" autocomplete="off" maxlength="254"
+            aria-describedby="invitation-contacts"></label>
+          <label>Имя пользователя Telegram <input name="telegram_username" placeholder="@username"
+            autocomplete="off" maxlength="33" pattern="@?[A-Za-z0-9_]{1,32}"
+            aria-describedby="invitation-contacts"></label>
         </div>
         <fieldset class="roles">
           <legend>Роли</legend>
@@ -34,18 +38,6 @@
           <label><input type="checkbox" name="role" value="{{ key }}"> {{ label }}</label>
           {% endfor %}
         </fieldset>
-        <label>Куда пригласить
-          <select name="channel">
-            <option value="email">Веб-панель · по email</option>
-            <option value="telegram">Бот · через Telegram</option>
-          </select>
-        </label>
-        <div class="stack" id="telegram-candidates" hidden>
-          <label>Кто запросил доступ в боте
-            <select name="telegram_request_id"></select>
-          </label>
-          <button type="button" id="refresh-telegram-candidates">Обновить список</button>
-        </div>
         <div><button type="submit" class="primary">Добавить и пригласить</button></div>
       </form>
     </details>

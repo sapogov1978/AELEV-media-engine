@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, JsonValue, SecretStr
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.editorial_bot.models import TelegramAccessRequest, TelegramInvitation
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
+    read_private_chat_username,
     send_private_notice,
 )
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
@@ -29,6 +30,7 @@ from aelev_media_engine.security.access import (
 from aelev_media_engine.security.api import (
     BearerCredentials,
     _require_administrator,
+    normalize_telegram_username,
     require_api_session,
 )
 from aelev_media_engine.security.models import ROLE_LABELS, Actor, ActorRole, Role
@@ -64,12 +66,9 @@ async def request_telegram_access(
         for field in ("first_name", "last_name")
         if isinstance(value := sender.get(field), str)
     ).strip()
-    username = sender.get("username")
-    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", username):
-        username = None
     values = {
         "display_name": name[:160] or "Пользователь Telegram",
-        "username": username,
+        "username": normalize_telegram_username(sender.get("username")),
         "expires_at": now + _ACCESS_REQUEST_LIFETIME,
     }
     await session.execute(
@@ -83,11 +82,37 @@ async def request_telegram_access(
     )
 
 
+async def find_verified_telegram_request(
+    session: AsyncSession, username: str, token: SecretStr, *, now: datetime
+) -> UUID | None:
+    candidates = await session.execute(
+        select(TelegramAccessRequest.id, TelegramAccessRequest.telegram_user_id)
+        .where(
+            func.lower(TelegramAccessRequest.username) == username,
+            TelegramAccessRequest.expires_at > now,
+        )
+        .limit(2)
+    )
+    rows = candidates.all()
+    if len(rows) != 1:
+        return None
+    request_id, user_id = rows[0]
+    try:
+        actual = await read_private_chat_username(token, user_id)
+    except EditorialBotTransportError:
+        return None
+    return request_id if normalize_telegram_username(actual) == username else None
+
+
 async def take_telegram_access_request(
-    session: AsyncSession, request_id: UUID, *, now: datetime
+    session: AsyncSession, request_id: UUID, *, now: datetime, username: str | None = None
 ) -> int:
     contact = await session.get(TelegramAccessRequest, request_id, with_for_update=True)
-    if contact is None or contact.expires_at <= now:
+    if (
+        contact is None
+        or contact.expires_at <= now
+        or (username is not None and normalize_telegram_username(contact.username) != username)
+    ):
         raise HTTPException(409, "Запрос Telegram устарел. Попросите пользователя открыть бот.")
     await session.delete(contact)
     return contact.telegram_user_id
@@ -142,7 +167,12 @@ def invitation_token(text: object) -> str | None:
 
 
 async def accept_invitation(
-    session: AsyncSession, user_id: int, token: str, *, now: datetime
+    session: AsyncSession,
+    user_id: int,
+    token: str,
+    *,
+    now: datetime,
+    sender_username: object = None,
 ) -> str:
     digest = _digest(token)
     actor_id = await session.scalar(
@@ -161,9 +191,13 @@ async def accept_invitation(
     invitation = await session.get(TelegramInvitation, actor_id, populate_existing=True)
     if invitation is None or invitation.token_digest != digest or invitation.expires_at <= now:
         return _INVALID
+    username = normalize_telegram_username(sender_username)
+    if actor.telegram_username is not None and actor.telegram_username != username:
+        return "Откройте ссылку из аккаунта Telegram, для которого выдано приглашение."
     try:
         async with session.begin_nested():
             actor.telegram_user_id = user_id
+            actor.telegram_username = username
             await session.flush()
     except IntegrityError:
         return "Этот аккаунт Telegram уже подключён. Обратитесь к администратору."
@@ -343,6 +377,7 @@ def build_linking_router(
                     await session.delete(invitation)
                 if actor.telegram_user_id is not None:
                     actor.telegram_user_id = None
+                    actor.telegram_username = None
                     record_audit(
                         session,
                         actor_id=actor.id,

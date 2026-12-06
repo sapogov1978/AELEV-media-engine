@@ -79,14 +79,13 @@ async def test_email_invitation_retry_and_personal_profile(
         f"{_AUTH}/actors/invitations",
         headers=csrf(client),
         json={
-            "login": "WorkspaceUser",
             "email": "EDITOR@example.org",
             "roles": ["editor"],
-            "channel": "email",
         },
     )
     assert created.status_code == 201, created.text
     assert created.json()["email_accepted"] is False
+    assert created.json()["actor"]["login"] == "editor"
     actor_id = created.json()["actor"]["actor_id"]
     sent = await client.post(f"{_AUTH}/actors/{actor_id}/email-invitation", headers=csrf(client))
     assert sent.status_code == 200 and sent.json()["email_accepted"] is True
@@ -97,7 +96,7 @@ async def test_email_invitation_retry_and_personal_profile(
     assert previous != current and current not in sent.text
     form = await client.get(f"{_AUTH}/password-setup")
     assert "/manage/assets/password-setup.js" in form.text
-    setup = {"login": "workspaceuser", "password": _AUTHOR_PASSWORD, "setup_code": current}
+    setup = {"login": "editor", "password": _AUTHOR_PASSWORD, "setup_code": current}
     rejected = await client.post(f"{_AUTH}/password-setup", json=setup | {"setup_code": previous})
     assert rejected.status_code == 401
     assert (await client.post(f"{_AUTH}/password-setup", data=setup)).status_code == 200
@@ -106,7 +105,7 @@ async def test_email_invitation_retry_and_personal_profile(
         await client.post(f"{_AUTH}/actors/{actor_id}/email-invitation", headers=csrf(client))
     ).status_code == 409
 
-    await login(client, "workspaceuser", _AUTHOR_PASSWORD)
+    await login(client, "editor", _AUTHOR_PASSWORD)
     page = await client.get("/manage/profile")
     assert page.status_code == 200 and "Личный кабинет" in page.text
     assert (await client.get(f"{_AUTH}/profile")).json()["email"] == "editor@example.org"
@@ -128,6 +127,7 @@ async def test_email_invitation_retry_and_personal_profile(
         "email": "new@example.org",
         "roles": ["editor"],
         "telegram_user_id": None,
+        "telegram_username": None,
     }
     new_password = "new-only-a-test-password"
     changed = await client.patch(
@@ -154,7 +154,12 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
     async def acknowledge(_token: SecretStr, _callback_id: str) -> None:
         return None
 
+    async def username(_token: SecretStr, user_id: int) -> str:
+        assert user_id == _EDITOR
+        return "NEWUSER"
+
     monkeypatch.setattr(linking, "send_private_notice", notice)
+    monkeypatch.setattr(linking, "read_private_chat_username", username)
     monkeypatch.setattr(
         "aelev_media_engine.editorial_bot.ingress.acknowledge_callback", acknowledge
     )
@@ -192,9 +197,7 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
         assert len(requests) == 1 and requests[0]["username"] == "newuser"
         assert "telegram_user_id" not in requests[0]
         payload = {
-            "login": "direct",
-            "channel": "telegram",
-            "telegram_request_id": requests[0]["id"],
+            "telegram_username": "@NewUser",
             "roles": ["administrator"],
         }
         assigned = await browser.post(
@@ -202,6 +205,9 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
         )
         assert assigned.status_code == 201, assigned.text
         assert assigned.json()["telegram_accepted"] is True
+        assert assigned.json()["email_accepted"] is None
+        assert assigned.json()["actor"]["login"] == "newuser"
+        assert assigned.json()["actor"]["telegram_username"] == "newuser"
         assert assigned.json()["actor"]["telegram_user_id"] == _EDITOR
         assert assigned.json()["actor"]["password_pending"] is True
         assert (await browser.get(path)).json() == []
@@ -214,6 +220,53 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
         )
         assert duplicate.status_code == 409
         assert len(notices) == 1
+
+
+async def test_both_contacts_and_first_telegram_invitation(
+    editorial_bot_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    browser = editorial_bot_client
+    monkeypatch.delenv("AELEV_MEDIA_SMTP_HOST", raising=False)
+    await create_owner(browser)
+    await login(browser, "owner", _OWNER_PASSWORD)
+    api = f"{_AUTH}/actors/invitations"
+    missing = await browser.post(api, headers=csrf(browser), json={"roles": ["editor"]})
+    assert missing.status_code == 422
+    assigned = await browser.post(
+        api,
+        headers=csrf(browser),
+        json={"email": "editor@example.org", "telegram_username": "@MyEditor", "roles": ["editor"]},
+    )
+    assert assigned.status_code == 201, assigned.text
+    result = assigned.json()
+    assert result["actor"]["email"] == "editor@example.org"
+    assert result["actor"]["telegram_username"] == "myeditor"
+    assert result["actor"]["telegram_user_id"] is None
+    assert result["email_error"] and result["telegram_accepted"] is None
+    code = parse_qs(urlsplit(result["telegram"]["url"]).query)["start"][0]
+    for event, username in ((20, "another"), (21, "MYEditor")):
+        reply = await browser.post(
+            _WEBHOOK,
+            headers=_TELEGRAM,
+            json={
+                "update_id": event,
+                "message": {
+                    "from": {"id": _EDITOR, "is_bot": False, "username": username},
+                    "chat": {"id": _EDITOR, "type": "private"},
+                    "text": f"/start {code}",
+                },
+            },
+        )
+        assert reply.status_code == 200
+        if event == 20:
+            assert "для которого выдано приглашение" in reply.json()["text"]
+        else:
+            assert "Назначенные роли: Редактор." in reply.json()["text"]
+    users = (await browser.get(f"{_AUTH}/actors")).json()
+    assert any(
+        actor["telegram_user_id"] == _EDITOR and actor["email"] == "editor@example.org"
+        for actor in users
+    )
 
 
 async def test_user_can_connect_and_disconnect_telegram_from_profile(

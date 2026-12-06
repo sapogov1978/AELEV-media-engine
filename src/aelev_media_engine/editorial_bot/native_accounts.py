@@ -79,6 +79,7 @@ class _Account:
             str(self.actor.id),
             str(self.actor.enabled),
             str(self.actor.telegram_user_id),
+            self.actor.telegram_username or "",
             self.actor.password_hash,
             invitation,
             *(role.value for role in sorted(self.roles)),
