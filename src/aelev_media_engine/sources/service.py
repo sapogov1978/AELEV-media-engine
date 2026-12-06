@@ -88,6 +88,12 @@ def _record_policy_change(
     _append_history(session, source, action, principal, now)
 
 
+def record_verified_source_title(session: AsyncSession, source: Source, title: str) -> None:
+    if source.display_name != title:
+        source.display_name = title
+        _record_policy_change(session, source, "updated", None, utc_now())
+
+
 def _require_development_source(adapter: str, url: str) -> None:
     registered = source_adapters().get(adapter)
     if (

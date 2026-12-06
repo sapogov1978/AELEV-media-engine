@@ -42,6 +42,7 @@ from aelev_media_engine.sources.service import (
     SourcePermissionDenied,
     get_source,
     import_source_batch,
+    record_verified_source_title,
     revoke_source_access,
 )
 from aelev_media_engine.worker import Handler, InvalidJobPayload, RetryJob
@@ -267,7 +268,8 @@ async def prepare_source_refresh(
 
     async def apply(session: AsyncSession, _lease: Lease) -> None:
         try:
-            current = _snapshot(await get_source(session, source_id, lock=True))
+            source = await get_source(session, source_id, lock=True)
+            current = _snapshot(source)
         except (SourceNotFound, SourcePermissionDenied):
             return
         if current.policy_version != snapshot.policy_version:
@@ -277,7 +279,9 @@ async def prepare_source_refresh(
         if batch is None:
             await revoke_source_access(session, source_id)
         else:
-            await _import_read(session, snapshot, batch)
+            if batch.preview is not None and batch.preview.title:
+                record_verified_source_title(session, source, batch.preview.title)
+            await _import_read(session, _snapshot(source), batch)
 
     return apply
 
