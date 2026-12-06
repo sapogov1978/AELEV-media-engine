@@ -1,8 +1,9 @@
-"""Чтение текста, времени и признака фото через публичный Telegram Post Widget."""
+"""Чтение поста и счётчика просмотров через публичный Telegram Post Widget."""
 
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from html.parser import HTMLParser
 
 from aelev_media_engine.adapters.telegram.address import (
@@ -17,6 +18,8 @@ _BUBBLE = "tgme_widget_message_bubble"
 _TEXT = "tgme_widget_message_text"
 _PHOTO = "tgme_widget_message_photo_wrap"
 _FOOTER = "tgme_widget_message_footer"
+_INFO = "tgme_widget_message_info"
+_VIEWS = "tgme_widget_message_views"
 _DATE = "tgme_widget_message_date"
 _CARD_CHILDREN = {"tgme_widget_message_user": "div", _BUBBLE: "div"}
 _BUBBLE_CHILDREN = {
@@ -51,6 +54,8 @@ _EMOJI_STYLE = re.compile(
     r"background-image:url\('//telegram\.org/img/emoji/[0-9]+/([0-9A-F]+)\.png'\)"
 )
 _MAX_PAGE_BYTES = 128 * 1024
+_VIEW_COUNT = re.compile(r"([0-9]{1,10})(?:\.([0-9]{1,3}))?([KMB]?)")
+_VIEW_MULTIPLIERS = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +64,19 @@ class TelegramPublicPost:
     published_at: datetime
     has_photo: bool = False
     bold_title: str | None = None
+    views: int | None = None
+    views_rounded: bool = False
+
+
+def _view_count(text: str) -> tuple[int | None, bool]:
+    match = _VIEW_COUNT.fullmatch(text.strip())
+    if match is None:
+        return None, False
+    whole, fraction, suffix = match.groups()
+    if not suffix:
+        return (int(whole), False) if fraction is None else (None, False)
+    number = Decimal(f"{whole}.{fraction or '0'}") * _VIEW_MULTIPLIERS[suffix]
+    return (int(number), True) if number <= 2**63 - 1 else (None, False)
 
 
 class _InvalidWidget(ValueError):
@@ -89,6 +107,8 @@ class _PostWidget(HTMLParser):
         self._parts: list[str] = []
         self._inline: tuple[str, int] | None = None
         self._published_at: datetime | None = None
+        self._view_parts: list[list[str]] = []
+        self._views_nested = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         fields = {name: value or "" for name, value in attrs}
@@ -112,6 +132,8 @@ class _PostWidget(HTMLParser):
             return
 
         parent = self._stack[-1][1]
+        if parent == _VIEWS:
+            self._views_nested = True
         role = ""
         children = (
             _CARD_CHILDREN if parent == _CARD else _BUBBLE_CHILDREN if parent == _BUBBLE else {}
@@ -136,6 +158,11 @@ class _PostWidget(HTMLParser):
             if fields.get("dir", "auto") != "auto":
                 raise _InvalidWidget
             self._found_text = self._in_text = True
+        elif _INFO in classes and tag == "div" and parent == _FOOTER:
+            role = _INFO
+        elif _VIEWS in classes and tag == "span" and parent == _INFO:
+            role = _VIEWS
+            self._view_parts.append([])
         elif _DATE in classes:
             if (
                 tag != "a"
@@ -195,6 +222,8 @@ class _PostWidget(HTMLParser):
             if self._stack[-1][1] == "emoji":
                 raise _InvalidWidget
             self._parts.append(data)
+        elif self._stack and self._stack[-1][1] == _VIEWS:
+            self._view_parts[-1].append(data)
 
     def handle_endtag(self, tag: str) -> None:
         if not self._stack:
@@ -226,8 +255,18 @@ class _PostWidget(HTMLParser):
             return None
         if self._bold_title is not None and not text.startswith(self._bold_title + "\n\n"):
             return None
+        views, rounded = (
+            _view_count("".join(self._view_parts[0]))
+            if len(self._view_parts) == 1 and not self._views_nested
+            else (None, False)
+        )
         return TelegramPublicPost(
-            text, self._published_at, has_photo=self._has_photo, bold_title=self._bold_title
+            text,
+            self._published_at,
+            has_photo=self._has_photo,
+            bold_title=self._bold_title,
+            views=views,
+            views_rounded=rounded,
         )
 
 

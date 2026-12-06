@@ -17,11 +17,12 @@ from pydantic import (
     model_validator,
 )
 
+from aelev_media_engine.adapters.account_fields import AnalyticsCapability, CredentialPurpose
 from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
-from aelev_media_engine.publication.models import ManualDeliveryState
+from aelev_media_engine.publication.models import CredentialMode, ManualDeliveryState
 from aelev_media_engine.sources.schemas import Label, WebURL
 
 
@@ -81,7 +82,11 @@ class PlatformInput(Input):
     destinations: tuple[DestinationInput, DestinationInput, DestinationInput]
     enabled: bool = True
     adapter: AdapterKey | None = Field(
-        default=None, description="Ключ из GET /api/v1/channels/adapters."
+        default=None,
+        description="Ключ из GET /api/v1/channels/adapters. По умолчанию подбор по адресам.",
+    )
+    credential_mode: CredentialMode | None = Field(
+        default=None, description="Общий доступ `shared` или отдельный `separate`."
     )
     credentials: AccountCredentials | None = Field(
         default=None, repr=False, description="Общий доступ для активных языковых назначений."
@@ -109,6 +114,7 @@ class DestinationView(BaseModel):
     url: str | None
     enabled: bool
     credentials_configured: bool = False
+    credential_fields: list[str] | None = None
     control_route_id: UUID | None = None
 
 
@@ -119,11 +125,15 @@ class AdapterFieldView(BaseModel):
     label: str
     required: bool
     secret: bool
+    purpose: CredentialPurpose = "publication"
+    placeholder: str | None = None
 
 
 class PlatformAdapterView(BaseModel):
     key: str
+    display_name: str
     fields: list[AdapterFieldView]
+    analytics: tuple[AnalyticsCapability, ...] = ()
 
 
 class PlatformView(BaseModel):
@@ -134,6 +144,9 @@ class PlatformView(BaseModel):
     enabled: bool
     version: int
     adapter: str | None = None
+    credential_mode: CredentialMode = "shared"
+    shared_credentials_configured: bool = False
+    shared_credential_fields: list[str] | None = None
     destinations: list[DestinationView]
 
 

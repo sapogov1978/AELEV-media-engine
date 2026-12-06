@@ -32,6 +32,7 @@ from aelev_media_engine.publication.control_worker import (
     build_control_delivery_handler,
 )
 from aelev_media_engine.publication.models import PublicationAccountBinding
+from aelev_media_engine.publication.registry import attach_available_adapters
 from aelev_media_engine.worker import JobHandler
 
 type ControlValidator = Callable[[str | None, str], str]
@@ -178,7 +179,8 @@ def configure_publication_runtime(
         async with refresh_lock:
             try:
                 stored: dict[str, list[_StoredAccount]] = defaultdict(list)
-                async with sessions() as session:
+                async with sessions.begin() as session:
+                    await attach_available_adapters(session)
                     rows = await session.scalars(select(PublicationAccountBinding))
                     for binding in rows:
                         stored[binding.adapter_key].append(

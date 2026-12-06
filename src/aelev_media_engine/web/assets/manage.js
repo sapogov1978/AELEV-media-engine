@@ -2,7 +2,7 @@ import { action, api, bindForm } from "./ui.js";
 import { mountUsers } from "./users.js";
 import { mountProfile } from "./profile.js";
 import { mountSources } from "./sources.js";
-import { mountPlatforms, mountRequests } from "./platforms.js";
+import { mountAdapterCatalog, mountPlatforms } from "./platforms.js";
 import { mountReports } from "./reports.js";
 import { mountTags } from "./tags.js";
 import { mountEditorial } from "./editorial.js";
@@ -41,7 +41,7 @@ const pages = {
   "internal-sources": () => mountSources("internal"),
   "external-sources": () => mountSources("external"),
   platforms: mountPlatforms,
-  "adapter-requests": mountRequests,
+  "adapter-requests": mountAdapterCatalog,
   tags: mountTags,
   reports: mountReports,
 };

@@ -50,8 +50,24 @@ function audienceCount(data) {
   return number.format(data.subscribers);
 }
 
-function coverage(data) {
-  return `Данные по каналам: ${data.measured} из ${data.channels}.`;
+function audienceByPlatform(platforms) {
+  const table = element("table");
+  table.createTHead().insertRow().append(
+    element("th", "Площадка", { scope: "col" }),
+    element("th", "Подписчики", { scope: "col" }),
+  );
+  const body = table.createTBody();
+  for (const platform of platforms) {
+    body.insertRow().append(
+      element("th", platform.name, { scope: "row" }),
+      element("td", audienceCount(platform)),
+    );
+  }
+  const wrapper = element("div", undefined, { className: "report-table audience-table" });
+  wrapper.append(table);
+  const details = element("details");
+  details.append(element("summary", "По площадкам"), wrapper);
+  return details;
 }
 
 async function loadAudience() {
@@ -64,10 +80,7 @@ async function loadAudience() {
     }
     area.replaceChildren(
       element("p", audienceCount(audience), { className: "overview-total" }),
-      element("p", coverage(audience)),
-      breakdown("По площадкам", audience.platforms.map((platform) => [
-        platform.name, `${audienceCount(platform)}. ${coverage(platform)}`,
-      ])),
+      audienceByPlatform(audience.platforms),
     );
     if (audience.checked_at) {
       const updated = new Date(audience.checked_at).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" });

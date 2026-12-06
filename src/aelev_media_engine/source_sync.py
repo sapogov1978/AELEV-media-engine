@@ -267,7 +267,8 @@ async def prepare_source_refresh(
 
     async def apply(session: AsyncSession, _lease: Lease) -> None:
         try:
-            current = _snapshot(await get_source(session, source_id, lock=True))
+            source = await get_source(session, source_id, lock=True)
+            current = _snapshot(source)
         except (SourceNotFound, SourcePermissionDenied):
             return
         if current.policy_version != snapshot.policy_version:
@@ -277,6 +278,8 @@ async def prepare_source_refresh(
         if batch is None:
             await revoke_source_access(session, source_id)
         else:
+            if batch.preview is not None and batch.preview.title:
+                source.display_name = batch.preview.title
             await _import_read(session, snapshot, batch)
 
     return apply

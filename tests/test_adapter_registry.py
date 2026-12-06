@@ -4,10 +4,12 @@ import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import select
 from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_editorial_api import _author
 from test_editorial_fact_check import Checker
@@ -21,15 +23,21 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings, _store_event
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import automatic_worker, control_worker
+from aelev_media_engine.publication.control_routes import propose_control_route
+from aelev_media_engine.publication.models import Platform
+from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
+from aelev_media_engine.security.models import Credential
 
 _PACKAGE = """
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 
 from aelev_media_engine.adapters.publication import (
     AccountPublishers,
+    AnalyticsCapability,
     CredentialField,
     PreparedAccount,
     PublicationAccountSetup,
@@ -55,11 +63,28 @@ class Account:
 
 async def prepare(session, vault, actor_id, url, fields):
     key = await vault.store(session, scope(url), fields["token"], actor_id=actor_id)
-    return PreparedAccount(key, {"url": url})
+    options = {"url": url}
+    if "statistics_key" in fields:
+        access = CredentialScope.for_hashed_account(KEY, url, "read_metrics")
+        secret = SecretStr(
+            fields["statistics_account"].get_secret_value() + ":" +
+            fields["statistics_key"].get_secret_value()
+        )
+        ref = await vault.store(session, access, secret, actor_id=actor_id)
+        options["statistics_credential_id"] = str(ref)
+    return PreparedAccount(key, options)
 
 
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
-    key=KEY, fields=(CredentialField("token", "Токен"),), prepare=prepare,
+    key=KEY,
+    fields=(
+        CredentialField("token", "Токен"),
+        CredentialField("statistics_key", "Ключ статистики", purpose="analytics"),
+        CredentialField("statistics_account", "Аккаунт статистики", purpose="analytics"),
+    ),
+    analytics=(AnalyticsCapability("Охват", "separate"),),
+    prepare=prepare,
+    matches_destination=lambda url: urlsplit(url).hostname == "registry.test",
 )
 
 
@@ -135,6 +160,7 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key="request-fixture",
     fields=(CredentialField("token", "Токен"),),
     prepare=uncalled_prepare,
+    matches_destination=lambda url: url.startswith("https://t.me/overlap_"),
 )
 """
 
@@ -180,7 +206,10 @@ assert len(list(adapter_modules('cli'))) == 2
 
 @pytest.mark.postgres
 async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
-    migrated_schema: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migrated_schema: Settings,
+    database_sessions: Sessions,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     packages = tmp_path / "plugins"
     package = packages / "request_fixture"
@@ -205,6 +234,48 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         initial = await client.get(queue_path)
         assert initial.status_code == 200 and initial.json() == []
 
+        def supported_platform(name: str, url: str) -> dict[str, object]:
+            return {
+                "name": name,
+                "destinations": [
+                    {"language": "ru", "url": url},
+                    {"language": "en", "enabled": False},
+                    {"language": "sr-Latn", "enabled": False},
+                ],
+            }
+
+        telegram = await _register(
+            client, supported_platform("Новости", "https://t.me/FixtureChannel")
+        )
+        assert telegram["adapter"] == "telegram"
+        viber = await _register(
+            client, supported_platform("Объявления", "https://invite.viber.com/?g2=demo1234")
+        )
+        assert viber["adapter"] == "viber"
+        ambiguous = await _register(
+            client, supported_platform("Два адаптера", "https://t.me/overlap_channel")
+        )
+        assert ambiguous["adapter"] is None
+        assert all(
+            not item["credentials_configured"]
+            for platform in (telegram, viber)
+            for item in platform["destinations"]
+        )
+
+        async with database_sessions.begin() as session:
+            legacy = await session.get(Platform, UUID(telegram["id"]))
+            assert legacy is not None
+            legacy.adapter_key = None
+            destination = next(item for item in legacy.destinations if item.enabled)
+            route = await propose_control_route(
+                session,
+                destination.id,
+                adapter_key="telegram",
+                credential_ref="legacy-telegram",
+                now=utc_now(),
+            )
+        assert (await client.get(queue_path)).json() == []
+
         pending_payload = _platform("Новая площадка", "pending")
         for destination in pending_payload["destinations"]:
             destination["enabled"] = destination["language"] != "sr-Latn"
@@ -212,14 +283,8 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         no_targets = _platform("Площадка без назначений", "empty")
         for destination in no_targets["destinations"]:
             destination["enabled"] = False
-        inactive = await _register(client, no_targets)
+        await _register(client, no_targets)
         await _register(client, {**_platform("Отключённая площадка", "disabled"), "enabled": False})
-        expected_inactive = {
-            "platform_id": inactive["id"],
-            "name": inactive["name"],
-            "version": inactive["version"],
-            "destinations": [],
-        }
         expected = {
             pending["id"]: {
                 "platform_id": pending["id"],
@@ -230,7 +295,6 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
                     for language in ("en", "ru")
                 ],
             },
-            inactive["id"]: expected_inactive,
         }
         queued = await client.get(queue_path)
         assert queued.status_code == 200, queued.text
@@ -247,6 +311,12 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         kept = await client.get(queue_path)
         assert kept.status_code == 200, kept.text
         assert {item["platform_id"]: item for item in kept.json()} == expected
+        platforms = (await client.get(channels_path)).json()
+        [legacy_view] = [item for item in platforms if item["id"] == telegram["id"]]
+        assert legacy_view["adapter"] == "telegram"
+        assert legacy_view["version"] == telegram["version"]
+        legacy_route = await client.get(f"{channels_path}/control-routes/{route.id}")
+        assert legacy_route.status_code == 200 and legacy_route.json()["current"]
         available = await client.get(channels_path + "/adapters")
         assert available.status_code == 200, available.text
         assert "request-fixture" in {item["key"] for item in available.json()}
@@ -262,7 +332,7 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         assert attached.status_code == 200, attached.text
         assert attached.json()["adapter"] == "request-fixture"
         remaining = await client.get(queue_path)
-        assert remaining.status_code == 200 and remaining.json() == [expected_inactive]
+        assert remaining.status_code == 200 and remaining.json() == []
 
 
 @pytest.mark.postgres
@@ -275,6 +345,7 @@ async def test_inbound_deduplicates_events_for_new_adapter_key(database_sessions
 @pytest.mark.postgres
 async def test_added_platform_dispatches_through_installed_adapter(
     migrated_schema: Settings,
+    database_sessions: Sessions,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -365,25 +436,57 @@ async def test_added_platform_dispatches_through_installed_adapter(
         [adapter] = [
             item for item in (await client.get(f"{channels}/adapters")).json() if item["key"] == key
         ]
+        assert adapter["display_name"] == key
         assert adapter["fields"][0]["name"] == "token"
-        saved = await client.put(
-            f"{channels}/{platform['id']}",
-            headers=csrf(client),
-            json={
-                **payload,
-                "expected_version": platform["version"],
-                "adapter": key,
-                "credentials": {"token": "test-shared-token"},
-                "destinations": [
-                    {**item, "credentials": {"token": "test-english-token"}}
-                    if item["language"] == "en"
-                    else item
-                    for item in payload["destinations"]
-                ],
-            },
-        )
+        assert [item["purpose"] for item in adapter["fields"]] == [
+            "publication",
+            "analytics",
+            "analytics",
+        ]
+        assert adapter["analytics"] == [{"label": "Охват", "access": "separate", "details": None}]
+        assert (await client.get(requests)).json() == []
+        await _tick(client)
+        [detected] = (await client.get(channels)).json()
+        assert detected["id"] == platform["id"]
+        assert detected["adapter"] == key
+        assert detected["version"] == platform["version"]
+        path = f"{channels}/{platform['id']}"
+        account_data = {
+            **payload,
+            "expected_version": platform["version"],
+            "credential_mode": "separate",
+            "destinations": [
+                {
+                    **item,
+                    "credentials": {
+                        "token": "test-english-token",
+                        "statistics_key": "test-statistics-token",
+                    },
+                }
+                if item["language"] == "en"
+                else {**item, "credentials": {"token": "test-shared-token"}}
+                if item["language"] == "ru"
+                else item
+                for item in payload["destinations"]
+            ],
+        }
+        incomplete = await client.put(path, headers=csrf(client), json=account_data)
+        assert incomplete.status_code == 422, incomplete.text
+        english = next(item for item in account_data["destinations"] if item["language"] == "en")
+        english["credentials"]["statistics_account"] = "metrics-account"
+        saved = await client.put(path, headers=csrf(client), json=account_data)
         assert saved.status_code == 200, saved.text
         assert "test-shared-token" not in saved.text and "test-english-token" not in saved.text
+        assert "test-statistics-token" not in saved.text and "metrics-account" not in saved.text
+        async with database_sessions() as session:
+            record = (
+                await session.scalars(
+                    select(Credential).where(Credential.operation == "read_metrics")
+                )
+            ).one()
+            access = CredentialScope.for_hashed_account(key, english["url"], "read_metrics")
+            secret = await CredentialVault.from_environment().resolve(session, record.id, access)
+            assert secret.get_secret_value() == "metrics-account:test-statistics-token"
         assert (await client.get(requests)).json() == []
         destinations = {
             item["language"]: item for item in saved.json()["destinations"] if item["enabled"]

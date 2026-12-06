@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_automatic_delivery_app import _TICK_SECRET, _tick
+from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -22,9 +23,10 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.control_route_models import ControlAttempt
+from aelev_media_engine.publication.control_route_models import ControlAttempt, ControlRoute
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
+from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.egress import (
     CredentialReference,
     ExternalRequestError,
@@ -38,6 +40,125 @@ _CHANNEL = "https://invite.viber.com/?g2=TestInvite%2F%2B0123"
 _TOKEN = "fixture-viber-token-81abce3"
 _TITLE = "Проверка выпуска"
 _TEXT = "Контрольное сообщение со ссылкой https://example.org/notes."
+
+
+@pytest.mark.parametrize("mode", ["shared", "separate", "legacy"])
+async def test_viber_token_can_be_replaced_without_reentering_channel_name(
+    mode: str,
+    editorial_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "AELEV_MEDIA_CREDENTIAL_KEYS_JSON",
+        json.dumps({"test": b64encode(bytes(32)).decode()}),
+    )
+    monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "test")
+    new_token = "fixture-viber-replacement"
+
+    async def account_info(token: SecretStr) -> ExternalResponse:
+        data = {
+            "status": 0,
+            "id": "pa:9999" if token.get_secret_value() == "foreign-channel" else "pa:1001",
+            "name": "Fixture Viber",
+            "members": [{"id": "sender-fixture", "role": "superadmin"}],
+        }
+        return ExternalResponse(
+            200,
+            "application/json",
+            {},
+            json.dumps(data).encode(),
+            "https://chatapi.viber.com/pa/get_account_info",
+        )
+
+    monkeypatch.setattr(viber_channel, "request_viber_channel_info", account_info)
+    await create_owner(editorial_client)
+    await login(editorial_client, "owner", _OWNER_PASSWORD)
+    destinations: list[dict[str, object]] = [
+        {"language": "ru", "url": _CHANNEL},
+        {"language": "en", "enabled": False},
+        {"language": "sr-Latn", "enabled": False},
+    ]
+    payload = {
+        "name": "Viber",
+        "adapter": "viber",
+        "credential_mode": "separate" if mode == "legacy" else mode,
+    }
+    inputs = {"token": _TOKEN, "channel_name": "Fixture Viber"}
+    if mode == "shared":
+        created = await _register(
+            editorial_client, {**payload, "destinations": destinations, "credentials": inputs}
+        )
+        assert created["shared_credentials_configured"]
+        assert set(created["shared_credential_fields"]) == set(inputs)
+    else:
+        registered = (
+            destinations
+            if mode == "legacy"
+            else [
+                {**destinations[0], "credentials": inputs},
+                *destinations[1:],
+            ]
+        )
+        created = await _register(editorial_client, {**payload, "destinations": registered})
+
+    vault = CredentialVault.from_environment()
+    scope = viber_channel.viber_channel_scope("pa:1001")
+    [target] = [item for item in created["destinations"] if item["enabled"]]
+    old_route = target["control_route_id"]
+    if mode == "legacy":
+        async with database_sessions.begin() as session:
+            credential_id = await vault.store(session, scope, SecretStr(_TOKEN))
+            legacy_route = await propose_control_route(
+                session,
+                UUID(target["id"]),
+                adapter_key="viber",
+                credential_ref=str(credential_id),
+                now=utc_now(),
+            )
+        old_route = str(legacy_route.id)
+        [listed] = (await editorial_client.get("/api/v1/channels")).json()
+        [previous] = [item for item in listed["destinations"] if item["enabled"]]
+        assert previous["credentials_configured"] and previous["control_route_id"] == old_route
+
+    path = f"/api/v1/channels/{created['id']}"
+    update = {**payload, "destinations": destinations, "expected_version": created["version"]}
+    if mode == "legacy":
+        wrong = await editorial_client.put(
+            path,
+            headers=csrf(editorial_client),
+            json={
+                **update,
+                "destinations": [
+                    {**destinations[0], "credentials": {"token": "foreign-channel"}},
+                    *destinations[1:],
+                ],
+            },
+        )
+        assert wrong.status_code == 422, wrong.text
+    if mode == "shared":
+        changes = {**update, "credentials": {"token": new_token}}
+    else:
+        changes = {
+            **update,
+            "destinations": [
+                {**destinations[0], "credentials": {"token": new_token}},
+                *destinations[1:],
+            ],
+        }
+    saved = await editorial_client.put(path, headers=csrf(editorial_client), json=changes)
+    assert saved.status_code == 200, saved.text
+    assert new_token not in saved.text and _TOKEN not in saved.text
+    [target] = [item for item in saved.json()["destinations"] if item["enabled"]]
+    assert target["control_route_id"] != old_route
+    assert set(target["credential_fields"]) == set(inputs)
+    async with database_sessions() as session:
+        route = await session.get_one(ControlRoute, UUID(target["control_route_id"]))
+        old = await session.get_one(ControlRoute, UUID(old_route))
+        assert await vault.resolve(session, UUID(route.credential_ref), scope) == SecretStr(
+            new_token
+        )
+        assert await vault.resolve(session, UUID(old.credential_ref), scope) == SecretStr(_TOKEN)
 
 
 @pytest.mark.parametrize(

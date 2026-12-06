@@ -103,7 +103,12 @@ from aelev_media_engine.publication.automatic_transport import AutomaticDelivery
 from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
 from aelev_media_engine.publication.external_quota import read_external_quota
 from aelev_media_engine.publication.publisher_runtime import ControlValidator
-from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
+from aelev_media_engine.publication.registry import (
+    InvalidPlatformAccount,
+    PlatformAccountUnavailable,
+    PlatformNotFound,
+    PublicationConflict,
+)
 from aelev_media_engine.publication.schedule import ScheduleNotFound, read_schedule, set_schedule
 from aelev_media_engine.publication.schemas import (
     AutomaticRouteOption,
@@ -1738,6 +1743,8 @@ def build_command_handler(
         except (
             DraftConflict,
             DraftNotFound,
+            InvalidPlatformAccount,
+            PlatformAccountUnavailable,
             PlatformNotFound,
             PublicationConflict,
             ScheduleNotFound,

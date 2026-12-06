@@ -27,12 +27,12 @@ from aelev_media_engine.security.models import Credential
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("separate_language", ["ru", "en", "sr-Latn"])
+@pytest.mark.parametrize("rotated_language", ["ru", "en", "sr-Latn"])
 async def test_platform_credentials_prepare_routes_and_survive_restart(
     migrated_schema: Settings,
     database_sessions: Sessions,
     monkeypatch: pytest.MonkeyPatch,
-    separate_language: str,
+    rotated_language: str,
 ) -> None:
     monkeypatch.delenv("AELEV_MEDIA_TELEGRAM_CHANNELS_JSON", raising=False)
     monkeypatch.delenv("AELEV_MEDIA_ADAPTER_CONFIG_DIR", raising=False)
@@ -41,9 +41,9 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
         json.dumps({"test": base64.b64encode(bytes(32)).decode()}),
     )
     monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "test")
-    shared, separate, replacement = (uuid4().hex for _ in range(3))
     channels = {"ru": "fixture_ru", "en": "fixture_en", "sr-Latn": "fixture_sr"}
-    separate_channel = channels[separate_language]
+    tokens = {username: uuid4().hex for username in channels.values()}
+    updated_tokens = {**tokens, channels[rotated_language]: uuid4().hex}
     chat_ids = {username: -1001 - index for index, username in enumerate(channels.values())}
     sends: list[tuple[int, str]] = []
 
@@ -74,8 +74,10 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
         }
         if method == "getChat":
             if setup_token is not None:
-                expected = (separate, replacement) if username == separate_channel else (shared,)
-                assert setup_token.get_secret_value() in expected
+                assert setup_token.get_secret_value() in (
+                    tokens[username],
+                    updated_tokens[username],
+                )
             return chat
         assert method == "sendMessage" and attempt_id is not None and photo is None
         assert credential is not None and vault is not None and sessions is not None
@@ -100,11 +102,9 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
     destinations = [
         {"language": language, "url": f"https://t.me/{name}"} for language, name in channels.items()
     ]
-    platform = {"name": "Telegram", "adapter": "telegram", "destinations": destinations}
+    platform = {"name": "Telegram", "adapter": "telegram", "credential_mode": "separate"}
     first_credentials = [
-        {**item, "credentials": {"token": separate}}
-        if item["language"] == separate_language
-        else item
+        {**item, "credentials": {"token": tokens[channels[item["language"]]]}}
         for item in destinations
     ]
     async with (
@@ -119,12 +119,12 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
         result = await client.post(
             channels_path,
             headers=csrf(client),
-            json={**platform, "destinations": first_credentials, "credentials": {"token": shared}},
+            json={**platform, "destinations": first_credentials},
         )
         assert result.status_code == 201, result.text
-        assert shared not in result.text and separate not in result.text
+        assert all(token not in result.text for token in tokens.values())
         created = result.json()
-        assert created["adapter"] == "telegram"
+        assert created["adapter"] == "telegram" and created["credential_mode"] == "separate"
         bound = {item["language"]: item for item in created["destinations"]}
         assert all(
             item["credentials_configured"] and item["control_route_id"] for item in bound.values()
@@ -137,10 +137,7 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
             for binding in bindings:
                 record = await session.get(Credential, binding.credential_id)
                 assert record is not None and record.ciphertext
-                assert (
-                    shared.encode() not in record.ciphertext
-                    and separate.encode() not in record.ciphertext
-                )
+                assert all(token.encode() not in record.ciphertext for token in tokens.values())
                 account = publisher.TelegramAccount(
                     binding.credential_id,
                     binding.destination_url,
@@ -149,12 +146,11 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
                 resolved = await CredentialVault.from_environment().resolve(
                     session, record.id, account.scope
                 )
-                expected = separate if account.username == separate_channel else shared
-                assert resolved.get_secret_value() == expected
+                assert resolved.get_secret_value() == tokens[account.username]
 
         replacement_destinations = [
-            {**item, "credentials": {"token": replacement}}
-            if item["language"] == separate_language
+            {**item, "credentials": {"token": updated_tokens[channels[rotated_language]]}}
+            if item["language"] == rotated_language
             else item
             for item in destinations
         ]
@@ -169,10 +165,10 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
         )
         assert result.status_code == 200, result.text
         updated = {item["language"]: item for item in result.json()["destinations"]}
-        assert replacement not in result.text
+        assert all(token not in result.text for token in updated_tokens.values())
         for language in channels:
             changed = updated[language]["control_route_id"] != bound[language]["control_route_id"]
-            assert changed == (language == separate_language)
+            assert changed == (language == rotated_language)
 
     restarted = create_app(settings, inbound_settings=inbound)
     async with (
@@ -199,7 +195,6 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
             assert response.status_code == 200, response.text
         await _tick(client)
         assert dict(sends) == {
-            chat_id: replacement if username == separate_channel else shared
-            for username, chat_id in chat_ids.items()
+            chat_id: updated_tokens[username] for username, chat_id in chat_ids.items()
         }
         assert len(sends) == 3

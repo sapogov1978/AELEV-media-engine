@@ -24,7 +24,7 @@ from aelev_media_engine.security.models import Credential
 pytestmark = pytest.mark.postgres
 
 
-async def test_private_platform_menu_configures_language_and_adapter_request(
+async def test_private_platform_menu_picks_adapter_from_account_address(
     editorial_bot_client: AsyncClient,
 ) -> None:
     await create_owner(editorial_bot_client)
@@ -48,19 +48,27 @@ async def test_private_platform_menu_configures_language_and_adapter_request(
 
     menu = await chat.type("/platforms")
     requests = await chat.press(menu, "Заявки на адаптеры")
-    request_card = await chat.press(requests, "Редакция")
-    assert _bot_buttons(request_card)["Русский"]["url"] == "https://t.me/fixture_editorial_ru"
-    platform = await chat.press(request_card, "Открыть площадку")
+    assert "Заявок на адаптеры нет" in requests["text"]
+    platform = await chat.press(menu, "Редакция")
+    assert "Адаптер — telegram" in platform["text"]
     stale = chat.button_event(platform, "Выключить площадку")
     await chat.press(platform, "Переименовать")
     changed = await chat.type("Новая редакция")
     assert "Название сохранено" in changed["text"]
     assert "Кнопка устарела" in (await chat.deliver(stale))["text"]
 
-    adapters = await chat.press(changed, "Выбрать адаптер")
-    adapted = await chat.press(adapters, "telegram")
-    assert "Адаптер — telegram" in adapted["text"]
-    destinations = (await editorial_bot_client.get("/api/v1/channels")).json()[0]["destinations"]
+    assert "Адаптер — telegram" in changed["text"]
+    statistics = await chat.press(changed, "Сбор статистики")
+    assert "Просмотры публичных постов" in statistics["text"]
+    assert "Отдельный доступ не нужен" in statistics["text"]
+    changed = await chat.press(statistics, "К площадке")
+    modes = await chat.press(changed, "Режим доступа")
+    assert "✓ Один доступ для всех языков" in _bot_buttons(modes)
+    configured = await chat.press(modes, "Отдельный доступ для каждого языка")
+    assert "Задать общий доступ" not in _bot_buttons(configured)
+    [platform_view] = (await editorial_bot_client.get("/api/v1/channels")).json()
+    assert platform_view["credential_mode"] == "separate"
+    destinations = platform_view["destinations"]
     assert {item["language"] for item in destinations} == {"ru", "en", "sr-Latn"}
     assert [item["language"] for item in destinations if item["enabled"]] == ["ru"]
 
@@ -102,7 +110,9 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
     card = await chat.press(await chat.press(card, "Выбрать адаптер"), "telegram")
     await chat.press(await chat.press(card, "Русский · без адреса"), "Задать адрес")
     language = await chat.press(await chat.type("https://t.me/fixture_editorial_ru"), "Включить")
-    prompt = await chat.press(language, "Задать доступ")
+    assert "Задать доступ" not in _bot_buttons(language)
+    card = await chat.press(language, "К площадке")
+    prompt = await chat.press(card, "Задать общий доступ")
     assert "Токен бота Telegram" in prompt["text"]
     configured = await chat.type(secret)
     assert "Доступ настроен" in configured["text"]
@@ -113,7 +123,8 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
         assert binding is not None
         record = await session.get(Credential, binding.credential_id)
         assert record is not None and record.ciphertext and secret.encode() not in record.ciphertext
-    route = await chat.press(configured, "Проверить маршрут")
+    language = await chat.press(configured, "Русский · включён")
+    route = await chat.press(language, "Проверить маршрут")
     [platform] = (await editorial_bot_client.get("/api/v1/channels")).json()
     [destination] = [item for item in platform["destinations"] if item["language"] == "ru"]
     route_path = f"/api/v1/channels/control-routes/{destination['control_route_id']}"

@@ -21,6 +21,7 @@ def _widget(
     date: str = _DATE,
     permalink: str = _URL,
     additional: str = "",
+    views: str = "",
 ) -> str:
     return f"""
 <div class="tgme_widget_message js-widget_message" data-post="{data_post}"
@@ -32,6 +33,7 @@ def _widget(
     <div class="tgme_widget_message_text js-message_text" dir="auto">{text}</div>
     {additional}
     <div class="tgme_widget_message_footer js-message_footer">
+      {views}
       <span><a class="tgme_widget_message_date" href="{permalink}"><time datetime="{date}"
          >4 дек.</time></a></span>
     </div>
@@ -102,6 +104,26 @@ async def test_reads_photo_caption_with_link_in_the_expected_post(
         bold_title="Заголовок & план",
     )
     assert await read_telegram_post("aelev_news", 42) is None
+
+
+@pytest.mark.parametrize(
+    ("counter", "value", "rounded"),
+    [("0", 0, False), ("1.2K", 1200, True), ("<i>9</i>42", None, False)],
+)
+async def test_reads_views_from_the_confirmed_widgets_footer(
+    monkeypatch: pytest.MonkeyPatch, counter: str, value: int | None, rounded: bool
+) -> None:
+    html = _widget(
+        views=(
+            '<div class="tgme_widget_message_info">'
+            f'<span class="tgme_widget_message_views">{counter}</span>'
+            "</div>"
+        )
+    )
+    monkeypatch.setattr(telegram_post, "request_external", AsyncMock(return_value=_reply(html)))
+    post = await read_telegram_post("aelev_news", 42)
+    assert post is not None
+    assert (post.views, post.views_rounded) == (value, rounded)
 
 
 @pytest.mark.parametrize(

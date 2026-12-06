@@ -96,6 +96,16 @@
     <details class="card" id="add-platform">
       <summary>Добавить площадку</summary>
     </details>
+    {% elif page == "adapter-requests" %}
+    <section class="card stack" aria-labelledby="requests-title">
+      <h2 id="requests-title">Заявки</h2>
+      <div id="adapter-requests" aria-live="polite">Загружаем заявки…</div>
+    </section>
+    <section class="card stack" aria-labelledby="catalog-title">
+      <h2 id="catalog-title">Готовые адаптеры</h2>
+      <div id="adapter-catalog" aria-live="polite">Загружаем адаптеры…</div>
+      <div><a href="/manage/platforms">Настроить площадки</a></div>
+    </section>
     {% elif page == "tags" and "manage_publications" in permissions %}
     <form class="card stack" id="add-tag" method="post">
       <label>Хештег
@@ -109,7 +119,7 @@
     {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
-    {% if page not in ("overview", "reports") %}
+    {% if page not in ("overview", "reports", "adapter-requests") %}
     <div id="records" class="records"></div>
     {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>

@@ -3,25 +3,72 @@ import {
   submitButton,
 } from "./ui.js";
 
+const analyticsAccess = {
+  public: "Публичные данные. Отдельный доступ не нужен.",
+  publication: "Использует доступ к публикации.",
+  separate: "Нужен отдельный доступ для статистики.",
+  unavailable: "Адаптер пока не собирает эти данные.",
+};
+const savedCredentialHint = "Сохранен в базе, не отображается по соображениям безопасности";
+
+function adapterAnalytics(adapter) {
+  const panel = element("details", undefined, { className: "access" });
+  panel.append(element("summary", "Сбор статистики"));
+  if (!adapter.analytics?.length) {
+    panel.append(element("p", "В адаптере нет описания статистики."));
+    return panel;
+  }
+  const entries = element("dl");
+  for (const item of adapter.analytics) {
+    const access = [analyticsAccess[item.access], item.details].filter(Boolean).join(" ");
+    entries.append(element("dt", item.label), element("dd", access));
+  }
+  panel.append(entries);
+  return panel;
+}
+
 function accessInputs(title, schema) {
   const panel = element("details", undefined, { className: "access" });
   panel.append(element("summary", title));
+  const analytics = element("fieldset");
+  analytics.append(element("legend", "Доступ для статистики"));
   const fields = new Map();
   for (const field of schema) {
     const input = element("input", undefined, {
       type: field.secret ? "password" : "text", autocomplete: "off",
     });
-    fields.set(field.name, { input, label: field.label, required: field.required });
-    panel.append(label(field.required ? `${field.label} (обязательно)` : field.label, input));
+    fields.set(field.name, { ...field, input, saved: false });
+    const group = field.purpose === "analytics" ? analytics : panel;
+    group.append(label(field.label, input));
   }
+  if (analytics.childElementCount > 1) panel.append(analytics);
   return { panel, fields };
+}
+
+function showCredentialHints(fields, saved) {
+  for (const [name, field] of fields) {
+    field.saved = saved.includes(name);
+    if (!field.secret) continue;
+    field.input.placeholder = field.saved ? savedCredentialHint : (field.placeholder ?? "");
+    field.input.title = field.input.placeholder;
+  }
+}
+
+function savedCredentialFields(schema, configured, names) {
+  if (!configured) return [];
+  return names ?? schema.filter((field) => field.required && field.purpose !== "analytics")
+    .map((field) => field.name);
 }
 
 function accessValues(fields) {
   const entered = [...fields.entries()].filter(([, field]) => field.input.value !== "");
   if (!entered.length) return undefined;
+  const configuringAnalytics = entered.some(([, field]) => field.purpose === "analytics");
   for (const field of fields.values()) {
-    if (field.required && !field.input.value) throw new Error(`Заполните поле «${field.label}».`);
+    if (field.required && !field.saved && !field.input.value
+        && (field.purpose !== "analytics" || configuringAnalytics)) {
+      throw new Error(`Заполните поле «${field.label}».`);
+    }
   }
   return Object.fromEntries(entered.map(([name, field]) => [name, field.input.value]));
 }
@@ -52,12 +99,13 @@ function destinationFields(language, destination, openRoute) {
   }
   const access = element("div");
   group.append(access);
-  return { group, url, enabled, access, language, fields: new Map() };
+  return { group, url, enabled, access, language, destination, fields: new Map(), saved: [] };
 }
 
 function platformForm(platform, adapters, refresh, openRoute) {
   const node = form();
   const common = element("div");
+  const analytics = element("div");
   let commonFields = new Map();
   const name = element("input", undefined, {
     value: platform?.name ?? "", maxLength: 300, required: true,
@@ -66,8 +114,8 @@ function platformForm(platform, adapters, refresh, openRoute) {
     type: "checkbox", checked: platform?.enabled ?? true,
   });
   const select = element("select");
-  select.append(new Option("Без адаптера", ""));
-  for (const adapter of adapters) select.append(new Option(adapter.key, adapter.key));
+  select.append(new Option("Автоматически", ""));
+  for (const adapter of adapters) select.append(new Option(adapter.display_name ?? adapter.key, adapter.key));
   if (platform?.adapter && !adapters.some((adapter) => adapter.key === platform.adapter)) {
     select.append(new Option(`${platform.adapter} (нет в реестре)`, platform.adapter));
   }
@@ -75,27 +123,70 @@ function platformForm(platform, adapters, refresh, openRoute) {
   const accounts = Object.keys(languages).map((language) => destinationFields(
     language, platform?.destinations.find((item) => item.language === language), openRoute,
   ));
+  const mode = element("fieldset", undefined, { className: "credential-mode" });
+  mode.append(element("legend", "Доступ к площадке"));
+  for (const [value, title] of [
+    ["shared", "Один доступ для всех языков"],
+    ["separate", "Отдельный доступ для каждого языка"],
+  ]) {
+    const option = element("input", undefined, {
+      type: "radio", name: "credential-mode", value,
+      checked: value === (platform?.credential_mode ?? "shared"),
+    });
+    const group = element("label");
+    group.append(option, title);
+    mode.append(group);
+  }
+  const selectedMode = () => mode.querySelector("input:checked").value;
+  const modeNote = element("p", "После смены режима нужно настроить доступ заново.", { hidden: true });
+  mode.append(modeNote);
 
   function initializeAccess() {
-    const schema = adapters.find((adapter) => adapter.key === select.value)?.fields ?? [];
+    const selected = adapters.find((adapter) => adapter.key === select.value);
+    const schema = selected?.fields ?? [];
+    analytics.replaceChildren(...(selected ? [adapterAnalytics(selected)] : []));
     common.replaceChildren();
     commonFields = new Map();
     for (const account of accounts) {
       account.access.replaceChildren();
       account.fields = new Map();
+      account.saved = [];
     }
-    if (!schema.length) return;
-    const shared = accessInputs("Общие данные доступа", schema);
-    commonFields = shared.fields;
-    common.append(shared.panel);
+    mode.hidden = !schema.length;
+    if (mode.hidden) return;
+    const sameScope = selected.key === platform?.adapter && selectedMode() === platform?.credential_mode;
+    modeNote.hidden = selectedMode() === platform?.credential_mode
+      || !(platform?.shared_credentials_configured
+        || platform?.destinations.some((item) => item.credentials_configured));
+    if (selectedMode() === "shared") {
+      const shared = accessInputs("Общие данные доступа", schema);
+      commonFields = shared.fields;
+      showCredentialHints(commonFields, savedCredentialFields(
+        schema, sameScope && platform.shared_credentials_configured, platform?.shared_credential_fields,
+      ));
+      common.append(shared.panel);
+      return;
+    }
     for (const account of accounts) {
       const access = accessInputs("Данные доступа для этого назначения", schema);
       account.fields = access.fields;
+      account.saved = savedCredentialFields(
+        schema, sameScope && account.destination?.credentials_configured, account.destination?.credential_fields,
+      );
+      showCredentialHints(account.fields, account.url.value.trim() === account.destination?.url ? account.saved : []);
       account.access.append(access.panel);
     }
   }
 
   select.addEventListener("change", initializeAccess);
+  mode.addEventListener("change", initializeAccess);
+  for (const account of accounts) {
+    account.url.addEventListener("input", () => {
+      showCredentialHints(
+        account.fields, account.url.value.trim() === account.destination?.url ? account.saved : [],
+      );
+    });
+  }
   initializeAccess();
   const metadata = element("div", undefined, { className: "fields" });
   metadata.append(label("Название площадки", name), label("Адаптер", select));
@@ -103,11 +194,12 @@ function platformForm(platform, adapters, refresh, openRoute) {
   destinations.append(...accounts.map((account) => account.group));
   const actions = element("div", undefined, { className: "actions" });
   actions.append(submitButton(platform ? "Сохранить площадку" : "Добавить"));
-  node.append(metadata, label("Площадка включена", enabled), common, destinations, actions);
+  node.append(metadata, label("Площадка включена", enabled), analytics, mode, common, destinations, actions);
   bindForm(node, async () => {
     const payload = {
       name: name.value.trim(),
       enabled: enabled.checked,
+      credential_mode: mode.hidden ? undefined : selectedMode(),
       credentials: accessValues(commonFields),
       destinations: accounts.map((account) => ({
         language: account.language,
@@ -262,10 +354,11 @@ export async function mountPlatforms() {
     records().replaceChildren(...platforms.map((platform) => {
       const card = element("details", undefined, { className: "card" });
       const summary = element("summary");
+      const adapter = catalog.find((item) => item.key === platform.adapter);
       summary.append(
         element("span", platform.name),
         chip(platform.enabled ? "Включена" : "Выключена", platform.enabled),
-        chip(platform.adapter || "Нужен адаптер", Boolean(platform.adapter)),
+        chip(adapter?.display_name || platform.adapter || "Адаптер не выбран", Boolean(adapter)),
       );
       const control = element("section", undefined, {
         className: "stack", hidden: true, tabIndex: -1,
@@ -282,22 +375,44 @@ export async function mountPlatforms() {
   }
 }
 
-export async function mountRequests() {
+async function showRequests() {
+  const area = document.querySelector("#adapter-requests");
   const requests = await api("/channels/adapter-requests");
-  records().replaceChildren(...requests.map((request) => {
-    const card = element("article", undefined, { className: "card stack" });
+  area.replaceChildren(...requests.map((request) => {
+    const card = element("article", undefined, { className: "adapter-request stack" });
     const destinations = element("dl");
     for (const destination of request.destinations) {
       const address = element("dd");
       address.append(externalLink(destination.url));
       destinations.append(element("dt", languages[destination.language]), address);
     }
-    card.append(element("h2", request.name));
+    card.append(element("h3", request.name));
     if (request.destinations.length) card.append(destinations);
     else card.append(element("p", "Назначения выключены."));
     return card;
   }));
   if (!requests.length) {
-    records().append(element("p", "Заявок на адаптеры нет.", { className: "empty" }));
+    area.replaceChildren(element("p", "Заявок на адаптеры нет."));
   }
+}
+
+async function showAdapters() {
+  const area = document.querySelector("#adapter-catalog");
+  const catalog = await api("/channels/adapters");
+  if (!catalog.length) {
+    area.replaceChildren(element("p", "Готовых адаптеров пока нет."));
+    return;
+  }
+  area.replaceChildren(...catalog.map((adapter) => {
+    const card = element("article", undefined, { className: "adapter-request stack" });
+    card.append(element("h3", adapter.display_name ?? adapter.key), adapterAnalytics(adapter));
+    return card;
+  }));
+}
+
+export async function mountAdapterCatalog() {
+  await Promise.all([
+    showRequests().catch((error) => { document.querySelector("#adapter-requests").textContent = error.message; }),
+    showAdapters().catch((error) => { document.querySelector("#adapter-catalog").textContent = error.message; }),
+  ]);
 }

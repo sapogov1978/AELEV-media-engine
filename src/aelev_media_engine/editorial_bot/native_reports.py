@@ -40,6 +40,7 @@ _DIMENSIONS = {
     ReportDimension.PUBLICATION: "По публикациям",
 }
 _METRICS = {
+    Metric.VIEWS: "Просмотры",
     Metric.IMPRESSIONS: "Показы",
     Metric.REACH: "Охват",
     Metric.REACTIONS: "Реакции",
@@ -82,7 +83,8 @@ def _profile(report: AnalyticsReport, group: ReportGroup) -> str:
         metric = group.metrics[name]
         lines.append(f"{title} · доступно для {metric.available} из {group.deliveries}")
         lines.extend(
-            f"  {item.value} · {item.source}, {item.basis}, версия {item.schema_version}"
+            f"  {_count(item.value, item.basis)} · {item.source}, {item.basis},"
+            f" версия {item.schema_version}"
             for item in metric.totals
         )
         lines.extend(
@@ -230,12 +232,16 @@ async def _publication(dialog: _Dialog, target: UUID) -> TelegramAnswer:
     return dialog.message("\n".join(description), *rows)
 
 
+def _count(value: int, basis: str | None) -> str:
+    return f"≈{value}" if basis == "post_views_rounded" else str(value)
+
+
 def _snapshot_text(item: SnapshotView, moment: datetime) -> str:
     lines = [f"Замер · {moment:%d.%m.%Y %H:%M}", f"{item.source} · версия {item.schema_version}"]
     for name, label in _METRICS.items():
         reading = item.metrics.get(name)
         value = (
-            str(reading.value)
+            _count(reading.value, reading.basis)
             if reading is not None and reading.value is not None
             else _REASONS.get(
                 reading.reason if reading is not None and reading.reason else "not_reported",
