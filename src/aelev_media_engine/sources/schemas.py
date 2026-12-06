@@ -192,7 +192,17 @@ class ManualImport(InputModel):
 class SourceView(BaseModel):
     id: UUID
     url: str
+    display_name: str
     enabled: bool
+
+
+class ExternalSourcePreview(BaseModel):
+    url: str
+    display_name: str
+    publicly_readable: bool
+    description: str | None = None
+    latest_post_url: str | None = None
+    latest_post_at: AwareDatetime | None = None
 
 
 class ImportedSourceRevision(BaseModel):

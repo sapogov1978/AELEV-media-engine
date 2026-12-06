@@ -14,12 +14,61 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.source_adapters.contracts import (
     Fetch,
     SourceBatch,
+    SourcePreview,
     SourceRecord,
     SourceUnavailable,
 )
 from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceStatus
+
+
+@pytest.mark.postgres
+async def test_telegram_source_preview_is_read_only_and_registration_saves_the_title(
+    source_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    published_at = utc_now().replace(microsecond=0)
+    title = "MQL5 Алготрейдинг"
+    channel_url = "https://t.me/mql5ru"
+    latest_url = f"{channel_url}/123"
+    requests = []
+
+    async def preview(_fetch: Fetch, username: str, *, cursor: str | None) -> SourceBatch:
+        requests.append((username, cursor))
+        return SourceBatch(
+            (),
+            None,
+            preview=SourcePreview(title, "Разборы торговых систем", latest_url, published_at),
+        )
+
+    monkeypatch.setattr(telegram_sources, "read_telegram_preview", preview)
+    path = "/api/v1/sources/external"
+    body = {"url": "@MQL5RU"}
+    assert (await source_client.post(f"{path}/preview", json=body)).status_code == 401
+    headers = await _editor(source_client)
+    assert (await source_client.post(f"{path}/preview", json=body)).status_code == 403
+    checked = await source_client.post(f"{path}/preview", headers=headers, json=body)
+    assert checked.status_code == 200, checked.text
+    assert checked.json() == {
+        "url": channel_url,
+        "display_name": title,
+        "publicly_readable": True,
+        "description": "Разборы торговых систем",
+        "latest_post_url": latest_url,
+        "latest_post_at": published_at.isoformat().replace("+00:00", "Z"),
+    }
+    assert (await source_client.get(path)).json() == []
+    added = await source_client.post(path, headers=headers, json={"url": "mql5ru"})
+    assert added.status_code == 201, added.text
+    record = added.json()
+    assert record["display_name"] == title and record["url"] == channel_url
+    assert record["enabled"] is False
+    assert (await source_client.get(path)).json() == [record]
+
+    title = "Новое название MQL5"
+    updated = await source_client.patch(f"{path}/{record['id']}", headers=headers, json=body)
+    assert updated.status_code == 200 and updated.json() == {**record, "display_name": title}
+    assert requests == [("mql5ru", None)] * 3
 
 
 @pytest.mark.postgres
@@ -56,6 +105,7 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
         "id": str(source_id),
         "url": "https://t.me/mql5ru",
         "enabled": False,
+        "display_name": "@mql5ru",
     }
     assert requested == [("mql5ru", None)]
 

@@ -17,11 +17,13 @@ from aelev_media_engine.security.api import BearerCredentials, require_api_sessi
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
+    SourcePreview,
     SourceRateLimited,
     SourceUnavailable,
 )
 from aelev_media_engine.source_adapters.runtime import RepositoryLocation, source_adapters
 from aelev_media_engine.source_sync import (
+    ExternalSourceResolution,
     normalize_external_address,
     repository_location,
     resolve_external_source,
@@ -29,6 +31,7 @@ from aelev_media_engine.source_sync import (
 )
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
+    ExternalSourcePreview,
     SourceAccess,
     SourceAddress,
     SourceDraft,
@@ -64,7 +67,12 @@ def source_view(source: Source) -> SourceView:
         adapter = source_adapters().get(source.adapter)
         if adapter is not None and adapter.repository_url is not None:
             url = adapter.repository_url(url)
-    return SourceView(id=source.id, url=url, enabled=source.status == SourceStatus.ACTIVE)
+    return SourceView(
+        id=source.id,
+        url=url,
+        display_name=source.display_name,
+        enabled=source.status == SourceStatus.ACTIVE,
+    )
 
 
 def _repository_coordinates(address: str) -> RepositoryLocation:
@@ -95,11 +103,10 @@ async def _resolve_repository(
         raise HTTPException(502, "Не удалось проверить репозиторий") from None
 
 
-async def _resolve_external(url: str) -> tuple[str, SourceDraft, bool]:
+async def _resolve_external(url: str) -> tuple[str, ExternalSourceResolution]:
     try:
         address = normalize_external_address(url)
-        draft, publicly_readable = await resolve_external_source(address)
-        return address, draft, publicly_readable
+        return address, await resolve_external_source(address)
     except SourceUnavailable as error:
         raise HTTPException(404, str(error)) from None
     except SourceRateLimited:
@@ -120,6 +127,7 @@ class DiscoveredSource:
     draft: SourceDraft
     address: str
     publicly_readable: bool
+    preview: SourcePreview | None = None
 
 
 async def confirmed_source_at(
@@ -137,8 +145,10 @@ async def discover_source(
     if kind is SourceKind.DEVELOPMENT:
         draft = await _resolve_repository(_repository_coordinates(address), sessions=sessions)
         return DiscoveredSource(kind, draft, draft.url, True)
-    normalized, draft, publicly_readable = await _resolve_external(address)
-    return DiscoveredSource(kind, draft, normalized, publicly_readable)
+    normalized, result = await _resolve_external(address)
+    return DiscoveredSource(
+        kind, result.draft, normalized, result.publicly_readable, result.preview
+    )
 
 
 async def register_discovered_source(
@@ -152,7 +162,11 @@ async def register_discovered_source(
             return await reconfigure_internal_source(session, saved.id, source.draft, principal)
         return saved
     return await register_external_source(
-        session, source.draft, principal, publicly_readable=source.publicly_readable
+        session,
+        source.draft,
+        principal,
+        publicly_readable=source.publicly_readable,
+        verified_title=source.preview.title if source.preview is not None else None,
     )
 
 
@@ -176,6 +190,7 @@ async def update_discovered_source(
         principal,
         expected_version=expected_version,
         publicly_readable=source.publicly_readable,
+        verified_title=source.preview.title if source.preview is not None else None,
     )
 
 
@@ -222,11 +237,37 @@ def build_source_router(
         {"repository": {"summary": "Репозиторий AELEV", "value": {"url": _REPOSITORY_EXAMPLE}}}
         if internal
         else {
+            "telegram": {"summary": "Публичный канал Telegram", "value": {"url": "@mql5ru"}},
             "page": {"summary": "Веб-страница", "value": {"url": "https://www.w3.org/blog/"}},
             "feed": {"summary": "Лента RSS", "value": {"url": "https://www.w3.org/blog/feed/"}},
         }
     )
     address_body = json_request_body(SourceAddress, examples=examples)
+    if not internal:
+
+        @router.post(
+            "/preview",
+            summary="Проверить адрес внешнего источника",
+            openapi_extra=address_body,
+        )
+        async def preview_source(
+            request: Request, bearer: BearerCredentials
+        ) -> ExternalSourcePreview:
+            async with editor(request, bearer, mutation=True):
+                data = await read_json_request(
+                    request, SourceAddress, invalid_detail=_INVALID_REQUEST
+                )
+            _, result = await _resolve_external(data.url)
+            preview = result.preview or SourcePreview()
+            return ExternalSourcePreview(
+                url=result.draft.url,
+                display_name=result.draft.display_name,
+                publicly_readable=result.publicly_readable,
+                description=preview.description,
+                latest_post_url=preview.latest_post_url,
+                latest_post_at=preview.latest_post_at,
+            )
+
     rate_limit_responses: dict[int | str, dict[str, JsonValue]] = {
         503: {
             "description": "GitHub временно ограничил запросы.",

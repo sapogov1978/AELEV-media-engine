@@ -254,7 +254,12 @@ async def _require_credential(
 
 
 async def register_external_source(
-    session: AsyncSession, draft: SourceDraft, principal: Principal, *, publicly_readable: bool
+    session: AsyncSession,
+    draft: SourceDraft,
+    principal: Principal,
+    *,
+    publicly_readable: bool,
+    verified_title: str | None = None,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
@@ -274,7 +279,12 @@ async def register_external_source(
         draft = draft.model_copy(update={"external_id": known.external_id})
     source = await register_source(session, draft, principal=principal, restore_archived=True)
     return await _record_external_access(
-        session, source, draft, principal, publicly_readable=publicly_readable
+        session,
+        source,
+        draft,
+        principal,
+        publicly_readable=publicly_readable,
+        verified_title=verified_title,
     )
 
 
@@ -287,6 +297,7 @@ async def reconfigure_external_source(
     *,
     expected_version: int,
     publicly_readable: bool,
+    verified_title: str | None = None,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
@@ -320,6 +331,8 @@ async def reconfigure_external_source(
     if recheck:
         # Адаптер определяет, когда источник снова требует подписанного события.
         source.url = draft.url
+        if verified_title and not readdress:
+            source.display_name = verified_title
         source.status = SourceStatus.CANDIDATE.value
         source.access = (
             SourceAccess.PUBLIC.value
@@ -330,7 +343,12 @@ async def reconfigure_external_source(
         _record_policy_change(session, source, "updated", principal, utc_now())
         return source
     return await _record_external_access(
-        session, source, draft, principal, publicly_readable=publicly_readable
+        session,
+        source,
+        draft,
+        principal,
+        publicly_readable=publicly_readable,
+        verified_title=verified_title,
     )
 
 
@@ -341,20 +359,26 @@ async def _record_external_access(
     principal: Principal,
     *,
     publicly_readable: bool,
+    verified_title: str | None,
 ) -> Source:
-    if not publicly_readable or source.access == SourceAccess.AUTHORIZED:
+    if not publicly_readable:
         return source
+    fields: dict[str, object] = {}
+    if verified_title and source.url == draft.url and source.display_name != verified_title:
+        fields["display_name"] = verified_title
     adapter = source_adapters().get(source.adapter)
-    if (
+    if source.access != SourceAccess.AUTHORIZED and not (
         adapter is not None
         and adapter.accepts_public_probe is not None
         and not adapter.accepts_public_probe(source)
     ):
+        fields.update(url=draft.url, access=SourceAccess.PUBLIC)
+    if not fields:
         return source
     return await update_source(
         session,
         source.id,
-        SourceUpdate(url=draft.url, access=SourceAccess.PUBLIC),
+        SourceUpdate.model_validate(fields),
         principal,
         kind=SourceKind.EXTERNAL,
     )

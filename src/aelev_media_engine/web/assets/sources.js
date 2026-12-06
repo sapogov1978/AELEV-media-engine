@@ -4,8 +4,25 @@ import {
 
 const PAGE_SIZE = 30;
 
+function showPreview(panel, preview) {
+  panel.replaceChildren(element("strong", preview.display_name), externalLink(preview.url));
+  if (preview.description) panel.append(element("p", preview.description));
+  if (preview.latest_post_url) {
+    const post = externalLink(preview.latest_post_url);
+    post.textContent = preview.latest_post_at
+      ? `Последняя публикация · ${new Date(preview.latest_post_at).toLocaleDateString("ru")}`
+      : "Последняя публикация";
+    panel.append(post);
+  }
+  if (!preview.publicly_readable) {
+    panel.append(element("p", "Публичный предпросмотр недоступен. Источник можно сохранить выключенным."));
+  }
+  panel.hidden = false;
+}
+
 export async function mountSources(section) {
   const path = `/sources/${section}`;
+  const external = section === "external";
   let offset = 0;
 
   async function refresh() {
@@ -30,15 +47,15 @@ export async function mountSources(section) {
 
   function sourceCard(source) {
     const sourcePath = `${path}/${encodeURIComponent(source.id)}`;
-    const card = element("article", undefined, { className: "card stack" });
-    const header = element("div", undefined, { className: "actions" });
+    const card = element("details", undefined, { className: "card" });
+    const header = element("summary", source.display_name, { className: "source-summary" });
     header.append(
-      externalLink(source.url),
-      chip(source.enabled ? "Включён" : "Выключен", source.enabled),
+      " ", externalLink(source.url),
+      " ", chip(source.enabled ? "Включён" : "Выключен", source.enabled),
     );
     const editor = form();
     const url = element("input", undefined, {
-      name: "url", type: "url", value: source.url, maxLength: 2048, required: true,
+      name: "url", type: external ? "text" : "url", value: source.url, maxLength: 2048, required: true,
     });
     const buttons = element("div", undefined, { className: "actions" });
     buttons.append(
@@ -65,13 +82,38 @@ export async function mountSources(section) {
     return card;
   }
 
-  bindForm(document.querySelector("#add-source"), async (node) => {
-    const fields = new FormData(node);
-    await api(path, "POST", { url: String(fields.get("url")).trim() });
+  const addForm = document.querySelector("#add-source");
+  const address = addForm.elements.namedItem("url");
+  const previewPanel = addForm.querySelector("#source-preview");
+  const submit = addForm.querySelector("button[type=submit]");
+  let checked = null;
+
+  function clearPreview() {
+    checked = null;
+    previewPanel.hidden = true;
+    previewPanel.replaceChildren();
+    submit.textContent = "Проверить";
+  }
+
+  if (external) address.addEventListener("input", clearPreview);
+  bindForm(addForm, async (node) => {
+    const input = address.value.trim();
+    if (external && checked?.input !== input) {
+      const preview = await api(`${path}/preview`, "POST", { url: input });
+      if (address.value.trim() !== input) return;
+      checked = { input, url: preview.url };
+      showPreview(previewPanel, preview);
+      submit.textContent = "Добавить";
+      return;
+    }
+    const saved = await api(path, "POST", { url: external ? checked.url : input });
     node.reset();
+    if (external) clearPreview();
+    node.closest("details").open = false;
     offset = 0;
     await refresh();
-    showStatus("Источник добавлен.");
+    const subject = external ? "Источник" : "Репозиторий";
+    showStatus(`${subject} «${saved.display_name}» добавлен.`);
   });
   await refresh();
 }

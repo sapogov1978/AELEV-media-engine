@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
@@ -13,6 +14,7 @@ from aelev_media_engine.source_adapters.contracts import (
     Fetch,
     SourceAdapterError,
     SourceBatch,
+    SourcePreview,
     SourceRateLimited,
     SourceUnavailable,
     https_url,
@@ -48,8 +50,16 @@ SOURCE_REFRESH_KIND = "sources.refresh"
 
 
 def normalize_external_address(value: str) -> str:
-    url = https_url(value if "://" in value else f"https://{value}")
-    parsed = urlsplit(url)
+    value = value.strip()
+    try:
+        if not any(character in value for character in (".", ":", "/")):
+            alias = _find_address(value, source_adapters())
+            if alias is not None:
+                return alias[1].url
+        url = https_url(value if "://" in value else f"https://{value}")
+        parsed = urlsplit(url)
+    except ValueError as error:
+        raise SourceAdapterError("Некорректный адрес источника") from error
     if "\\" in url or any(character.isspace() for character in url):
         raise SourceAdapterError("Некорректный адрес источника")
     return urlunsplit(("https", parsed.netloc.lower(), parsed.path or "/", parsed.query, ""))
@@ -90,7 +100,14 @@ def internal_repository_address(value: str) -> tuple[str, str, str]:
     return location.owner, location.name, location.url
 
 
-async def resolve_external_source(address: str) -> tuple[SourceDraft, bool]:
+@dataclass(frozen=True, slots=True)
+class ExternalSourceResolution:
+    draft: SourceDraft
+    publicly_readable: bool
+    preview: SourcePreview | None = None
+
+
+async def resolve_external_source(address: str) -> ExternalSourceResolution:
     adapters = source_adapters()
     found = _find_address(address, adapters)
     if found is not None:
@@ -98,7 +115,11 @@ async def resolve_external_source(address: str) -> tuple[SourceDraft, bool]:
         checked = (
             await adapter.probe_address(draft, _transport()) if adapter.probe_address else False
         )
-        return draft, checked
+        if isinstance(checked, SourcePreview):
+            if checked.title:
+                draft = draft.model_copy(update={"display_name": checked.title})
+            return ExternalSourceResolution(draft, True, checked)
+        return ExternalSourceResolution(draft, checked)
 
     probes = {
         content_type: (adapter.key, adapter.probe_content)
@@ -126,7 +147,7 @@ async def resolve_external_source(address: str) -> tuple[SourceDraft, bool]:
 
     key, probe = probes[response.content_type]
     await probe(fetched, resolved)
-    return (
+    return ExternalSourceResolution(
         SourceDraft(
             adapter=key,
             external_id="sha256:" + revision_digest(resolved),
