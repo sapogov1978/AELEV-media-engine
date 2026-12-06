@@ -86,13 +86,14 @@
       <summary>Добавить площадку</summary>
     </details>
     {% elif page == "tags" and "manage_publications" in permissions %}
-    <div class="stack tag-entry">
-      <label>Новый хештег
-        <input id="new-tag" type="text" maxlength="65" autocomplete="off" spellcheck="false"
-          placeholder="#MarketIntelligence" aria-describedby="tag-help">
+    <form class="card stack" id="add-tag" method="post">
+      <label>Хештег
+        <input name="name" type="text" required maxlength="65" autocomplete="off"
+          spellcheck="false" placeholder="#MarketIntelligence">
       </label>
-      <p id="tag-help">Правка сохраняется при выходе из поля или по Enter. Чтобы удалить хештег, очистите поле и нажмите Enter.</p>
-    </div>
+      <div><button type="submit" class="primary">Добавить тег</button></div>
+    </form>
+    <p id="tag-help">Правка сохраняется при выходе из поля или по Enter. Чтобы удалить хештег, очистите поле и нажмите Enter.</p>
     {% elif page == "reports" %}
     {% include "reports.html" %}
     {% endif %}

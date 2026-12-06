@@ -1,4 +1,4 @@
-import { action, api, element, records, showStatus } from "./ui.js";
+import { action, api, bindForm, element, records, showStatus } from "./ui.js";
 
 function saveTag(path, method, body) {
   return api(path, method, body, {}, { keepalive: true });
@@ -61,9 +61,9 @@ function tagField(tag) {
 
 export async function mountTags() {
   const tags = await api("/tags");
-  const newTag = document.querySelector("#new-tag");
+  const addTag = document.querySelector("#add-tag");
   const area = records();
-  if (!newTag) {
+  if (!addTag) {
     const items = tags.map((tag) => element("p", tag.name, { className: "card" }));
     area.replaceChildren(...(items.length ? items : [element("p", "Тегов пока нет.", { className: "empty" })]));
     return;
@@ -72,10 +72,12 @@ export async function mountTags() {
   const fields = element("div", undefined, { className: "tag-fields" });
   fields.append(...tags.map(tagField));
   area.replaceChildren(fields);
-  saveOnChange(newTag, async (name) => {
+  bindForm(addTag, async (node) => {
+    const field = node.elements.namedItem("name");
+    const name = field.value;
     const added = await saveTag("/tags", "POST", { name });
     fields.append(tagField(added));
-    newTag.value = "";
+    if (field.value === name) node.reset();
     showStatus(`Хештег ${added.name} добавлен.`);
   });
 }
