@@ -207,7 +207,7 @@ def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) ->
         rows.append(
             [
                 dialog.button("Режим доступа", "mpmode", platform.id),
-                dialog.button("Статистика адаптера", "mpstats", platform.id),
+                dialog.button("Сбор статистики", "mpstats", platform.id),
             ]
         )
         if platform.credential_mode == "shared":
@@ -327,7 +327,7 @@ _ANALYTICS_ACCESS = {
 
 def _analytics_card(dialog: _Dialog, platform: PlatformView) -> TelegramAnswer:
     adapter = _access_fields(dialog, platform)
-    lines = [f"{platform.name}\n\nСтатистика адаптера"]
+    lines = [f"{platform.name}\n\nСбор статистики"]
     if adapter and adapter.analytics:
         for item in adapter.analytics:
             lines.append(

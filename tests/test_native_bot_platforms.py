@@ -58,7 +58,7 @@ async def test_private_platform_menu_picks_adapter_from_account_address(
     assert "Кнопка устарела" in (await chat.deliver(stale))["text"]
 
     assert "Адаптер — telegram" in changed["text"]
-    statistics = await chat.press(changed, "Статистика адаптера")
+    statistics = await chat.press(changed, "Сбор статистики")
     assert "Просмотры публичных постов" in statistics["text"]
     assert "Отдельный доступ не нужен" in statistics["text"]
     changed = await chat.press(statistics, "К площадке")

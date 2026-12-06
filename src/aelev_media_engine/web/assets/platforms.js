@@ -13,7 +13,7 @@ const savedCredentialHint = "Сохранен в базе, не отобража
 
 function adapterAnalytics(adapter) {
   const panel = element("details", undefined, { className: "access" });
-  panel.append(element("summary", "Статистика адаптера"));
+  panel.append(element("summary", "Сбор статистики"));
   if (!adapter.analytics?.length) {
     panel.append(element("p", "В адаптере нет описания статистики."));
     return panel;
