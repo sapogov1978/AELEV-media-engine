@@ -157,6 +157,27 @@ async def get_source(
     return source
 
 
+async def list_registered_sources(
+    session: AsyncSession, kind: SourceKind, *, limit: int, offset: int
+) -> list[Source]:
+    return list(
+        await session.scalars(
+            select(Source)
+            .where(Source.kind == kind, Source.status != SourceStatus.ARCHIVED)
+            .order_by(Source.created_at, Source.id)
+            .offset(offset)
+            .limit(limit)
+        )
+    )
+
+
+async def get_registered_source(session: AsyncSession, source_id: UUID, kind: SourceKind) -> Source:
+    source = await get_source(session, source_id, kind=kind)
+    if source.status == SourceStatus.ARCHIVED:
+        raise SourceNotFound("Источник не найден")
+    return source
+
+
 async def register_source(
     session: AsyncSession,
     draft: SourceDraft,
@@ -455,6 +476,7 @@ async def set_source_enabled(
     principal: Principal,
     *,
     kind: SourceKind,
+    expected_version: int | None = None,
     now: datetime | None = None,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
@@ -464,6 +486,8 @@ async def set_source_enabled(
     source = await get_source(session, source_id, lock=True, kind=kind)
     if source.status == SourceStatus.ARCHIVED:
         raise SourceNotFound("Источник не найден")
+    if expected_version is not None and source.policy_version != expected_version:
+        raise SourceConflict("Источник изменился. Откройте карточку снова.")
     if enabled == (source.status == SourceStatus.ACTIVE):
         return source
     now = _now(now)
@@ -538,9 +562,12 @@ async def archive_source(
     *,
     now: datetime | None = None,
     kind: SourceKind | None = None,
+    expected_version: int | None = None,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     source = await get_source(session, source_id, lock=True, kind=kind)
+    if expected_version is not None and source.policy_version != expected_version:
+        raise SourceConflict("Источник изменился. Откройте карточку снова.")
     if source.status != SourceStatus.ARCHIVED:
         source.status = SourceStatus.ARCHIVED.value
         _record_policy_change(session, source, "archived", principal, _now(now))

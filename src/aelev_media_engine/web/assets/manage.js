@@ -4,6 +4,8 @@ import { mountSources } from "./sources.js";
 import { mountPlatforms, mountRequests } from "./platforms.js";
 import { mountReports } from "./reports.js";
 import { mountTags } from "./tags.js";
+import { mountEditorial } from "./editorial.js";
+import { mountDistribution } from "./distribution.js";
 
 const page = document.body.dataset.page;
 const login = document.querySelector("#login-form");
@@ -29,6 +31,9 @@ if (logout) {
 }
 
 const pages = {
+  posts: () => mountEditorial("posts"),
+  approvals: () => mountEditorial("approvals"),
+  distribution: mountDistribution,
   users: mountUsers,
   "internal-sources": () => mountSources("internal"),
   "external-sources": () => mountSources("external"),

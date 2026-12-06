@@ -317,7 +317,8 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
         assert await session.scalar(
             select(SourceRevision).where(SourceRevision.source_id == source_id)
         )
-    assert (await client.get(_INBOX)).json() == [post]
+    saved_post = {**post, "draft_id": draft.json()["id"], "status": "ready"}
+    assert (await client.get(_INBOX)).json() == [saved_post]
 
     old_origin = _origin(published - timedelta(days=14), message_id=188)
     stale = await client.post(
@@ -325,7 +326,8 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
     )
     assert stale.status_code == 200, stale.text
     [expired, current] = (await client.get(_INBOX)).json()
-    assert expired["status"] == "expired" and current == post
+    assert expired["status"] == "expired"
+    assert current == saved_post
     forbidden = await client.post(
         f"{_INBOX}/{expired['id']}/draft", headers=csrf(client), json=draft_request
     )
@@ -363,6 +365,14 @@ async def test_forwarded_comment_uses_buttons_and_keeps_the_exact_original(
     [saved] = (await client.get("/api/v1/content")).json()
     assert saved["kind"] == "external" and saved["source_url"] == "https://t.me/markets/187"
     assert datetime.fromisoformat(saved["published_at"]) == published
+    material = await deliver(_callback(31, _button_payload(draft, "Язык и ссылка")))
+    recognized = await deliver(_callback(32, _button_payload(material, "Английский")))
+    material = await deliver(_callback(33, _button_payload(recognized, "Язык и ссылка")))
+    languages = await deliver(_callback(34, _button_payload(material, "Языки выпуска")))
+    updated = await deliver(_callback(35, _button_payload(languages, "✓ Русский")))
+    assert {"Русский", "✓ Английский", "✓ Сербский латиницей"} <= _bot_buttons(updated).keys()
+    selected = (await client.get(f"/api/v1/content/{saved['id']}")).json()["release_languages"]
+    assert set(selected) == {"en", "sr-Latn"}
 
 
 async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
@@ -397,6 +407,43 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
     assert "Рынки" in card["text"]
     assert _bot_buttons(card)["Открыть оригинал"]["url"] == "https://t.me/markets/187"
     assert "Написать свой комментарий" in _bot_buttons(card)
+
+
+async def test_public_web_link_and_chat_forward_use_the_same_intake(
+    editorial_bot_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aelev_media_engine.editorial import material_probe
+
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    published = utc_now().replace(microsecond=0) - timedelta(hours=1)
+    url = "https://t.me/markets/187"
+
+    async def widget(address: str) -> str:
+        assert address == f"{url}?embed=1"
+        return (
+            '<div data-post="markets/187"><div class="tgme_widget_message_text">'
+            "Market analysts compared signals across several asset classes.</div>"
+            f'<a class="tgme_widget_message_date" href="{url}">'
+            f'<time datetime="{published.isoformat()}"></time></a></div>'
+        )
+
+    monkeypatch.setattr(material_probe, "fetch_material_page", widget)
+    submitted = await client.post(
+        _INBOX, headers=csrf(client), json={"url": "https://t.me/s/Markets/187"}
+    )
+    assert submitted.status_code == 202, submitted.text
+    item = submitted.json()
+    assert item["status"] == "queued" and item["url"] == url
+    received = await client.post(
+        _WEBHOOK, headers=_TELEGRAM, json=_message(71, forward_origin=_origin(published))
+    )
+    assert received.status_code == 200, received.text
+    [current] = (await client.get(_INBOX)).json()
+    assert current["id"] == item["id"]
+    assert datetime.fromisoformat(current["published_at"]) == published
 
 
 async def test_actor_change_and_expiry_revoke_invitations(

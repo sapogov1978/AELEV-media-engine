@@ -1,0 +1,154 @@
+import base64
+import json
+from collections.abc import Mapping
+from uuid import uuid4
+
+import pytest
+from httpx import AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import select
+from test_editorial_bot_commands import EditorChat
+from test_editorial_bot_ingress import _EDITOR, _actor, _bot_buttons
+from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
+from test_publication_targets import Sessions
+from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
+
+from aelev_media_engine.adapters.telegram import publisher
+from aelev_media_engine.adapters.telegram.bot_api import TelegramMethod
+from aelev_media_engine.editorial_bot.models import EditorialBotInput
+from aelev_media_engine.job_models import Job
+from aelev_media_engine.publication.control_worker import CONTROL_DELIVERY_KIND
+from aelev_media_engine.publication.models import PublicationAccountBinding
+from aelev_media_engine.security.models import Credential
+
+pytestmark = pytest.mark.postgres
+
+
+async def test_private_platform_menu_configures_language_and_adapter_request(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    await create_owner(editorial_bot_client)
+    await login(editorial_bot_client, "owner", _OWNER_PASSWORD)
+    await _actor(editorial_bot_client, "editor", "editor", _EDITOR)
+    chat = EditorChat(editorial_bot_client)
+    menu = await chat.type("/platforms")
+    assert "Пока нет площадок" in menu["text"]
+    assert all("url" not in item for item in _bot_buttons(menu).values())
+
+    await chat.press(menu, "Добавить площадку")
+    card = await chat.press(await chat.type("Редакция"), "Добавить")
+    assert "Площадка добавлена" in card["text"]
+    language = await chat.press(card, "Русский · без адреса")
+    await chat.press(language, "Задать адрес")
+    language = await chat.type("https://t.me/fixture_editorial_ru")
+    assert "Адрес сохранён" in language["text"]
+    assert "Назначение выключено" in language["text"]
+    language = await chat.press(language, "Включить")
+    assert "Назначение включено" in language["text"]
+
+    menu = await chat.type("/platforms")
+    requests = await chat.press(menu, "Заявки на адаптеры")
+    request_card = await chat.press(requests, "Редакция")
+    assert _bot_buttons(request_card)["Русский"]["url"] == "https://t.me/fixture_editorial_ru"
+    platform = await chat.press(request_card, "Открыть площадку")
+    stale = chat.button_event(platform, "Выключить площадку")
+    await chat.press(platform, "Переименовать")
+    changed = await chat.type("Новая редакция")
+    assert "Название сохранено" in changed["text"]
+    assert "Кнопка устарела" in (await chat.deliver(stale))["text"]
+
+    adapters = await chat.press(changed, "Выбрать адаптер")
+    adapted = await chat.press(adapters, "telegram")
+    assert "Адаптер — telegram" in adapted["text"]
+    destinations = (await editorial_bot_client.get("/api/v1/channels")).json()[0]["destinations"]
+    assert {item["language"] for item in destinations} == {"ru", "en", "sr-Latn"}
+    assert [item["language"] for item in destinations if item["enabled"]] == ["ru"]
+
+
+async def test_private_platform_credentials_are_masked_and_control_post_requires_approval(
+    editorial_bot_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "AELEV_MEDIA_CREDENTIAL_KEYS_JSON",
+        json.dumps({"test": base64.b64encode(bytes(32)).decode()}),
+    )
+    monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "test")
+    secret = uuid4().hex
+
+    async def call_bot(
+        method: TelegramMethod,
+        parameters: Mapping[str, object],
+        *,
+        setup_token: SecretStr | None = None,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        assert setup_token is not None and setup_token.get_secret_value() == secret
+        if method == "getMe":
+            return {"id": 93, "is_bot": True}
+        if method == "getChat":
+            return {"id": -1001, "type": "channel", "username": "fixture_editorial_ru"}
+        assert method == "getChatMember", (method, parameters, kwargs)
+        return {"status": "administrator", "can_post_messages": True}
+
+    monkeypatch.setattr(publisher, "call_telegram_bot", call_bot)
+    await create_owner(editorial_bot_client)
+    await login(editorial_bot_client, "owner", _OWNER_PASSWORD)
+    actor_id = await _actor(editorial_bot_client, "editor", "editor", _EDITOR)
+    chat = EditorChat(editorial_bot_client)
+    await chat.press(await chat.type("/platforms"), "Добавить площадку")
+    card = await chat.press(await chat.type("Редакция"), "Добавить")
+    card = await chat.press(await chat.press(card, "Выбрать адаптер"), "telegram")
+    await chat.press(await chat.press(card, "Русский · без адреса"), "Задать адрес")
+    language = await chat.press(await chat.type("https://t.me/fixture_editorial_ru"), "Включить")
+    prompt = await chat.press(language, "Задать доступ")
+    assert "Токен бота Telegram" in prompt["text"]
+    configured = await chat.type(secret)
+    assert "Доступ настроен" in configured["text"]
+    assert secret not in str(configured)
+    async with database_sessions() as session:
+        assert await session.get(EditorialBotInput, actor_id) is None
+        binding = await session.scalar(select(PublicationAccountBinding))
+        assert binding is not None
+        record = await session.get(Credential, binding.credential_id)
+        assert record is not None and record.ciphertext and secret.encode() not in record.ciphertext
+    route = await chat.press(configured, "Проверить маршрут")
+    [platform] = (await editorial_bot_client.get("/api/v1/channels")).json()
+    [destination] = [item for item in platform["destinations"] if item["language"] == "ru"]
+    route_path = f"/api/v1/channels/control-routes/{destination['control_route_id']}"
+    panel = await editorial_bot_client.get(f"{route_path}/panel")
+    assert panel.status_code == 200 and panel.json()["approval"] is None
+    title = await chat.press(route, "Подготовить контрольный пост")
+    await chat.press(title, "Без заголовка")
+    first = "Безопасное контрольное сообщение."
+    second = "Длинный раздел\n" + "а" * 2800
+    date = await chat.type(first)
+    await chat.press(date, "Добавить продолжение")
+    date = await chat.type(second)
+    preview = await chat.press(date, "При первой возможности")
+    assert first in preview["text"]
+    assert "Согласовать контрольный пост" not in _bot_buttons(preview)
+    preview = await chat.press(preview, "Далее")
+    assert _bot_buttons(preview)["Проверить адрес аккаунта"]["url"] == (
+        "https://t.me/fixture_editorial_ru"
+    )
+    async with database_sessions() as session:
+        assert await session.scalar(select(Job.id).where(Job.kind == CONTROL_DELIVERY_KIND)) is None
+    result = await chat.press(preview, "Согласовать контрольный пост")
+    assert "Контрольный пост поставлен в очередь" in result["text"]
+    async with database_sessions() as session:
+        assert (
+            await session.scalar(select(Job.id).where(Job.kind == CONTROL_DELIVERY_KIND))
+            is not None
+        )
+    panel = (await editorial_bot_client.get(f"{route_path}/panel")).json()
+    assert panel["adapter_available"] is True
+    approval = panel["approval"]
+    assert approval["text"] == f"{first}\n\n{second}"
+    assert approval["job_state"] == "queued"
+    revoked = await editorial_bot_client.delete(
+        f"{route_path}/approvals/{approval['id']}", headers=csrf(editorial_bot_client)
+    )
+    assert revoked.status_code == 204
+    assert "Согласование отозвано" in (await chat.press(result, "Обновить"))["text"]

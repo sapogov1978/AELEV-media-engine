@@ -1,3 +1,4 @@
+from aelev_media_engine.editorial.evidence_origin import is_origin_url
 from aelev_media_engine.editorial.review_models import CheckVerdict, FactCheckReport
 
 
@@ -13,10 +14,14 @@ def citation_end(text: str, excerpt: str) -> int | None:
     return end
 
 
-def publication_text_with_citations(text: str, report: FactCheckReport | None) -> str:
+def publication_text_with_citations(
+    text: str, report: FactCheckReport | None, *, origin_urls: tuple[str, ...] = ()
+) -> str:
     if report is None or not report.evidence:
         return text
-    verified_urls = {item["url"] for item in report.evidence}
+    verified_urls = {
+        item["url"] for item in report.evidence if not is_origin_url(item["url"], origin_urls)
+    }
     citations: list[tuple[int, str]] = []
     for finding in report.findings:
         excerpt = finding.get("citation_excerpt")

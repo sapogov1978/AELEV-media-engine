@@ -323,6 +323,20 @@ async def read_control_approval(
     return _approval_view(approval, await _attempt(session, approval_id))
 
 
+async def read_route_control_approval(
+    session: AsyncSession, principal: Principal, route_id: UUID
+) -> ControlApprovalView | None:
+    authorize(principal, Action.APPROVE_PUBLICATION)
+    approval = await session.scalar(
+        select(ControlApproval)
+        .where(ControlApproval.route_id == route_id)
+        .execution_options(populate_existing=True)
+    )
+    if approval is None:
+        return None
+    return _approval_view(approval, await _attempt(session, approval.id))
+
+
 async def revoke_control_approval(
     session: AsyncSession, principal: Principal, route_id: UUID, approval_id: UUID
 ) -> None:

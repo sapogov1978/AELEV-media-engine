@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import Field, JsonValue
+from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -15,6 +15,7 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import approve, get_preview, set_selection
 from aelev_media_engine.publication.automatic_operator import (
     AutomaticDeliveryEntry,
+    automatic_attempt_adapters,
     cancel_scheduled_automatic_destination,
     list_automatic_deliveries,
     reconcile_automatic_delivery,
@@ -33,6 +34,7 @@ from aelev_media_engine.publication.control_routes import (
     confirm_control_publication,
     read_control_approval,
     read_control_route,
+    read_route_control_approval,
     revoke_control_approval,
 )
 from aelev_media_engine.publication.control_worker import (
@@ -94,6 +96,18 @@ _SCHEDULE_PATH = "/distribution/{draft_id:uuid}/schedule"
 
 class ControlDeliveryView(ControlApprovalView):
     job_state: JobState | None
+
+
+class ControlRoutePanelView(BaseModel):
+    route: ControlRouteView
+    approval: ControlDeliveryView | None
+    adapter_available: bool
+    editor_confirms: bool
+
+
+class AutomaticDeliveryPanelEntry(AutomaticDeliveryEntry):
+    can_reconcile: bool
+    can_verify_link: bool
 
 
 class ReconcileAutomaticInput(Input):
@@ -244,6 +258,32 @@ def build_publication_router(
     ) -> ControlRouteView:
         async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (session, principal):
             return await read_control_route(session, principal, route_id)
+
+    @router.get(
+        "/channels/control-routes/{route_id:uuid}/panel",
+        tags=["channels"],
+        summary="Показать контрольный маршрут и последнее решение",
+    )
+    async def control_route_panel(
+        request: Request, bearer: BearerCredentials, route_id: UUID
+    ) -> ControlRoutePanelView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION) as (session, principal):
+            route = await read_control_route(session, principal, route_id)
+            current = await read_route_control_approval(session, principal, route_id)
+            approval = (
+                None
+                if current is None
+                else ControlDeliveryView(
+                    **current.model_dump(),
+                    job_state=await control_delivery_state(session, current.id),
+                )
+            )
+            return ControlRoutePanelView(
+                route=route,
+                approval=approval,
+                adapter_available=route.adapter_key in control_adapter_keys,
+                editor_confirms=route.adapter_key in controls_without_lookup,
+            )
 
     @router.post(
         "/channels/control-routes/{route_id:uuid}/approvals",
@@ -468,7 +508,13 @@ def build_publication_router(
             },
         ),
     )
-    async def change_pause(request: Request, bearer: BearerCredentials) -> DeliveryPause:
+    async def change_pause(
+        request: Request,
+        bearer: BearerCredentials,
+        expected_paused: Annotated[
+            bool | None, Query(description="Режим выпуска в открытой карточке")
+        ] = None,
+    ) -> DeliveryPause:
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
             session,
             principal,
@@ -476,7 +522,7 @@ def build_publication_router(
             data = await read_json_request(
                 request, DeliveryPause, invalid_detail="Укажите paused со значением true или false"
             )
-            return await set_pause(session, principal, data)
+            return await set_pause(session, principal, data, expected_paused=expected_paused)
 
     @router.get(
         "/distribution/external-quota",
@@ -497,7 +543,10 @@ def build_publication_router(
         ),
     )
     async def update_external_quota(
-        request: Request, bearer: BearerCredentials
+        request: Request,
+        bearer: BearerCredentials,
+        expected_daily_limit: Annotated[int | None, Query(ge=0, le=2_147_483_647)] = None,
+        expected_timezone: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
     ) -> ExternalQuotaView:
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
             session,
@@ -508,7 +557,12 @@ def build_publication_router(
                 ExternalQuotaInput,
                 invalid_detail="Укажите целое количество выпусков от нуля и часовой пояс IANA",
             )
-            return await set_external_quota(session, principal, data)
+            expected = None
+            if expected_daily_limit is not None and expected_timezone is not None:
+                expected = (expected_daily_limit, expected_timezone)
+            elif expected_daily_limit is not None or expected_timezone is not None:
+                raise HTTPException(422, "Укажите лимит и часовой пояс из открытой карточки")
+            return await set_external_quota(session, principal, data, expected=expected)
 
     @router.get(
         _SCHEDULE_PATH,
@@ -534,9 +588,27 @@ def build_publication_router(
     )
     async def automatic_deliveries(
         request: Request, bearer: BearerCredentials, draft_id: UUID
-    ) -> list[AutomaticDeliveryEntry]:
+    ) -> list[AutomaticDeliveryPanelEntry]:
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
-            return await list_automatic_deliveries(session, principal, draft_id)
+            entries = await list_automatic_deliveries(session, principal, draft_id)
+            adapters = await automatic_attempt_adapters(session, entries)
+            result = []
+            for entry in entries:
+                key = adapters.get(entry.attempt_id) if entry.attempt_id is not None else None
+                available = key is not None and key in automatic_adapter_keys
+                adapter = (automatic_adapters or {}).get(key) if key is not None else None
+                result.append(
+                    AutomaticDeliveryPanelEntry(
+                        **entry.model_dump(),
+                        can_reconcile=available and entry.awaits_reconciliation,
+                        can_verify_link=(
+                            available
+                            and entry.accepts_publication_link
+                            and isinstance(adapter, PublicationURLVerifier)
+                        ),
+                    )
+                )
+            return result
 
     @router.post(
         "/distribution/{draft_id:uuid}/automatic/{intent_id:uuid}/reconcile",
@@ -593,14 +665,24 @@ def build_publication_router(
         summary="Отменить ещё не начатую автоматическую отправку",
     )
     async def cancel_automatic(
-        request: Request, bearer: BearerCredentials, draft_id: UUID, destination_id: UUID
+        request: Request,
+        bearer: BearerCredentials,
+        draft_id: UUID,
+        destination_id: UUID,
+        expected_approval_id: Annotated[
+            UUID | None, Query(description="Согласование в открытой карточке отправки")
+        ] = None,
     ) -> Response:
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
             session,
             principal,
         ):
             await cancel_scheduled_automatic_destination(
-                session, principal, draft_id, destination_id
+                session,
+                principal,
+                draft_id,
+                destination_id,
+                expected_approval_id=expected_approval_id,
             )
         return Response(status_code=204)
 

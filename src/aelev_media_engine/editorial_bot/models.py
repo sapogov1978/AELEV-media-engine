@@ -64,6 +64,7 @@ class ForwardedPost(Base):
             name="ck_editorial_forwarded_posts_origin",
         ),
         Index("ix_editorial_forwarded_posts_received", "received_at", "id"),
+        Index("ix_editorial_forwarded_posts_url_date", "url", "published_at"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -72,6 +73,6 @@ class ForwardedPost(Base):
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     source_name: Mapped[str | None] = mapped_column(String(300))
     url: Mapped[str | None] = mapped_column(String(2048))
-    delivery_id: Mapped[int] = mapped_column(BigInteger)
+    delivery_id: Mapped[int | None] = mapped_column(BigInteger)
     origin_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     origin_message_id: Mapped[int | None] = mapped_column(BigInteger)

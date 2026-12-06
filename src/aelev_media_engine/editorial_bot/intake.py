@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from urllib.parse import urlsplit
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,6 +18,10 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.api import DraftView, MaterialInput, TextInput, _draft_view
 from aelev_media_engine.editorial.forward_model_policy import forwarded_source_policy
 from aelev_media_engine.editorial.image_storage import ImageStorage
+from aelev_media_engine.editorial.material_probe import (
+    TelegramMaterialUnavailable,
+    read_forwarded_telegram_material,
+)
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.service import (
     DraftConflict,
@@ -37,6 +42,7 @@ from aelev_media_engine.sources.schemas import SourceOperation
 from aelev_media_engine.worker import Clock
 
 _PUBLIC_USERNAME = re.compile(r"[A-Za-z0-9_]{1,32}")
+_PUBLIC_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})/([1-9][0-9]{0,9})/?")
 _FORWARD_LOCK_NAMESPACE = 0x46574444
 
 
@@ -46,6 +52,7 @@ class ForwardedPostView(BaseModel):
     source_name: str | None
     published_at: datetime
     received_at: datetime
+    draft_id: UUID | None = None
     status: Literal[
         "awaiting_comment",
         "missing_link",
@@ -63,6 +70,12 @@ class ForwardedPostView(BaseModel):
 
 class ForwardedDraftInput(TextInput, MaterialInput):
     pass
+
+
+class TelegramLinkInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    url: Annotated[str, Field(max_length=2048)]
 
 
 class ForwardedDraftExists(DraftConflict):
@@ -142,6 +155,10 @@ async def accept_forwarded_post(
     origin = _forward_origin(origin_data)
     if origin is None:
         return None
+    if origin.url is not None:
+        existing = await _public_post(session, origin.url, origin.published_at)
+        if existing is not None:
+            return existing
     post = await session.scalar(
         insert(ForwardedPost)
         .values(
@@ -168,6 +185,55 @@ async def accept_forwarded_post(
         )
         condition = or_(by_delivery, by_origin)
     return (await session.scalars(select(ForwardedPost).where(condition))).one_or_none()
+
+
+async def _public_post(
+    session: AsyncSession, url: str, published_at: datetime
+) -> ForwardedPost | None:
+    await lock_forwarded_post(session, uuid5(NAMESPACE_URL, url))
+    post: ForwardedPost | None = await session.scalar(
+        select(ForwardedPost)
+        .where(ForwardedPost.url == url, ForwardedPost.published_at == published_at)
+        .order_by(ForwardedPost.received_at, ForwardedPost.id)
+        .limit(1)
+    )
+    return post
+
+
+async def accept_telegram_link(
+    session: AsyncSession, principal: Principal, url: str, *, now: datetime
+) -> ForwardedPost:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as error:
+        raise DraftConflict("Укажите корректную ссылку Telegram.") from error
+    match = _PUBLIC_POST.fullmatch(parsed.path)
+    if parsed.scheme != "https" or parsed.netloc.lower() != "t.me" or match is None:
+        raise DraftConflict("Укажите ссылку на сообщение публичного канала Telegram.")
+    channel, number = match.groups()
+    original = f"https://t.me/{channel.lower()}/{number}"
+    try:
+        material = await read_forwarded_telegram_material(original, None, require_text=False)
+    except TelegramMaterialUnavailable:
+        raise DraftConflict("Telegram не открыл сообщение. Проверьте ссылку.") from None
+    if material is None or material.published_at is None or material.published_at > now:
+        raise DraftConflict("Не удалось подтвердить оригинал и дату сообщения.")
+    check_external_freshness(MaterialKind.EXTERNAL, material.published_at, now)
+    existing = await _public_post(session, original, material.published_at)
+    if existing is not None:
+        return existing
+    post = ForwardedPost(
+        id=uuid4(),
+        owner_id=principal.actor_id,
+        received_at=now,
+        published_at=material.published_at,
+        source_name=f"@{channel}",
+        url=original,
+    )
+    session.add(post)
+    await session.flush()
+    return post
 
 
 async def list_forwarded_posts(
@@ -333,13 +399,57 @@ def build_intake_router(
             posts = await list_forwarded_posts(session, principal, limit=limit, offset=offset)
             now = as_utc(clock())
             states = await read_forward_preparations(session, posts)
+            drafts = await session.execute(
+                select(Draft.request_id, Draft.id)
+                .join(ForwardedPost, ForwardedPost.id == Draft.request_id)
+                .where(
+                    Draft.request_id.in_(post.id for post in posts),
+                    Draft.source_url == ForwardedPost.url,
+                    Draft.kind == MaterialKind.EXTERNAL,
+                )
+                .distinct(Draft.request_id)
+                .order_by(Draft.request_id, Draft.created_at, Draft.id)
+            )
+            linked = dict(drafts.tuples().all())
             result = []
             for post in posts:
                 view = _post_view(post, now)
-                if view.status == "awaiting_comment" and post.id in states:
-                    view.status = states[post.id]
+                view.draft_id = linked.get(post.id)
+                if view.status == "awaiting_comment":
+                    if view.draft_id is not None:
+                        view.status = "ready"
+                    elif post.id in states:
+                        view.status = states[post.id]
                 result.append(view)
             return result
+
+    @router.post(
+        "",
+        status_code=202,
+        summary="Подготовить публичное сообщение Telegram по ссылке",
+        openapi_extra=json_request_body(TelegramLinkInput),
+    )
+    async def take_link(request: Request, bearer: BearerCredentials) -> ForwardedPostView:
+        from aelev_media_engine.editorial_bot.forward_preparation import (
+            enqueue_forward_preparation,
+            read_forward_preparation,
+        )
+
+        async with editor(request, bearer, mutation=True) as (session, principal):
+            data = await read_json_request(
+                request, TelegramLinkInput, invalid_detail="Укажите ссылку на сообщение Telegram."
+            )
+            now = as_utc(clock())
+            post = await accept_telegram_link(session, principal, data.url.strip(), now=now)
+            draft = await find_forwarded_draft(session, principal, post)
+            view = _post_view(post, now)
+            if draft is not None:
+                view.draft_id = draft.id
+                view.status = "ready"
+            else:
+                await enqueue_forward_preparation(session, post, now=now)
+                view.status = await read_forward_preparation(session, post) or view.status
+            return view
 
     @router.post(
         "/{post_id:uuid}/draft",

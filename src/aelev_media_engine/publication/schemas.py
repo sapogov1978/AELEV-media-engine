@@ -238,6 +238,7 @@ class PublicationPreview(BaseModel):
     preview_token: str
     approval: ApprovalView | None
     available_automatic_routes: list[AutomaticRouteOption] = Field(default_factory=list)
+    selected_automatic_routes: dict[str, str] = Field(default_factory=dict)
 
 
 class DeliveryPause(Input):

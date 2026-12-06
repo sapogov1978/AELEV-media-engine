@@ -143,7 +143,11 @@ def _supports_automatic_route(
         attempt_id=_PREVIEW_ATTEMPT_ID,
         title=revision.title,
         text=publication_text_with_citations(
-            revision.text, localized.report if review.include_fact_citations else None
+            revision.text,
+            localized.report if review.include_fact_citations else None,
+            origin_urls=tuple(
+                url for url in (review.draft.source_url, review.draft.article_url) if url
+            ),
         ),
         image=image,
         source=publication_source(review.draft),
@@ -388,12 +392,15 @@ async def _preview(
     languages = {}
     cited_texts = {}
     include_fact_citations = review.include_fact_citations
+    origin_urls = tuple(url for url in (draft.source_url, draft.article_url) if url)
     for language, item in review.languages.items():
         revision = item.revision if item.state is not LanguageReviewState.STALE else None
         text = None
         if revision is not None:
             text = publication_text_with_citations(
-                revision.text, item.report if include_fact_citations else None
+                revision.text,
+                item.report if include_fact_citations else None,
+                origin_urls=origin_urls,
             )
             if text != revision.text:
                 cited_texts[language] = text
@@ -466,6 +473,7 @@ async def _preview(
         preview_token=token_for(targets),
         approval=approval,
         available_automatic_routes=available_automatic_routes,
+        selected_automatic_routes=selected_routes,
     )
 
 
@@ -529,7 +537,14 @@ async def set_selection(
         available = await _qualified_routes(session, platforms)
         image = await get_draft_image(session, draft_id) if automatic_adapters is not None else None
         attachment = image_view(image) if image is not None else None
+        selected_destinations = {
+            destination.id for platform in platforms for destination in platform.destinations
+        }
         for destination_id, route_id in data.automatic_routes.items():
+            if destination_id in selected_destinations and current_route_ids.get(
+                str(destination_id)
+            ) == str(route_id):
+                continue
             route = available.get(destination_id)
             if (
                 route is None

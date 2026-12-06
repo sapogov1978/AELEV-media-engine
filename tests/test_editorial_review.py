@@ -71,6 +71,8 @@ async def _record(
     review: dict[str, Any],
     language: str,
     verdict: CheckVerdict,
+    *,
+    with_evidence: bool = True,
 ) -> str:
     finding = FactCheckFinding(
         assertion="Утверждение о доступности опубликованного отчёта.",
@@ -86,8 +88,69 @@ async def _record(
             revision_id=UUID(revision_id),
             verdict=verdict,
             findings=[finding],
+            evidence=(
+                [{"url": _OFFICIAL_URL, "acquired_at": utc_now().isoformat(), "sha256": "0" * 64}]
+                if with_evidence
+                else []
+            ),
         )
         return str(report.id)
+
+
+async def test_fact_check_presentation_excludes_original_article_from_legacy_report(
+    editorial_client: AsyncClient, database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client = editorial_client
+    await _login_owner(client)
+    article = "https://research.example.test/article"
+    created = await client.post(
+        f"{_CONTENT}/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "text": "В статье описан публичный отчёт.",
+            "url": "https://t.me/research/1",
+            "article_url": article,
+            "material_language": "ru",
+        },
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    url = f"{_CONTENT}/{draft_id}/review"
+    revision = (await client.get(url)).json()["languages"]["ru"]["revision_id"]
+    async with database_sessions.begin() as session:
+        await record_fact_check(
+            session,
+            draft_id=UUID(draft_id),
+            revision_id=UUID(revision),
+            verdict=CheckVerdict.PASSED,
+            findings=[
+                {
+                    "assertion": "В статье описан публичный отчёт.",
+                    "verdict": CheckVerdict.PASSED,
+                    "note": "Это подтверждает сама статья.",
+                    "evidence_urls": [article],
+                },
+                {
+                    "assertion": "Отчёт есть в реестре.",
+                    "verdict": CheckVerdict.PASSED,
+                    "note": "В реестре есть запись об отчёте.",
+                    "evidence_urls": [_OFFICIAL_URL],
+                },
+            ],
+            evidence=[
+                {"url": link, "acquired_at": utc_now().isoformat(), "sha256": "0" * 64}
+                for link in (article, _OFFICIAL_URL)
+            ],
+        )
+    review = (await client.get(url)).json()["languages"]["ru"]
+    assert review["report"]["findings"][0]["evidence_urls"] == [article]
+    presentation = review["report"]["presentation"]
+    assert presentation["verdict"] == "warning"
+    first, second = presentation["findings"]
+    assert first["verdict"] == "warning" and first["evidence_urls"] == []
+    assert "независимый официальный источник" in first["note"]
+    assert second["verdict"] == "passed" and second["evidence_urls"] == [_OFFICIAL_URL]
 
 
 def _input(review: dict[str, Any], decision: str = "accepted", **fields: Any) -> dict[str, Any]:
@@ -391,7 +454,9 @@ async def test_existing_exact_localized_decision_remains_current(
     url = f"{_CONTENT}/{draft['id']}/review"
     preview = (await client.get(url)).json()
     report_ids = [
-        await _record(database_sessions, preview, language.value, CheckVerdict.PASSED)
+        await _record(
+            database_sessions, preview, language.value, CheckVerdict.PASSED, with_evidence=False
+        )
         for language in Language
     ]
     editor = await editor_principal(client, database_sessions)

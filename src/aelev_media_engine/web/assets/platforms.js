@@ -26,7 +26,7 @@ function accessValues(fields) {
   return Object.fromEntries(entered.map(([name, field]) => [name, field.input.value]));
 }
 
-function destinationFields(language, destination) {
+function destinationFields(language, destination, openRoute) {
   const group = element("fieldset", undefined, { className: "destination stack" });
   const url = element("input", undefined, {
     type: "url", value: destination?.url ?? "", maxLength: 2048,
@@ -46,11 +46,7 @@ function destinationFields(language, destination) {
     status.append(chip(destination.credentials_configured ? "Доступ настроен" : "Доступ не задан",
       destination.credentials_configured));
     if (destination.control_route_id) {
-      status.append(button("Проверить маршрут", async () => {
-        const route = await api(`/channels/control-routes/${encodeURIComponent(destination.control_route_id)}`);
-        if (!route.current) showStatus("Сохраните актуальные настройки маршрута.", true);
-        else showStatus(route.qualified_at ? "Маршрут прошёл проверку." : "Маршрут ждёт проверки.");
-      }));
+      status.append(button("Проверить маршрут", () => openRoute(destination.control_route_id)));
     }
     group.append(status);
   }
@@ -59,7 +55,7 @@ function destinationFields(language, destination) {
   return { group, url, enabled, access, language, fields: new Map() };
 }
 
-function platformForm(platform, adapters, refresh) {
+function platformForm(platform, adapters, refresh, openRoute) {
   const node = form();
   const common = element("div");
   let commonFields = new Map();
@@ -77,7 +73,7 @@ function platformForm(platform, adapters, refresh) {
   }
   select.value = platform?.adapter ?? "";
   const accounts = Object.keys(languages).map((language) => destinationFields(
-    language, platform?.destinations.find((item) => item.language === language),
+    language, platform?.destinations.find((item) => item.language === language), openRoute,
   ));
 
   function initializeAccess() {
@@ -137,6 +133,124 @@ function platformForm(platform, adapters, refresh) {
   return node;
 }
 
+const controlStates = {
+  reserved: "Готовится к отправке",
+  accepted: "Площадка приняла пост",
+  unknown: "Результат неизвестен",
+  published: "Пост опубликован",
+  absent: "Площадка не подтвердила публикацию",
+};
+const localTime = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
+
+function controlContent(title, text) {
+  const article = element("div", undefined, { className: "stack" });
+  if (title) article.append(element("strong", title));
+  article.append(element("p", text, { className: "editorial-copy" }));
+  return article;
+}
+
+function controlPreview(container, path, route, reload) {
+  const controls = form();
+  const title = element("input", undefined, { maxLength: 300 });
+  const text = element("textarea", undefined, { required: true, maxLength: 32000, rows: 4 });
+  const date = element("input", undefined, { type: "datetime-local" });
+  const zone = localTime.resolvedOptions().timeZone;
+  controls.append(
+    label("Заголовок", title),
+    label("Текст контрольного поста", text),
+    label(`Время (${zone})`, date),
+    element("p", "Оставьте время пустым для отправки при первой возможности."),
+    submitButton("Предпросмотр контрольного поста"),
+  );
+  bindForm(controls, () => {
+    const value = text.value.trim();
+    if (!value) throw new Error("Введите текст контрольного поста.");
+    const scheduled = date.value ? new Date(date.value) : new Date();
+    if (!Number.isFinite(scheduled.getTime()) || (date.value && scheduled <= new Date())) {
+      throw new Error("Укажите время в будущем.");
+    }
+    const payload = {
+      expected_route_token: route.route_token,
+      scheduled_at: scheduled.toISOString(),
+      title: title.value.trim() || null,
+      text: value,
+    };
+    const preview = element("section", undefined, { className: "stack" });
+    preview.append(
+      element("h3", "Предпросмотр контрольного поста"),
+      externalLink(route.destination_url),
+      element("p", date.value ? localTime.format(scheduled) : "При первой возможности"),
+      controlContent(payload.title, payload.text),
+      button("Согласовать контрольный пост", async () => {
+        await api(`${path}/approvals`, "POST", payload);
+        await reload();
+        showStatus("Контрольный пост поставлен в очередь.");
+      }, "primary"),
+      button("Вернуться к тексту", () => preview.replaceWith(controls)),
+    );
+    controls.replaceWith(preview);
+  });
+  container.append(controls);
+}
+
+function controlResult(container, path, route, approval, availability, reload) {
+  const status = approval.revoked_at ? "Согласование отозвано" :
+    controlStates[approval.attempt_state] ??
+      (approval.job_state === "dead_letter" ? "Отправка завершилась ошибкой" : "Задача ждёт отправки");
+  container.append(
+    element("p", status),
+    element("p", localTime.format(new Date(approval.scheduled_at))),
+    controlContent(approval.title, approval.text),
+  );
+  if (!route.current || approval.revoked_at) return;
+  const approvalPath = `${path}/approvals/${encodeURIComponent(approval.id)}`;
+  if (!approval.attempt_state) {
+    container.append(button("Отозвать согласование", async () => {
+      await api(approvalPath, "DELETE");
+      await reload();
+    }));
+  }
+  if (!availability.adapter_available) return;
+  if (approval.attempt_state === "accepted" && availability.editor_confirms) {
+    container.append(button("Подтвердить, что пост виден", async () => {
+      await api(`${approvalPath}/confirm`, "POST");
+      await reload();
+    }));
+  } else if (
+    !availability.editor_confirms && ["accepted", "unknown", "reserved"].includes(approval.attempt_state)
+    && !["queued", "running"].includes(approval.job_state)
+  ) {
+    container.append(button("Сверить результат", async () => {
+      await api(`${approvalPath}/reconcile`, "POST");
+      await reload();
+    }));
+  }
+}
+
+async function openControlRoute(host, routeId) {
+  const path = `/channels/control-routes/${encodeURIComponent(routeId)}`;
+  async function reload() {
+    const panel = await api(`${path}/panel`);
+    const { route, approval } = panel;
+    host.hidden = false;
+    host.replaceChildren(
+      element("h3", `Контрольный пост · ${languages[route.language]}`),
+      externalLink(route.destination_url),
+    );
+    if (!route.current) host.append(element("p", "Откройте актуальный маршрут площадки."));
+    else if (route.qualified_at) host.append(element("p", "Маршрут прошёл проверку."));
+    else if (!panel.adapter_available) host.append(element("p", "Адаптер пока недоступен."));
+    else if (!approval) controlPreview(host, path, route, reload);
+    if (approval) controlResult(host, path, route, approval, panel, reload);
+    host.append(button("Обновить маршрут", reload), button("Закрыть маршрут", () => {
+      host.replaceChildren();
+      host.hidden = true;
+    }));
+  }
+  await reload();
+  host.focus();
+}
+
 export async function mountPlatforms() {
   const add = document.querySelector("#add-platform");
   const catalog = await api("/channels/adapters");
@@ -153,7 +267,13 @@ export async function mountPlatforms() {
         chip(platform.enabled ? "Включена" : "Выключена", platform.enabled),
         chip(platform.adapter || "Нужен адаптер", Boolean(platform.adapter)),
       );
-      card.append(summary, platformForm(platform, catalog, refresh));
+      const control = element("section", undefined, {
+        className: "stack", hidden: true, tabIndex: -1,
+      });
+      card.append(
+        summary, platformForm(platform, catalog, refresh, (route) => openControlRoute(control, route)),
+        control,
+      );
       return card;
     }));
     if (!platforms.length) {

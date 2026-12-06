@@ -11,14 +11,20 @@ from aelev_media_engine.editorial.fact_check import (
     ManualFactCheckStatus,
     request_development_fact_check,
 )
-from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.review import (
     LanguageReviewState,
     ReviewSnapshot,
     decide_review,
     get_review,
 )
-from aelev_media_engine.editorial.review_models import CheckVerdict, ReviewDecision, ReviewStage
+from aelev_media_engine.editorial.review_models import (
+    CheckVerdict,
+    FactCheckReport,
+    ReviewDecision,
+    ReviewStage,
+)
+from aelev_media_engine.editorial.review_presentation import present_fact_check
 from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import AuthorizationError
@@ -39,7 +45,10 @@ class ReviewInput(BaseModel):
     )
     decision: ReviewDecision
     reason: str | None = Field(
-        default=None, description="Обязательно при отклонении и согласовании с предупреждением."
+        default=None,
+        description=(
+            "Обязательно при отклонении и согласовании с предупреждением и публикацией ссылок."
+        ),
     )
     include_fact_citations: StrictBool | None = Field(
         default=None,
@@ -66,14 +75,18 @@ class EvidenceView(BaseModel):
     sha256: str
 
 
-class FactCheckReportView(BaseModel):
+class FactCheckPresentationView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
     verdict: CheckVerdict
     findings: list[FindingView]
+
+
+class FactCheckReportView(FactCheckPresentationView):
+    id: UUID
     evidence: list[EvidenceView]
     created_at: datetime
+    presentation: FactCheckPresentationView = Field(description="Отчёт для редактора.")
 
 
 class LanguageReviewView(BaseModel):
@@ -111,6 +124,17 @@ class EditorialReviewView(BaseModel):
     decision: DecisionView | None = Field(description="Действующее решение по текстам выпуска.")
 
 
+def _report_view(draft: Draft, report: FactCheckReport) -> FactCheckReportView:
+    return FactCheckReportView(
+        id=report.id,
+        verdict=report.verdict,
+        findings=[FindingView.model_validate(finding) for finding in report.findings],
+        evidence=[EvidenceView.model_validate(item) for item in report.evidence],
+        created_at=report.created_at,
+        presentation=FactCheckPresentationView.model_validate(present_fact_check(draft, report)),
+    )
+
+
 def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
     languages = {}
     for language, item in snapshot.languages.items():
@@ -120,9 +144,7 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
             title=revision.title if revision is not None else None,
             text=revision.text if revision is not None else None,
             state=item.state,
-            report=(
-                FactCheckReportView.model_validate(item.report) if item.report is not None else None
-            ),
+            report=(_report_view(snapshot.draft, item.report) if item.report is not None else None),
         )
     return EditorialReviewView(
         draft_id=snapshot.draft.id,

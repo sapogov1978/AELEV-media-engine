@@ -1,8 +1,10 @@
 import asyncio
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, Literal, Protocol, runtime_checkable
+from unicodedata import normalize
 from uuid import UUID
 
 from pydantic import (
@@ -18,6 +20,7 @@ from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.editorial.citations import citation_end
+from aelev_media_engine.editorial.evidence_origin import is_origin_url
 from aelev_media_engine.editorial.fact_check_jobs import (
     FACT_CHECK_KIND,
     FactCheckJob,
@@ -55,6 +58,7 @@ from aelev_media_engine.jobs import Lease, lock_current_lease, utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError, https_url
 from aelev_media_engine.sources.editorial import get_editorial_source_for_model
+from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import WebURL
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -98,6 +102,7 @@ class FactCheckRequest(_ProviderData):
     schema_version: Literal[2] = 2
     prompt_version: Literal["v2"] = "v2"
     primary_report: PrimaryReport | None = Field(default=None, exclude=True, repr=False)
+    origin_urls: tuple[str, ...] = Field(default=(), exclude=True, repr=False)
 
 
 def _evidence_text(value: str) -> str:
@@ -112,6 +117,37 @@ class OfficialEvidence(_ProviderData):
         StringConstraints(strip_whitespace=True, min_length=1, max_length=8_000),
         AfterValidator(_evidence_text),
     ] = Field(repr=False)
+    canonical_url: Annotated[WebURL, AfterValidator(_official_url)] | None = None
+
+
+def _evidence_excerpt_key(excerpt: str) -> str:
+    return " ".join(re.findall(r"\w+", normalize("NFKC", excerpt).casefold()))
+
+
+def independent_evidence(
+    evidence: tuple[OfficialEvidence, ...], origin_urls: tuple[str, ...]
+) -> tuple[OfficialEvidence, ...]:
+    origin_documents = tuple(item for item in evidence if is_origin_url(item.url, origin_urls))
+    source_urls = origin_urls + tuple(
+        item.canonical_url for item in origin_documents if item.canonical_url is not None
+    )
+    origin_excerpts = {
+        key
+        for item in evidence
+        if any(
+            is_origin_url(url, source_urls)
+            for url in (item.url, item.canonical_url)
+            if url is not None
+        )
+        if (key := _evidence_excerpt_key(item.excerpt))
+    }
+    return tuple(
+        item
+        for item in evidence
+        if not is_origin_url(item.url, source_urls)
+        and (item.canonical_url is None or not is_origin_url(item.canonical_url, source_urls))
+        and _evidence_excerpt_key(item.excerpt) not in origin_excerpts
+    )
 
 
 class Finding(_ProviderData):
@@ -241,6 +277,7 @@ async def _input(
 
     source_revision_id, request_id, source_url, article_url = reference
     access = None
+    registered_url = None
     forwarded_article = None
     if source_revision_id is None:
         policy = await draft_forwarded_source_policy(
@@ -267,6 +304,9 @@ async def _input(
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
         policy = ((access.source.id, access.policy_version),)
+        registered_url = await session.scalar(
+            select(Source.url).where(Source.id == access.source.id)
+        )
 
     draft = await session.get(
         Draft, job.draft_id, with_for_update={"read": not lock}, populate_existing=True
@@ -300,9 +340,16 @@ async def _input(
     )
     if existing:
         return None
+    observed_url = access.source.url if access is not None else None
+    origin_urls = tuple(
+        dict.fromkeys(url for url in (source_url, article_url, observed_url, registered_url) if url)
+    )
     return _CheckInput(
         request=FactCheckRequest(
-            language=revision.language, title=revision.title, text=revision.text
+            language=revision.language,
+            title=revision.title,
+            text=revision.text,
+            origin_urls=origin_urls,
         ),
         source_policy=policy,
         expires_at=expires_at,
@@ -319,45 +366,56 @@ def _same_input(current: _CheckInput | None, expected: _CheckInput) -> bool:
 
 
 def _evidence_for_report(
-    result: FactCheckResult, evidence: tuple[OfficialEvidence, ...], *, text: str
+    result: FactCheckResult, evidence: tuple[OfficialEvidence, ...], request: FactCheckRequest
 ) -> tuple[CheckVerdict, list[FactCheckFinding], list[FactCheckEvidence]]:
-    by_url = {item.url: item for item in evidence}
+    retrieved_urls = {item.url for item in evidence}
     references = {url for finding in result.findings for url in finding.evidence_urls}
-    if not references <= by_url.keys():
+    if not references <= retrieved_urls:
         raise FactCheckProviderError("Проверка сослалась на отсутствующее доказательство")
 
+    origin_urls = request.origin_urls
+    if request.primary_report is not None:
+        origin_urls += (request.primary_report.url,)
+    corroboration = independent_evidence(evidence, origin_urls)
+    independent_urls = {item.url for item in corroboration}
     findings: list[FactCheckFinding] = []
     for finding in result.findings:
-        unsupported = finding.verdict is CheckVerdict.PASSED and not finding.evidence_urls
+        evidence_urls = list(
+            dict.fromkeys(url for url in finding.evidence_urls if url in independent_urls)
+        )
+        unsupported = not evidence_urls and finding.verdict is not CheckVerdict.WARNING
         item = FactCheckFinding(
             assertion=finding.assertion,
             verdict=CheckVerdict.WARNING if unsupported else finding.verdict,
-            note="Официальное доказательство отсутствует." if unsupported else finding.note,
-            evidence_urls=list(finding.evidence_urls),
+            note=(
+                "Проверка не нашла независимый официальный источник для этого утверждения."
+                if not evidence_urls and (unsupported or finding.evidence_urls)
+                else finding.note
+            ),
+            evidence_urls=evidence_urls,
         )
         excerpt = finding.citation_excerpt
         if (
             item["verdict"] is CheckVerdict.PASSED
             and excerpt is not None
-            and citation_end(text, excerpt) is not None
+            and citation_end(request.text, excerpt) is not None
         ):
             item["citation_excerpt"] = excerpt
         findings.append(item)
-    verdict = (
-        result.verdict
-        if findings or result.verdict != CheckVerdict.PASSED
-        else CheckVerdict.WARNING
-    )
     verdict = max(
-        [verdict, *(finding["verdict"] for finding in findings)], key=_VERDICT_PRIORITY.__getitem__
+        (finding["verdict"] for finding in findings),
+        key=_VERDICT_PRIORITY.__getitem__,
+        default=CheckVerdict.WARNING,
     )
+    if verdict is CheckVerdict.PASSED and result.verdict is not CheckVerdict.PASSED:
+        verdict = CheckVerdict.WARNING
     snapshots = [
         FactCheckEvidence(
             url=item.url,
             acquired_at=item.acquired_at.isoformat(),
             sha256=sha256(item.excerpt.encode()).hexdigest(),
         )
-        for item in evidence
+        for item in corroboration
         if item.url in references
     ]
     return verdict, findings, snapshots
@@ -445,7 +503,7 @@ def build_fact_check_handler(provider: FactCheckProvider) -> PreparedHandler:
             result = FactCheckResult.model_validate(raw)
             if result.language is not request.language:
                 raise FactCheckProviderError("Проверку вернули для другого языка")
-            verdict, findings, snapshots = _evidence_for_report(result, evidence, text=request.text)
+            verdict, findings, snapshots = _evidence_for_report(result, evidence, request)
         except (LostLease, RetryJob, FactCheckProviderError):
             raise
         except (ValidationError, UnicodeError):
