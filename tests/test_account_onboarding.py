@@ -73,39 +73,38 @@ async def test_email_invitation_retry_and_personal_profile(
             pass
 
     monkeypatch.setattr(smtplib, "SMTP", TestSMTP)
+    data = {
+        "login": "WorkspaceEditor",
+        "password": _AUTHOR_PASSWORD,
+        "email": "EDITOR@example.org",
+        "roles": ["editor"],
+    }
+    api = f"{_AUTH}/actors/invitations"
+    assert (await client.post(api, json=data)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    created = await client.post(
-        f"{_AUTH}/actors/invitations",
-        headers=csrf(client),
-        json={
-            "email": "EDITOR@example.org",
-            "roles": ["editor"],
-        },
-    )
+    created = await client.post(api, headers=csrf(client), json=data)
     assert created.status_code == 201, created.text
     assert created.json()["email_accepted"] is False
-    assert created.json()["actor"]["login"] == "editor"
+    assert created.json()["actor"]["login"] == "workspaceeditor"
+    assert created.json()["actor"]["password_pending"] is False
+    assert _AUTHOR_PASSWORD not in created.text
     actor_id = created.json()["actor"]["actor_id"]
     sent = await client.post(f"{_AUTH}/actors/{actor_id}/email-invitation", headers=csrf(client))
     assert sent.status_code == 200 and sent.json()["email_accepted"] is True
-    assert all("Редактор" in message for message in mail)
-    previous, current = (
-        parse_qs(urlsplit(message.splitlines()[-1]).fragment)["code"][0] for message in mail
-    )
-    assert previous != current and current not in sent.text
-    form = await client.get(f"{_AUTH}/password-setup")
-    assert "/manage/assets/password-setup.js" in form.text
-    setup = {"login": "editor", "password": _AUTHOR_PASSWORD, "setup_code": current}
-    rejected = await client.post(f"{_AUTH}/password-setup", json=setup | {"setup_code": previous})
-    assert rejected.status_code == 401
-    assert (await client.post(f"{_AUTH}/password-setup", data=setup)).status_code == 200
-    assert (await client.post(f"{_AUTH}/password-setup", json=setup)).status_code == 401
-    assert (
-        await client.post(f"{_AUTH}/actors/{actor_id}/email-invitation", headers=csrf(client))
-    ).status_code == 409
+    assert len(mail) == 2
+    for message in mail:
+        assert "Редактор" in message and "workspaceeditor" in message
+        assert "https://editor.test/manage/login" in message
+        assert _AUTHOR_PASSWORD not in message and "password-setup" not in message
 
-    await login(client, "editor", _AUTHOR_PASSWORD)
+    await login(client, "workspaceeditor", _AUTHOR_PASSWORD)
+    unauthorized = await client.post(
+        api,
+        headers=csrf(client),
+        json=data | {"login": "another-editor", "email": "other@example.org"},
+    )
+    assert unauthorized.status_code == 403 and len(mail) == 2
     page = await client.get("/manage/profile")
     assert page.status_code == 200 and "Личный кабинет" in page.text
     assert (await client.get(f"{_AUTH}/profile")).json()["email"] == "editor@example.org"
@@ -197,6 +196,8 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
         assert len(requests) == 1 and requests[0]["username"] == "newuser"
         assert "telegram_user_id" not in requests[0]
         payload = {
+            "login": "telegram-editor",
+            "password": _AUTHOR_PASSWORD,
             "telegram_username": "@NewUser",
             "roles": ["administrator"],
         }
@@ -206,13 +207,15 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
         assert assigned.status_code == 201, assigned.text
         assert assigned.json()["telegram_accepted"] is True
         assert assigned.json()["email_accepted"] is None
-        assert assigned.json()["actor"]["login"] == "newuser"
+        assert assigned.json()["actor"]["login"] == "telegram-editor"
         assert assigned.json()["actor"]["telegram_username"] == "newuser"
         assert assigned.json()["actor"]["telegram_user_id"] == _EDITOR
-        assert assigned.json()["actor"]["password_pending"] is True
+        assert assigned.json()["actor"]["password_pending"] is False
         assert (await browser.get(path)).json() == []
         assert len(notices) == 1 and notices[0][0] == _EDITOR
         assert "Назначенные роли: Администратор." in str(notices[0][1]["text"])
+        assert "telegram-editor" in str(notices[0][1]["text"])
+        assert _AUTHOR_PASSWORD not in str(notices[0][1]["text"])
         duplicate = await browser.post(
             f"{_AUTH}/actors/invitations",
             headers=csrf(browser),
@@ -220,6 +223,7 @@ async def test_telegram_access_request_binds_and_notifies_without_manual_id(
         )
         assert duplicate.status_code == 409
         assert len(notices) == 1
+        await login(browser, "telegram-editor", _AUTHOR_PASSWORD)
 
 
 async def test_both_contacts_and_first_telegram_invitation(
@@ -230,12 +234,21 @@ async def test_both_contacts_and_first_telegram_invitation(
     await create_owner(browser)
     await login(browser, "owner", _OWNER_PASSWORD)
     api = f"{_AUTH}/actors/invitations"
-    missing = await browser.post(api, headers=csrf(browser), json={"roles": ["editor"]})
-    assert missing.status_code == 422
+    payload = {
+        "login": "invited-editor",
+        "password": _AUTHOR_PASSWORD,
+        "email": "editor@example.org",
+        "telegram_username": "@MyEditor",
+        "roles": ["editor"],
+    }
+    for excluded in ({"login"}, {"password"}, {"email", "telegram_username"}):
+        invalid = {key: value for key, value in payload.items() if key not in excluded}
+        missing = await browser.post(api, headers=csrf(browser), json=invalid)
+        assert missing.status_code == 422
     assigned = await browser.post(
         api,
         headers=csrf(browser),
-        json={"email": "editor@example.org", "telegram_username": "@MyEditor", "roles": ["editor"]},
+        json=payload,
     )
     assert assigned.status_code == 201, assigned.text
     result = assigned.json()

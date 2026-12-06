@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
-from urllib.parse import urlencode
 
 from fastapi import HTTPException
 from pydantic import SecretStr
@@ -72,10 +71,7 @@ class InvitationMailer:
             password=SecretStr(password) if password else None,
         )
 
-    async def send(self, *, email: str, login: str, roles: Collection[Role], code: str) -> bool:
-        # The fragment stays in the browser. It is excluded from HTTP requests and access logs.
-        fragment = urlencode({"login": login, "code": code})
-        url = f"{self.origin}/api/v1/auth/password-setup#{fragment}"
+    async def send(self, *, email: str, login: str, roles: Collection[Role]) -> bool:
         role_names = ", ".join(ROLE_LABELS[role] for role in sorted(roles))
         message = EmailMessage()
         message["From"] = Address("AELEV Media Engine", addr_spec=self.sender)
@@ -84,10 +80,10 @@ class InvitationMailer:
         message["Date"] = formatdate()
         message["Message-ID"] = make_msgid(domain=self.sender.split("@", 1)[1])
         message.set_content(
-            f"Вас пригласили в веб-панель AELEV Media Engine.\n"
+            f"Администратор создал для вас учётную запись AELEV Media Engine.\n"
             f"Логин: {login}\n"
             f"Назначенные роли: {role_names}\n\n"
-            f"Установите пароль по ссылке. Она действует 24 часа.\n{url}",
+            f"Войдите с паролем от администратора.\n{self.origin}/manage/login",
             cte="quoted-printable",
         )
         try:

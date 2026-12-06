@@ -24,6 +24,12 @@
     <details class="card">
       <summary>Добавить пользователя</summary>
       <form class="stack" id="add-actor" method="post">
+        <div class="fields">
+          <label>Логин для веб-панели <input name="login" autocomplete="off" minlength="3"
+            maxlength="64" required></label>
+          <label>Пароль <input name="password" type="password" autocomplete="new-password"
+            minlength="12" maxlength="256" required></label>
+        </div>
         <p id="invitation-contacts">Укажите хотя бы один контакт.</p>
         <div class="fields">
           <label>Email <input name="email" type="email" autocomplete="off" maxlength="254"

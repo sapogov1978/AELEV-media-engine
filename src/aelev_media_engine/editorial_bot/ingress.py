@@ -233,7 +233,10 @@ async def _handle_private_update(
         if linked is None:
             return _reply(contact.user_id, status)
         menu = home(contact.user_id, partial(dialog_button, secret, linked.actor_id))
-        menu["text"] = f"{status}\n\nВыберите раздел или перешлите материал в этот чат."
+        menu["text"] = (
+            f"{status}\nЛогин веб-панели: {linked.login}.\n\n"
+            "Выберите раздел или перешлите материал в этот чат."
+        )
         return menu
     # Account mutations acquire their own lock before they validate the actor and target.
     account_update = forwarded is None and await _actor_management_update(

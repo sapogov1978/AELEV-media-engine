@@ -124,12 +124,15 @@ def _linked_message(roles: list[Role] | frozenset[Role]) -> str:
 
 
 async def notify_telegram_access(
-    token: SecretStr, user_id: int, roles: list[Role] | frozenset[Role]
+    token: SecretStr, user_id: int, roles: list[Role] | frozenset[Role], *, login: str
 ) -> bool:
     answer: dict[str, JsonValue] = {
         "method": "sendMessage",
         "chat_id": user_id,
-        "text": f"{_linked_message(roles)}\n\nНажмите /menu, чтобы открыть разделы редакции.",
+        "text": (
+            f"{_linked_message(roles)}\nЛогин веб-панели: {login}.\n\n"
+            "Нажмите /menu, чтобы открыть разделы редакции."
+        ),
     }
     try:
         await send_private_notice(token, user_id, answer)
@@ -311,7 +314,7 @@ def build_linking_router(
         response.headers["Cache-Control"] = "no-store"
         return {
             "accepted": await notify_telegram_access(
-                bot_token, actor.telegram_user_id, principal.roles
+                bot_token, actor.telegram_user_id, principal.roles, login=principal.login
             )
         }
 
