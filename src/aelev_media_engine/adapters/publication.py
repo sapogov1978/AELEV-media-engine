@@ -9,6 +9,8 @@ from uuid import UUID
 from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.adapters.account_fields import AnalyticsCapability as AnalyticsCapability
+from aelev_media_engine.adapters.account_fields import CredentialField as CredentialField
 from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.analytics.contracts import MetricsProvider
 from aelev_media_engine.publication.automatic_transport import (
@@ -21,14 +23,6 @@ from aelev_media_engine.publication.control_transport import (
     ControlObservation,
 )
 from aelev_media_engine.security.credentials import CredentialVault
-
-
-@dataclass(frozen=True, slots=True)
-class CredentialField:
-    name: str
-    label: str
-    required: bool = True
-    secret: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +41,7 @@ class PublicationAccountSetup:
     ]
     display_name: str | None = None
     matches_destination: Callable[[str], bool] | None = None
+    analytics: tuple[AnalyticsCapability, ...] = ()
 
 
 def account_setups() -> dict[str, PublicationAccountSetup]:

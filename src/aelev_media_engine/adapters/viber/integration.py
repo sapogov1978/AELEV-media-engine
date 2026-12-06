@@ -6,6 +6,7 @@ from pydantic import JsonValue, SecretStr, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.publication import (
+    AnalyticsCapability,
     CredentialField,
     PreparedAccount,
     PublicationAccountSetup,
@@ -66,6 +67,16 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     ),
     prepare=_prepare_account,
     matches_destination=_matches_destination,
+    analytics=(
+        AnalyticsCapability(
+            "Число подписчиков", "publication", "Если Viber возвращает счётчик канала."
+        ),
+        AnalyticsCapability(
+            "Просмотры, пересылки и переходы",
+            "unavailable",
+            "Эти показатели доступны администратору в приложении Viber.",
+        ),
+    ),
 )
 
 

@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import select
 from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_editorial_api import _author
 from test_editorial_fact_check import Checker
@@ -24,16 +25,19 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import automatic_worker, control_worker
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.models import Platform
+from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
+from aelev_media_engine.security.models import Credential
 
 _PACKAGE = """
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 
 from aelev_media_engine.adapters.publication import (
     AccountPublishers,
+    AnalyticsCapability,
     CredentialField,
     PreparedAccount,
     PublicationAccountSetup,
@@ -59,11 +63,27 @@ class Account:
 
 async def prepare(session, vault, actor_id, url, fields):
     key = await vault.store(session, scope(url), fields["token"], actor_id=actor_id)
-    return PreparedAccount(key, {"url": url})
+    options = {"url": url}
+    if "statistics_key" in fields:
+        access = CredentialScope.for_hashed_account(KEY, url, "read_metrics")
+        secret = SecretStr(
+            fields["statistics_account"].get_secret_value() + ":" +
+            fields["statistics_key"].get_secret_value()
+        )
+        ref = await vault.store(session, access, secret, actor_id=actor_id)
+        options["statistics_credential_id"] = str(ref)
+    return PreparedAccount(key, options)
 
 
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
-    key=KEY, fields=(CredentialField("token", "Токен"),), prepare=prepare,
+    key=KEY,
+    fields=(
+        CredentialField("token", "Токен"),
+        CredentialField("statistics_key", "Ключ статистики", purpose="analytics"),
+        CredentialField("statistics_account", "Аккаунт статистики", purpose="analytics"),
+    ),
+    analytics=(AnalyticsCapability("Охват", "separate"),),
+    prepare=prepare,
     matches_destination=lambda url: urlsplit(url).hostname == "registry.test",
 )
 
@@ -325,6 +345,7 @@ async def test_inbound_deduplicates_events_for_new_adapter_key(database_sessions
 @pytest.mark.postgres
 async def test_added_platform_dispatches_through_installed_adapter(
     migrated_schema: Settings,
+    database_sessions: Sessions,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -417,31 +438,55 @@ async def test_added_platform_dispatches_through_installed_adapter(
         ]
         assert adapter["display_name"] == key
         assert adapter["fields"][0]["name"] == "token"
+        assert [item["purpose"] for item in adapter["fields"]] == [
+            "publication",
+            "analytics",
+            "analytics",
+        ]
+        assert adapter["analytics"] == [{"label": "Охват", "access": "separate", "details": None}]
         assert (await client.get(requests)).json() == []
         await _tick(client)
         [detected] = (await client.get(channels)).json()
         assert detected["id"] == platform["id"]
         assert detected["adapter"] == key
         assert detected["version"] == platform["version"]
-        saved = await client.put(
-            f"{channels}/{platform['id']}",
-            headers=csrf(client),
-            json={
-                **payload,
-                "expected_version": platform["version"],
-                "credential_mode": "separate",
-                "destinations": [
-                    {**item, "credentials": {"token": "test-english-token"}}
-                    if item["language"] == "en"
-                    else {**item, "credentials": {"token": "test-shared-token"}}
-                    if item["language"] == "ru"
-                    else item
-                    for item in payload["destinations"]
-                ],
-            },
-        )
+        path = f"{channels}/{platform['id']}"
+        account_data = {
+            **payload,
+            "expected_version": platform["version"],
+            "credential_mode": "separate",
+            "destinations": [
+                {
+                    **item,
+                    "credentials": {
+                        "token": "test-english-token",
+                        "statistics_key": "test-statistics-token",
+                    },
+                }
+                if item["language"] == "en"
+                else {**item, "credentials": {"token": "test-shared-token"}}
+                if item["language"] == "ru"
+                else item
+                for item in payload["destinations"]
+            ],
+        }
+        incomplete = await client.put(path, headers=csrf(client), json=account_data)
+        assert incomplete.status_code == 422, incomplete.text
+        english = next(item for item in account_data["destinations"] if item["language"] == "en")
+        english["credentials"]["statistics_account"] = "metrics-account"
+        saved = await client.put(path, headers=csrf(client), json=account_data)
         assert saved.status_code == 200, saved.text
         assert "test-shared-token" not in saved.text and "test-english-token" not in saved.text
+        assert "test-statistics-token" not in saved.text and "metrics-account" not in saved.text
+        async with database_sessions() as session:
+            record = (
+                await session.scalars(
+                    select(Credential).where(Credential.operation == "read_metrics")
+                )
+            ).one()
+            access = CredentialScope.for_hashed_account(key, english["url"], "read_metrics")
+            secret = await CredentialVault.from_environment().resolve(session, record.id, access)
+            assert secret.get_secret_value() == "metrics-account:test-statistics-token"
         assert (await client.get(requests)).json() == []
         destinations = {
             item["language"]: item for item in saved.json()["destinations"] if item["enabled"]

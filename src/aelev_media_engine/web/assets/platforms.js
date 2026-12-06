@@ -3,25 +3,55 @@ import {
   submitButton,
 } from "./ui.js";
 
+const analyticsAccess = {
+  public: "Публичные данные. Отдельный доступ не нужен.",
+  publication: "Использует доступ к публикации.",
+  separate: "Нужен отдельный доступ для статистики.",
+  unavailable: "Адаптер пока не собирает эти данные.",
+};
+
+function adapterAnalytics(adapter) {
+  const panel = element("details", undefined, { className: "access" });
+  panel.append(element("summary", "Статистика адаптера"));
+  if (!adapter.analytics?.length) {
+    panel.append(element("p", "В адаптере нет описания статистики."));
+    return panel;
+  }
+  const entries = element("dl");
+  for (const item of adapter.analytics) {
+    const access = [analyticsAccess[item.access], item.details].filter(Boolean).join(" ");
+    entries.append(element("dt", item.label), element("dd", access));
+  }
+  panel.append(entries);
+  return panel;
+}
+
 function accessInputs(title, schema) {
   const panel = element("details", undefined, { className: "access" });
   panel.append(element("summary", title));
+  const analytics = element("fieldset");
+  analytics.append(element("legend", "Доступ для статистики"));
   const fields = new Map();
   for (const field of schema) {
     const input = element("input", undefined, {
       type: field.secret ? "password" : "text", autocomplete: "off",
     });
-    fields.set(field.name, { input, label: field.label, required: field.required });
-    panel.append(label(field.label, input));
+    fields.set(field.name, { input, label: field.label, required: field.required, purpose: field.purpose });
+    const group = field.purpose === "analytics" ? analytics : panel;
+    group.append(label(field.label, input));
   }
+  if (analytics.childElementCount > 1) panel.append(analytics);
   return { panel, fields };
 }
 
 function accessValues(fields) {
   const entered = [...fields.entries()].filter(([, field]) => field.input.value !== "");
   if (!entered.length) return undefined;
+  const configuringAnalytics = entered.some(([, field]) => field.purpose === "analytics");
   for (const field of fields.values()) {
-    if (field.required && !field.input.value) throw new Error(`Заполните поле «${field.label}».`);
+    if (field.required && !field.input.value && (field.purpose !== "analytics" || configuringAnalytics)) {
+      throw new Error(`Заполните поле «${field.label}».`);
+    }
   }
   return Object.fromEntries(entered.map(([name, field]) => [name, field.input.value]));
 }
@@ -58,6 +88,7 @@ function destinationFields(language, destination, openRoute) {
 function platformForm(platform, adapters, refresh, openRoute) {
   const node = form();
   const common = element("div");
+  const analytics = element("div");
   let commonFields = new Map();
   const name = element("input", undefined, {
     value: platform?.name ?? "", maxLength: 300, required: true,
@@ -94,7 +125,9 @@ function platformForm(platform, adapters, refresh, openRoute) {
   mode.append(modeNote);
 
   function initializeAccess() {
-    const schema = adapters.find((adapter) => adapter.key === select.value)?.fields ?? [];
+    const selected = adapters.find((adapter) => adapter.key === select.value);
+    const schema = selected?.fields ?? [];
+    analytics.replaceChildren(...(selected ? [adapterAnalytics(selected)] : []));
     common.replaceChildren();
     commonFields = new Map();
     for (const account of accounts) {
@@ -127,7 +160,7 @@ function platformForm(platform, adapters, refresh, openRoute) {
   destinations.append(...accounts.map((account) => account.group));
   const actions = element("div", undefined, { className: "actions" });
   actions.append(submitButton(platform ? "Сохранить площадку" : "Добавить"));
-  node.append(metadata, label("Площадка включена", enabled), mode, common, destinations, actions);
+  node.append(metadata, label("Площадка включена", enabled), analytics, mode, common, destinations, actions);
   bindForm(node, async () => {
     const payload = {
       name: name.value.trim(),
@@ -336,9 +369,11 @@ async function showAdapters() {
     area.replaceChildren(element("p", "Готовых адаптеров пока нет."));
     return;
   }
-  const list = element("ul");
-  list.append(...catalog.map((adapter) => element("li", adapter.display_name ?? adapter.key)));
-  area.replaceChildren(list);
+  area.replaceChildren(...catalog.map((adapter) => {
+    const card = element("article", undefined, { className: "adapter-request stack" });
+    card.append(element("h3", adapter.display_name ?? adapter.key), adapterAnalytics(adapter));
+    return card;
+  }));
 }
 
 export async function mountAdapterCatalog() {

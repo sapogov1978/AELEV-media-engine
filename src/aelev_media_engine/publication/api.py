@@ -179,7 +179,7 @@ def build_publication_router(
         async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (session, principal):
             return await platform_views(session, await list_platforms(session, principal))
 
-    @router.get("/channels/adapters", tags=["channels"], summary="Адаптеры и поля доступа")
+    @router.get("/channels/adapters", tags=["channels"], summary="Адаптеры, статистика и доступ")
     async def adapters(request: Request, bearer: BearerCredentials) -> list[PlatformAdapterView]:
         async with editor(request, bearer, Action.MANAGE_DESTINATIONS) as (_, principal):
             return list_platform_adapters(principal)

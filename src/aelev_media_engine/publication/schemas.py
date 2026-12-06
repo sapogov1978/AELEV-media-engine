@@ -17,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from aelev_media_engine.adapters.account_fields import AnalyticsCapability, CredentialPurpose
 from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
@@ -123,12 +124,14 @@ class AdapterFieldView(BaseModel):
     label: str
     required: bool
     secret: bool
+    purpose: CredentialPurpose = "publication"
 
 
 class PlatformAdapterView(BaseModel):
     key: str
     display_name: str
     fields: list[AdapterFieldView]
+    analytics: tuple[AnalyticsCapability, ...] = ()
 
 
 class PlatformView(BaseModel):

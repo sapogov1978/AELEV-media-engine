@@ -124,6 +124,7 @@ def list_platform_adapters(principal: Principal) -> list[PlatformAdapterView]:
             key=key,
             display_name=setup.display_name or key,
             fields=[AdapterFieldView.model_validate(field) for field in setup.fields],
+            analytics=setup.analytics,
         )
         for key, setup in sorted(_account_setups().items())
     ]
@@ -365,7 +366,14 @@ def _credential_updates(data: PlatformInput) -> dict[Language, AccountCredential
 
 def _validate_account_fields(setup: PublicationAccountSetup, fields: AccountCredentials) -> None:
     allowed = {field.name for field in setup.fields}
-    required = {field.name for field in setup.fields if field.required}
+    analytics_configured = any(
+        field.purpose == "analytics" and field.name in fields for field in setup.fields
+    )
+    required = {
+        field.name
+        for field in setup.fields
+        if field.required and (field.purpose == "publication" or analytics_configured)
+    }
     if (
         set(fields) - allowed
         or required - set(fields)

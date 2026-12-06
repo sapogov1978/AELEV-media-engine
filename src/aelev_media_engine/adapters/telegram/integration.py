@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.publication import (
     AccountPublishers,
+    AnalyticsCapability,
     CredentialField,
     PreparedAccount,
     PublicationAccountSetup,
@@ -54,6 +55,15 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     fields=(CredentialField("token", "Токен бота Telegram"),),
     prepare=_prepare_account,
     matches_destination=lambda url: canonical_telegram_channel_url(url) is not None,
+    analytics=(
+        AnalyticsCapability("Просмотры публичных постов", "public"),
+        AnalyticsCapability("Число подписчиков", "publication"),
+        AnalyticsCapability(
+            "Подробная статистика канала",
+            "unavailable",
+            "Telegram предоставляет эти данные администраторам через клиентский API.",
+        ),
+    ),
 )
 
 

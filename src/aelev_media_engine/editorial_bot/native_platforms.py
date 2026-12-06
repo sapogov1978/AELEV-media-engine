@@ -204,7 +204,12 @@ def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) ->
             ]
         )
     if platform.adapter:
-        rows.append([dialog.button("Режим доступа", "mpmode", platform.id)])
+        rows.append(
+            [
+                dialog.button("Режим доступа", "mpmode", platform.id),
+                dialog.button("Статистика адаптера", "mpstats", platform.id),
+            ]
+        )
         if platform.credential_mode == "shared":
             rows.append(
                 [
@@ -312,6 +317,36 @@ def _access_fields(dialog: _Dialog, platform: PlatformView) -> PlatformAdapterVi
     return next((item for item in _adapter_choices(dialog) if item.key == platform.adapter), None)
 
 
+_ANALYTICS_ACCESS = {
+    "public": "Публичные данные. Отдельный доступ не нужен.",
+    "publication": "Использует доступ к публикации.",
+    "separate": "Нужен отдельный доступ для статистики.",
+    "unavailable": "Адаптер пока не собирает эти данные.",
+}
+
+
+def _analytics_card(dialog: _Dialog, platform: PlatformView) -> TelegramAnswer:
+    adapter = _access_fields(dialog, platform)
+    lines = [f"{platform.name}\n\nСтатистика адаптера"]
+    if adapter and adapter.analytics:
+        for item in adapter.analytics:
+            lines.append(
+                " ".join(
+                    filter(
+                        None,
+                        (
+                            f"{item.label}.",
+                            _ANALYTICS_ACCESS[item.access],
+                            item.details,
+                        ),
+                    )
+                )
+            )
+    else:
+        lines.append("В адаптере нет описания статистики.")
+    return dialog.message("\n".join(lines), [dialog.button("К площадке", "mpcard", platform.id)])
+
+
 _ACCESS_MODES = ("shared", "separate")
 _ACCESS_LABELS = ("Один доступ для всех языков", "Отдельный доступ для каждого языка")
 
@@ -354,8 +389,15 @@ async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> Te
     )
     labels = []
     for field in fields.fields:
-        optional = " (необязательно, можно оставить строку пустой)" if not field.required else ""
-        labels.append(field.label + optional)
+        if field.purpose == "analytics":
+            labels.append(f"{field.label} (для статистики)")
+        else:
+            optional = (
+                " (необязательно, можно оставить строку пустой)" if not field.required else ""
+            )
+            labels.append(field.label + optional)
+    if any(field.purpose == "analytics" for field in fields.fields):
+        description += "\nЕсли статистика не нужна, оставьте её поля пустыми."
     text = description + "\n\n" + "\n".join(labels)
     return dialog.message(text, [dialog.button("Отмена", "mpcard", platform.id)])
 
@@ -392,7 +434,7 @@ async def _save_access(
     credentials: AccountCredentials = {}
     for number, field in enumerate(fields.fields):
         value = values[number].strip() if number < len(values) else ""
-        if field.required and not value:
+        if field.required and field.purpose == "publication" and not value:
             return dialog.message("Заполните все обязательные поля доступа.")
         if value:
             credentials[field.name] = SecretStr(value)
@@ -743,7 +785,7 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
         return _card(
             dialog, await _update(dialog, platform, adapter=adapter), "Настройки сохранены."
         )
-    navigation = operation in {"mpcard", "mpdest", "mpadapters", "mpmode"}
+    navigation = operation in {"mpcard", "mpdest", "mpadapters", "mpmode", "mpstats"}
     if not dialog.verifies(action, supplied, "navigation" if navigation else _version(platform)):
         return dialog.stale()
     await dialog.clear()
@@ -753,6 +795,8 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
         return _adapter_card(dialog, platform, action.position)
     if operation == "mpmode":
         return _access_mode_card(dialog, platform)
+    if operation == "mpstats":
+        return _analytics_card(dialog, platform)
     if operation == "mpsetmode" and 0 <= action.position < len(_ACCESS_MODES):
         changed = await _update(dialog, platform, credential_mode=_ACCESS_MODES[action.position])
         return _card(dialog, changed, "Режим доступа сохранён.")
