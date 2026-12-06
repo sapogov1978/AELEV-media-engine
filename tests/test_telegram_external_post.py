@@ -80,6 +80,11 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
                 data_post_id=str(message_id),
                 date=datetime.fromtimestamp(date, UTC).isoformat(),
                 permalink=url,
+                views=(
+                    '<div class="tgme_widget_message_info">'
+                    '<span class="tgme_widget_message_views">2</span>'
+                    "</div>"
+                ),
                 additional=(
                     f'<a class="tgme_widget_message_photo_wrap" href="{url}"></a>'
                     if has_photo
@@ -276,6 +281,24 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         assert send.args[1] == {"chat_id": chat_id, **payload}
         if with_photo:
             assert send.kwargs["photo"].content == photo
-        assert proof.await_count == 1
-        assert proof.await_args is not None
-        assert proof.await_args.args[1] == f"{_CHANNEL}/52?embed=1"
+        assert [call.args[1] for call in proof.await_args_list] == [f"{_CHANNEL}/52?embed=1"] * 2
+
+        history = await client.get("/api/v1/analytics/publications")
+        assert history.status_code == 200, history.text
+        [publication] = history.json()
+        assert publication["provider_post_id"] == "52"
+        snapshots = await client.get(
+            f"/api/v1/analytics/publications/{publication['attempt_id']}/snapshots"
+        )
+        assert snapshots.status_code == 200, snapshots.text
+        [snapshot] = snapshots.json()
+        assert snapshot["source"] == "telegram.public_post"
+        assert snapshot["metrics"]["views"]["value"] == 2
+        assert snapshot["metrics"]["reach"]["value"] is None
+        assert snapshot["metrics"]["clicks"]["value"] is None
+        report = await client.get("/api/v1/analytics/reports?group_by=platform")
+        assert report.status_code == 200, report.text
+        [group] = report.json()["groups"]
+        [total] = group["metrics"]["views"]["totals"]
+        assert total["value"] == 2 and total["deliveries"] == 1
+        assert group["ctr"] == []

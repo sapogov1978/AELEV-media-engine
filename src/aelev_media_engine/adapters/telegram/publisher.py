@@ -56,6 +56,22 @@ def telegram_public_channel_username(url: str) -> str:
     return canonical.rsplit("/", 1)[1]
 
 
+def telegram_publication_receipt(
+    attempt_id: UUID, provider_reference: str | None
+) -> tuple[int, datetime] | None:
+    prefix = f"telegram:v1:{attempt_id}:"
+    if provider_reference is None or not provider_reference.startswith(prefix):
+        return None
+    receipt = _RECEIPT.fullmatch(provider_reference.removeprefix(prefix))
+    if receipt is None:
+        return None
+    date = int(receipt[2])
+    message_id = _message_id(int(receipt[1]))
+    if message_id is None or not 0 < date <= _MAX_DATE:
+        return None
+    return message_id, datetime.fromtimestamp(date, UTC)
+
+
 def _chat_id(value: object) -> int | None:
     if type(value) is int and -(2**52) < value < 0:
         return value
@@ -304,17 +320,10 @@ class TelegramPublisher:
     async def lookup(
         self, request: TelegramRequest, provider_reference: str | None
     ) -> ControlObservation:
-        prefix = f"telegram:v1:{request.attempt_id}:"
-        if provider_reference is None or not provider_reference.startswith(prefix):
-            return _unknown(request)
-        receipt = _RECEIPT.fullmatch(provider_reference.removeprefix(prefix))
+        receipt = telegram_publication_receipt(request.attempt_id, provider_reference)
         if receipt is None:
             return _unknown(request)
-        date = int(receipt[2])
-        message_id = _message_id(int(receipt[1]))
-        if message_id is None or not 0 < date <= _MAX_DATE:
-            return _unknown(request)
-        instant = datetime.fromtimestamp(date, UTC)
+        message_id, instant = receipt
         return await self._verify(request, message_id, from_time=instant, to_time=instant)
 
     async def verify_publication_url(

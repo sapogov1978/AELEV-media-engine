@@ -1,6 +1,7 @@
 import { api, bindForm, button, element, externalLink, languages } from "./ui.js";
 
 const metricNames = {
+  views: "Просмотры",
   impressions: "Показы",
   reach: "Охват",
   reactions: "Реакции",
@@ -48,18 +49,36 @@ function table(headers, rows) {
   return box;
 }
 
+function metricSource(source, schemaVersion, basis) {
+  if (source.endsWith(".public_post")) return "Публичная страница поста";
+  return [source, basis, `v${schemaVersion}`].filter(Boolean).join(" · ");
+}
+
 function separateValues(totals, format) {
   if (totals.length === 0) return "Недоступно";
   const entries = element("div");
   for (const total of totals) {
     const item = element("div");
-    item.append(
-      format(total),
-      element("small", `${total.source} · ${total.basis} · v${total.schema_version}`),
-    );
+    const source = metricSource(total.source, total.schema_version, total.basis);
+    item.append(format(total), element("small", source));
     entries.append(item);
   }
   return entries;
+}
+
+function metricValue(value, basis) {
+  const count = integer.format(value);
+  return basis === "post_views_rounded" ? `≈${count}` : count;
+}
+
+function showMetrics(card, headers, measured, missing) {
+  if (measured.length) card.append(table(headers, measured));
+  else card.append(element("p", "Замеров по публикациям пока нет."));
+  if (missing.length) {
+    const details = element("details");
+    details.append(element("summary", "Показатели без данных"), table(headers, missing));
+    card.append(details);
+  }
 }
 
 function coverage(metric, deliveries) {
@@ -78,25 +97,33 @@ function reportGroup(group, dimension) {
   card.append(
     element("h2", dimension === "language" ? languages[group.label] ?? group.label : group.label),
     element("p", `Публикации: ${integer.format(group.publications)} · Выпуски: ${integer.format(group.deliveries)}`),
-    table(["Показатель", "Значение", "Доступно для выпусков"], Object.entries(metricNames)
-      .map(([name, label]) => {
-        const metric = group.metrics[name];
-        return [
-          label,
-          separateValues(metric.totals, (total) => (
-            `${integer.format(total.value)} · выпусков ${integer.format(total.deliveries)}`
-          )),
-          coverage(metric, group.deliveries),
-        ];
-      })),
   );
+  const measured = [];
+  const missing = [];
+  for (const [name, label] of Object.entries(metricNames)) {
+    const metric = group.metrics[name];
+    const rows = metric.available ? measured : missing;
+    rows.push([
+      label,
+      separateValues(metric.totals, (total) => (
+        `${metricValue(total.value, total.basis)} · выпусков ${integer.format(total.deliveries)}`
+      )),
+      coverage(metric, group.deliveries),
+    ]);
+  }
+  showMetrics(card, ["Показатель", "Значение", "Доступно для выпусков"], measured, missing);
   const formatRate = (rate) => (
     `${percent.format(rate.ratio)} · ${integer.format(rate.numerator)} / ${integer.format(rate.denominator)} показов`
   );
-  card.append(table(["Доля", "Значение"], [
-    ["Переходы (CTR)", separateValues(group.ctr, formatRate)],
-    ["Вовлечённость", separateValues(group.engagement, formatRate)],
-  ]));
+  const rates = [
+    ["Переходы (CTR)", group.ctr],
+    ["Вовлечённость", group.engagement],
+  ].filter(([, values]) => values.length);
+  if (rates.length) {
+    card.append(table(["Доля", "Значение"], rates.map(([label, values]) => [
+      label, separateValues(values, formatRate),
+    ])));
+  }
   return card;
 }
 
@@ -108,21 +135,19 @@ function measurement(snapshot) {
   const card = element("section", undefined, { className: "report-measurement" });
   const heading = element("h3");
   heading.append("Замер ", timeLabel(snapshot.measured_at));
-  const rows = Object.entries(metricNames).map(([name, label]) => {
+  const measured = [];
+  const missing = [];
+  for (const [name, label] of Object.entries(metricNames)) {
     const reading = snapshot.metrics[name];
-    const value = reading?.value;
-    return [
-      label,
-      value !== null && value !== undefined
-        ? integer.format(value)
-        : reasons[reading?.reason] ?? reasons.not_reported,
-    ];
-  });
-  card.append(
-    heading,
-    element("p", `Источник замера: ${snapshot.source} · v${snapshot.schema_version}`),
-    table(["Показатель", "Значение или причина пропуска"], rows),
-  );
+    if (reading?.value !== null && reading?.value !== undefined) {
+      measured.push([label, metricValue(reading.value, reading.basis)]);
+    } else {
+      missing.push([label, reasons[reading?.reason] ?? reasons.not_reported]);
+    }
+  }
+  const source = metricSource(snapshot.source, snapshot.schema_version);
+  card.append(heading, element("p", source));
+  showMetrics(card, ["Показатель", "Значение или причина пропуска"], measured, missing);
   return card;
 }
 

@@ -14,6 +14,7 @@ from aelev_media_engine.adapters.publication import (
     read_accounts,
 )
 from aelev_media_engine.adapters.telegram.address import canonical_telegram_channel_url
+from aelev_media_engine.adapters.telegram.metrics import TelegramPublicMetrics
 from aelev_media_engine.adapters.telegram.publisher import (
     TELEGRAM_ADAPTER_KEY,
     TelegramAccount,
@@ -61,7 +62,7 @@ def load_publication(
     image_storage: ImageStorage | None,
     *,
     stored_accounts: tuple[dict[str, JsonValue], ...] = (),
-) -> PublicationIntegration | None:
+) -> PublicationIntegration:
     channels = read_accounts(_CONFIGURATION, _CHANNELS)
     if (
         len({channel.username for channel in channels}) != len(channels)
@@ -70,8 +71,9 @@ def load_publication(
     ):
         raise ValueError("Каналы Telegram и ссылки на их секреты должны быть различными")
     channels = merge_stored_accounts(_CONFIGURATION, _CHANNELS, channels, stored_accounts)
+    metrics = TelegramPublicMetrics()
     if not channels:
-        return None
+        return PublicationIntegration(TELEGRAM_ADAPTER_KEY, metrics=metrics)
     vault = CredentialVault.from_environment()
     publishers = {
         str(channel.credential_id): TelegramPublisher(channel, vault, sessions, image_storage)
@@ -82,6 +84,7 @@ def load_publication(
         TELEGRAM_ADAPTER_KEY,
         control=adapters,
         automatic=adapters,
+        metrics=metrics,
         audience={
             (str(channel.credential_id), channel.channel_url): publishers[
                 str(channel.credential_id)
