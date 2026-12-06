@@ -164,6 +164,7 @@ class PublicationSchedule(Base):
     draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
     approval_id: Mapped[UUID] = mapped_column(ForeignKey("publication_approvals.id"))
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    requeued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ExternalRelease(Base):

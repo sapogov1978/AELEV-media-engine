@@ -9,10 +9,15 @@ from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
-from aelev_media_engine.editorial.service import DraftNotFound
+from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound
 from aelev_media_engine.job_models import JobState
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.approval import approve, get_preview, set_selection
+from aelev_media_engine.publication.approval import (
+    approve,
+    get_preview,
+    requeue_expired_post,
+    set_selection,
+)
 from aelev_media_engine.publication.automatic_operator import (
     AutomaticDeliveryEntry,
     automatic_attempt_adapters,
@@ -43,11 +48,13 @@ from aelev_media_engine.publication.control_worker import (
     enqueue_control_reconciliation,
 )
 from aelev_media_engine.publication.delivery import get_pause, set_pause
+from aelev_media_engine.publication.expired import ExpiredPost, list_expired_posts
 from aelev_media_engine.publication.external_quota import (
     UnknownEditorialTimezone,
     read_external_quota,
     set_external_quota,
 )
+from aelev_media_engine.publication.feed import PostFeed, read_post_feed
 from aelev_media_engine.publication.media_plan import InvalidPlanWindow, MediaPlan, read_media_plan
 from aelev_media_engine.publication.registry import (
     InvalidPlatformAccount,
@@ -117,6 +124,10 @@ class ReconcileAutomaticInput(Input):
     )
 
 
+class RequeuePostInput(Input):
+    approval_id: UUID
+
+
 def build_publication_router(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -148,8 +159,68 @@ def build_publication_router(
             raise HTTPException(503, str(error)) from None
         except (PlatformNotFound, DraftNotFound, ScheduleNotFound) as error:
             raise HTTPException(404, str(error)) from None
-        except PublicationConflict as error:
+        except (PublicationConflict, DraftConflict) as error:
             raise HTTPException(409, str(error)) from None
+
+    @router.get("/content/feed", tags=["content"], summary="Посмотреть ленту публикаций")
+    async def post_feed(
+        request: Request,
+        bearer: BearerCredentials,
+        platform_id: UUID | None = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        search: Annotated[str | None, Query(max_length=120)] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 30,
+        offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    ) -> PostFeed:
+        if from_date is not None and to_date is not None and from_date > to_date:
+            raise HTTPException(422, "Начальная дата позже конечной.")
+        async with editor(request, bearer, Action.VIEW_REPORTS) as (session, principal):
+            return await read_post_feed(
+                session,
+                principal,
+                platform_id=platform_id,
+                from_date=from_date,
+                to_date=to_date,
+                search=search.strip() if search else None,
+                limit=limit,
+                offset=offset,
+            )
+
+    @router.get("/content/expired", tags=["content"], summary="Посмотреть скисшие посты")
+    async def expired_posts(
+        request: Request,
+        bearer: BearerCredentials,
+        limit: Annotated[int, Query(ge=1, le=100)] = 30,
+        offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    ) -> list[ExpiredPost]:
+        async with editor(request, bearer, Action.VIEW_REPORTS) as (session, principal):
+            return await list_expired_posts(session, principal, limit=limit, offset=offset)
+
+    @router.post(
+        "/content/{draft_id:uuid}/requeue",
+        tags=["content"],
+        status_code=204,
+        summary="Вернуть скисший пост в очередь",
+    )
+    async def requeue_post(
+        draft_id: UUID,
+        data: RequeuePostInput,
+        request: Request,
+        bearer: BearerCredentials,
+    ) -> None:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            await requeue_expired_post(
+                session,
+                principal,
+                draft_id,
+                data.approval_id,
+                automatic_adapter_keys=automatic_adapter_keys,
+                automatic_adapters=automatic_adapters,
+            )
 
     @router.get("/content/media-plan", tags=["content"], summary="Медиаплан на 14 дней")
     async def media_plan(

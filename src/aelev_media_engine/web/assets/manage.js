@@ -5,7 +5,7 @@ import { mountSources } from "./sources.js";
 import { mountAdapterCatalog, mountPlatforms } from "./platforms.js";
 import { mountReports } from "./reports.js";
 import { mountTags } from "./tags.js";
-import { mountEditorial } from "./editorial.js";
+import { mountEditorial, mountSourceIntake } from "./editorial.js";
 import { mountDistribution } from "./distribution.js";
 import { mountOverview } from "./overview.js";
 
@@ -39,7 +39,10 @@ const pages = {
   users: mountUsers,
   profile: mountProfile,
   "internal-sources": () => mountSources("internal"),
-  "external-sources": () => mountSources("external"),
+  "external-sources": () => {
+    mountSourceIntake();
+    return mountSources("external");
+  },
   platforms: mountPlatforms,
   "adapter-requests": mountAdapterCatalog,
   tags: mountTags,

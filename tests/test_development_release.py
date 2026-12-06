@@ -122,6 +122,73 @@ async def _schedule_news(
     return base + "/automatic"
 
 
+async def test_post_columns_filter_sources_and_move_release_approvals(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+) -> None:
+    client, _ = development_publication
+    editor = await editor_principal(client, database_sessions)
+    content = "/api/v1/content"
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 0)
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=1, name="board-news"),),
+            ),
+        )
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    development = await _draft_news(client, batch.records[0].revision_id)
+    outward = await client.post(
+        content + "/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "material_language": "en",
+            "text": "Редактор проверил внешний материал.",
+            "url": "https://original.test/research",
+            "published_at": (utc_now() - timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert outward.status_code == 201, outward.text
+    external = outward.json()["id"]
+    own = await client.post(content, headers=csrf(client), json={"language": "ru", "text": _EFFECT})
+    assert own.status_code == 201, own.text
+
+    async def listing(group: str, approved: bool) -> list[str]:
+        response = await client.get(
+            content,
+            params={"source_group": group, "release_approved": approved, "limit": 1},
+        )
+        assert response.status_code == 200, response.text
+        return [item["id"] for item in response.json()]
+
+    assert await listing("internal", False) == [development]
+    assert await listing("external", False) == [external]
+    assert await listing("external", True) == []
+
+    await _approve_texts(client, database_sessions, external)
+    assert await listing("external", False) == [external]
+    preview = await client.get(f"/api/v1/approvals/{external}")
+    assert preview.status_code == 200, preview.text
+    approved = await _confirm(client, external, preview.json()["preview_token"])
+    assert await listing("external", False) == []
+    assert await listing("external", True) == [external]
+    schedule = await client.get(f"/api/v1/distribution/{external}/schedule")
+    assert schedule.status_code == 200 and schedule.json()["approval_id"] == approved["id"]
+
+    current = await client.get(f"{content}/{external}")
+    edited = await client.patch(
+        f"{content}/{external}",
+        headers=csrf(client),
+        json={"version": current.json()["version"], "language": "ru", "text": "Новый комментарий."},
+    )
+    assert edited.status_code == 200, edited.text
+    assert await listing("external", False) == [external]
+    assert await listing("external", True) == []
+
+
 async def test_news_releases_from_one_repository_before_an_older_source_finishes(
     development_publication: tuple[AsyncClient, PublicationFixturePublisher],
     database_sessions: Sessions,

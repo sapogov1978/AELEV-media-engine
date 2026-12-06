@@ -170,7 +170,9 @@ async def admit_automatic_delivery(
 
     try:
         if origin.kind is MaterialKind.EXTERNAL:
-            expires_at = external_expires_at(draft.kind, draft.published_at)
+            expires_at = external_expires_at(
+                draft.kind, draft.published_at, requeued_at=schedule.requeued_at
+            )
             if expires_at is None or draft.published_at is None:
                 raise PublicationConflict("Укажите дату исходного материала перед выпуском")
             await reserve_external_release(

@@ -4,12 +4,15 @@ from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
+    ColumnElement,
     DateTime,
     ForeignKey,
     Index,
     LargeBinary,
     String,
     UniqueConstraint,
+    func,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -116,3 +119,27 @@ class AutomaticDeliveryObservation(Base):
     state: Mapped[ControlState] = mapped_column(String(10))
     provider_reference: Mapped[str | None] = mapped_column(String(512))
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+def automatic_publication_time(
+    *, prefer_provider_time: bool = False
+) -> ColumnElement[datetime | None]:
+    observed_at = func.min(AutomaticDeliveryObservation.observed_at)
+    timestamp = (
+        func.coalesce(func.min(AutomaticDeliveryObservation.published_at), observed_at)
+        if prefer_provider_time
+        else observed_at
+    )
+    return (
+        select(timestamp)
+        .where(
+            AutomaticDeliveryObservation.attempt_id == AutomaticDeliveryAttempt.id,
+            AutomaticDeliveryObservation.send_number == AutomaticDeliveryAttempt.send_number,
+            AutomaticDeliveryObservation.state == "published",
+            AutomaticDeliveryObservation.provider_reference
+            == AutomaticDeliveryAttempt.provider_reference,
+        )
+        .correlate(AutomaticDeliveryAttempt)
+        .scalar_subquery()
+    )

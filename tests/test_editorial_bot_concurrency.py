@@ -43,17 +43,21 @@ async def test_two_editors_can_approve_the_same_draft_concurrently(
 
     chat = EditorChat(client)
     confirmations = []
-    for user in editors:
-        drafts = await chat.type("/drafts", user=user)
-        label = next(
-            button["text"]
-            for row in drafts["reply_markup"]["inline_keyboard"]
-            for button in row
-            if button["text"].startswith(title)
-        )
-        card = await chat.press(drafts, label, user=user)
+    for index, user in enumerate(editors):
+        listing = await chat.type("/drafts", user=user)
+        label = listing["reply_markup"]["inline_keyboard"][0][0]["text"]
+        assert label.startswith(title)
+        card = await chat.press(listing, label, user=user)
         preview = await chat.press(card, "Подготовить выпуск", user=user)
         confirmations.append(chat.button_event(preview, "Согласовать выпуск", user=user))
+        if index == 0:
+            second = editors[1]
+            busy_list = await chat.type("/drafts", user=second)
+            assert "В работе у editor-1" in busy_list["text"]
+            second_label = busy_list["reply_markup"]["inline_keyboard"][0][0]["text"]
+            busy = await chat.press(busy_list, second_label, user=second)
+            assert "Черновик в работе у editor-1" in busy["text"]
+        await chat.press(preview, "Завершить обзор", user=user)
 
     barrier = asyncio.Barrier(2)
 
@@ -65,7 +69,7 @@ async def test_two_editors_can_approve_the_same_draft_concurrently(
         await barrier.wait()
         return result
 
-    # Оба предварительных чтения завершаются до запроса блокировки согласования.
+    # После завершения обзоров кнопки всё ещё могут прийти одновременно.
     monkeypatch.setattr(commands, "get_preview", simultaneous_preview)
     async with asyncio.timeout(10):
         answers = await asyncio.gather(*(chat.deliver(event) for event in confirmations))
@@ -114,6 +118,7 @@ async def test_concurrent_platform_toggles_preserve_the_first_choice(
         preview = await chat.press(card, "Подготовить выпуск", user=user)
         platforms = await chat.press(preview, "Выбрать площадки", user=user)
         toggles.append(chat.button_event(platforms, platform, user=user))
+        await chat.press(preview, "Завершить обзор", user=user)
 
     barrier = asyncio.Barrier(2)
 

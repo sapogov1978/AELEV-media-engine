@@ -92,6 +92,12 @@
         <div><button type="submit" class="primary">{{ "Проверить" if external else "Добавить" }}</button></div>
       </form>
     </details>
+    {% if external %}
+    <details class="card" id="source-materials">
+      <summary>Отбор материалов</summary>
+      <div class="source-materials-list stack" aria-live="polite"></div>
+    </details>
+    {% endif %}
     {% elif page == "platforms" %}
     <details class="card" id="add-platform">
       <summary>Добавить площадку</summary>

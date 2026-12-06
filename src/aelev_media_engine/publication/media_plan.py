@@ -425,7 +425,9 @@ async def _entries(
             scheduled_at=_instant(schedule.scheduled_at),
             source_revision_id=draft.source_revision_id,
             source_published_at=_instant(draft.published_at),
-            expires_at=external_expires_at(draft.kind, draft.published_at),
+            expires_at=external_expires_at(
+                draft.kind, draft.published_at, requeued_at=schedule.requeued_at
+            ),
             blocker=blocker,
             destinations=targets,
         )

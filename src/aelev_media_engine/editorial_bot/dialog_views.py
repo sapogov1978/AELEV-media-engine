@@ -15,6 +15,7 @@ from aelev_media_engine.editorial.queues import (
     read_development_queue,
     read_external_queue,
 )
+from aelev_media_engine.editorial.review_presence import list_review_presence
 from aelev_media_engine.editorial.service import (
     current_original_titles,
     external_expires_at,
@@ -201,10 +202,19 @@ async def drafts(
     zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
     rows: ButtonRows = []
     lines = []
+    presence = {
+        item.draft_id: item
+        for item in await list_review_presence(
+            session, principal, [draft.id for draft, _ in items[:_PAGE_SIZE]]
+        )
+    }
     operation = "release" if for_release else "draft"
     for draft, title in items[:_PAGE_SIZE]:
         label = _short(title or "Без заголовка")
         lines.append(f"{label}\n{MATERIAL_LABELS[draft.kind]} · {LANGUAGE_LABELS[draft.language]}")
+        if (review := presence.get(draft.id)) is not None:
+            status = "Вы взяли в работу" if review.mine else f"В работе у {review.editor}"
+            lines[-1] += f"\n🟠 {status}"
         rows.append([button(f"{label} · {_stamp(draft.created_at, zone)}", operation, draft.id, 0)])
     if for_release:
         title, navigation = "Согласование выпуска", "approvals"

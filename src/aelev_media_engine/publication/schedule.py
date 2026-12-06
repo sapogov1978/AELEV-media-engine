@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
-from aelev_media_engine.editorial.service import external_expires_at
+from aelev_media_engine.editorial.service import ensure_draft_review_available, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_models import (
@@ -153,7 +153,9 @@ async def _schedule_view(
         approval_id=schedule.approval_id,
         approval_current=current,
         scheduled_at=_scheduled_at(schedule),
-        expires_at=external_expires_at(draft.kind, draft.published_at),
+        expires_at=external_expires_at(
+            draft.kind, draft.published_at, requeued_at=schedule.requeued_at
+        ),
         destinations=[
             _destination(recorded_target, attempt)
             for attempt in attempts.values()
@@ -207,6 +209,7 @@ async def set_schedule(
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
     )
+    await ensure_draft_review_available(session, principal, draft.id)
     if not _matches(preview, data.approval_id):
         raise PublicationConflict("Выберите действующее согласование поста")
     at = as_utc(data.scheduled_at) if data.scheduled_at is not None else None

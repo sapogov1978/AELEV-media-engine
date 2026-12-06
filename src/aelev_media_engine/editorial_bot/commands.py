@@ -38,6 +38,7 @@ from aelev_media_engine.editorial.review import (
     get_review,
 )
 from aelev_media_engine.editorial.review_models import ReviewDecision, ReviewStage
+from aelev_media_engine.editorial.review_presence import end_review_session, start_review_session
 from aelev_media_engine.editorial.service import (
     DraftConflict,
     DraftNotFound,
@@ -116,7 +117,14 @@ from aelev_media_engine.publication.schemas import (
     ScheduleInput,
     SelectionInput,
 )
-from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
+from aelev_media_engine.security.access import (
+    Action,
+    AuthorizationError,
+    Principal,
+    Resource,
+    authorize,
+    permits,
+)
 from aelev_media_engine.sources.editorial import (
     decide_external_candidate,
     get_editorial_source,
@@ -343,6 +351,29 @@ class _Dialog:
             **self.adapters,
         )
 
+    async def start_review(self, draft_id: UUID) -> TelegramAnswer | None:
+        draft = await get_draft(self.session, self.principal, draft_id, lock=False)
+        if not (
+            permits(self.principal, Action.EDIT_CONTENT, Resource(draft.owner_id))
+            or permits(self.principal, Action.APPROVE_PUBLICATION)
+        ):
+            return None
+        result = await start_review_session(
+            self.session, self.principal, draft_id, self.principal.actor_id
+        )
+        if result.acquired:
+            return None
+        status = (
+            "Вы открыли черновик в веб-панели."
+            if result.presence.mine
+            else f"Черновик в работе у {result.presence.editor}."
+        )
+        return self.message(
+            status,
+            [self.button("Проверить снова", "draft", draft_id)],
+            [self.button("К черновикам", "drafts")],
+        )
+
     async def draft_card(self, draft_id: UUID, notice: str | None = None) -> TelegramAnswer:
         snapshot = await get_review(self.session, self.principal, draft_id)
         draft = snapshot.draft
@@ -371,7 +402,7 @@ class _Dialog:
         elif draft.kind == MaterialKind.DEVELOPMENT:
             rows[1].append(self.button("Проверить факты", "proof", draft_id))
         rows.extend(report_controls(self, snapshot))
-        rows.append([self.button("К черновикам", "drafts")])
+        rows.append([self.button("Завершить обзор", "endreview", draft_id)])
         heading = f"{title or 'Черновик без заголовка'}\n{kind}\n\n{statuses}"
         return self.message(f"{notice}\n\n{heading}" if notice else heading, *rows)
 
@@ -415,11 +446,13 @@ class _Dialog:
         snapshot: ReviewSnapshot | None = None,
     ) -> TelegramAnswer:
         if snapshot is None:
-            snapshot = await get_review(self.session, self.principal, draft_id)
+            snapshot = await get_review(self.session, self.principal, draft_id, lock=action is None)
         version = snapshot.review_token
         page = action.position if action else 0
         if action and not self.verifies(action, supplied, version):
             return self.stale(draft_id)
+        if action and (busy := await self.start_review(draft_id)) is not None:
+            return busy
         original = snapshot.stage == ReviewStage.ORIGINAL
         external = snapshot.draft.kind is MaterialKind.EXTERNAL
         stopped = await self.stopped_preparation(snapshot) if external else {}
@@ -469,6 +502,7 @@ class _Dialog:
                     self.button("Теги", "tags", draft_id),
                 ]
             )
+        tools.append([self.button("Завершить обзор", "endreview", draft_id)])
         return self.pages(
             draft_id,
             heading,
@@ -572,8 +606,9 @@ class _Dialog:
         supplied: str = "",
         scheduled: datetime | None = None,
         state: EditorialBotInput | None = None,
+        review_locked: bool = False,
     ) -> TelegramAnswer:
-        preview = await self.preview(draft_id)
+        preview = await self.preview(draft_id, for_display=not review_locked)
         review = await get_review(self.session, self.principal, draft_id)
         version = preview.preview_token
         if state is not None:
@@ -653,7 +688,11 @@ class _Dialog:
             operation="pvts" if state else "preview",
             version=version,
             actions=actions,
-            tools=[tools, *report_controls(self, review)],
+            tools=[
+                tools,
+                *report_controls(self, review),
+                [self.button("Завершить обзор", "endreview", draft_id)],
+            ],
         )
 
     async def telegram_preview(
@@ -1204,8 +1243,17 @@ class _Dialog:
             )
         if target is None:
             return self.stale()
-        if name == "draft":
-            return await self.draft_card(target)
+        if name == "endreview":
+            await end_review_session(self.session, self.principal, target, self.principal.actor_id)
+            return self.message("Обзор завершён.", [self.button("К черновикам", "drafts")])
+        if name in {"draft", "reviews", "release"}:
+            if (busy := await self.start_review(target)) is not None:
+                return busy
+            if name == "draft":
+                return await self.draft_card(target)
+            if name == "reviews":
+                return await self.review_card(target)
+            return await self.publication_card(target, review_locked=True)
         if name in {"candidate", "forward"}:
             return await self.source_card(target, forwarded=name == "forward")
         if name in {"take", "skip"}:
@@ -1228,10 +1276,6 @@ class _Dialog:
             return await self.composition.start("forward", target)
         if name == "comments":
             return await self.composition.start("external", target)
-        if name == "reviews":
-            return await self.review_card(target)
-        if name == "release":
-            return await self.publication_card(target)
         if name == "render":
             return await self.telegram_preview(target)
         if name == "targets":
@@ -1433,6 +1477,7 @@ class _Dialog:
             scheduled_at=scheduled,
             **self.adapters,
         )
+        await end_review_session(self.session, self.principal, target, self.principal.actor_id)
         await self.clear()
         notice = _BLOCKERS.get(preview.blocker, "") if preview.blocker else ""
         return await self.draft_card(target, "Пост в очереди." + (" " + notice if notice else ""))

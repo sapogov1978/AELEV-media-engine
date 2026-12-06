@@ -237,12 +237,29 @@ async def accept_telegram_link(
 
 
 async def list_forwarded_posts(
-    session: AsyncSession, principal: Principal, *, limit: int = 20, offset: int = 0
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    without_draft: bool = False,
 ) -> list[ForwardedPost]:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
+    statement = select(ForwardedPost)
+    if without_draft:
+        has_draft = (
+            select(Draft.id)
+            .where(
+                Draft.request_id == ForwardedPost.id,
+                Draft.source_url == ForwardedPost.url,
+                Draft.kind == MaterialKind.EXTERNAL,
+            )
+            .correlate(ForwardedPost)
+            .exists()
+        )
+        statement = statement.where(~has_draft)
     posts = await session.scalars(
-        select(ForwardedPost)
-        .order_by(ForwardedPost.received_at.desc(), ForwardedPost.id.desc())
+        statement.order_by(ForwardedPost.received_at.desc(), ForwardedPost.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -392,11 +409,16 @@ def build_intake_router(
         bearer: BearerCredentials,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+        without_draft: Annotated[
+            bool, Query(description="Показать пересылки без черновика.")
+        ] = False,
     ) -> list[ForwardedPostView]:
         from aelev_media_engine.editorial_bot.forward_preparation import read_forward_preparations
 
         async with editor(request, bearer) as (session, principal):
-            posts = await list_forwarded_posts(session, principal, limit=limit, offset=offset)
+            posts = await list_forwarded_posts(
+                session, principal, limit=limit, offset=offset, without_draft=without_draft
+            )
             now = as_utc(clock())
             states = await read_forward_preparations(session, posts)
             drafts = await session.execute(

@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Literal, Protocol, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, model_validator
 
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.schemas import AccountURL
@@ -31,6 +31,7 @@ class ControlObservation(BaseModel):
         None
     )
     provider_post_id: Annotated[str, StringConstraints(min_length=1, max_length=128)] | None = None
+    published_at: AwareDatetime | None = None
 
     @model_validator(mode="after")
     def published_has_reference(self) -> Self:
@@ -38,6 +39,8 @@ class ControlObservation(BaseModel):
             raise ValueError("Для опубликованного контрольного поста нужен внешний идентификатор")
         if self.provider_post_id is not None and self.state != "published":
             raise ValueError("ID поста подтверждается после сверки публикации")
+        if self.published_at is not None and self.state != "published":
+            raise ValueError("Время публикации подтверждается после сверки поста")
         return self
 
 

@@ -128,6 +128,17 @@ class Draft(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class DraftReviewSession(Base):
+    __tablename__ = "editorial_draft_review_sessions"
+
+    draft_id: Mapped[UUID] = mapped_column(
+        ForeignKey("editorial_drafts.id", ondelete="CASCADE"), primary_key=True
+    )
+    actor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    workspace_id: Mapped[UUID]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class DraftRevision(Base):
     __tablename__ = "editorial_draft_revisions"
     __table_args__ = (

@@ -25,11 +25,11 @@ from aelev_media_engine.editorial.service import (
     _SOURCE_URL,
     DraftConflict,
     DraftNotFound,
-    _authorized_draft,
     _checked_text,
     check_external_freshness,
     current_revisions,
     get_draft,
+    get_draft_for_change,
 )
 from aelev_media_engine.editorial.translation_jobs import enqueue_translations
 from aelev_media_engine.jobs import utc_now
@@ -404,7 +404,7 @@ async def decide_review(
 ) -> ReviewSnapshot:
     """Зафиксировать внутреннее решение редактора по показанным текстам и отчётам."""
     authorize(principal, Action.APPROVE_PUBLICATION)
-    draft = await _authorized_draft(session, principal, draft_id, Action.APPROVE_PUBLICATION)
+    draft = await get_draft_for_change(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     if type(expected_version) is not int or draft.version != expected_version:
         raise DraftConflict("Черновик изменился. Повторно откройте редакторское ревью.")
     latest = await _latest_decisions(session, draft.id)

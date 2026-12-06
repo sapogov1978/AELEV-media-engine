@@ -1,19 +1,142 @@
+import asyncio
 import re
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from test_publication_targets import Sessions, _approve_texts
 from test_security_api import _AUTHOR_PASSWORD, _OWNER_PASSWORD, create_owner, csrf, login
 from test_security_api import client as client
 from test_security_api import web_app as web_app
 
 from aelev_media_engine import web
+from aelev_media_engine.editorial.models import DraftReviewSession
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.sessions import CSRF_COOKIE, SESSION_COOKIE, SESSION_LIFETIME
 
 pytestmark = pytest.mark.postgres
+
+
+async def test_draft_review_session_protects_against_concurrent_changes(
+    client: AsyncClient, web_app: FastAPI, database_sessions: Sessions
+) -> None:
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    for name, role in [("second-editor", "editor"), ("other-author", "author")]:
+        response = await client.post(
+            "/api/v1/auth/actors",
+            headers=csrf(client),
+            json={"login": name, "password": _AUTHOR_PASSWORD, "roles": [role]},
+        )
+        assert response.status_code == 201, response.text
+    original = {"language": "ru", "title": "Исследование рынка", "text": "Текст до обзора."}
+    response = await client.post("/api/v1/content", headers=csrf(client), json=original)
+    assert response.status_code == 201, response.text
+    draft_id = response.json()["id"]
+    draft_path = f"/api/v1/content/{draft_id}"
+    path = f"{draft_path}/review-session"
+    presence_path = f"/api/v1/content/review-sessions?draft_id={draft_id}"
+    review = (await client.get(f"{draft_path}/review")).json()
+    preview = (await client.get(f"/api/v1/approvals/{draft_id}")).json()
+    headers = csrf(client)
+    owner_workspace, second_workspace = str(uuid4()), str(uuid4())
+    async with AsyncClient(
+        transport=ASGITransport(app=web_app),
+        base_url="https://editor.test",
+    ) as second:
+        await login(second, "second-editor", _AUTHOR_PASSWORD)
+        second_headers = csrf(second)
+        owner, challenger = await asyncio.gather(
+            client.put(path, headers=headers, json={"workspace_id": owner_workspace}),
+            second.put(path, headers=second_headers, json={"workspace_id": second_workspace}),
+        )
+        assert owner.status_code == challenger.status_code == 200
+        first_won = owner.json()["acquired"]
+        assert challenger.json()["acquired"] is not first_won
+        winner, loser = (client, second) if first_won else (second, client)
+        winner_workspace = owner_workspace if first_won else second_workspace
+        loser_workspace = second_workspace if first_won else owner_workspace
+        reviewer = "owner" if first_won else "second-editor"
+        [presence] = (await loser.get(presence_path)).json()
+        assert presence["editor"] == reviewer and not presence["mine"]
+        assert (await loser.get(draft_path)).status_code == 200
+        assert (
+            await winner.put(
+                path,
+                headers=csrf(winner),
+                json={"workspace_id": str(uuid4())},
+            )
+        ).json()["acquired"] is False
+        for method, url, payload in [
+            ("PATCH", draft_path, {**original, "text": "Чужая правка", "version": 1}),
+            (
+                "POST",
+                f"{draft_path}/review",
+                {
+                    "expected_version": 1,
+                    "expected_review_token": review["review_token"],
+                    "decision": "rejected",
+                    "reason": "Отклоняю.",
+                },
+            ),
+            (
+                "POST",
+                f"/api/v1/approvals/{draft_id}",
+                {
+                    "expected_preview_token": preview["preview_token"],
+                },
+            ),
+        ]:
+            result = await loser.request(method, url, headers=csrf(loser), json=payload)
+            assert result.status_code == 409 and reviewer in result.json()["detail"], result.text
+        assert (await loser.get(f"{draft_path}/review")).json()["version"] == review["version"]
+        assert (
+            await loser.delete(
+                path,
+                params={"workspace_id": winner_workspace},
+                headers=csrf(loser),
+            )
+        ).status_code == 204
+        assert (await loser.get(presence_path)).json()
+        assert (
+            await winner.delete(
+                path,
+                params={"workspace_id": winner_workspace},
+                headers=csrf(winner),
+            )
+        ).status_code == 204
+        assert not (await loser.get(presence_path)).json()
+        assert (
+            await loser.put(
+                path,
+                headers=csrf(loser),
+                json={"workspace_id": loser_workspace},
+            )
+        ).json()["acquired"]
+        async with database_sessions.begin() as session:
+            active = await session.get_one(DraftReviewSession, UUID(draft_id))
+            active.expires_at = utc_now() - timedelta(seconds=1)
+        assert (
+            await winner.put(
+                path,
+                headers=csrf(winner),
+                json={"workspace_id": winner_workspace},
+            )
+        ).json()["acquired"]
+        updated = await winner.patch(
+            draft_path,
+            headers=csrf(winner),
+            json={**original, "version": 1},
+        )
+        assert updated.status_code == 200, updated.text
+
+    await login(client, "other-author", _AUTHOR_PASSWORD)
+    assert not (await client.get(presence_path)).json()
+    assert (
+        await client.put(path, headers=csrf(client), json={"workspace_id": str(uuid4())})
+    ).status_code == 403
 
 
 async def test_panel_uses_browser_session_and_private_pages(

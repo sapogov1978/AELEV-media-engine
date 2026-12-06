@@ -1,8 +1,8 @@
 import json
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from hashlib import sha256
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
@@ -16,6 +16,7 @@ from aelev_media_engine.editorial.material_policy import material_audiences, rel
 from aelev_media_engine.editorial.material_probe import inspect_material
 from aelev_media_engine.editorial.models import (
     Draft,
+    DraftReviewSession,
     DraftRevision,
     Language,
     MaterialKind,
@@ -23,6 +24,8 @@ from aelev_media_engine.editorial.models import (
 )
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.freshness import EXTERNAL_LIFETIME, expired_unpublished
+from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -30,12 +33,12 @@ from aelev_media_engine.security.access import (
     Resource,
     authorize,
 )
+from aelev_media_engine.security.models import Actor
 from aelev_media_engine.sources.schemas import WebURL
 
 MAX_DRAFT_TEXT = 100_000
 MAX_DRAFT_TITLE = 300
 MAX_READER_IMPACT = 2_000
-_EXTERNAL_LIFETIME = timedelta(days=14)
 _SOURCE_URL = TypeAdapter(cast(type[str], WebURL))
 
 
@@ -183,17 +186,23 @@ async def _resolve_material(source_url: str, material: ExternalMaterial) -> Exte
     return replace(material, article_url=article_url, language=language)
 
 
-def external_expires_at(kind: MaterialKind, published_at: datetime | None) -> datetime | None:
+def external_expires_at(
+    kind: MaterialKind, published_at: datetime | None, *, requeued_at: datetime | None = None
+) -> datetime | None:
     if kind is not MaterialKind.EXTERNAL or published_at is None:
         return None
     maximum = datetime.max.replace(tzinfo=UTC)
-    return min(as_utc(published_at), maximum - _EXTERNAL_LIFETIME) + _EXTERNAL_LIFETIME
+    return min(as_utc(requeued_at or published_at), maximum - EXTERNAL_LIFETIME) + EXTERNAL_LIFETIME
 
 
 def check_external_freshness(
-    kind: MaterialKind, published_at: datetime | None, now: datetime
+    kind: MaterialKind,
+    published_at: datetime | None,
+    now: datetime,
+    *,
+    requeued_at: datetime | None = None,
 ) -> None:
-    expires_at = external_expires_at(kind, published_at)
+    expires_at = external_expires_at(kind, published_at, requeued_at=requeued_at)
     if expires_at is not None and expires_at <= as_utc(now):
         raise DraftConflict("Срок актуальности внешнего материала истёк")
 
@@ -443,10 +452,11 @@ async def _authorized_draft(
     action: Action,
     *,
     lock: bool = True,
+    exclusive: bool = False,
 ) -> Draft:
     statement = select(Draft).where(Draft.id == draft_id)
     if lock:
-        statement = statement.with_for_update(read=action is Action.READ_CONTENT)
+        statement = statement.with_for_update(read=action is Action.READ_CONTENT and not exclusive)
     results = await session.scalars(statement.execution_options(populate_existing=True))
     draft = results.one_or_none()
     if draft is None:
@@ -462,7 +472,32 @@ async def get_draft(
 
 
 async def get_draft_for_edit(session: AsyncSession, principal: Principal, draft_id: UUID) -> Draft:
-    return await _authorized_draft(session, principal, draft_id, Action.EDIT_CONTENT)
+    return await get_draft_for_change(session, principal, draft_id, Action.EDIT_CONTENT)
+
+
+async def ensure_draft_review_available(
+    session: AsyncSession, principal: Principal, draft_id: UUID
+) -> None:
+    """Проверить сеанс после получения исключительной блокировки черновика."""
+    reviewer = await session.scalar(
+        select(Actor.login)
+        .join(DraftReviewSession, DraftReviewSession.actor_id == Actor.id)
+        .where(
+            DraftReviewSession.draft_id == draft_id,
+            DraftReviewSession.actor_id != principal.actor_id,
+            DraftReviewSession.expires_at > utc_now(),
+        )
+    )
+    if reviewer is not None:
+        raise DraftConflict(f"Черновик в работе у {reviewer}.")
+
+
+async def get_draft_for_change(
+    session: AsyncSession, principal: Principal, draft_id: UUID, action: Action
+) -> Draft:
+    draft = await _authorized_draft(session, principal, draft_id, action, exclusive=True)
+    await ensure_draft_review_available(session, principal, draft.id)
+    return draft
 
 
 def _page(limit: int, offset: int) -> None:
@@ -477,6 +512,8 @@ async def list_drafts(
     limit: int,
     offset: int = 0,
     search: str | None = None,
+    source_group: Literal["internal", "external"] | None = None,
+    release_approved: bool | None = None,
 ) -> list[tuple[Draft, str | None]]:
     _page(limit, offset)
     statement = select(Draft)
@@ -485,6 +522,36 @@ async def list_drafts(
     except AuthorizationError:
         authorize(principal, Action.READ_CONTENT, Resource(principal.actor_id))
         statement = statement.where(Draft.owner_id == principal.actor_id)
+    if source_group == "external":
+        statement = statement.where(Draft.kind == MaterialKind.EXTERNAL)
+    elif source_group == "internal":
+        statement = statement.where(Draft.kind == MaterialKind.DEVELOPMENT)
+    order = Draft.created_at.desc()
+    if release_approved is not None:
+        approved_at = (
+            select(PublicationApproval.created_at)
+            .join(PublicationSchedule, PublicationSchedule.approval_id == PublicationApproval.id)
+            .where(
+                PublicationSchedule.draft_id == Draft.id,
+                PublicationApproval.draft_id == Draft.id,
+                PublicationApproval.draft_version == Draft.version,
+            )
+            .correlate(Draft)
+            .scalar_subquery()
+        )
+        if release_approved:
+            statement = statement.where(approved_at.is_not(None))
+            order = approved_at.desc()
+            if source_group == "external":
+                archived = (
+                    select(PublicationSchedule.draft_id)
+                    .where(PublicationSchedule.draft_id == Draft.id, expired_unpublished(utc_now()))
+                    .correlate(Draft)
+                    .exists()
+                )
+                statement = statement.where(~archived)
+        else:
+            statement = statement.where(approved_at.is_(None))
     if search:
         title = (
             select(DraftRevision.title)
@@ -496,7 +563,7 @@ async def list_drafts(
         )
         statement = statement.where(title.icontains(search, autoescape=True))
     results = await session.scalars(
-        statement.order_by(Draft.created_at.desc(), Draft.id.desc())
+        statement.order_by(order, Draft.id.desc())
         .limit(limit)
         .offset(offset)
         .with_for_update(read=True)

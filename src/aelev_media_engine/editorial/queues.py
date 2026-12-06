@@ -15,7 +15,11 @@ from aelev_media_engine.editorial.service import current_original_titles, extern
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.external_quota import read_external_quota
-from aelev_media_engine.publication.models import DevelopmentRelease, ExternalRelease
+from aelev_media_engine.publication.models import (
+    DevelopmentRelease,
+    ExternalRelease,
+    PublicationSchedule,
+)
 from aelev_media_engine.publication.schemas import ExternalQuotaView
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.sources.editorial import (
@@ -257,6 +261,7 @@ async def _external_item(
     source: EditorialSource | None,
     now: datetime,
     started_at: datetime | None,
+    requeued_at: datetime | None,
 ) -> QueueEntry:
     if draft.source_revision_id is not None and (
         source is None or source.kind is not SourceKind.EXTERNAL or source.url != draft.source_url
@@ -269,7 +274,7 @@ async def _external_item(
     published_at = draft.published_at
     if source is not None and source.published_at is not None:
         published_at = min(published_at or source.published_at, source.published_at)
-    expires_at = external_expires_at(draft.kind, published_at)
+    expires_at = external_expires_at(draft.kind, published_at, requeued_at=requeued_at)
     if started_at is not None:
         state = QueueState.RELEASE_STARTED
     elif published_at is None:
@@ -303,8 +308,9 @@ async def read_external_queue(
     rows = (
         (
             await session.execute(
-                select(Draft, ExternalRelease.started_at)
+                select(Draft, ExternalRelease.started_at, PublicationSchedule.requeued_at)
                 .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
+                .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
                 .where(Draft.kind == MaterialKind.EXTERNAL)
                 .order_by(Draft.published_at.asc().nulls_last(), Draft.created_at, Draft.id)
                 .limit(limit)
@@ -316,7 +322,7 @@ async def read_external_queue(
     )
     sources = await editorial_sources_by_id(
         session,
-        {draft.source_revision_id for draft, _ in rows if draft.source_revision_id is not None},
+        {draft.source_revision_id for draft, _, _ in rows if draft.source_revision_id is not None},
         now=now,
     )
     items = [
@@ -327,8 +333,9 @@ async def read_external_queue(
             sources.get(draft.source_revision_id) if draft.source_revision_id is not None else None,
             now,
             started_at,
+            requeued_at,
         )
-        for draft, started_at in rows
+        for draft, started_at, requeued_at in rows
     ]
     titled_items = await _with_queue_titles(session, items)
     return ExternalQueue(await read_external_quota(session, principal), candidates, titled_items)
