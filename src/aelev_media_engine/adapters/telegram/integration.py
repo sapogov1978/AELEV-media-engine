@@ -52,7 +52,7 @@ async def _prepare_account(
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=TELEGRAM_ADAPTER_KEY,
     display_name="Telegram",
-    fields=(CredentialField("token", "Токен бота Telegram"),),
+    fields=(CredentialField("token", "Токен бота Telegram", placeholder="Вставьте API токен"),),
     prepare=_prepare_account,
     matches_destination=lambda url: canonical_telegram_channel_url(url) is not None,
     analytics=(

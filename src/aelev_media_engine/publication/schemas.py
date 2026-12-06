@@ -114,6 +114,7 @@ class DestinationView(BaseModel):
     url: str | None
     enabled: bool
     credentials_configured: bool = False
+    credential_fields: list[str] | None = None
     control_route_id: UUID | None = None
 
 
@@ -125,6 +126,7 @@ class AdapterFieldView(BaseModel):
     required: bool
     secret: bool
     purpose: CredentialPurpose = "publication"
+    placeholder: str | None = None
 
 
 class PlatformAdapterView(BaseModel):
@@ -143,6 +145,8 @@ class PlatformView(BaseModel):
     version: int
     adapter: str | None = None
     credential_mode: CredentialMode = "shared"
+    shared_credentials_configured: bool = False
+    shared_credential_fields: list[str] | None = None
     destinations: list[DestinationView]
 
 

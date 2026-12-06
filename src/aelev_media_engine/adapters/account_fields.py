@@ -12,6 +12,7 @@ class CredentialField:
     required: bool = True
     secret: bool = True
     purpose: CredentialPurpose = "publication"
+    placeholder: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

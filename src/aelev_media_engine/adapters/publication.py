@@ -22,13 +22,14 @@ from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
 )
-from aelev_media_engine.security.credentials import CredentialVault
+from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedAccount:
     credential_id: UUID
     options: dict[str, JsonValue]
+    setup_fields: dict[str, SecretStr] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,13 @@ class PublicationAccountSetup:
     display_name: str | None = None
     matches_destination: Callable[[str], bool] | None = None
     analytics: tuple[AnalyticsCapability, ...] = ()
+    replace_legacy: (
+        Callable[
+            [AsyncSession, CredentialVault, UUID, str, Mapping[str, SecretStr], CredentialScope],
+            Awaitable[PreparedAccount],
+        ]
+        | None
+    ) = None
 
 
 def account_setups() -> dict[str, PublicationAccountSetup]:

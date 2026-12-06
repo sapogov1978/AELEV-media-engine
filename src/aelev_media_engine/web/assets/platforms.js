@@ -9,6 +9,7 @@ const analyticsAccess = {
   separate: "Нужен отдельный доступ для статистики.",
   unavailable: "Адаптер пока не собирает эти данные.",
 };
+const savedCredentialHint = "Сохранен в базе, не отображается по соображениям безопасности";
 
 function adapterAnalytics(adapter) {
   const panel = element("details", undefined, { className: "access" });
@@ -36,7 +37,7 @@ function accessInputs(title, schema) {
     const input = element("input", undefined, {
       type: field.secret ? "password" : "text", autocomplete: "off",
     });
-    fields.set(field.name, { input, label: field.label, required: field.required, purpose: field.purpose });
+    fields.set(field.name, { ...field, input, saved: false });
     const group = field.purpose === "analytics" ? analytics : panel;
     group.append(label(field.label, input));
   }
@@ -44,12 +45,28 @@ function accessInputs(title, schema) {
   return { panel, fields };
 }
 
+function showCredentialHints(fields, saved) {
+  for (const [name, field] of fields) {
+    field.saved = saved.includes(name);
+    if (!field.secret) continue;
+    field.input.placeholder = field.saved ? savedCredentialHint : (field.placeholder ?? "");
+    field.input.title = field.input.placeholder;
+  }
+}
+
+function savedCredentialFields(schema, configured, names) {
+  if (!configured) return [];
+  return names ?? schema.filter((field) => field.required && field.purpose !== "analytics")
+    .map((field) => field.name);
+}
+
 function accessValues(fields) {
   const entered = [...fields.entries()].filter(([, field]) => field.input.value !== "");
   if (!entered.length) return undefined;
   const configuringAnalytics = entered.some(([, field]) => field.purpose === "analytics");
   for (const field of fields.values()) {
-    if (field.required && !field.input.value && (field.purpose !== "analytics" || configuringAnalytics)) {
+    if (field.required && !field.saved && !field.input.value
+        && (field.purpose !== "analytics" || configuringAnalytics)) {
       throw new Error(`Заполните поле «${field.label}».`);
     }
   }
@@ -82,7 +99,7 @@ function destinationFields(language, destination, openRoute) {
   }
   const access = element("div");
   group.append(access);
-  return { group, url, enabled, access, language, fields: new Map() };
+  return { group, url, enabled, access, language, destination, fields: new Map(), saved: [] };
 }
 
 function platformForm(platform, adapters, refresh, openRoute) {
@@ -133,26 +150,43 @@ function platformForm(platform, adapters, refresh, openRoute) {
     for (const account of accounts) {
       account.access.replaceChildren();
       account.fields = new Map();
+      account.saved = [];
     }
     mode.hidden = !schema.length;
     if (mode.hidden) return;
+    const sameScope = selected.key === platform?.adapter && selectedMode() === platform?.credential_mode;
     modeNote.hidden = selectedMode() === platform?.credential_mode
-      || !platform?.destinations.some((item) => item.credentials_configured);
+      || !(platform?.shared_credentials_configured
+        || platform?.destinations.some((item) => item.credentials_configured));
     if (selectedMode() === "shared") {
       const shared = accessInputs("Общие данные доступа", schema);
       commonFields = shared.fields;
+      showCredentialHints(commonFields, savedCredentialFields(
+        schema, sameScope && platform.shared_credentials_configured, platform?.shared_credential_fields,
+      ));
       common.append(shared.panel);
       return;
     }
     for (const account of accounts) {
       const access = accessInputs("Данные доступа для этого назначения", schema);
       account.fields = access.fields;
+      account.saved = savedCredentialFields(
+        schema, sameScope && account.destination?.credentials_configured, account.destination?.credential_fields,
+      );
+      showCredentialHints(account.fields, account.url.value.trim() === account.destination?.url ? account.saved : []);
       account.access.append(access.panel);
     }
   }
 
   select.addEventListener("change", initializeAccess);
   mode.addEventListener("change", initializeAccess);
+  for (const account of accounts) {
+    account.url.addEventListener("input", () => {
+      showCredentialHints(
+        account.fields, account.url.value.trim() === account.destination?.url ? account.saved : [],
+      );
+    });
+  }
   initializeAccess();
   const metadata = element("div", undefined, { className: "fields" });
   metadata.append(label("Название площадки", name), label("Адаптер", select));

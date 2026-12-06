@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     LargeBinary,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     text,
@@ -61,6 +62,7 @@ class Platform(Base):
     shared_credential_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("credentials.id", name="fk_publication_platform_shared_credential")
     )
+    shared_credential_fields: Mapped[list[str] | None] = mapped_column(ARRAY(Text()))
     destinations: Mapped[list[Destination]] = relationship(
         lazy="selectin", order_by="Destination.language"
     )
@@ -103,6 +105,10 @@ class PublicationAccountBinding(Base):
     destination_url: Mapped[str] = mapped_column(String(2048))
     version: Mapped[int]
     credential_generation: Mapped[int] = mapped_column(server_default="1")
+    setup_credential_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("credentials.id", name="fk_publication_binding_setup_credential")
+    )
+    credential_fields: Mapped[list[str] | None] = mapped_column(ARRAY(Text()))
     options: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
 
 
