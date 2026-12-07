@@ -50,16 +50,20 @@ from aelev_media_engine.editorial.selection_models import CandidateDecision
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TITLE,
     DraftConflict,
+    DraftEdit,
     DraftNotFound,
     DraftOrigin,
     ExternalMaterial,
+    can_edit_draft,
     configure_material,
     create_draft,
     current_revisions,
     edit_draft,
     get_draft,
+    list_draft_edits,
     list_drafts,
     replay_sourced_draft,
+    request_editor_review,
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -68,9 +72,7 @@ from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
     Principal,
-    Resource,
     authorize,
-    permits,
 )
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.sources.editorial import (
@@ -101,19 +103,25 @@ type Attribution = Literal["link", "forward"]
 _INVALID_REQUEST = "Некорректный запрос к редакционному материалу"
 
 
-class TextInput(BaseModel):
+class DraftTextInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    language: Language = Field(description="Язык заголовка и текста, написанных редактором.")
     title: DraftTitle | None = Field(
         default=None, title="Заголовок", description="Заголовок будущей публикации."
     )
     text: DraftText
 
 
-class OwnPostInput(TextInput):
+class TextInput(DraftTextInput):
+    language: Language = Field(description="Язык заголовка и текста, написанных редактором.")
+
+
+class OwnPostInput(DraftTextInput):
+    language: Language | None = Field(
+        default=None, description="Язык текста. По умолчанию основной."
+    )
     author_approved: StrictBool = Field(
-        default=False, description="Подтвердить исходный текст при сохранении."
+        default=False, description="Запускать проверку фактов собственного поста по запросу."
     )
 
 
@@ -130,7 +138,6 @@ class MaterialInput(BaseModel):
     release_languages: tuple[Language, ...] | None = Field(
         default=None,
         min_length=1,
-        max_length=3,
         description="Языки выпуска. По умолчанию приложение использует все допустимые языки.",
     )
 
@@ -144,7 +151,7 @@ class MaterialUpdate(MaterialInput):
 
 class ReleaseLanguagesInput(BaseModel):
     version: Annotated[int, Field(ge=1)]
-    languages: Annotated[tuple[Language, ...], Field(min_length=1, max_length=3)]
+    languages: Annotated[tuple[Language, ...], Field(min_length=1)]
 
 
 class SourceDetails(BaseModel):
@@ -200,6 +207,7 @@ class DraftSummary(BaseModel):
     attribution: Attribution | None
     created_at: datetime
     archived_at: datetime | None
+    editor_requested_at: datetime | None
 
     @field_validator("release_languages", mode="before")
     @classmethod
@@ -284,8 +292,7 @@ async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal)
         author_approved=draft.author_approved,
         available_release_languages=available_release_languages(draft),
         has_release_approval=await session.get(PublicationSchedule, draft.id) is not None,
-        can_edit=draft.archived_at is None
-        and permits(principal, Action.EDIT_CONTENT, Resource(draft.owner_id)),
+        can_edit=draft.archived_at is None and await can_edit_draft(session, principal, draft),
         **DraftSummary.model_validate(draft)
         .model_copy(update={"title": original.title, "release_languages": release_languages(draft)})
         .model_dump(),
@@ -378,6 +385,21 @@ def build_editorial_router(
         async with actor(request, bearer, mutation=True) as (session, principal):
             await end_review_session(session, principal, draft_id, workspace_id)
 
+    @router.put(
+        "/{draft_id:uuid}/editor-review-request",
+        summary="Передать черновик редактору",
+        description="Черновик поднимается в списке и освобождается для работы редактора.",
+    )
+    async def handoff(
+        draft_id: UUID,
+        request: Request,
+        bearer: BearerCredentials,
+        version: Annotated[int, Query(ge=1)],
+    ) -> DraftView:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            draft = await request_editor_review(session, principal, draft_id, version=version)
+            return await _draft_view(session, draft, principal)
+
     @router.post(
         "",
         status_code=201,
@@ -439,7 +461,7 @@ def build_editorial_router(
         request: Request, bearer: BearerCredentials, request_key: RequestKey = None
     ) -> DraftView:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            authorize(principal, Action.MANAGE_SOURCES)
+            authorize(principal, Action.PROCESS_INBOX)
             data = await read_json_request(request, ExternalInput, invalid_detail=_INVALID_REQUEST)
             draft = await create_draft(
                 session,
@@ -500,7 +522,7 @@ def build_editorial_router(
         ] = "editorial",
     ) -> list[InboxItem]:
         async with actor(request, bearer) as (session, principal):
-            authorize(principal, Action.MANAGE_SOURCES)
+            authorize(principal, Action.PROCESS_INBOX)
             rows = await list_editorial_sources(session, limit=limit, offset=offset, view=view)
             return [InboxItem.model_validate(item) for item in rows]
 
@@ -533,7 +555,7 @@ def build_editorial_router(
         status_code=201,
         summary="Подготовить черновик по материалу из источника",
         description=(
-            "Редактор утверждает отобранный материал перед подготовкой. "
+            "Оператор или редактор принимает отобранный материал в работу. "
             "Для внешнего материала объясните, что в нём стоит внимания читателя. "
             "Приложение добавляет ссылку на оригинал."
         ),
@@ -543,7 +565,7 @@ def build_editorial_router(
         request: Request, bearer: BearerCredentials, request_key: RequestKey = None
     ) -> DraftView:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            authorize(principal, Action.MANAGE_SOURCES)
+            authorize(principal, Action.PROCESS_INBOX)
             data = await read_json_request(
                 request,
                 FromSourceInput,
@@ -592,6 +614,21 @@ def build_editorial_router(
                 ),
             )
             return await _draft_view(session, draft, principal)
+
+    @router.get(
+        "/{draft_id:uuid}/edit-history",
+        summary="Посмотреть историю правок поста",
+        description="Возвращает время и логин пользователя для каждого ручного сохранения текста.",
+    )
+    async def edit_history(
+        draft_id: UUID,
+        request: Request,
+        bearer: BearerCredentials,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> list[DraftEdit]:
+        async with actor(request, bearer) as (session, principal):
+            return await list_draft_edits(session, principal, draft_id, limit=limit, offset=offset)
 
     @router.get("/{draft_id:uuid}/source-details", summary="Определить статью и язык оригинала")
     async def source_details(

@@ -10,7 +10,7 @@ from aelev_media_engine.editorial.service import current_original_titles, extern
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.freshness import expired_unpublished, publication_deadline
 from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
-from aelev_media_engine.security.access import Action, Principal, Resource, authorize, permits
+from aelev_media_engine.security.access import Action, Principal, authorize
 
 
 @dataclass(frozen=True)
@@ -40,9 +40,7 @@ async def list_expired_posts(
         .offset(offset)
         .limit(limit)
     )
-    if not permits(principal, Action.READ_CONTENT):
-        authorize(principal, Action.READ_CONTENT, Resource(principal.actor_id))
-        statement = statement.where(Draft.owner_id == principal.actor_id)
+    authorize(principal, Action.READ_CONTENT)
     rows = (await session.execute(statement)).tuples().all()
     titles = await current_original_titles(session, {draft.id for draft, _ in rows})
     posts = []

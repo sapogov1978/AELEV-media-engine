@@ -58,11 +58,6 @@ class AccountInvitation(BaseModel):
     def require_recipient(self) -> Self:
         if self.email is None and self.telegram_username is None:
             raise ValueError("Укажите email или имя пользователя Telegram")
-        if self.telegram_username is not None and not self.roles & {
-            Role.EDITOR,
-            Role.ADMINISTRATOR,
-        }:
-            raise ValueError("Для бота нужна роль редактора или администратора")
         return self
 
 

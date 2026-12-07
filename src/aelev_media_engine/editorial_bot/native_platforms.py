@@ -8,8 +8,9 @@ from zoneinfo import ZoneInfo
 
 from pydantic import JsonValue, SecretStr, ValidationError
 
+from aelev_media_engine.editorial.language_settings import read_language_settings
 from aelev_media_engine.editorial.models import Language
-from aelev_media_engine.editorial_bot.dialog_views import LANGUAGE_LABELS
+from aelev_media_engine.editorial_bot.dialog_views import ButtonRows, language_name, language_page
 from aelev_media_engine.editorial_bot.input_state import current_input
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
@@ -66,8 +67,7 @@ if TYPE_CHECKING:
     from aelev_media_engine.editorial_bot.models import EditorialBotInput
 
 _PAGE_SIZE = 5
-_LANGUAGES = tuple(LANGUAGE_LABELS)
-_COMMON = len(_LANGUAGES)
+_COMMON = 999999
 _CONTROL_PAGE_SIZE = 2800
 _ROUTE_STATES = {
     "reserved": "готовится к отправке",
@@ -133,7 +133,7 @@ async def _request_card(dialog: _Dialog, target: UUID) -> TelegramAnswer:
         return await _requests(dialog, 0)
     rows: list[list[dict[str, JsonValue]]] = []
     for destination in request.destinations:
-        rows.append([{"text": LANGUAGE_LABELS[destination.language], "url": destination.url}])
+        rows.append([{"text": language_name(destination.language), "url": destination.url}])
     return dialog.message(
         f"{request.name}\n\nПлощадка ждёт адаптер.",
         *rows,
@@ -149,8 +149,12 @@ async def _read_platform(dialog: _Dialog, target: UUID) -> PlatformView:
     return (await platform_views(dialog.session, [platform]))[0]
 
 
+def _languages(platform: PlatformView) -> tuple[Language, ...]:
+    return tuple(item.language for item in platform.destinations)
+
+
 def _version(platform: PlatformView) -> str:
-    return str(platform.version)
+    return f"{platform.version}:" + ",".join(_languages(platform))
 
 
 def _destination(platform: PlatformView, language: Language) -> DestinationView:
@@ -182,7 +186,9 @@ async def _update(dialog: _Dialog, platform: PlatformView, **changes: object) ->
     return (await platform_views(dialog.session, [updated]))[0]
 
 
-def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) -> TelegramAnswer:
+def _card(
+    dialog: _Dialog, platform: PlatformView, notice: str | None = None, *, page: int = 0
+) -> TelegramAnswer:
     state = "Площадка включена" if platform.enabled else "Площадка выключена"
     adapter = f"Адаптер — {platform.adapter}" if platform.adapter else "Адаптер ещё не выбран."
     label = "Выключить площадку" if platform.enabled else "Включить площадку"
@@ -193,16 +199,28 @@ def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) ->
         ],
         [dialog.button("Выбрать адаптер", "mpadapters", platform.id)],
     ]
-    for index, language in enumerate(_LANGUAGES):
+    choices: ButtonRows = []
+    for index, language in enumerate(_languages(platform)):
         target = _destination(platform, language)
         available = "включён" if target.enabled else "выключен" if target.url else "без адреса"
-        rows.append(
+        choices.append(
             [
                 dialog.button(
-                    f"{LANGUAGE_LABELS[language]} · {available}", "mpdest", platform.id, index
+                    f"{language_name(language)} · {available}",
+                    "mpdest",
+                    platform.id,
+                    index,
+                    version=_version(platform),
                 )
             ]
         )
+    rows.extend(
+        language_page(
+            choices,
+            page,
+            lambda label, position: dialog.button(label, "mpcard", platform.id, position),
+        )
+    )
     if platform.adapter:
         rows.append(
             [
@@ -230,7 +248,7 @@ def _card(dialog: _Dialog, platform: PlatformView, notice: str | None = None) ->
 def _destination_card(
     dialog: _Dialog, platform: PlatformView, index: int, notice: str | None = None
 ) -> TelegramAnswer:
-    language = _LANGUAGES[index]
+    language = _languages(platform)[index]
     item = _destination(platform, language)
     state = "Назначение включено" if item.enabled else "Назначение выключено"
     access = "Доступ настроен" if item.credentials_configured else "Доступ не задан"
@@ -276,7 +294,7 @@ def _destination_card(
     if item.control_route_id is not None:
         rows.append([dialog.button("Проверить маршрут", "mproute", item.control_route_id)])
     rows.append([dialog.button("К площадке", "mpcard", platform.id)])
-    text = f"{platform.name} · {LANGUAGE_LABELS[language]}\n{state}\n{access}"
+    text = f"{platform.name} · {language_name(language)}\n{state}\n{access}"
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
 
 
@@ -377,10 +395,10 @@ async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> Te
         return _card(dialog, platform, "Сначала подключите подходящий адаптер.")
     if (index == _COMMON) != (platform.credential_mode == "shared"):
         return _card(dialog, platform, "Откройте текущий режим доступа.")
-    if index != _COMMON and _destination(platform, _LANGUAGES[index]).url is None:
+    if index != _COMMON and _destination(platform, _languages(platform)[index]).url is None:
         return _destination_card(dialog, platform, index, "Сначала задайте адрес аккаунта.")
     await dialog.begin(
-        "mp_access", platform=str(platform.id), version=platform.version, index=index
+        "mp_access", platform=str(platform.id), version=_version(platform), index=index
     )
     description = (
         "Отправьте значение одним сообщением."
@@ -439,13 +457,13 @@ async def _save_access(
         if value:
             credentials[field.name] = SecretStr(value)
     index = state.data["index"]
-    assert type(index) is int and 0 <= index <= _COMMON
+    assert type(index) is int and (index == _COMMON or 0 <= index < len(_languages(platform)))
     try:
         async with dialog.session.begin_nested():
             if index == _COMMON:
                 changed = await _update(dialog, platform, credentials=credentials)
             else:
-                current = _destination(platform, _LANGUAGES[index])
+                current = _destination(platform, _languages(platform)[index])
                 replacement = DestinationInput(
                     language=current.language,
                     url=current.url,
@@ -474,7 +492,7 @@ async def _control_view(
     rows: list[list[dict[str, JsonValue]]] = [
         [{"text": "Открыть аккаунт", "url": route.destination_url}],
     ]
-    lines = [f"Контрольный пост · {LANGUAGE_LABELS[route.language]}"]
+    lines = [f"Контрольный пост · {language_name(route.language)}"]
     if notice:
         lines.append(notice)
     if not route.current:
@@ -668,7 +686,7 @@ async def _control_preview(
     rows.append([dialog.button("Отмена", "mproute", route.id)])
     progress = f" · {page + 1} из {pages}" if pages > 1 else ""
     text = (
-        f"Контрольный пост · {LANGUAGE_LABELS[route.language]}{progress}\n"
+        f"Контрольный пост · {language_name(route.language)}{progress}\n"
         f"Выпуск {time.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})\n\n"
         + (f"{title}\n\n" if title else "")
         + content[start : start + _CONTROL_PAGE_SIZE]
@@ -714,7 +732,8 @@ async def _flow_callback(dialog: _Dialog, action: DialogAction, supplied: str) -
             {
                 "name": state.data["name"],
                 "destinations": [
-                    DestinationInput(language=language, enabled=False) for language in _LANGUAGES
+                    DestinationInput(language=language, enabled=False)
+                    for language in (await read_language_settings(dialog.session)).languages
                 ],
             }
         )
@@ -785,12 +804,12 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
         return _card(
             dialog, await _update(dialog, platform, adapter=adapter), "Настройки сохранены."
         )
-    navigation = operation in {"mpcard", "mpdest", "mpadapters", "mpmode", "mpstats"}
+    navigation = operation in {"mpcard", "mpadapters", "mpmode", "mpstats"}
     if not dialog.verifies(action, supplied, "navigation" if navigation else _version(platform)):
         return dialog.stale()
     await dialog.clear()
     if operation == "mpcard":
-        return _card(dialog, platform)
+        return _card(dialog, platform, page=action.position)
     if operation == "mpadapters":
         return _adapter_card(dialog, platform, action.position)
     if operation == "mpmode":
@@ -803,13 +822,15 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
     if operation == "mptoggle":
         return _card(dialog, await _update(dialog, platform, enabled=not platform.enabled))
     if operation == "mprename":
-        await dialog.begin("mp_rename", platform=str(platform.id), version=platform.version)
+        await dialog.begin("mp_rename", platform=str(platform.id), version=_version(platform))
         return dialog.message(
             "Введите новое название площадки.", [dialog.button("Отмена", "mpcard", platform.id)]
         )
-    if operation == "mpaccess" and 0 <= action.position <= _COMMON:
+    if operation == "mpaccess" and (
+        action.position == _COMMON or action.position < len(_languages(platform))
+    ):
         return await _ask_access(dialog, platform, action.position)
-    if not 0 <= action.position < len(_LANGUAGES):
+    if not 0 <= action.position < len(_languages(platform)):
         return dialog.stale()
     return await _destination_action(dialog, action, platform)
 
@@ -819,26 +840,26 @@ async def _destination_action(
 ) -> TelegramAnswer:
     index = action.position
     operation = action.operation
-    item = _destination(platform, _LANGUAGES[index])
+    item = _destination(platform, _languages(platform)[index])
     if operation == "mpdest":
         return _destination_card(dialog, platform, index)
     if operation == "mpurl":
         await dialog.begin(
-            "mp_url", platform=str(platform.id), version=platform.version, index=index
+            "mp_url", platform=str(platform.id), version=_version(platform), index=index
         )
         return dialog.message(
-            f"Отправьте HTTPS-адрес аккаунта. Язык — {LANGUAGE_LABELS[item.language]}.",
-            [dialog.button("Отмена", "mpdest", platform.id, index)],
+            f"Отправьте HTTPS-адрес аккаунта. Язык — {language_name(item.language)}.",
+            [dialog.button("Отмена", "mpdest", platform.id, index, version=_version(platform))],
         )
     if operation == "mpclear":
         return dialog.message(
-            f"Убрать адрес назначения?\n\n{platform.name} · {LANGUAGE_LABELS[item.language]}",
+            f"Убрать адрес назначения?\n\n{platform.name} · {language_name(item.language)}",
             [
                 dialog.button(
                     "Убрать адрес", "mpclearok", platform.id, index, version=_version(platform)
                 )
             ],
-            [dialog.button("Отмена", "mpdest", platform.id, index)],
+            [dialog.button("Отмена", "mpdest", platform.id, index, version=_version(platform))],
         )
     if operation in {"mpclearok", "mpdesttoggle"}:
         if item.url is None:
@@ -879,7 +900,7 @@ async def receive(dialog: _Dialog, state: EditorialBotInput, text: str | None) -
     if state.action not in {"mp_url", "mp_rename", "mp_access"}:
         return dialog.stale()
     platform = await _read_platform(dialog, UUID(str(state.data["platform"])))
-    if platform.version != state.data["version"]:
+    if _version(platform) != state.data["version"]:
         await dialog.clear()
         return _card(dialog, platform, "Площадка изменилась. Проверьте её настройки.")
     if state.action == "mp_access":
@@ -891,8 +912,8 @@ async def receive(dialog: _Dialog, state: EditorialBotInput, text: str | None) -
         await dialog.clear()
         return _card(dialog, changed, "Название сохранено.")
     index = state.data["index"]
-    assert type(index) is int and 0 <= index < len(_LANGUAGES)
-    item = _destination(platform, _LANGUAGES[index])
+    assert type(index) is int and 0 <= index < len(_languages(platform))
+    item = _destination(platform, _languages(platform)[index])
     try:
         new = DestinationInput(language=item.language, url=text, enabled=item.enabled)
         changed = await _update(dialog, platform, destinations=_destinations(platform, new))

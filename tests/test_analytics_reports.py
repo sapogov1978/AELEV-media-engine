@@ -190,7 +190,7 @@ async def test_report_api_uses_view_reports_permission(
     created = await client.post(
         "/api/v1/auth/actors",
         headers=csrf(client),
-        json={"login": "author", "password": _AUTHOR_PASSWORD, "roles": ["author"]},
+        json={"login": "author", "password": _AUTHOR_PASSWORD, "roles": ["operator"]},
     )
     assert created.status_code == 201, created.text
     await login(client, "author", _AUTHOR_PASSWORD)

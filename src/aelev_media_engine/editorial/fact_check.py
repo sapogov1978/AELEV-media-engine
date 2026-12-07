@@ -510,7 +510,7 @@ def build_fact_check_handler(provider: FactCheckProvider) -> PreparedHandler:
             async with asyncio.timeout(min(timeout, _PROVIDER_TIMEOUT_SECONDS)):
                 raw = await provider.check(request, evidence)
             result = FactCheckResult.model_validate(raw)
-            if result.language is not request.language:
+            if result.language != request.language:
                 raise FactCheckProviderError("Проверку вернули для другого языка")
             verdict, findings, snapshots = _evidence_for_report(result, evidence, request)
         except (LostLease, RetryJob, FactCheckProviderError):

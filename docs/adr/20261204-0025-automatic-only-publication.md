@@ -1,6 +1,6 @@
 # ADR-0025. Только автоматическая отправка
 
-Статус принят 4 декабря 2026 года. Заменяет ручной режим из [ADR-0004](20261201-0004-publication-approval-and-delivery.md), [ADR-0009](20261201-0009-configurable-publication-platforms.md) и [ADR-0010](20261201-0010-automatic-publication-integrations.md). Уточняет выбор назначений из [ADR-0012](20261203-0012-publication-destinations.md) и подключение адаптеров из [ADR-0024](20261204-0024-platform-independent-engine.md).
+Статус принят 4 декабря 2026 года. Заменяет ручной режим из [ADR-0004](20261201-0004-publication-approval-and-delivery.md), [ADR-0009](20261201-0009-configurable-publication-platforms.md) и [ADR-0010](20261201-0010-automatic-publication-integrations.md). Уточняет выбор назначений из [ADR-0012](20261203-0012-publication-destinations.md) и подключение адаптеров из [ADR-0024](20261204-0024-platform-independent-engine.md). Набор языковых назначений определяет [ADR-0042](20261207-0042-editorial-languages.md).
 
 ## Отправка
 

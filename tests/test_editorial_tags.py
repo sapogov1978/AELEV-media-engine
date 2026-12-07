@@ -3,7 +3,7 @@ from uuid import UUID
 import pytest
 from conftest import run_cli
 from httpx import AsyncClient
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_editorial_api import editorial_client as editorial_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -44,7 +44,7 @@ async def test_catalog_seeds_tags_and_limits_mutation_to_editors(
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     owner = csrf(client)
-    author = await _author(client, "tag-author")
+    author = await _editorial_token(client, "tag-author")
 
     listing = await client.get(_TAGS, headers=author)
     assert listing.status_code == 200, listing.text
@@ -102,7 +102,7 @@ async def test_draft_tag_choice_checks_version_and_keeps_names_after_catalog_edi
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     owner = csrf(client)
-    author = await _author(client, "draft-author")
+    author = await _editorial_token(client, "draft-author", "editor")
     draft = await client.post(
         _CONTENT,
         headers=author,

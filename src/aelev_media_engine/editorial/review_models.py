@@ -11,6 +11,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Text,
+    false,
     text,
     true,
 )
@@ -145,6 +146,7 @@ class EditorialReview(Base):
     decision: Mapped[ReviewDecision] = mapped_column(_DECISION_TYPE)
     reason: Mapped[str | None] = mapped_column(Text)
     include_fact_citations: Mapped[bool] = mapped_column(server_default=true())
+    confirmed_explicitly: Mapped[bool] = mapped_column(server_default=false())
     revision_ids: Mapped[list[str]] = mapped_column(JSONB)
     report_ids: Mapped[list[str]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

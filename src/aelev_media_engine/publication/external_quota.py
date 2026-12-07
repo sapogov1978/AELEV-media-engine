@@ -80,7 +80,7 @@ async def _quota(
 
 
 async def read_external_quota(session: AsyncSession, principal: Principal) -> ExternalQuotaView:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     return await _quota(session, await _control(session), utc_now())
 
 

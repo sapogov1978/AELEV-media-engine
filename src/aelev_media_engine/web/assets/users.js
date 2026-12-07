@@ -3,7 +3,7 @@ import {
 } from "./ui.js";
 
 const roleLabels = {
-  author: "Автор",
+  operator: "Оператор",
   editor: "Редактор",
   administrator: "Администратор",
 };
@@ -107,7 +107,7 @@ function actorCard(actor) {
     label("Новый пароль", password),
   );
   const buttons = element("div", undefined, { className: "actions" });
-  const canUseBot = actor.roles.some((role) => role === "editor" || role === "administrator");
+  const canUseBot = actor.roles.length > 0;
   buttons.append(submitButton("Сохранить"));
   if (actor.enabled && !actor.password_pending && actor.email) {
     buttons.append(button("Уведомить по email", async () => {
@@ -173,9 +173,6 @@ export async function mountUsers() {
     const username = String(fields.get("telegram_username")).trim() || null;
     if (!email && !username) throw new Error("Укажите email или имя пользователя Telegram.");
     const roles = selectedRoles(fields);
-    if (username && !roles.some((role) => role === "editor" || role === "administrator")) {
-      throw new Error("Для бота выберите роль редактора или администратора.");
-    }
     const result = await api("/auth/actors/invitations", "POST", {
       login: String(fields.get("login")).trim(),
       password: fields.get("password"),

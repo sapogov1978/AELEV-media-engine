@@ -59,7 +59,7 @@ class TranslationRequest(BaseModel):
     title: TranslationTitle | None = Field(default=None, repr=False)
     text: TranslationText = Field(repr=False)
     schema_version: Literal[2] = 2
-    prompt_version: Literal["v3"] = "v3"
+    prompt_version: Literal["v4"] = "v4"
 
 
 class TranslationResult(BaseModel):
@@ -130,7 +130,7 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
             result = TranslationResult.model_validate(raw_result)
         except ValidationError:
             raise TranslationProviderError("Некорректный ответ поставщика перевода") from None
-        if result.target_language is not request.target_language:
+        if result.target_language != request.target_language:
             raise TranslationProviderError("Поставщик вернул перевод на другой язык")
         if (result.title is None) != (request.title is None):
             raise TranslationProviderError("Поставщик неверно перевёл заголовок")

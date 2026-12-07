@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import pycld2  # type: ignore[import-untyped]
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +27,13 @@ from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.external_quota import read_external_quota
 from aelev_media_engine.publication.media_plan import PlanEntry, read_media_plan
-from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
+from aelev_media_engine.security.access import (
+    Action,
+    AuthorizationError,
+    Principal,
+    authorize,
+    permits,
+)
 from aelev_media_engine.sources.editorial import list_editorial_sources
 from aelev_media_engine.sources.schemas import SourceKind
 
@@ -36,6 +43,7 @@ if TYPE_CHECKING:
 
 type ButtonFactory = Callable[[str, str, UUID | None, int], dict[str, JsonValue]]
 type ButtonRows = list[list[dict[str, JsonValue]]]
+LANGUAGE_PAGE_SIZE = 8
 type IncomingSection = Literal["incoming", "forwards", "manual"]
 type QueueSection = Literal["dev", "ext"]
 
@@ -44,7 +52,44 @@ LANGUAGE_LABELS = {
     Language.RU: "Русский",
     Language.EN: "Английский",
     Language.SR_LATN: "Сербский латиницей",
+    Language.SR: "Сербский",
 }
+_LANGUAGE_NAMES = {tag: name.title() for name, tag in pycld2.LANGUAGES}
+
+
+def language_name(language: Language) -> str:
+    if language in LANGUAGE_LABELS:
+        return LANGUAGE_LABELS[language]
+    name = _LANGUAGE_NAMES.get(language.base)
+    return f"{name} ({language})" if name else str(language)
+
+
+def language_choices() -> tuple[Language, ...]:
+    choices = set(LANGUAGE_LABELS)
+    for tag in _LANGUAGE_NAMES:
+        try:
+            choices.add(Language(tag))
+        except ValueError:
+            continue
+    return tuple(sorted(choices, key=language_name))
+
+
+def language_page(
+    rows: ButtonRows, page: int, navigation: Callable[[str, int], dict[str, JsonValue]]
+) -> ButtonRows:
+    start = page * LANGUAGE_PAGE_SIZE
+    end = start + LANGUAGE_PAGE_SIZE
+    visible = rows[start:end]
+    controls = []
+    if page:
+        controls.append(navigation("Предыдущие языки", page - 1))
+    if end < len(rows):
+        controls.append(navigation("Следующие языки", page + 1))
+    if controls:
+        visible.append(controls)
+    return visible
+
+
 MATERIAL_LABELS = {
     MaterialKind.OWN: "Свой пост",
     MaterialKind.EXTERNAL: "Внешний материал",
@@ -147,14 +192,16 @@ def forwarded_card(
     return reply(chat_id, f"{post.source_name or 'Пересылка'}\n\n{text}", rows)
 
 
-def home(chat_id: int, button: ButtonFactory) -> TelegramAnswer:
+def home(principal: Principal, button: ButtonFactory) -> TelegramAnswer:
+    rows = [[button("Входящие", "incoming", None, 0), button("Черновики", "drafts", None, 0)]]
+    if permits(principal, Action.MANAGE_PUBLICATIONS):
+        rows.append([button("Медиаплан", "plan", None, 0), button("Новый пост", "new", None, 0)])
+    if permits(principal, Action.MANAGE_LANGUAGES):
+        rows.append([button("Языки редакции", "mllist", None, 0)])
     return reply(
-        chat_id,
+        _chat_id(principal),
         "Редакция AELEV\n\nВыберите раздел или перешлите материал в этот чат.",
-        [
-            [button("Входящие", "incoming", None, 0), button("Черновики", "drafts", None, 0)],
-            [button("Медиаплан", "plan", None, 0), button("Новый пост", "new", None, 0)],
-        ],
+        rows,
     )
 
 
@@ -198,6 +245,7 @@ async def drafts(
         limit=_PAGE_SIZE + 1,
         offset=page * _PAGE_SIZE,
         search=search,
+        release_approved=None if permits(principal, Action.MANAGE_PUBLICATIONS) else False,
     )
     zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
     rows: ButtonRows = []
@@ -211,10 +259,12 @@ async def drafts(
     operation = "release" if for_release else "draft"
     for draft, title in items[:_PAGE_SIZE]:
         label = _short(title or "Без заголовка")
-        lines.append(f"{label}\n{MATERIAL_LABELS[draft.kind]} · {LANGUAGE_LABELS[draft.language]}")
+        lines.append(f"{label}\n{MATERIAL_LABELS[draft.kind]} · {language_name(draft.language)}")
         if (review := presence.get(draft.id)) is not None:
             status = "Вы взяли в работу" if review.mine else f"В работе у {review.editor}"
             lines[-1] += f"\n🟠 {status}"
+        if draft.editor_requested_at is not None:
+            lines[-1] += "\nПередано редактору"
         rows.append([button(f"{label} · {_stamp(draft.created_at, zone)}", operation, draft.id, 0)])
     if for_release:
         title, navigation = "Согласование выпуска", "approvals"
@@ -222,9 +272,9 @@ async def drafts(
         title, navigation = (
             (f"Поиск · {search}", "searchpage") if search else ("Черновики", "drafts")
         )
-        rows.append(
-            [button("Найти черновик", "search", None, 0), button("Новый пост", "new", None, 0)]
-        )
+        rows.append([button("Найти черновик", "search", None, 0)])
+        if permits(principal, Action.CREATE_CONTENT):
+            rows[-1].append(button("Новый пост", "new", None, 0))
     return reply(
         _chat_id(principal),
         title + "\n\n" + ("\n\n".join(lines) or "На этой странице нет черновиков."),
@@ -240,7 +290,7 @@ async def incoming(
     button: ButtonFactory,
     section: IncomingSection = "incoming",
 ) -> TelegramAnswer:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
     limit, offset = _PAGE_SIZE + 1, page * _PAGE_SIZE
     cards: list[tuple[str, str, UUID]] = []

@@ -79,7 +79,7 @@ async def test_temporary_translation_failure_retries_without_recording_draft_tex
         "title": None,
         "text": _TEXT,
         "schema_version": 2,
-        "prompt_version": "v3",
+        "prompt_version": "v4",
     }
     assert _TEXT not in repr(request)
     assert _TEXT not in caplog.text
@@ -109,7 +109,10 @@ async def test_wrong_result_language_never_creates_a_translation(
 ) -> None:
     client = editorial_client
     url = await _create_draft(client, database_sessions)
-    batch = await run_batch(database_sessions, build_job_handlers(WrongLanguageProvider()))
+    now = utc_now()
+    batch = await run_batch(
+        database_sessions, build_job_handlers(WrongLanguageProvider()), clock=lambda: now
+    )
     assert (batch.claimed, batch.succeeded, batch.failed) == (2, 0, 2)
     draft = (await client.get(url)).json()
     assert draft["version"] == 1

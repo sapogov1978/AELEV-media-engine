@@ -36,7 +36,7 @@ from aelev_media_engine.jobs import Lease, as_utc, enqueue, lock_current_lease, 
 from aelev_media_engine.publication.models import DELIVERY_CONTROL_ID, PublicationDeliveryControl
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.access import Principal, principal_for_actor, record_audit
-from aelev_media_engine.security.models import Actor, ActorRole, Role
+from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 from aelev_media_engine.sources.editorial import EditorialSource, list_editorial_sources
 from aelev_media_engine.sources.models import Source, SourceRevision
 from aelev_media_engine.sources.schemas import SourceKind
@@ -206,8 +206,9 @@ async def enqueue_due_editorial_digest(
             select(Actor.id)
             .join(ActorRole)
             .where(
-                Actor.enabled, Actor.telegram_user_id.is_not(None), ActorRole.role == Role.EDITOR
+                Actor.enabled, Actor.telegram_user_id.is_not(None), ActorRole.role.in_(EDITOR_ROLES)
             )
+            .distinct()
             .order_by(Actor.id)
         )
     ).all()
@@ -461,7 +462,7 @@ def build_digest_handler(
             if actor is None or not actor.enabled or actor.telegram_user_id is None:
                 return _noop
             principal = await principal_for_actor(session, actor)
-            if Role.EDITOR not in principal.roles:
+            if not principal.roles.intersection(EDITOR_ROLES):
                 return _noop
             text = await _notification_text(session, principal, item, settings, now)
             if text is None:

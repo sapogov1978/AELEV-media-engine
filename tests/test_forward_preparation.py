@@ -390,7 +390,7 @@ async def test_forward_job_respects_source_policy_and_manual_input(
         else:
             assert draft is not None and draft.source_url == _URL
             assert draft.article_url == (_ARTICLE if workflow == "article" else None)
-            assert draft.material_language is (
+            assert draft.material_language == (
                 MaterialLanguage.EN if workflow == "article" else MaterialLanguage.RU
             )
             assert [check.payload["draft_id"] for check in checks] == [str(draft.id)]

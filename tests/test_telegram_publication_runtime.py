@@ -338,7 +338,7 @@ async def test_connect_telegram_discovers_id_and_saves_encrypted_proposed_route(
     vault_settings: None,
 ) -> None:
     owner, platform = await _registered_channel(editorial_client)
-    target = next(item.id for item in platform.destinations if item.language is Language.EN)
+    target = next(item.id for item in platform.destinations if item.language == Language.EN)
     unconfigured_activation = await editorial_client.put(
         f"/api/v1/channels/{platform.id}",
         headers=csrf(editorial_client),
@@ -349,7 +349,7 @@ async def test_connect_telegram_discovers_id_and_saves_encrypted_proposed_route(
                 {
                     "language": item.language,
                     "url": item.url,
-                    "enabled": item.enabled or item.language is Language.RU,
+                    "enabled": item.enabled or item.language == Language.RU,
                 }
                 for item in platform.destinations
             ],
@@ -420,7 +420,7 @@ async def test_connect_telegram_refuses_changed_registry_after_discovery(
     vault_settings: None,
 ) -> None:
     _, platform = await _registered_channel(editorial_client)
-    target = next(item.id for item in platform.destinations if item.language is Language.EN)
+    target = next(item.id for item in platform.destinations if item.language == Language.EN)
     monkeypatch.setattr(cli_support, "getpass", lambda _prompt: token_urlsafe(24))
 
     async def discover(_url: str, _token: SecretStr) -> int:

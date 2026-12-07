@@ -291,35 +291,6 @@ async def _latest_decisions(
     return {decision.stage: decision for decision in decisions}
 
 
-async def accept_own_original(session: AsyncSession, draft: Draft, revision: DraftRevision) -> None:
-    latest = await _latest_decisions(session, draft.id)
-    previous = latest.get(ReviewStage.ORIGINAL)
-    now = _next_created_at(previous.created_at if previous is not None else None)
-    decision = EditorialReview(
-        id=uuid4(),
-        draft_id=draft.id,
-        draft_version=None,
-        editor_id=revision.author_id,
-        stage=ReviewStage.ORIGINAL,
-        decision=ReviewDecision.ACCEPTED,
-        reason=None,
-        include_fact_citations=True,
-        revision_ids=[str(revision.id)],
-        report_ids=[],
-        created_at=now,
-    )
-    session.add(decision)
-    await session.flush()
-    await enqueue_translations(
-        session,
-        draft,
-        revision,
-        await current_revisions(session, draft.id),
-        approval_id=decision.id,
-        now=now,
-    )
-
-
 def _matches(
     decision: EditorialReview | None,
     languages: Iterable[LanguageReview],
@@ -348,6 +319,14 @@ def _review_snapshot(
     )
     decision = _matches(latest.get(ReviewStage.LOCALIZED), languages.values())
     if decision is not None and decision.draft_version != draft.version:
+        decision = None
+    if (
+        original_decision is not None
+        and not original_decision.confirmed_explicitly
+        and (decision is None or decision.decision is not ReviewDecision.ACCEPTED)
+    ):
+        # Preserve the token for an existing final approval and its scheduled release.
+        original_decision = None
         decision = None
     stage = ReviewStage.ORIGINAL
     if decision is not None or (
@@ -398,7 +377,7 @@ async def _snapshot(
         )
     languages: dict[Language, LanguageReview] = {}
     selected = set(release_languages(draft)) | {draft.language}
-    for language in Language:
+    for language in dict.fromkeys((*map(Language, draft.working_languages), draft.language)):
         if language not in selected:
             continue
         revision = by_language.get(language)
@@ -408,7 +387,7 @@ async def _snapshot(
             revision,
             original,
             report,
-            check_pending=language is draft.language and own_check is not None,
+            check_pending=language == draft.language and own_check is not None,
         )
     return _review_snapshot(draft, languages, latest)
 
@@ -430,6 +409,7 @@ async def current_translation_approval(
         original is None
         or original.id != approval_id
         or original.decision is not ReviewDecision.ACCEPTED
+        or not original.confirmed_explicitly
     ):
         return False
     snapshot = await _snapshot(session, draft, latest)
@@ -453,6 +433,8 @@ def _check_decision(
 
     if snapshot.draft.kind is MaterialKind.EXTERNAL and snapshot.draft.material_language is None:
         raise DraftConflict("Укажите язык внешнего материала перед согласованием")
+    if not release_languages(snapshot.draft):
+        raise DraftConflict("Для языка внешнего материала нет подходящего языка выпуска")
     original = snapshot.languages[snapshot.draft.language]
     if snapshot.stage is ReviewStage.ORIGINAL and original.revision is None:
         raise DraftConflict("Подготовьте исходный текст")
@@ -495,7 +477,6 @@ async def decide_review(
     reason: str | None = None,
     include_fact_citations: bool | None = None,
     archive: bool = False,
-    author_approved: bool = False,
 ) -> ReviewSnapshot:
     """Зафиксировать внутреннее решение редактора по показанным текстам и отчётам."""
     authorize(principal, Action.APPROVE_PUBLICATION)
@@ -506,26 +487,6 @@ async def decide_review(
     snapshot = await _snapshot(session, draft, latest)
     if expected_review_token != snapshot.review_token:
         raise DraftConflict("Проверка материала изменилась. Повторно откройте редакторское ревью.")
-    if author_approved:
-        if (
-            draft.kind is not MaterialKind.OWN
-            or decision is not ReviewDecision.ACCEPTED
-            or archive
-            or await session.get(PublicationSchedule, draft.id) is not None
-        ):
-            raise DraftConflict("Подтвердить оригинал можно для собственного черновика до выпуска")
-        original_revision = snapshot.languages[draft.language].revision
-        if original_revision is None:
-            raise DraftConflict("Подготовьте исходный текст")
-        if not draft.author_approved:
-            draft.author_approved = True
-            draft.version += 1
-            if (
-                snapshot.original_decision is None
-                or snapshot.original_decision.decision is not ReviewDecision.ACCEPTED
-            ):
-                await accept_own_original(session, draft, original_revision)
-        return await get_review(session, principal, draft_id)
     try:
         decision = ReviewDecision(decision)
     except ValueError:
@@ -546,6 +507,8 @@ async def decide_review(
         draft.archived_at = now
     if decision is ReviewDecision.ACCEPTED:
         check_external_freshness(draft.kind, draft.published_at, now)
+    else:
+        draft.editor_requested_at = None
     citations = (
         snapshot.include_fact_citations
         if include_fact_citations is None
@@ -565,6 +528,7 @@ async def decide_review(
         decision=decision,
         reason=reason,
         include_fact_citations=citations,
+        confirmed_explicitly=True,
         revision_ids=revision_ids,
         report_ids=report_ids,
         created_at=_next_created_at(
@@ -619,6 +583,7 @@ async def set_release_languages(
         original is not None
         and approval is not None
         and approval.decision is ReviewDecision.ACCEPTED
+        and approval.confirmed_explicitly
     ):
         await enqueue_translations(
             session,

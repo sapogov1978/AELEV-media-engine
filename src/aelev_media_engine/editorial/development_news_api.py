@@ -35,7 +35,9 @@ class ProposalInput(BaseModel):
     source_revision_id: UUID = Field(
         description="ID записи ченджлога из списка материалов для разбора."
     )
-    language: Language = Field(default=Language.RU, description="Язык оригинала будущей новости.")
+    language: Language | None = Field(
+        default=None, description="Язык новости. По умолчанию основной."
+    )
 
 
 class ProposalView(BaseModel):
@@ -85,7 +87,7 @@ def build_development_news_router(sessions: async_sessionmaker[AsyncSession]) ->
                 _, principal = await require_api_session(
                     session, request, bearer, now=utc_now(), mutation=mutation
                 )
-                authorize(principal, Action.MANAGE_SOURCES)
+                authorize(principal, Action.PROCESS_INBOX)
                 yield session, principal
         except (AuthorizationError, SourcePermissionDenied) as error:
             raise HTTPException(403, str(error)) from None

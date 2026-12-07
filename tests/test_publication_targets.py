@@ -13,7 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_editorial_api import editorial_client as editorial_client
 from test_editorial_images import ImageStorageFixture, _png, _upload
 from test_editorial_translation import _accept_original, _record_passed
@@ -210,7 +210,10 @@ async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str)
 
 
 async def test_publish_now_dispatches_only_the_selected_post(
-    publication_client: AsyncClient, database_sessions: Sessions, monkeypatch: pytest.MonkeyPatch
+    publication_client: AsyncClient,
+    database_sessions: Sessions,
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = publication_client
     await create_owner(client)
@@ -268,6 +271,20 @@ async def test_publish_now_dispatches_only_the_selected_post(
         assert [item["id"] for item in own_drafts.json()] == [draft_id]
         path = f"{_APPROVALS}/{draft_id}"
         preview = (await client.get(path)).json()
+        assert not preview["texts_ready"]
+        review_url = f"{_CONTENT}/{draft_id}/review"
+        review = (await client.get(review_url)).json()
+        accepted = await client.post(
+            review_url,
+            headers=csrf(client),
+            json={
+                "expected_version": review["version"],
+                "expected_review_token": review["review_token"],
+                "decision": "accepted",
+            },
+        )
+        assert accepted.status_code == 200, accepted.text
+        preview = (await client.get(path)).json()
         assert preview["texts_ready"] and preview["approval"] is None
         if immediate:
             unavailable = await client.post(
@@ -294,6 +311,11 @@ async def test_publish_now_dispatches_only_the_selected_post(
         )
         assert own_drafts.json() == []
         assert sent == ([text] if immediate else [])
+        if not immediate:
+            run_cli(migrated_schema, "alembic", "downgrade", "0051_author_approved_own_posts")
+            run_cli(migrated_schema, "alembic", "upgrade", "head")
+            retained = (await client.get(path)).json()["approval"]
+            assert retained["current"] and retained["id"] == approved.json()["id"]
         if immediate:
             repeated = await client.post(
                 path,
@@ -414,7 +436,7 @@ async def test_approval_is_independent_of_routes_and_release_uses_only_ready_des
     assert (await client.get(_PAUSE)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    author = await _author(client, "publication-author")
+    author = await _editorial_token(client, "publication-author")
     assert (await client.get(_PAUSE, headers=author)).status_code == 403
     assert (await client.put(_PAUSE, headers=author, json={"paused": True})).status_code == 403
     assert (await client.put(_PAUSE, json={"paused": True})).status_code == 403
@@ -492,7 +514,7 @@ async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     assert (await client.get(_CHANNELS)).json() == []
-    author = await _author(client, "channel-author")
+    author = await _editorial_token(client, "channel-author")
     assert (await client.get(_CHANNELS, headers=author)).status_code == 403
     first_payload = _platform("Форум редакции", "forum")
     assert (await client.post(_CHANNELS, headers=author, json=first_payload)).status_code == 403

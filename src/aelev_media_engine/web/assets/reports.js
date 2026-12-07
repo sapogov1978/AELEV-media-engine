@@ -1,4 +1,4 @@
-import { api, bindForm, button, element, externalLink, languages } from "./ui.js";
+import { api, bindForm, button, element, externalLink, languageName } from "./ui.js";
 
 const metricNames = {
   views: "Просмотры",
@@ -95,7 +95,7 @@ function coverage(metric, deliveries) {
 function reportGroup(group, dimension) {
   const card = element("section", undefined, { className: "card report-card" });
   card.append(
-    element("h2", dimension === "language" ? languages[group.label] ?? group.label : group.label),
+    element("h2", dimension === "language" ? languageName(group.label) ?? group.label : group.label),
     element("p", `Публикации: ${integer.format(group.publications)} · Выпуски: ${integer.format(group.deliveries)}`),
   );
   const measured = [];
@@ -171,7 +171,7 @@ async function pages(container, path, render, empty) {
 function publicationCard(publication) {
   const card = element("article", undefined, { className: "card report-card stack" });
   const summary = element("p");
-  const language = languages[publication.language] ?? publication.language;
+  const language = languageName(publication.language) ?? publication.language;
   summary.append(`${publication.platform_name} · ${language} · `, timeLabel(publication.confirmed_at));
   card.append(element("h3", publication.title ?? "Публикация без заголовка"), summary);
   if (publication.topic || publication.tags.length) {

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, permits
 from aelev_media_engine.security.api import require_api_session
-from aelev_media_engine.security.models import Role
+from aelev_media_engine.security.models import ROLE_LABELS
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 
 _DIRECTORY = Path(__file__).parent
@@ -36,6 +36,7 @@ _MENU = (
     (
         ("reports", "Отчеты", Action.VIEW_REPORTS),
         ("adapter-requests", "Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
+        ("languages", "Языки редакции", Action.MANAGE_LANGUAGES),
     ),
     (("users", "Пользователи", Action.MANAGE_ACTORS),),
     (("profile", "Личный кабинет", None),),
@@ -43,11 +44,7 @@ _MENU = (
 _SECTION_PATHS = {name: f"/manage/{name}" for group in _MENU for name, _, _ in group}
 _LOGIN_PATH = "/manage/login"
 _SECTION_LOGIN_PATHS = {name: f"{_LOGIN_PATH}?section={name}" for name in _SECTION_PATHS}
-_ROLES = {
-    Role.AUTHOR.value: "Автор",
-    Role.EDITOR.value: "Редактор",
-    Role.ADMINISTRATOR.value: "Администратор",
-}
+_ROLES = {role.value: label for role, label in ROLE_LABELS.items()}
 _ASSETS = {
     "manage.css": (_ASSET_DIRECTORY / "manage.css", "text/css"),
     "manage.js": (_ASSET_DIRECTORY / "manage.js", "text/javascript"),
@@ -61,6 +58,7 @@ _ASSETS = {
     "tags.js": (_ASSET_DIRECTORY / "tags.js", "text/javascript"),
     "reports.js": (_ASSET_DIRECTORY / "reports.js", "text/javascript"),
     "overview.js": (_ASSET_DIRECTORY / "overview.js", "text/javascript"),
+    "languages.js": (_ASSET_DIRECTORY / "languages.js", "text/javascript"),
     "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
 

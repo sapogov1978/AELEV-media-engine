@@ -151,7 +151,7 @@ async def accept_forwarded_post(
     *,
     now: datetime,
 ) -> ForwardedPost | None:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     origin = _forward_origin(origin_data)
     if origin is None:
         return None
@@ -203,7 +203,7 @@ async def _public_post(
 async def accept_telegram_link(
     session: AsyncSession, principal: Principal, url: str, *, now: datetime
 ) -> ForwardedPost:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     try:
         parsed = urlsplit(url)
     except ValueError as error:
@@ -244,7 +244,7 @@ async def list_forwarded_posts(
     offset: int = 0,
     without_draft: bool = False,
 ) -> list[ForwardedPost]:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     statement = select(ForwardedPost)
     if without_draft:
         has_draft = (
@@ -269,7 +269,7 @@ async def list_forwarded_posts(
 async def find_forwarded_draft(
     session: AsyncSession, principal: Principal, post: ForwardedPost
 ) -> Draft | None:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     if post.url is None:
         return None
     started = select(ExternalRelease.draft_id).where(ExternalRelease.draft_id == Draft.id).exists()
@@ -300,7 +300,7 @@ def _check_comment_source(post: ForwardedPost, now: datetime) -> None:
 async def get_forwarded_post_for_comment(
     session: AsyncSession, principal: Principal, post_id: UUID, *, now: datetime
 ) -> ForwardedPost:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     post = await session.get(ForwardedPost, post_id)
     if post is None:
         raise DraftNotFound("Пересылка не найдена")
@@ -320,8 +320,9 @@ async def make_forwarded_draft(
     image_storage: ImageStorage | None = None,
     require_new: bool = False,
     _material_verified: bool = False,
+    _working_languages: tuple[Language, ...] | None = None,
 ) -> Draft:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     await lock_forwarded_post(session, post_id)
     post = await session.get(ForwardedPost, post_id, populate_existing=True)
     if post is None:
@@ -349,6 +350,7 @@ async def make_forwarded_draft(
         request_id=post.id,
         image_storage=image_storage,
         _material_verified=_material_verified,
+        _working_languages=_working_languages,
         origin=DraftOrigin(
             kind=MaterialKind.EXTERNAL,
             source_url=post.url,

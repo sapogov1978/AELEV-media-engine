@@ -34,6 +34,8 @@
         <div id="overview-audience" aria-live="polite">Загружаем данные…</div>
       </section>
     </div>
+    {% elif page == "languages" %}
+    <div class="card stack" id="language-settings" aria-live="polite">Загружаем языки…</div>
     {% elif page == "users" %}
     <details class="card">
       <summary>Добавить пользователя</summary>
@@ -119,7 +121,7 @@
     {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
-    {% if page not in ("overview", "reports", "adapter-requests") %}
+    {% if page not in ("overview", "reports", "adapter-requests", "languages") %}
     <div id="records" class="records"></div>
     {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>

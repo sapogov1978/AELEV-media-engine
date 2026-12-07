@@ -232,7 +232,7 @@ async def test_check_original_and_generated_localizations(
     assert len(checker.checks) == 3
 
 
-async def test_author_approved_post_translates_and_checks_original_only_on_request(
+async def test_own_post_translates_after_approval_and_checks_original_only_on_request(
     fact_client: AsyncClient, checker: Checker
 ) -> None:
     created = await fact_client.post(
@@ -246,6 +246,20 @@ async def test_author_approved_post_translates_and_checks_original_only_on_reque
     preview = f"/api/v1/approvals/{draft_id}"
     assert not (await fact_client.get(preview)).json()["texts_ready"]
 
+    review = (await fact_client.get(path + "/review")).json()
+    assert review["stage"] == "original" and review["original_decision"] is None
+    await _tick(fact_client, succeeded=0)
+    approved = await fact_client.post(
+        path + "/review",
+        headers=csrf(fact_client),
+        json={
+            "expected_version": review["version"],
+            "expected_review_token": review["review_token"],
+            "decision": "accepted",
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    assert not (await fact_client.get(preview)).json()["texts_ready"]
     await _tick(fact_client, succeeded=2)
     assert not checker.checks
     assert (await fact_client.get(preview)).json()["texts_ready"]

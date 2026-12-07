@@ -14,6 +14,7 @@ from aelev_media_engine.editorial.forward_model_policy import (
     linked_article_source_policy,
 )
 from aelev_media_engine.editorial.image_storage import ImageStorage
+from aelev_media_engine.editorial.language_settings import read_language_settings
 from aelev_media_engine.editorial.material_probe import (
     LinkedArticleUnavailable,
     TelegramMaterialUnavailable,
@@ -22,7 +23,7 @@ from aelev_media_engine.editorial.material_probe import (
     read_linked_article,
 )
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
-from aelev_media_engine.editorial.models import Language, MaterialKind, MaterialLanguage
+from aelev_media_engine.editorial.models import Language, MaterialKind
 from aelev_media_engine.editorial.service import ExternalMaterial, external_expires_at
 from aelev_media_engine.editorial_bot.intake import (
     ForwardedDraftExists,
@@ -55,11 +56,6 @@ FORWARD_PREPARATION_KIND = "editorial.forward_preparation"
 _MODEL_ADMISSION = "forward_preparation.model_admitted"
 _MATERIAL_SELECTED = "forward_preparation.material_selected"
 _MODEL_TIMEOUT = 20.0
-_LANGUAGES = {
-    MaterialLanguage.EN: Language.EN,
-    MaterialLanguage.RU: Language.RU,
-    MaterialLanguage.SR: Language.SR_LATN,
-}
 
 type _Outcome = Literal["ready", "blocked", "unavailable", "article_unavailable", "needs_editor"]
 type ForwardPreparationState = Literal["queued", "preparing", "failed"] | _Outcome
@@ -198,7 +194,7 @@ async def _input(
         return "blocked"
     principal = await principal_for_actor(session, actor)
     try:
-        authorize(principal, Action.MANAGE_PUBLICATIONS)
+        authorize(principal, Action.PROCESS_INBOX)
     except AuthorizationError:
         return "blocked"
     if await find_forwarded_draft(session, principal, post) is not None:
@@ -310,7 +306,16 @@ def build_forward_preparation_handler(
             return await _retry_material(sessions, lease, original.deadline, "article_unavailable")
         material_language = article.language if article is not None else original_language
         known_language = material_language or original_language
-        chosen = _LANGUAGES[known_language] if known_language is not None else Language.RU
+        async with sessions() as session:
+            profile = await read_language_settings(session)
+        chosen = next(
+            (
+                lang
+                for lang in profile.languages
+                if known_language and lang.base == known_language.base
+            ),
+            profile.primary_language,
+        )
         request = ForwardCommentRequest(
             language=chosen,
             source_url=original.source_url,
@@ -382,6 +387,7 @@ def build_forward_preparation_handler(
                     image_storage=image_storage,
                     require_new=True,
                     _material_verified=True,
+                    _working_languages=profile.languages,
                 )
             except ForwardedDraftExists:
                 pass

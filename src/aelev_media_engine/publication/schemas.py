@@ -79,7 +79,7 @@ class DestinationInput(Input):
 
 class PlatformInput(Input):
     name: Label
-    destinations: tuple[DestinationInput, DestinationInput, DestinationInput]
+    destinations: Annotated[tuple[DestinationInput, ...], Field(min_length=1)]
     enabled: bool = True
     adapter: AdapterKey | None = Field(
         default=None,
@@ -94,8 +94,10 @@ class PlatformInput(Input):
 
     @model_validator(mode="after")
     def distinct_destinations(self) -> Self:
-        if {destination.language for destination in self.destinations} != set(Language):
-            raise ValueError("Укажите три назначения, по одному для каждого языка")
+        if len({destination.language for destination in self.destinations}) != len(
+            self.destinations
+        ):
+            raise ValueError("Укажите по одному назначению для каждого языка")
         urls = [destination.url for destination in self.destinations if destination.url is not None]
         if len(set(urls)) != len(urls):
             raise ValueError("Укажите разные адреса для языковых назначений")

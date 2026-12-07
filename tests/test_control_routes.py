@@ -53,7 +53,7 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
         title="Контрольная публикация",
         text="Проверка конкретного аккаунта",
     )
-    author = Principal(editor.actor_id, editor.login, None, frozenset({Role.AUTHOR}))
+    author = Principal(editor.actor_id, editor.login, None, frozenset({Role.OPERATOR}))
     async with database_sessions.begin() as session:
         with pytest.raises(AuthorizationError):
             await approve_control_route(session, author, route.id, consent)

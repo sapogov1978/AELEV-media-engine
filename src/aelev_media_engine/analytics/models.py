@@ -11,12 +11,7 @@ from aelev_media_engine.editorial.models import _LANGUAGE_TYPE, Language
 
 class AnalyticsPublication(Base):
     __tablename__ = "analytics_publications"
-    __table_args__ = (
-        CheckConstraint(
-            "language IN ('ru', 'sr-Latn', 'en')", name="ck_analytics_publication_language"
-        ),
-        Index("ix_analytics_publication_confirmed", "confirmed_at", "attempt_id"),
-    )
+    __table_args__ = (Index("ix_analytics_publication_confirmed", "confirmed_at", "attempt_id"),)
 
     attempt_id: Mapped[UUID] = mapped_column(
         ForeignKey("publication_automatic_attempts.id"), primary_key=True

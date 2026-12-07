@@ -56,6 +56,10 @@ async def test_account_management_stays_in_bot_and_enrolls_password_once(
         "/api/v1/auth/login", json={"login": "new-admin", "password": code}
     )
     assert rejected_login.status_code == 401
+    owner = await chat.press(listing, "owner", user=_TELEGRAM_USER)
+    disable = await chat.press(owner, "Выключить", user=_TELEGRAM_USER)
+    rejected = await chat.press(disable, "Подтвердить", user=_TELEGRAM_USER)
+    assert "Требуется действующий администратор" in rejected["text"]
     page = await client.get(_SETUP)
     assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
     assert "form-action 'self'" in page.headers["content-security-policy"]
@@ -76,7 +80,7 @@ async def test_account_management_stays_in_bot_and_enrolls_password_once(
     assert "подключён" in joined["text"]
     assert "Пользователи" in (await chat.type("/users", user=_EDITOR))["text"]
     source_section = await chat.type("/internal_sources", user=_EDITOR)
-    assert "Недостаточно полномочий" in source_section["text"]
+    assert "Добавить источник" in _bot_buttons(source_section)
 
     stale = await chat.press(account, "Сбросить пароль", user=_TELEGRAM_USER)
     assert "Кнопка устарела" in stale["text"]

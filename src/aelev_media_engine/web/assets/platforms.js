@@ -1,5 +1,5 @@
 import {
-  api, bindForm, button, chip, element, externalLink, form, label, languages, records, showStatus,
+  api, bindForm, button, chip, element, externalLink, form, label, languageName, records, showStatus,
   submitButton,
 } from "./ui.js";
 
@@ -84,7 +84,7 @@ function destinationFields(language, destination, openRoute) {
   url.required = enabled.checked;
   enabled.addEventListener("change", () => { url.required = enabled.checked; });
   group.append(
-    element("legend", languages[language]),
+    element("legend", languageName(language)),
     label("Адрес аккаунта", url),
     label("Назначение включено", enabled),
   );
@@ -102,7 +102,7 @@ function destinationFields(language, destination, openRoute) {
   return { group, url, enabled, access, language, destination, fields: new Map(), saved: [] };
 }
 
-function platformForm(platform, adapters, refresh, openRoute) {
+function platformForm(platform, adapters, refresh, workingLanguages, openRoute) {
   const node = form();
   const common = element("div");
   const analytics = element("div");
@@ -120,7 +120,8 @@ function platformForm(platform, adapters, refresh, openRoute) {
     select.append(new Option(`${platform.adapter} (нет в реестре)`, platform.adapter));
   }
   select.value = platform?.adapter ?? "";
-  const accounts = Object.keys(languages).map((language) => destinationFields(
+  const accountLanguages = platform ? platform.destinations.map((item) => item.language) : workingLanguages;
+  const accounts = accountLanguages.map((language) => destinationFields(
     language, platform?.destinations.find((item) => item.language === language), openRoute,
   ));
   const mode = element("fieldset", undefined, { className: "credential-mode" });
@@ -326,7 +327,7 @@ async function openControlRoute(host, routeId) {
     const { route, approval } = panel;
     host.hidden = false;
     host.replaceChildren(
-      element("h3", `Контрольный пост · ${languages[route.language]}`),
+      element("h3", `Контрольный пост · ${languageName(route.language)}`),
       externalLink(route.destination_url),
     );
     if (!route.current) host.append(element("p", "Откройте актуальный маршрут площадки."));
@@ -345,8 +346,8 @@ async function openControlRoute(host, routeId) {
 
 export async function mountPlatforms() {
   const add = document.querySelector("#add-platform");
-  const catalog = await api("/channels/adapters");
-  add.append(platformForm(null, catalog, refresh));
+  const [catalog, profile] = await Promise.all([api("/channels/adapters"), api("/content/languages")]);
+  add.append(platformForm(null, catalog, refresh, profile.languages));
   await refresh();
 
   async function refresh() {
@@ -364,7 +365,8 @@ export async function mountPlatforms() {
         className: "stack", hidden: true, tabIndex: -1,
       });
       card.append(
-        summary, platformForm(platform, catalog, refresh, (route) => openControlRoute(control, route)),
+        summary, platformForm(platform, catalog, refresh, profile.languages,
+          (route) => openControlRoute(control, route)),
         control,
       );
       return card;
@@ -384,7 +386,7 @@ async function showRequests() {
     for (const destination of request.destinations) {
       const address = element("dd");
       address.append(externalLink(destination.url));
-      destinations.append(element("dt", languages[destination.language]), address);
+      destinations.append(element("dt", languageName(destination.language)), address);
     }
     card.append(element("h3", request.name));
     if (request.destinations.length) card.append(destinations);

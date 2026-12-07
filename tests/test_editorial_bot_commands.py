@@ -84,6 +84,42 @@ class EditorChat:
         return await self.deliver(self.button_event(answer, label, user=user), status)
 
 
+async def test_operator_hands_off_an_external_draft_through_bot(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "operator", "operator", _EDITOR)
+    await login(client, "operator", _AUTHOR_PASSWORD)
+    material = await client.post(
+        "/api/v1/content/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "title": "Разбор ликвидности",
+            "text": "Разбираем методы измерения ликвидности.",
+            "url": "https://research.test/liquidity",
+            "published_at": utc_now().isoformat(),
+        },
+    )
+    assert material.status_code == 201, material.text
+    chat = EditorChat(client)
+    home = await chat.type("/start")
+    assert {"Входящие", "Черновики"} <= _bot_buttons(home).keys()
+    assert {"Медиаплан", "Новый пост"}.isdisjoint(_bot_buttons(home))
+    queue = await chat.press(home, "Черновики")
+    label = next(label for label in _bot_buttons(queue) if label.startswith("Разбор ликвидности"))
+    card = await chat.press(queue, label)
+    assert "Передать редактору" in _bot_buttons(card)
+    assert "Согласовать комментарий" not in _bot_buttons(card)
+    handed_off = await chat.press(card, "Передать редактору")
+    assert "Черновик передан редактору" in handed_off["text"]
+    assert "Изменить текст" not in _bot_buttons(handed_off)
+    path = f"/api/v1/content/{material.json()['id']}"
+    assert (await client.get(path)).json()["editor_requested_at"] is not None
+
+
 _FORWARDED_TEXT = (
     "Researchers compared several forecasting models against a common baseline and reported "
     "the results using samples drawn from different periods of market activity."
@@ -287,7 +323,15 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
     await login(client, "owner", _OWNER_PASSWORD)
     await _actor(client, "editor", "editor", _EDITOR)
     chat = EditorChat(client)
-    sections = ("internal_sources", "external_sources", "platforms", "tags", "reports", "users")
+    sections = (
+        "internal_sources",
+        "external_sources",
+        "platforms",
+        "tags",
+        "languages",
+        "reports",
+        "users",
+    )
     for command in sections:
         answer = await chat.type(f"/{command}", user=_TELEGRAM_USER)
         heading = "Отчёт" if command == "reports" else SECTIONS[command].title
@@ -304,6 +348,54 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
     assert {"Новый пост", "Черновики", "Входящие"} <= _bot_buttons(posts).keys()
     assert "Согласование выпуска" in (await chat.type("/approvals"))["text"]
     assert "Медиаплан" in _bot_buttons(await chat.type("/distribution"))
+
+
+async def test_operator_adds_a_language_and_sets_primary_in_bot(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "operator", "operator", _EDITOR)
+    await login(client, "operator", _AUTHOR_PASSWORD)
+    chat = EditorChat(client)
+    opened = await chat.type("/languages")
+    choices = await chat.press(opened, "Добавить язык")
+    await chat.press(choices, "Ввести код языка")
+    profile = await chat.type("pt-BR")
+    option = next(
+        label
+        for label in _bot_buttons(profile)
+        if label.startswith("Основной") and "pt-BR" in label
+    )
+    await chat.press(profile, option)
+    configured = (await client.get("/api/v1/content/languages")).json()
+    assert configured["primary_language"] == "pt-BR"
+    assert configured["languages"] == ["pt-BR", "ru", "sr-Latn", "en"]
+
+    updated = await client.put(
+        "/api/v1/content/languages",
+        headers=csrf(client),
+        json={
+            "expected_version": configured["version"],
+            "primary_language": "pt-BR",
+            "languages": [*configured["languages"], "de", "fr", "es", "nl", "ja", "ar"],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    await login(client, "owner", _OWNER_PASSWORD)
+    home = await chat.type("/start", user=_TELEGRAM_USER)
+    await chat.press(home, "Новый пост", user=_TELEGRAM_USER)
+    title = await chat.type("Обзор рынка", user=_TELEGRAM_USER)
+    await chat.press(title, "Далее", user=_TELEGRAM_USER)
+    body = await chat.type("Первая публикация с расширенным выбором языков.", user=_TELEGRAM_USER)
+    next_page = await chat.press(body, "Следующие языки", user=_TELEGRAM_USER)
+    assert "Предыдущие языки" in _bot_buttons(next_page)
+    japanese = next(label for label in _bot_buttons(next_page) if "(ja)" in label)
+    selected = await chat.press(next_page, japanese, user=_TELEGRAM_USER)
+    await chat.press(selected, "Сохранить черновик", user=_TELEGRAM_USER)
+    [draft] = (await client.get("/api/v1/content")).json()
+    assert draft["language"] == "ja"
 
 
 async def _stage_warning(sessions: Sessions, draft_id: str, revision_id: str) -> None:
@@ -338,7 +430,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     await login(client, "owner", _OWNER_PASSWORD)
     await _actor(client, "editor", "editor", _EDITOR)
     await _actor(client, "editor-two", "editor", _EDITOR + 1)
-    await _actor(client, "author", "author", _EDITOR + 2)
+    await _actor(client, "operator", "operator", _EDITOR + 2)
     await login(client, "editor", _AUTHOR_PASSWORD)
     chat = EditorChat(client)
 
@@ -347,8 +439,8 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     await chat.type("/help")
     foreign = await chat.press(home, "Новый пост", user=_EDITOR + 1)
     assert "устарела" in foreign["text"]
-    denied = await chat.press(home, "Новый пост", user=_EDITOR + 2, status=202)
-    assert denied == {"status": "accepted"}
+    denied = await chat.press(home, "Новый пост", user=_EDITOR + 2)
+    assert "устарела" in denied["text"]
 
     title_step = await chat.press(home, "Новый пост")
     assert "заголовок" in title_step["text"].casefold()
@@ -372,7 +464,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert details["author_approved"]
     review_url = f"{draft_url}/review"
     status = (await client.get(review_url)).json()
-    assert status["original_decision"]["decision"] == "accepted"
+    assert status["stage"] == "original" and status["original_decision"] is None
     assert status["decision"] is None
     proof = await chat.press(created, "Проверить факты")
     assert "провер" in proof["text"].casefold()
@@ -399,6 +491,10 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert details["revisions"][0]["text"].startswith("Уточнили срок выпуска.")
     await _stage_warning(database_sessions, draft_id, details["revisions"][0]["id"])
 
+    assert (await client.get(review_url)).json()["original_decision"] is None
+    review = await chat.press(edited, "Тексты и факты")
+    accepted = await chat.press(review, "Утвердить оригинал")
+    assert "Оригинал утверждён" in accepted["text"]
     assert (await client.get(review_url)).json()["original_decision"]["decision"] == "accepted"
 
     # Фоновая подготовка сохраняет переводы до команды выпуска.

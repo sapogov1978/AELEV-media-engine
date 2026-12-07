@@ -204,6 +204,8 @@ button.danger { color: #96343b; }
   overflow-wrap: anywhere;
 }
 .editorial-column > .editorial-actions:not(:empty) { margin-top: .5rem; }
+.editorial-edit-history { list-style: none; margin: 0; padding: 0; }
+.editorial-edit-history li + li { margin-top: .35rem; }
 .source-materials-list:not(:empty) { margin-top: 1rem; }
 @media (max-width: 850px) {
   .editorial-board { grid-template-columns: 1fr; }

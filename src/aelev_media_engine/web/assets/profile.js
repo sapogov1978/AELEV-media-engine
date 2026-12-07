@@ -3,7 +3,7 @@ import { api, bindForm, button, element, externalLink, showStatus } from "./ui.j
 export async function mountProfile() {
   const form = document.querySelector("#profile-form");
   const telegram = document.querySelector("#profile-telegram");
-  const names = { author: "Автор", editor: "Редактор", administrator: "Администратор" };
+  const names = { operator: "Оператор", editor: "Редактор", administrator: "Администратор" };
 
   async function refresh() {
     const profile = await api("/auth/profile");
@@ -28,7 +28,7 @@ export async function mountProfile() {
       );
     } else {
       telegram.append(element("p", "Telegram не подключён."));
-      if (profile.roles.some((role) => role === "editor" || role === "administrator")) {
+      if (profile.roles.length) {
         telegram.append(button("Подключить Telegram", async () => {
           const invitation = await api("/telegram/profile/invitation", "POST");
           const link = externalLink(invitation.url);

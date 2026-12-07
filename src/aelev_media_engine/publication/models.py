@@ -73,9 +73,6 @@ class Destination(Base):
     __table_args__ = (
         UniqueConstraint("platform_id", "language", name="uq_publication_destination_language"),
         CheckConstraint(
-            "language IN ('ru', 'sr-Latn', 'en')", name="ck_publication_destination_language"
-        ),
-        CheckConstraint(
             "NOT enabled OR url IS NOT NULL", name="ck_publication_destination_enabled_url"
         ),
     )

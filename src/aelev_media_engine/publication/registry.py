@@ -13,6 +13,7 @@ from aelev_media_engine.adapters.publication import (
     PublicationAccountSetup,
     account_setups,
 )
+from aelev_media_engine.editorial.language_settings import read_language_settings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.control_route_models import ControlRoute
@@ -679,6 +680,9 @@ async def create_platform(
     session: AsyncSession, principal: Principal, data: PlatformInput
 ) -> Platform:
     authorize(principal, Action.MANAGE_DESTINATIONS)
+    configured = await read_language_settings(session, lock=True)
+    if {item.language for item in data.destinations} != set(configured.languages):
+        raise InvalidPlatformAccount("Укажите по одному назначению для каждого языка редакции")
     platform = Platform(
         id=uuid4(),
         name=data.name,
@@ -701,6 +705,7 @@ async def update_platform(
     session: AsyncSession, principal: Principal, platform_id: UUID, data: PlatformUpdate
 ) -> Platform:
     authorize(principal, Action.MANAGE_DESTINATIONS)
+    await read_language_settings(session, lock=True)
     platform = await session.scalar(
         select(Platform)
         .where(Platform.id == platform_id)
@@ -713,6 +718,8 @@ async def update_platform(
         raise PublicationConflict("Площадка изменилась. Перечитайте её настройки.")
 
     requested = {item.language: item for item in data.destinations}
+    if requested.keys() != {item.language for item in platform.destinations}:
+        raise PublicationConflict("Языки площадки изменились. Откройте её настройки повторно.")
     adapter_key = _resolve_platform_adapter(data, platform.adapter_key)
     credential_mode = _credential_mode(data, platform.credential_mode)
     if (

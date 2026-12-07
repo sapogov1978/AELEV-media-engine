@@ -38,7 +38,7 @@ def _lease(payload: JobPayload) -> Lease:
         ("schema_version", 3),
         ("draft_id", 34),
         ("original_revision_id", "no-uuid"),
-        ("target_language", "sr-Cyrl"),
+        ("target_language", "invalid tag!"),
         ("expected_target_revision_id", []),
         ("approval_id", None),
         ("approval_id", "no-uuid"),
@@ -66,7 +66,7 @@ def test_legacy_translation_is_parsable_without_approval() -> None:
 async def test_translation_enqueue_is_idempotent_for_each_original_approval(
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    draft = Draft(id=uuid4(), language=Language.RU)
+    draft = Draft(id=uuid4(), language=Language.RU, working_languages=["ru", "sr-Latn", "en"])
     original = DraftRevision(id=uuid4(), draft_id=draft.id, language=Language.RU)
     fresh = DraftRevision(
         id=uuid4(), draft_id=draft.id, language=Language.EN, original_revision_id=original.id

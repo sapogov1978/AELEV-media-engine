@@ -8,7 +8,12 @@ from urllib.parse import urlsplit
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review_models import CheckVerdict, FactCheckReport, ReviewStage
 from aelev_media_engine.editorial.review_presentation import present_fact_check
-from aelev_media_engine.editorial_bot.dialog_views import LANGUAGE_LABELS, ButtonRows
+from aelev_media_engine.editorial_bot.dialog_views import (
+    LANGUAGE_PAGE_SIZE,
+    ButtonRows,
+    language_name,
+    language_page,
+)
 
 if TYPE_CHECKING:
     from aelev_media_engine.editorial.review import ReviewSnapshot
@@ -53,23 +58,34 @@ def report_controls(dialog: _Dialog, snapshot: ReviewSnapshot) -> ButtonRows:
     return [[button]]
 
 
-def render_report(dialog: _Dialog, snapshot: ReviewSnapshot, position: int) -> TelegramAnswer:
+def render_report(
+    dialog: _Dialog, snapshot: ReviewSnapshot, position: int, *, language_list_page: int = 0
+) -> TelegramAnswer:
     draft_id = snapshot.draft.id
     version = snapshot.review_token
     back = [dialog.button("К текстам", "reviews", draft_id)]
-    summary = ["Проверка фактов"]
+    summaries = []
     language_buttons: ButtonRows = []
     pages: list[_ClaimPage] = []
     for language, report in _reports(snapshot):
         report_view = present_fact_check(snapshot.draft, report)
-        label = LANGUAGE_LABELS[language]
-        summary.append(f"\n{label} · {_REPORT_LABELS[report_view.verdict]}")
+        label = language_name(language)
+        heading = f"{label} · {_REPORT_LABELS[report_view.verdict]}"
         if not report_view.findings:
-            summary.append("Проверка не дала выводов по конкретным утверждениям.")
+            summaries.append(f"{heading}\nПроверка не дала выводов по конкретным утверждениям.")
+            language_buttons.append([])
             continue
         counts = Counter(item["verdict"] for item in report_view.findings)
-        summary.extend(
-            f"{outcome} · {counts[verdict]}" for verdict, outcome in _FINDING_LABELS.items()
+        summaries.append(
+            "\n".join(
+                (
+                    heading,
+                    *(
+                        f"{outcome} · {counts[verdict]}"
+                        for verdict, outcome in _FINDING_LABELS.items()
+                    ),
+                )
+            )
         )
         language_buttons.append(
             [dialog.button(label, "facts", draft_id, len(pages) + 1, version=version)]
@@ -87,7 +103,16 @@ def render_report(dialog: _Dialog, snapshot: ReviewSnapshot, position: int) -> T
             pages.append(_ClaimPage(language, f"{heading}\n\n{text}", finding["evidence_urls"]))
 
     if position == 0:
-        return dialog.message("\n".join(summary).rstrip(), *language_buttons, back)
+        start = language_list_page * LANGUAGE_PAGE_SIZE
+        visible = summaries[start : start + LANGUAGE_PAGE_SIZE]
+        rows = language_page(
+            language_buttons,
+            language_list_page,
+            lambda label, page: dialog.button(label, "factslist", draft_id, page, version=version),
+        )
+        return dialog.message(
+            "\n\n".join(("Проверка фактов", *visible)), *(row for row in rows if row), back
+        )
     if not 1 <= position <= len(pages):
         return dialog.stale(draft_id)
     page = pages[position - 1]

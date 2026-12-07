@@ -254,7 +254,7 @@ async def test_source_registry_authorization_and_history(
     create_author = await editor_client.post(
         "/api/v1/auth/actors",
         headers=_csrf(editor_client),
-        json={"login": "author", "password": _PASSWORD, "roles": ["author"]},
+        json={"login": "author", "password": _PASSWORD, "roles": ["operator"]},
     )
     assert create_author.status_code == 201
     login_author = await editor_client.post(

@@ -180,7 +180,7 @@ async def test_metrics_aggregates_queue_and_budget_for_roles_with_reports_access
         created = await app_client.post(
             "/api/v1/auth/actors",
             headers=csrf(app_client),
-            json={"login": "author", "password": _OWNER_PASSWORD, "roles": ["author"]},
+            json={"login": "author", "password": _OWNER_PASSWORD, "roles": ["operator"]},
         )
         assert created.status_code == 201, created.text
         await login(app_client, "author", _OWNER_PASSWORD)
