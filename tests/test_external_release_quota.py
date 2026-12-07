@@ -6,7 +6,7 @@ import pytest
 from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
 from test_development_release import _dispatch_due_publications
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_publication_targets import (
     PUBLICATION_FIXTURE_KEY,
     PublicationFixturePublisher,
@@ -84,9 +84,9 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     assert (await client.get(queue_url)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    author = await _author(client, "quota-author")
+    author = await _editorial_token(client, "quota-author")
     assert (await client.get(_QUOTA, headers=author)).status_code == 403
-    assert (await client.get(queue_url, headers=author)).status_code == 403
+    assert (await client.get(queue_url, headers=author)).status_code == 200
     initial_quota = {"daily_limit": 2, "timezone": timezone}
     assert (await client.put(_QUOTA, headers=author, json=initial_quota)).status_code == 403
     for invalid_limit in (-1, 1.5, True, 2_147_483_648):

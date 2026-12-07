@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import ValidationError
 
-from aelev_media_engine.editorial_bot.dialog_views import LANGUAGE_LABELS
+from aelev_media_engine.editorial_bot.dialog_views import language_name
 from aelev_media_engine.publication.api import ReconcileAutomaticInput
 from aelev_media_engine.publication.automatic_operator import (
     AutomaticDeliveryEntry,
@@ -141,7 +141,7 @@ async def _destinations(dialog: _Dialog, draft_id: UUID) -> list[_Destination]:
             _Destination(
                 schedule.approval_id,
                 target.destination_id,
-                f"{target.platform_name} · {LANGUAGE_LABELS[target.language]}",
+                f"{target.platform_name} · {language_name(target.language)}",
                 target.url,
                 schedule.approval_current,
                 previous.pop(key, None),

@@ -537,7 +537,7 @@ async def test_actor_change_and_expiry_revoke_invitations(
     assert "недействительна" in revoked.json()["text"]
 
     token = await _invite(client, actor_id)
-    for roles in (["author"], ["editor"]):
+    for roles in (["operator"], ["editor"]):
         changed = await client.patch(
             f"{_ACTORS}/{actor_id}", headers=csrf(client), json={"roles": roles}
         )
@@ -550,16 +550,15 @@ async def test_actor_change_and_expiry_revoke_invitations(
         assert (await session.get_one(Actor, actor_id)).telegram_user_id is None
 
     author_telegram = _EDITOR + 1
-    await _actor(client, "linked-author", "author", author_telegram)
-    unauthorized = await client.post(
+    await _actor(client, "linked-operator", "operator", author_telegram)
+    forwarded = await client.post(
         _WEBHOOK,
         headers=_TELEGRAM,
         json=_message(24, user_id=author_telegram, forward_origin=_origin(utc_now())),
     )
-    assert unauthorized.status_code == 202 and unauthorized.json() == {"status": "accepted"}
-    assert (await client.get(_INBOX)).json() == []
-    await login(client, "linked-author", _AUTHOR_PASSWORD)
-    assert (await client.get(_INBOX)).status_code == 403
+    assert forwarded.status_code == 200 and forwarded.json()["method"] == "sendMessage"
+    await login(client, "linked-operator", _AUTHOR_PASSWORD)
+    assert len((await client.get(_INBOX)).json()) == 1
 
 
 async def test_private_command_and_webhook_event_commit_together(

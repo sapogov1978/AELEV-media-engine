@@ -1,6 +1,6 @@
 # ADR-0028. Языки выпуска внешнего материала
 
-Статус принят 5 декабря 2026 года. Уточняет выбор языков в [ADR-0011](20261202-0011-translation-after-editorial-approval.md) и ссылку в [ADR-0020](20261204-0020-telegram-external-post-with-link.md).
+Статус принят 5 декабря 2026 года. Уточняет выбор языков в [ADR-0011](20261202-0011-translation-after-editorial-approval.md) и ссылку в [ADR-0020](20261204-0020-telegram-external-post-with-link.md). Правило для настраиваемых языков редакции определяет [ADR-0042](20261207-0042-editorial-languages.md).
 
 ## Решение
 

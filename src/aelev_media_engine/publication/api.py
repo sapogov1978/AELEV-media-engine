@@ -97,8 +97,6 @@ _PLATFORM_EXAMPLE: dict[str, JsonValue] = {
     "name": "Редакционная площадка",
     "destinations": [
         {"language": "ru", "url": "https://platform.example/aelev-ru"},
-        {"language": "sr-Latn", "url": "https://platform.example/aelev-sr"},
-        {"language": "en", "url": "https://platform.example/aelev-en"},
     ],
 }
 _SCHEDULE_PATH = "/distribution/{draft_id:uuid}/schedule"

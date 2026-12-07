@@ -193,7 +193,8 @@ class _TelegramPost(HTMLParser):
 def _known_language(value: str | None) -> MaterialLanguage | None:
     if value:
         try:
-            return MaterialLanguage(value.strip().lower().replace("_", "-").split("-", 1)[0])
+            if value.lower() not in {"un", "xx"}:
+                return MaterialLanguage(MaterialLanguage(value.replace("_", "-")).base)
         except ValueError:
             pass
     return None
@@ -212,7 +213,7 @@ def detect_material_language(
         return None
     _, code, coverage, _ = candidates[0]
     if reliable and coverage >= 85:
-        if hint is MaterialLanguage.SR and code in {"hr", "bs", "sr"}:
+        if hint is not None and (hint.base == code or hint.base == "sr" and code in {"hr", "bs"}):
             return hint
         return _known_language(code)
     return None
@@ -503,8 +504,8 @@ async def inspect_material(
         detected is None
         and declared is not None
         and page.article_text
-        and detect_material_language(page.article_text[:2_000], page.language) is declared
-        and detect_material_language(page.title, page.language) is declared
+        and detect_material_language(page.article_text[:2_000], page.language) == declared
+        and detect_material_language(page.title, page.language) == declared
     ):
         detected = declared
     return article_url, detected

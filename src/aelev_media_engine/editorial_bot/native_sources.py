@@ -16,7 +16,7 @@ from aelev_media_engine.editorial.tags import (
     rename_tag,
 )
 from aelev_media_engine.editorial_bot.menu import SECTIONS
-from aelev_media_engine.security.access import authorize
+from aelev_media_engine.security.access import Action, authorize, permits
 from aelev_media_engine.sources.api import (
     confirmed_source_at,
     discover_source,
@@ -70,6 +70,10 @@ def _kind(section: _Section) -> SourceKind:
     return section.kind
 
 
+def _manage(section: _Section) -> Action:
+    return Action.MANAGE_PUBLICATIONS if section.kind is None else Action.MANAGE_SOURCES
+
+
 async def open_section(
     dialog: _Dialog, name: str, page: int = 0, *, notice: str | None = None
 ) -> TelegramAnswer:
@@ -96,12 +100,11 @@ async def open_section(
         add = "Добавить источник"
         empty = "В этом разделе пока нет источников."
     rows = [
-        [dialog.button(add, "msnew", position=section.number)],
-        *[
-            [dialog.button(label, "mscard", target, section.number)]
-            for target, label in entries[:_PAGE_SIZE]
-        ],
+        [dialog.button(label, "mscard", target, section.number)]
+        for target, label in entries[:_PAGE_SIZE]
     ]
+    if permits(dialog.principal, _manage(section)):
+        rows.insert(0, [dialog.button(add, "msnew", position=section.number)])
     pages = []
     if page > 0:
         pages.append(dialog.button("Назад", section.listing, position=page - 1))
@@ -147,6 +150,8 @@ def _source_card(
         [dialog.button("К списку", section.listing)],
     ]
     text = f"{source.display_name}\n{view.url}\n\n{status}"
+    if not permits(dialog.principal, _manage(section)):
+        rows = rows[-1:]
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
 
 
@@ -154,14 +159,16 @@ def _tag_card(
     dialog: _Dialog, section: _Section, tag: EditorialTag, *, notice: str | None = None
 ) -> TelegramAnswer:
     text = f"{notice}\n\n{tag.name}" if notice else tag.name
-    return dialog.message(
-        text,
+    rows = [
         [
             dialog.button("Переименовать", "msedit", tag.id, section.number, version=tag.name),
             dialog.button("Удалить", "msdelete", tag.id, section.number, version=tag.name),
         ],
         [dialog.button("К списку", section.listing)],
-    )
+    ]
+    if not permits(dialog.principal, _manage(section)):
+        rows = rows[-1:]
+    return dialog.message(text, *rows)
 
 
 def _prompt(dialog: _Dialog, section: _Section, notice: str | None = None) -> TelegramAnswer:
@@ -198,7 +205,9 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
     section = _section_at(action.position)
     if section is None:
         return dialog.stale()
-    authorize(dialog.principal, SECTIONS[section.name].permission)
+    authorize(
+        dialog.principal, Action.READ_CONTENT if action.operation == "mscard" else _manage(section)
+    )
     if action.operation == "msnew":
         if action.target is not None or not dialog.verifies(action, supplied):
             return dialog.stale()
@@ -285,7 +294,7 @@ async def receive(dialog: _Dialog, state: EditorialBotInput, text: str | None) -
     section = _section_at(state.data.get("section"))
     if section is None:
         return dialog.stale()
-    authorize(dialog.principal, SECTIONS[section.name].permission)
+    authorize(dialog.principal, _manage(section))
     if not text or not text.strip():
         return _prompt(dialog, section)
     target = state.data.get("target")

@@ -23,7 +23,10 @@ from aelev_media_engine.editorial.images import (
     read_image,
     require_own_post,
 )
-from aelev_media_engine.editorial.material_policy import material_audiences
+from aelev_media_engine.editorial.material_policy import (
+    available_release_languages,
+    material_audiences,
+)
 from aelev_media_engine.editorial.models import (
     Draft,
     EditorialTag,
@@ -36,28 +39,32 @@ from aelev_media_engine.editorial.review import (
     ReviewSnapshot,
     decide_review,
     get_review,
+    set_release_languages,
 )
 from aelev_media_engine.editorial.review_models import ReviewDecision, ReviewStage
 from aelev_media_engine.editorial.review_presence import end_review_session, start_review_session
 from aelev_media_engine.editorial.service import (
     DraftConflict,
     DraftNotFound,
+    can_edit_draft,
     configure_material,
     get_draft,
     get_draft_for_edit,
+    request_editor_review,
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.editorial_bot import (
     native_accounts,
     native_distribution,
+    native_languages,
     native_platforms,
     native_sources,
 )
 from aelev_media_engine.editorial_bot.composition import Composition
 from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_button
 from aelev_media_engine.editorial_bot.dialog_views import (
-    LANGUAGE_LABELS,
+    LANGUAGE_PAGE_SIZE,
     MATERIAL_LABELS,
     ButtonRows,
     IncomingSection,
@@ -67,6 +74,8 @@ from aelev_media_engine.editorial_bot.dialog_views import (
     home,
     incoming,
     inline_keyboard,
+    language_name,
+    language_page,
     plan,
     queues,
     reply,
@@ -103,6 +112,7 @@ from aelev_media_engine.publication.automatic_operator import list_automatic_del
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
 from aelev_media_engine.publication.external_quota import read_external_quota
+from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.publication.publisher_runtime import ControlValidator
 from aelev_media_engine.publication.registry import (
     InvalidPlatformAccount,
@@ -121,7 +131,6 @@ from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
     Principal,
-    Resource,
     authorize,
     permits,
 )
@@ -137,7 +146,12 @@ from aelev_media_engine.sources.service import (
     SourcePermissionDenied,
 )
 
-_LANGUAGES = tuple(Language)
+
+def _material_languages(draft: Draft) -> tuple[Language, ...]:
+    tags = (Language(tag).base for tag in draft.working_languages)
+    return tuple(map(Language, dict.fromkeys((*tags, "en"))))
+
+
 _STATES = {
     "missing": "текст ещё не готов",
     "stale": "нужно обновить текст",
@@ -174,6 +188,7 @@ _NATIVE_SECTIONS = {
     "internal_sources": native_sources.open_section,
     "external_sources": native_sources.open_section,
     "tags": native_sources.open_section,
+    "languages": native_languages.open_section,
     "platforms": native_platforms.open_section,
     "reports": native_accounts.open_section,
     "users": native_accounts.open_section,
@@ -184,12 +199,14 @@ _NATIVE_CALLBACKS = {
     "mp": native_platforms.callback,
     "mu": native_accounts.callback,
     "md": native_distribution.callback,
+    "ml": native_languages.callback,
 }
 _NATIVE_INPUTS = {
     "ms_": native_sources.receive,
     "mp_": native_platforms.receive,
     "mu_": native_accounts.receive,
     "md_": native_distribution.receive,
+    "ml_": native_languages.receive,
 }
 
 
@@ -322,11 +339,10 @@ class _Dialog:
             return await drafts(
                 self.session, self.principal, page=page, button=self.button, for_release=True
             )
-        return self.message(
-            "Посты",
-            [self.button("Новый пост", "new"), self.button("Черновики", "drafts")],
-            [self.button("Входящие", "incoming")],
-        )
+        rows = [[self.button("Черновики", "drafts"), self.button("Входящие", "incoming")]]
+        if permits(self.principal, Action.CREATE_CONTENT):
+            rows.append([self.button("Новый пост", "new")])
+        return self.message("Посты", *rows)
 
     async def begin(self, action: str, **data: JsonValue) -> UUID:
         return await begin_input(
@@ -353,10 +369,7 @@ class _Dialog:
 
     async def start_review(self, draft_id: UUID) -> TelegramAnswer | None:
         draft = await get_draft(self.session, self.principal, draft_id, lock=False)
-        if not (
-            permits(self.principal, Action.EDIT_CONTENT, Resource(draft.owner_id))
-            or permits(self.principal, Action.APPROVE_PUBLICATION)
-        ):
+        if not await can_edit_draft(self.session, self.principal, draft):
             return None
         result = await start_review_session(
             self.session, self.principal, draft_id, self.principal.actor_id
@@ -377,36 +390,58 @@ class _Dialog:
     async def draft_card(self, draft_id: UUID, notice: str | None = None) -> TelegramAnswer:
         snapshot = await get_review(self.session, self.principal, draft_id)
         draft = snapshot.draft
+        if draft.kind is MaterialKind.EXTERNAL:
+            return await self.review_card(draft_id, notice=notice, snapshot=snapshot)
         original = snapshot.languages[draft.language].revision
         title = original.title if original is not None else None
         kind = MATERIAL_LABELS[draft.kind]
-        statuses = "\n".join(
-            f"{LANGUAGE_LABELS[language]} · {_STATES[item.state.value]}"
-            for language, item in snapshot.languages.items()
+        if len(snapshot.languages) > LANGUAGE_PAGE_SIZE:
+            status = _STATES[snapshot.languages[draft.language].state.value]
+            statuses = (
+                f"{language_name(draft.language)} · {status}\nЯзыков: {len(snapshot.languages)}"
+            )
+        else:
+            statuses = "\n".join(
+                f"{language_name(language)} · {_STATES[item.state.value]}"
+                for language, item in snapshot.languages.items()
+            )
+        can_publish = permits(self.principal, Action.APPROVE_PUBLICATION)
+        editable = not draft.archived_at and await can_edit_draft(
+            self.session, self.principal, draft
         )
-        rows = [
-            [
-                self.button("Тексты и факты", "reviews", draft_id),
-                self.button("Изменить текст", "edit", draft_id),
-            ],
-            [self.button("Теги", "tags", draft_id)],
-            [
-                self.button("Подготовить выпуск", "release", draft_id),
-                self.button("Статус отправки", "status", draft_id),
-            ],
-        ]
-        if draft.kind == MaterialKind.OWN:
-            rows[1].append(self.button("Фото", "photo", draft_id))
-            if draft.author_approved:
-                rows[1].append(self.button("Проверить факты", "proof", draft_id))
-        elif draft.kind == MaterialKind.EXTERNAL:
-            return await self.review_card(draft_id, notice=notice, snapshot=snapshot)
-        elif draft.kind == MaterialKind.DEVELOPMENT:
-            rows[1].append(self.button("Проверить факты", "proof", draft_id))
+        rows = [[self.button("Тексты и факты", "reviews", draft_id)]]
+        if editable:
+            rows[0].append(self.button("Изменить текст", "edit", draft_id))
+            rows.append([self.button("Теги", "tags", draft_id)])
+            if draft.kind is MaterialKind.OWN:
+                rows[-1].append(self.button("Фото", "photo", draft_id))
+        if can_publish:
+            rows.append(
+                [
+                    self.button("Подготовить выпуск", "release", draft_id),
+                    self.button("Статус отправки", "status", draft_id),
+                ]
+            )
+            if draft.author_approved or draft.kind is MaterialKind.DEVELOPMENT:
+                rows.append([self.button("Проверить факты", "proof", draft_id)])
+            rows.append([self.button("Языки выпуска", "matlangs", draft_id)])
+        if editable and (handoff := await self.handoff_button(draft)) is not None:
+            rows.append([handoff])
         rows.extend(report_controls(self, snapshot))
         rows.append([self.button("Завершить обзор", "endreview", draft_id)])
         heading = f"{title or 'Черновик без заголовка'}\n{kind}\n\n{statuses}"
+        if draft.editor_requested_at is not None:
+            heading += "\nПередано редактору"
         return self.message(f"{notice}\n\n{heading}" if notice else heading, *rows)
+
+    async def handoff_button(self, draft: Draft) -> dict[str, JsonValue] | None:
+        if (
+            draft.kind is MaterialKind.OWN
+            or draft.editor_requested_at is not None
+            or await self.session.get(PublicationSchedule, draft.id) is not None
+        ):
+            return None
+        return self.button("Передать редактору", "handoff", draft.id, version=str(draft.version))
 
     def pages(
         self,
@@ -464,6 +499,11 @@ class _Dialog:
         sections = []
         if notice:
             sections.append(notice)
+        if (
+            snapshot.draft.editor_requested_at is not None
+            and notice != "Черновик передан редактору."
+        ):
+            sections.append("Передано редактору")
         if external and snapshot.draft.source_url:
             sections.append(f"Оригинал · {snapshot.draft.source_url}")
         for language, item in snapshot.languages.items():
@@ -477,15 +517,16 @@ class _Dialog:
                 and item.state in {LanguageReviewState.MISSING, LanguageReviewState.STALE}
             ):
                 status = "готовим перевод"
-            section = [f"{LANGUAGE_LABELS[language]} · {status}"]
+            section = [f"{language_name(language)} · {status}"]
             if item.revision is not None:
                 section.extend([item.revision.title or "", item.revision.text])
             sections.append("\n".join(part for part in section if part))
         actions = self.review_buttons(snapshot)
         tools = report_controls(self, snapshot)
+        can_publish = permits(self.principal, Action.APPROVE_PUBLICATION)
         if snapshot.draft.author_approved and not original:
             tools.insert(0, [self.button("Обновить", "reviews", draft_id)])
-            if snapshot.release_ready:
+            if can_publish and snapshot.release_ready:
                 actions.append(self.button("Подготовить выпуск", "release", draft_id))
         heading = "Исходный текст" if original else "Тексты публикации"
         if external:
@@ -493,21 +534,25 @@ class _Dialog:
                 heading = "Комментарий"
             tools.insert(
                 0,
-                [
-                    self.button("Обновить", "reviews", draft_id),
-                    self.button("Предпросмотр в Telegram", "render", draft_id),
-                ],
+                [self.button("Обновить", "reviews", draft_id)],
             )
-            if decided:
-                actions.append(self.button("Подготовить выпуск", "release", draft_id))
-                actions.append(self.button("Статус отправки", "status", draft_id))
-            actions.extend(
-                [
-                    self.button("Изменить текст", "edit", draft_id),
-                    self.button("Язык и ссылка", "material", draft_id),
-                    self.button("Теги", "tags", draft_id),
-                ]
-            )
+            if can_publish:
+                tools[0].append(self.button("Предпросмотр в Telegram", "render", draft_id))
+                if decided:
+                    actions.append(self.button("Подготовить выпуск", "release", draft_id))
+                    actions.append(self.button("Статус отправки", "status", draft_id))
+            draft = snapshot.draft
+            if not draft.archived_at and await can_edit_draft(self.session, self.principal, draft):
+                actions.extend(
+                    [
+                        self.button("Изменить текст", "edit", draft_id),
+                        self.button("Теги", "tags", draft_id),
+                    ]
+                )
+                if can_publish:
+                    actions.append(self.button("Язык и ссылка", "material", draft_id))
+                if (handoff := await self.handoff_button(draft)) is not None:
+                    actions.append(handoff)
         tools.append([self.button("Завершить обзор", "endreview", draft_id)])
         return self.pages(
             draft_id,
@@ -521,6 +566,8 @@ class _Dialog:
         )
 
     def review_buttons(self, snapshot: ReviewSnapshot) -> list[dict[str, JsonValue]]:
+        if not permits(self.principal, Action.APPROVE_PUBLICATION):
+            return []
         if snapshot.decision is not None and snapshot.decision.decision is ReviewDecision.ACCEPTED:
             return []
         draft = snapshot.draft
@@ -535,13 +582,13 @@ class _Dialog:
         actions = []
         if external and draft.material_language is None:
             actions.append(self.button("Указать язык оригинала", "material", draft.id))
-        elif not states & {
+        elif (not external or available_release_languages(draft)) and not states & {
             LanguageReviewState.MISSING,
             LanguageReviewState.STALE,
             LanguageReviewState.PENDING,
             LanguageReviewState.FAILED,
         }:
-            warning = LanguageReviewState.WARNING in states
+            warning = LanguageReviewState.WARNING in states and not draft.author_approved
             operation = "warn" if warning else "accept"
             if external:
                 label = "Согласовать комментарий" if original else "Согласовать тексты"
@@ -630,7 +677,7 @@ class _Dialog:
         selected = ", ".join(preview.selected_platform_names) or "площадки ещё не выбраны"
         sections = [f"Площадки · {selected}"]
         sections.extend(
-            f"{target.platform_name} · {LANGUAGE_LABELS[target.language]}\n{target.url}"
+            f"{target.platform_name} · {language_name(target.language)}\n{target.url}"
             for target in preview.targets
         )
         if preview.source:
@@ -666,7 +713,7 @@ class _Dialog:
         if not ready and preview.blocker != "review_pending":
             sections.append("Сначала согласуйте тексты.")
         sections.extend(
-            f"{LANGUAGE_LABELS[language]}\n{item.title or ''}\n{item.text or ''}"
+            f"{language_name(language)}\n{item.title or ''}\n{item.text or ''}"
             for language, item in preview.languages.items()
         )
         tools = [self.button("Выбрать площадки", "targets", draft_id)]
@@ -705,7 +752,12 @@ class _Dialog:
         )
 
     async def telegram_preview(
-        self, draft_id: UUID, *, action: DialogAction | None = None, supplied: str = ""
+        self,
+        draft_id: UUID,
+        *,
+        action: DialogAction | None = None,
+        supplied: str = "",
+        page: int = 0,
     ) -> TelegramAnswer:
         preview = await self.preview(draft_id)
         draft = await get_draft(self.session, self.principal, draft_id)
@@ -722,18 +774,22 @@ class _Dialog:
         if action is None:
             return self.message(
                 "Выберите язык поста. Бот покажет пост в этом чате.",
-                *[
+                *language_page(
                     [
-                        self.button(
-                            LANGUAGE_LABELS[language],
-                            "showpost",
-                            draft_id,
-                            position,
-                            version=preview.preview_token,
-                        )
-                    ]
-                    for position, language in enumerate(languages)
-                ],
+                        [
+                            self.button(
+                                language_name(language),
+                                "showpost",
+                                draft_id,
+                                position,
+                                version=preview.preview_token,
+                            )
+                        ]
+                        for position, language in enumerate(languages)
+                    ],
+                    page,
+                    lambda label, position: self.button(label, "render", draft_id, position),
+                ),
                 draft=draft_id,
             )
         if not self.verifies(action, supplied, preview.preview_token) or not (
@@ -858,7 +914,7 @@ class _Dialog:
                         if str(option.destination_id) in preview.selected_automatic_routes
                         else ""
                     )
-                    + f"{option.platform_name} · {LANGUAGE_LABELS[option.language]}",
+                    + f"{option.platform_name} · {language_name(option.language)}",
                     "pickroute",
                     draft_id,
                     index,
@@ -984,7 +1040,7 @@ class _Dialog:
         )
 
     async def source_card(self, target: UUID, *, forwarded: bool) -> TelegramAnswer:
-        authorize(self.principal, Action.MANAGE_PUBLICATIONS)
+        authorize(self.principal, Action.PROCESS_INBOX)
         if forwarded:
             post = await self.session.get(ForwardedPost, target)
             if post is None:
@@ -1065,34 +1121,37 @@ class _Dialog:
         if reject:
             notice = "Текст возвращён на доработку."
         elif snapshot.stage == ReviewStage.ORIGINAL:
-            if snapshot.draft.kind is MaterialKind.EXTERNAL:
-                notice = "Комментарий утверждён."
-                if any(language is not snapshot.draft.language for language in snapshot.languages):
-                    notice += " Готовим переводы для языков выпуска."
-            else:
-                notice = "Оригинал утверждён. Готовим языковые версии."
+            notice = (
+                "Комментарий утверждён."
+                if snapshot.draft.kind is MaterialKind.EXTERNAL
+                else "Оригинал утверждён."
+            )
+            if any(language != snapshot.draft.language for language in snapshot.languages):
+                notice += " Готовим переводы для языков выпуска."
         else:
             notice = "Тексты утверждены. Согласуйте выпуск в предпросмотре."
         return await self.draft_card(draft_id, notice)
 
-    async def material(self, draft_id: UUID) -> TelegramAnswer:
+    async def material(self, draft_id: UUID, page: int = 0) -> TelegramAnswer:
         draft = await get_draft(self.session, self.principal, draft_id)
         if draft.kind != MaterialKind.EXTERNAL:
             return self.stale(draft_id)
-        material_names = {"en": "Английский", "ru": "Русский", "sr": "Сербский"}
-        current = draft.material_language.value if draft.material_language is not None else ""
+        current = draft.material_language.base if draft.material_language is not None else None
         rows = [
             [
                 self.button(
-                    ("✓ " if current == name else "") + material_names[name],
+                    ("✓ " if current == language else "") + language_name(language),
                     "matlang",
                     draft_id,
                     index,
                     version=str(draft.version),
                 )
             ]
-            for index, name in enumerate(material_names)
+            for index, language in enumerate(_material_languages(draft))
         ]
+        rows = language_page(
+            rows, page, lambda label, position: self.button(label, "material", draft_id, position)
+        )
         rows.append([self.button("Указать ссылку на статью", "article", draft_id)])
         if draft.material_language is not None:
             rows.append([self.button("Языки выпуска", "matlangs", draft_id)])
@@ -1106,7 +1165,10 @@ class _Dialog:
         self, draft_id: UUID, version: int, *, language: str | None, link: str | None
     ) -> None:
         draft = await get_draft(self.session, self.principal, draft_id, lock=False)
-        allowed = material_audiences(MaterialLanguage(language)) if language else ()
+        allowed = material_audiences(
+            MaterialLanguage(language) if language else None,
+            tuple(map(Language, draft.working_languages)),
+        )
         selected = [
             code
             for code in draft.release_languages or ()
@@ -1127,34 +1189,35 @@ class _Dialog:
             material=data.material(),
         )
 
-    async def material_languages(self, draft_id: UUID) -> TelegramAnswer:
+    async def material_languages(self, draft_id: UUID, page: int = 0) -> TelegramAnswer:
         draft = await get_draft(self.session, self.principal, draft_id)
-        allowed = material_audiences(draft.material_language)
-        if draft.kind is not MaterialKind.EXTERNAL or not allowed:
+        allowed = available_release_languages(draft)
+        if not allowed:
             return await self.material(draft_id)
         selected = set(draft.release_languages or (language.value for language in allowed))
         rows = [
             [
                 self.button(
-                    ("✓ " if language.value in selected else "") + LANGUAGE_LABELS[language],
+                    ("✓ " if language.value in selected else "") + language_name(language),
                     "matpick",
                     draft_id,
-                    _LANGUAGES.index(language),
+                    index,
                     version=str(draft.version),
                 )
             ]
-            for language in allowed
+            for index, language in enumerate(allowed)
         ]
-        rows.append([self.button("К материалу", "material", draft_id)])
+        rows = language_page(
+            rows, page, lambda label, position: self.button(label, "matlangs", draft_id, position)
+        )
+        rows.append([self.button("К черновику", "draft", draft_id)])
         return self.message("Языки выпуска", *rows, draft=draft_id)
 
     async def pick_material_language(self, draft: Draft, position: int) -> TelegramAnswer:
-        allowed = material_audiences(draft.material_language)
-        if draft.kind is not MaterialKind.EXTERNAL or position >= len(_LANGUAGES):
+        allowed = available_release_languages(draft)
+        if position >= len(allowed):
             return self.stale(draft.id)
-        language = _LANGUAGES[position]
-        if language not in allowed:
-            return self.stale(draft.id)
+        language = allowed[position]
         selected = set(draft.release_languages or (item.value for item in allowed))
         if language.value in selected:
             selected.remove(language.value)
@@ -1162,19 +1225,12 @@ class _Dialog:
             selected.add(language.value)
         if not selected:
             return self.message("Выберите хотя бы один язык выпуска.", draft=draft.id)
-        data = MaterialInput.model_validate(
-            {
-                "article_url": draft.article_url,
-                "material_language": draft.material_language,
-                "release_languages": [item.value for item in allowed if item.value in selected],
-            }
-        )
-        await configure_material(
+        await set_release_languages(
             self.session,
             self.principal,
             draft.id,
-            expected_version=draft.version,
-            material=data.material(),
+            version=draft.version,
+            selected=tuple(item for item in allowed if item in selected),
         )
         return await self.material_languages(draft.id)
 
@@ -1199,6 +1255,7 @@ class _Dialog:
         if target is not None and name in {
             "review",
             "facts",
+            "factslist",
             "accept",
             "warn",
             "reject",
@@ -1212,13 +1269,14 @@ class _Dialog:
             "matlang",
             "matpick",
             "editlang",
+            "handoff",
         }:
             return await self.draft_callback(action, supplied)
         if not self.verifies(action, supplied):
             return self.stale()
         await self.clear()
         if name in {"home", "cancel"}:
-            return home(self.chat_id, self.button)
+            return home(self.principal, self.button)
         if name == "new":
             return await self.composition.start("own")
         if name == "drafts":
@@ -1286,7 +1344,7 @@ class _Dialog:
         if name == "comments":
             return await self.composition.start("external", target)
         if name == "render":
-            return await self.telegram_preview(target)
+            return await self.telegram_preview(target, page=page)
         if name == "targets":
             return await self.platforms(target, page)
         if name == "routes":
@@ -1298,9 +1356,9 @@ class _Dialog:
         if name == "tags":
             return await self.tags(target)
         if name == "material":
-            return await self.material(target)
+            return await self.material(target, page)
         if name == "matlangs":
-            return await self.material_languages(target)
+            return await self.material_languages(target, page)
         if name == "proof":
             state = await request_manual_fact_check(self.session, self.principal, target)
             notice = (
@@ -1309,25 +1367,29 @@ class _Dialog:
                 else "Факты уже проверены."
             )
             return await self.draft_card(target, notice)
-        return await self.start_draft_input(name, target)
+        return await self.start_draft_input(name, target, page)
 
-    async def start_draft_input(self, name: str, draft_id: UUID) -> TelegramAnswer:
-        draft = await get_draft(self.session, self.principal, draft_id)
+    async def start_draft_input(self, name: str, draft_id: UUID, page: int = 0) -> TelegramAnswer:
+        draft = await get_draft_for_edit(self.session, self.principal, draft_id)
         if name == "edit":
             snapshot = await get_review(self.session, self.principal, draft_id)
             rows = [
                 [
                     self.button(
-                        LANGUAGE_LABELS[language],
+                        language_name(language),
                         "editlang",
                         draft_id,
                         index,
                         version=str(draft.version),
                     )
                 ]
-                for index, language in enumerate(_LANGUAGES)
+                for index, language in enumerate(map(Language, draft.working_languages))
                 if language in snapshot.languages
+                and (language == draft.language or permits(self.principal, Action.EDIT_CONTENT))
             ]
+            rows = language_page(
+                rows, page, lambda label, position: self.button(label, "edit", draft_id, position)
+            )
             return self.message("Какой текст изменить?", *rows, draft=draft_id)
         if name == "photo" and draft.kind == MaterialKind.OWN:
             await self.begin("photo_entry", draft=str(draft_id), version=draft.version)
@@ -1342,13 +1404,24 @@ class _Dialog:
     async def draft_callback(self, action: DialogAction, supplied: str) -> TelegramAnswer:
         name, target, position = action.operation, action.target, action.position
         assert target is not None
+        if name == "handoff":
+            draft = await get_draft(self.session, self.principal, target, lock=False)
+            if not self.verifies(action, supplied, str(draft.version)):
+                return self.stale(target)
+            await request_editor_review(self.session, self.principal, target, version=draft.version)
+            await self.clear()
+            return await self.draft_card(target, "Черновик передан редактору.")
         if name == "review":
             return await self.review_card(target, action=action, supplied=supplied)
-        if name == "facts":
+        if name in {"facts", "factslist"}:
             snapshot = await get_review(self.session, self.principal, target, lock=False)
             if not self.verifies(action, supplied, snapshot.review_token):
                 return self.stale(target)
-            return render_report(self, snapshot, position)
+            return (
+                render_report(self, snapshot, position)
+                if name == "facts"
+                else render_report(self, snapshot, 0, language_list_page=position)
+            )
         if name == "showpost":
             return await self.telegram_preview(target, action=action, supplied=supplied)
         if name in {"accept", "warn", "reject"}:
@@ -1386,17 +1459,18 @@ class _Dialog:
             if not self.verifies(action, supplied, str(draft.version)):
                 return self.stale(target)
             if name == "editlang":
-                if position >= len(_LANGUAGES):
+                if position >= len(draft.working_languages):
                     return self.stale(target)
                 return await self.composition.start(
-                    "edit", target, _LANGUAGES[position], draft.version
+                    "edit", target, Language(draft.working_languages[position]), draft.version
                 )
             if name == "matpick":
                 return await self.pick_material_language(draft, position)
-            if position >= 3 or draft.kind != MaterialKind.EXTERNAL:
+            choices = _material_languages(draft)
+            if position >= len(choices) or draft.kind != MaterialKind.EXTERNAL:
                 return self.stale(target)
             await self.set_material(
-                target, draft.version, language=("en", "ru", "sr")[position], link=draft.article_url
+                target, draft.version, language=choices[position], link=draft.article_url
             )
             return await self.draft_card(target, "Язык материала сохранён.")
 
@@ -1641,11 +1715,11 @@ class _Dialog:
                 return await plan(
                     self.session, self.principal, page=0, button=self.button, **self.adapters
                 )
-            return home(self.chat_id, self.button)
+            return home(self.principal, self.button)
 
         state = await current_input(self.session, self.principal.actor_id, now=self.now)
         if state is None:
-            return home(self.chat_id, self.button)
+            return home(self.principal, self.button)
         if self.update_id <= int(str(state.data.get("after", 0))):
             return self.message("Это сообщение относится к предыдущему шагу.")
         native_input = _NATIVE_INPUTS.get(state.action[:3])

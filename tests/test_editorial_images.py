@@ -12,7 +12,7 @@ from PIL import Image
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
@@ -109,8 +109,8 @@ async def test_upload_replace_and_detach_preserve_previous_image(
     image_storage: ImageStorageFixture,
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    author = await _author(editor, "post-writer")
-    other = await _author(editor, "other-writer")
+    author = await _editorial_token(editor, "post-writer", "editor")
+    other = await _editorial_token(editor, "other-writer")
     url = await _own(editor, author)
     first = _png("blue")
     assert (await _upload(editor, url, {}, first, 1)).status_code == 403
@@ -140,7 +140,7 @@ async def test_upload_replace_and_detach_preserve_previous_image(
     assert download.status_code == 200 and download.content == first
     assert download.headers["Content-Type"] == "image/png"
     assert download.headers["Cache-Control"] == "private, no-store"
-    assert (await editor.get(image_url, headers=other)).status_code == 403
+    assert (await editor.get(image_url, headers=other)).content == first
 
     competing = await asyncio.gather(
         _upload(editor, url, author, _png("red"), 2),

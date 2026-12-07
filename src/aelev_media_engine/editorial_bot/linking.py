@@ -150,12 +150,7 @@ async def _unlinked_account(session: AsyncSession, actor_id: UUID) -> Actor | No
     if actor is None or not actor.enabled or actor.telegram_user_id is not None:
         return None
     role = await session.scalar(
-        select(ActorRole.role)
-        .where(
-            ActorRole.actor_id == actor_id,
-            ActorRole.role.in_((Role.EDITOR, Role.ADMINISTRATOR)),
-        )
-        .limit(1)
+        select(ActorRole.role).where(ActorRole.actor_id == actor_id).limit(1)
     )
     return actor if role is not None else None
 
@@ -307,8 +302,8 @@ def build_linking_router(
             if actor is None or not actor.enabled or actor.telegram_user_id is None:
                 raise HTTPException(409, "Для уведомления нужен активный пользователь с Telegram")
             principal = await principal_for_actor(session, actor)
-            if not principal.roles & {Role.EDITOR, Role.ADMINISTRATOR}:
-                raise HTTPException(409, "Для бота нужна роль редактора или администратора")
+            if not principal.roles:
+                raise HTTPException(409, "Для бота нужна роль в редакции")
         if bot_token is None:
             raise HTTPException(503, "Отправка сообщений бота редакции ещё не настроена")
         response.headers["Cache-Control"] = "no-store"

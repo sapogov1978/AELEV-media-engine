@@ -56,11 +56,13 @@ async def editorial_client(migrated_schema: Settings) -> AsyncIterator[AsyncClie
         yield client
 
 
-async def _author(client: AsyncClient, name: str) -> dict[str, str]:
+async def _editorial_token(
+    client: AsyncClient, name: str, role: str = "operator"
+) -> dict[str, str]:
     response = await client.post(
         f"{_AUTH}/actors",
         headers=csrf(client),
-        json={"login": name, "password": _AUTHOR_PASSWORD, "roles": ["author"]},
+        json={"login": name, "password": _AUTHOR_PASSWORD, "roles": [role]},
     )
     assert response.status_code == 201, response.text
     response = await client.post(
@@ -78,8 +80,8 @@ async def test_editorial_own_post_and_actor_bound_idempotency(
     assert (await client.get(_CONTENT)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    writer = await _author(client, "writer")
-    other = await _author(client, "other")
+    writer = await _editorial_token(client, "writer", "editor")
+    other = await _editorial_token(client, "other", "editor")
     request_key = {"Idempotency-Key": str(uuid4())}
     draft_input = {
         "language": "ru",
@@ -99,8 +101,7 @@ async def test_editorial_own_post_and_actor_bound_idempotency(
     changed = {**draft_input, "title": "Другой материал"}
     conflict = await client.post(_CONTENT, headers={**writer, **request_key}, json=changed)
     assert conflict.status_code == 409
-    assert (await client.get(url, headers=other)).status_code in {403, 404}
-    assert (await client.get(_CONTENT, headers=other)).json() == []
+    assert (await client.get(url, headers=other)).status_code == 200
     listed = (await client.get(_CONTENT, headers=writer)).json()
     assert [(item["id"], item["title"]) for item in listed] == [(initial["id"], initial["title"])]
     independent = await client.post(_CONTENT, headers={**other, **request_key}, json=changed)
@@ -139,6 +140,39 @@ async def test_editorial_own_post_and_actor_bound_idempotency(
     )
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["title"] is None and cleared.json()["revisions"][0]["title"] is None
+
+    editor_change = await client.patch(
+        url,
+        headers=csrf(client),
+        json={
+            "version": 4,
+            "language": "ru",
+            "title": "Редакторский заголовок",
+            "text": draft_input["text"],
+        },
+    )
+    assert editor_change.status_code == 200, editor_change.text
+    history_url = url + "/edit-history"
+    history = await client.get(history_url, headers=writer)
+    assert history.status_code == 200, history.text
+    editor_history = await client.get(history_url)
+    assert editor_history.status_code == 200 and editor_history.json() == history.json()
+    entries = history.json()
+    assert [entry["login"] for entry in entries] == [
+        "owner",
+        "writer",
+        "writer",
+        "writer",
+        "writer",
+    ]
+    assert entries[0] == {
+        "created_at": editor_change.json()["revisions"][0]["created_at"],
+        "login": "owner",
+    }
+    assert entries[-1] == {"created_at": initial["revisions"][0]["created_at"], "login": "writer"}
+    next_page = await client.get(history_url, headers=writer, params={"limit": 2, "offset": 2})
+    assert next_page.status_code == 200 and next_page.json() == entries[2:4]
+    assert (await client.get(history_url, headers=other)).json() == entries
 
 
 @pytest.mark.postgres

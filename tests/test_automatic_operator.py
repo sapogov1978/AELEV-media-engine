@@ -72,7 +72,7 @@ async def test_cancel_future_automatic_target_materializes_only_exact_intent_wit
     dest = dest_by_lang["en"]
     route_id = routes[str(dest)]
     automatic = Target.model_validate(approved["targets"][0])
-    author = replace(editor, roles=frozenset({Role.AUTHOR}))
+    author = replace(editor, roles=frozenset({Role.OPERATOR}))
     async with database_sessions.begin() as session:
         with pytest.raises(AuthorizationError):
             await list_automatic_deliveries(session, author, draft)

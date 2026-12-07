@@ -181,6 +181,21 @@ async def test_fact_search_excludes_origin_and_checks_claim_against_independent_
         assert unverified.findings[0].citation_excerpt is None
 
 
+def test_unverified_quote_on_a_configured_language_preserves_the_warning() -> None:
+    finding = editorial._OpenAIFinding(
+        assertion="Die Serie enthält zwölf Beobachtungen.",
+        verdict=CheckVerdict.PASSED,
+        note="Die Beobachtungen wurden gezählt.",
+        evidence_urls=(),
+        evidence_quotes=(),
+        citation_excerpt="Die Serie enthält zwölf Beobachtungen.",
+    )
+    result = finding.verified({}, Language("de-DE"))
+    assert result.verdict is CheckVerdict.WARNING
+    assert result.note == "This finding has no verified quote from an independent source."
+    assert result.evidence_urls == ()
+
+
 async def test_fact_search_skips_provider_without_independent_domains(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

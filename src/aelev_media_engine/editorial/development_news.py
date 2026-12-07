@@ -7,11 +7,14 @@ from typing import Annotated, Literal, Protocol, Self
 from uuid import UUID, uuid4
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, model_validator
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, select
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
+from aelev_media_engine.editorial.language_settings import read_language_settings
+from aelev_media_engine.editorial.language_tags import LANGUAGE_LENGTH
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.service import DraftOrigin, create_draft
@@ -79,7 +82,10 @@ class DevelopmentProposal(Base):
     source_date: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     actor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
     job_id: Mapped[UUID] = mapped_column(ForeignKey("jobs.id"), unique=True)
-    language: Mapped[str] = mapped_column(String(8))
+    language: Mapped[str] = mapped_column(String(LANGUAGE_LENGTH))
+    working_languages: Mapped[list[str]] = mapped_column(
+        ARRAY(String(LANGUAGE_LENGTH)), server_default=text("'{ru,sr-Latn,en}'")
+    )
     automatic: Mapped[bool]
     decision: Mapped[Decision | None] = mapped_column(String(20))
     policy_version: Mapped[int | None]
@@ -148,7 +154,7 @@ class DevelopmentNewsResult(BaseModel):
                 assert part is not None
                 if ";" in part:
                     raise ValueError("В тексте новости недопустима точка с запятой")
-                if self.language is Language.RU and any(
+                if self.language.base == "ru" and any(
                     len(sentence.split()) > 20 for sentence in _SENTENCE_BREAK.split(part)
                 ):
                     raise ValueError("Предложение в новости должно содержать не более 20 слов")
@@ -200,8 +206,7 @@ async def _current_editor(session: AsyncSession, actor_id: UUID) -> Principal:
     if actor is None:
         raise AuthorizationError("Ответственный редактор недоступен")
     principal = await principal_for_actor(session, actor)
-    authorize(principal, Action.MANAGE_SOURCES)
-    authorize(principal, Action.CREATE_CONTENT)
+    authorize(principal, Action.PROCESS_INBOX)
     return principal
 
 
@@ -209,7 +214,7 @@ async def _queue_proposal(
     session: AsyncSession,
     evidence: _ModelInput,
     principal: Principal,
-    language: Language,
+    language: Language | None,
     *,
     automatic: bool,
 ) -> DevelopmentProposal:
@@ -221,6 +226,10 @@ async def _queue_proposal(
         return existing
     if source.published_at is None:
         raise SourceConflict("Для новости требуется дата изменения")
+    profile = await read_language_settings(session)
+    language = language or profile.primary_language
+    if language not in profile.languages:
+        raise SourceConflict("Добавьте язык новости в настройки редакции")
     proposal_id = uuid4()
     job = await enqueue(
         session,
@@ -237,6 +246,7 @@ async def _queue_proposal(
         actor_id=principal.actor_id,
         job_id=job.id,
         language=language,
+        working_languages=list(profile.languages),
         automatic=automatic,
     )
     session.add(proposal)
@@ -245,9 +255,9 @@ async def _queue_proposal(
 
 
 async def queue_development_proposal(
-    session: AsyncSession, principal: Principal, revision_id: UUID, language: Language
+    session: AsyncSession, principal: Principal, revision_id: UUID, language: Language | None
 ) -> DevelopmentProposal:
-    authorize(principal, Action.MANAGE_SOURCES)
+    authorize(principal, Action.PROCESS_INBOX)
     evidence = await _model_input(session, revision_id)
     current = await _current_editor(session, principal.actor_id)
     return await _queue_proposal(session, evidence, current, language, automatic=False)
@@ -313,7 +323,7 @@ async def enqueue_next_development_proposal(session: AsyncSession) -> None:
             evidence = await _model_input(session, revision_id)
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             continue
-        await _queue_proposal(session, evidence, owners[source_id], Language.RU, automatic=True)
+        await _queue_proposal(session, evidence, owners[source_id], None, automatic=True)
         return
 
 
@@ -443,6 +453,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                     reader_impact=result.reader_impact,
                 ),
                 request_id=row.id,
+                _working_languages=tuple(map(Language, row.working_languages)),
             )
             row.draft_id = draft.id
             row.decision = "draft_created"

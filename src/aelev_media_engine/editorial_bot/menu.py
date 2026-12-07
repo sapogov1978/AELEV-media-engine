@@ -16,11 +16,12 @@ class MenuSection:
 
 
 SECTIONS = {
-    "internal_sources": MenuSection("Внутренние источники", Action.MANAGE_SOURCES),
-    "external_sources": MenuSection("Внешние источники", Action.MANAGE_SOURCES),
+    "internal_sources": MenuSection("Внутренние источники", Action.READ_CONTENT),
+    "external_sources": MenuSection("Внешние источники", Action.READ_CONTENT),
     "platforms": MenuSection("Площадки", Action.MANAGE_DESTINATIONS),
-    "posts": MenuSection("Посты", Action.MANAGE_PUBLICATIONS),
-    "tags": MenuSection("Хештеги", Action.MANAGE_PUBLICATIONS),
+    "posts": MenuSection("Посты", Action.READ_CONTENT),
+    "tags": MenuSection("Хештеги", Action.READ_CONTENT),
+    "languages": MenuSection("Языки редакции", Action.MANAGE_LANGUAGES),
     "approvals": MenuSection("Согласование", Action.APPROVE_PUBLICATION),
     "distribution": MenuSection("Выпуск и расписание", Action.MANAGE_PUBLICATIONS),
     "reports": MenuSection("Отчёты", Action.VIEW_REPORTS),

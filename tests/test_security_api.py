@@ -21,7 +21,6 @@ from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
     Principal,
-    Resource,
     authorize,
     resolve_telegram_actor,
 )
@@ -70,7 +69,7 @@ async def create_owner(client: AsyncClient) -> str:
     )
     assert response.status_code == 201
     assert response.json()["login"] == "owner"
-    assert response.json()["roles"] == ["administrator", "author", "editor"]
+    assert response.json()["roles"] == ["administrator"]
     assert _BOOTSTRAP_TOKEN not in response.text
     assert _OWNER_PASSWORD not in response.text
     return str(response.json()["actor_id"])
@@ -92,19 +91,21 @@ def csrf(client: AsyncClient) -> dict[str, str]:
     return {CSRF_HEADER: client.cookies[CSRF_COOKIE]}
 
 
-def test_role_permissions_require_resource_for_an_author() -> None:
-    owner = uuid4()
-    author = Principal(owner, "author", None, frozenset({Role.AUTHOR}))
+def test_role_permissions_inherit_editorial_work() -> None:
+    operator = Principal(uuid4(), "operator", None, frozenset({Role.OPERATOR}))
+    editor = Principal(uuid4(), "editor", None, frozenset({Role.EDITOR, Role.OPERATOR}))
     administrator = Principal(uuid4(), "admin", None, frozenset({Role.ADMINISTRATOR}))
-    authorize(author, Action.EDIT_CONTENT, Resource(owner))
-    authorize(administrator, Action.MANAGE_ACTORS)
-    authorize(administrator, Action.APPROVE_PUBLICATION)
+    for actor in (operator, editor, administrator):
+        authorize(actor, Action.PROCESS_INBOX)
+        authorize(actor, Action.READ_CONTENT)
+    for action in Action:
+        authorize(administrator, action)
+    for action in (Action.CREATE_CONTENT, Action.MANAGE_DESTINATIONS, Action.APPROVE_PUBLICATION):
+        authorize(editor, action)
+        with pytest.raises(AuthorizationError):
+            authorize(operator, action)
     with pytest.raises(AuthorizationError):
-        authorize(author, Action.EDIT_CONTENT)
-    with pytest.raises(AuthorizationError):
-        authorize(author, Action.EDIT_CONTENT, Resource(uuid4()))
-    with pytest.raises(AuthorizationError):
-        authorize(author, Action.APPROVE_PUBLICATION)
+        authorize(editor, Action.MANAGE_ACTORS)
 
 
 async def test_invalid_password_hash_rejects_sign_in() -> None:
@@ -138,7 +139,7 @@ async def test_bootstrap_is_once_under_concurrency(
             by_telegram = await resolve_telegram_actor(session, winner["telegram_user_id"])
             assert by_telegram is not None
             assert str(by_telegram.actor_id) == winner["actor_id"]
-            assert by_telegram.roles == frozenset(Role)
+            assert by_telegram.roles == frozenset({Role.ADMINISTRATOR})
             assert await resolve_telegram_actor(session, True) is None
             assert await resolve_telegram_actor(session, 1 << 63) is None
     finally:
@@ -156,7 +157,7 @@ async def test_sessions_enforce_csrf_roles_and_revocation(
     create = {
         "login": "Author",
         "password": _AUTHOR_PASSWORD,
-        "roles": ["author"],
+        "roles": ["operator"],
         "telegram_user_id": _TELEGRAM_USER + 1,
     }
     assert (await client.post(_BASE + "/actors", json=create)).status_code == 403
@@ -170,6 +171,10 @@ async def test_sessions_enforce_csrf_roles_and_revocation(
     assert response.status_code == 409
     response = await client.patch(
         _BASE + "/actors/" + owner_id, json={"roles": ["editor"]}, headers=csrf(client)
+    )
+    assert response.status_code == 409
+    response = await client.patch(
+        _BASE + "/actors/" + owner_id, json={"enabled": False}, headers=csrf(client)
     )
     assert response.status_code == 409
 
@@ -289,7 +294,7 @@ async def test_bearer_respects_roles_expiry_and_password_change(
     actor = await client.post(
         _BASE + "/actors",
         headers=csrf(client),
-        json={"login": "writer", "password": _AUTHOR_PASSWORD, "roles": ["author"]},
+        json={"login": "writer", "password": _AUTHOR_PASSWORD, "roles": ["operator"]},
     )
     assert actor.status_code == 201
     actor_path = _BASE + "/actors/" + actor.json()["actor_id"]
@@ -394,9 +399,10 @@ async def test_bearer_migration_preserves_browser_sessions(postgres_schema: Sett
                     },
                 )
                 await session.execute(
-                    text(
-                        "INSERT INTO actor_roles (actor_id, role) VALUES (:actor, 'administrator')"
-                    ),
+                    text("""
+                        INSERT INTO actor_roles (actor_id, role)
+                        VALUES (:actor, 'administrator'), (:actor, 'author')
+                    """),
                     {"actor": actor_id},
                 )
                 await session.execute(
@@ -419,6 +425,7 @@ async def test_bearer_migration_preserves_browser_sessions(postgres_schema: Sett
                 _BASE + "/session", headers={"Cookie": f"{SESSION_COOKIE}={previous}"}
             )
             assert active.status_code == 200 and active.json()["actor"]["actor_id"] == str(actor_id)
+            assert active.json()["actor"]["roles"] == ["administrator", "operator"]
             issued = await browser.post(
                 _BASE + "/token", json={"login": "owner", "password": _OWNER_PASSWORD}
             )

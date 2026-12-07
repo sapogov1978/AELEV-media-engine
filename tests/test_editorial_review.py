@@ -9,13 +9,14 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_editorial_api import editorial_client as editorial_client
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
-from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.editorial.language_tags import LEGACY_LANGUAGES
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review import current_translation_approval, record_fact_check
 from aelev_media_engine.editorial.review_models import (
     CheckVerdict,
@@ -344,17 +345,17 @@ async def test_draft_review_respects_browser_and_writer_permissions(
     assert (await client.get(missing_url)).status_code == 401
     await _login_owner(client)
     assert (await client.get(missing_url)).status_code == 404
-    author = await _author(client, "review-writer")
-    other = await _author(client, "other-review-writer")
+    author = await _editorial_token(client, "review-writer")
+    other = await _editorial_token(client, "other-review-writer")
     draft = await client.post(
-        _CONTENT, headers=author, json={"language": "ru", "text": "Исследование."}
+        _CONTENT, headers=csrf(client), json={"language": "ru", "text": "Исследование."}
     )
     assert draft.status_code == 201, draft.text
     review_url = f"{_CONTENT}/{draft.json()['id']}/review"
     own_review = await client.get(review_url, headers=author)
     assert own_review.status_code == 200, own_review.text
     rejection = _input(own_review.json(), "rejected", reason="Нужна редактура.")
-    assert (await client.get(review_url, headers=other)).status_code == 403
+    assert (await client.get(review_url, headers=other)).status_code == 200
     assert (await client.post(review_url, headers=author, json=rejection)).status_code == 403
     assert (await client.post(review_url, headers=other, json=rejection)).status_code == 403
     assert (await client.post(review_url, json=rejection)).status_code == 403
@@ -457,7 +458,7 @@ async def test_existing_exact_localized_decision_remains_current(
         await _record(
             database_sessions, preview, language.value, CheckVerdict.PASSED, with_evidence=False
         )
-        for language in Language
+        for language in LEGACY_LANGUAGES
     ]
     editor = await editor_principal(client, database_sessions)
     legacy_id = uuid4()
@@ -481,7 +482,10 @@ async def test_existing_exact_localized_decision_remains_current(
                 "editor_id": editor.actor_id,
                 "draft_version": preview["version"],
                 "revision_ids": json.dumps(
-                    [preview["languages"][language.value]["revision_id"] for language in Language]
+                    [
+                        preview["languages"][language.value]["revision_id"]
+                        for language in LEGACY_LANGUAGES
+                    ]
                 ),
                 "report_ids": json.dumps(report_ids),
                 "created_at": utc_now(),

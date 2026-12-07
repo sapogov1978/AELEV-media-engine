@@ -8,6 +8,8 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import create_engine as create_sync_engine
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -121,6 +123,15 @@ async def postgres_schema() -> AsyncIterator[Settings]:
 @pytest.fixture
 def migrated_schema(postgres_schema: Settings) -> Settings:
     run_cli(postgres_schema, "alembic", "upgrade", "head")
+    # The release fixtures exercise a newsroom configured for the three legacy languages.
+    engine = create_sync_engine(postgres_schema.sqlalchemy_url())
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text("UPDATE editorial_language_settings SET languages = '{ru,sr-Latn,en}'")
+            )
+    finally:
+        engine.dispose()
     return postgres_schema
 
 

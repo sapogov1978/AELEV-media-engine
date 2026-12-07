@@ -16,7 +16,6 @@ class ControlRoute(Base):
     __table_args__ = (
         UniqueConstraint("destination_id", "version", name="uq_control_route_destination_version"),
         CheckConstraint("version > 0 AND platform_version > 0", name="ck_control_route_versions"),
-        CheckConstraint("language IN ('ru', 'sr-Latn', 'en')", name="ck_control_route_language"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)

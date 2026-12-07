@@ -240,7 +240,7 @@ async def _development_blocker(
 async def read_development_queue(
     session: AsyncSession, principal: Principal, *, limit: int, offset: int
 ) -> DevelopmentQueue:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     sources = await active_development_sources(session)
     ready = development_history_ready(sources)
     query = _development_rows(sources)
@@ -302,7 +302,7 @@ async def _external_item(
 async def read_external_queue(
     session: AsyncSession, principal: Principal, *, limit: int, offset: int
 ) -> ExternalQueue:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    authorize(principal, Action.PROCESS_INBOX)
     now = utc_now()
     candidates = await list_editorial_sources(
         session, limit=limit, offset=offset, kind=SourceKind.EXTERNAL

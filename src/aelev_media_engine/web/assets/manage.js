@@ -8,6 +8,7 @@ import { mountTags } from "./tags.js";
 import { mountEditorial } from "./editorial.js";
 import { mountDistribution } from "./distribution.js";
 import { mountOverview } from "./overview.js";
+import { mountLanguages } from "./languages.js";
 
 const page = document.body.dataset.page;
 const login = document.querySelector("#login-form");
@@ -44,5 +45,6 @@ const pages = {
   "adapter-requests": mountAdapterCatalog,
   tags: mountTags,
   reports: mountReports,
+  languages: mountLanguages,
 };
 if (Object.hasOwn(pages, page)) void action(null, pages[page]);

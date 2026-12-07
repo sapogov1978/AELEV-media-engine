@@ -33,7 +33,7 @@ async def test_report_panel_uses_authenticated_report_api(client: AsyncClient) -
     assert (await client.get("/manage/assets/unknown.js")).status_code == 404
     assert (await client.get("/manage/assets/..%2Ftemplates%2Flogin.html")).status_code == 404
 
-    for role in ("editor", "author"):
+    for role in ("editor", "operator"):
         created = await client.post(
             "/api/v1/auth/actors",
             headers=csrf(client),
@@ -49,6 +49,6 @@ async def test_report_panel_uses_authenticated_report_api(client: AsyncClient) -
     assert report.json()["groups"] == []
     assert (await client.get("/api/v1/analytics/publications")).json() == []
 
-    await login(client, "author", _AUTHOR_PASSWORD)
+    await login(client, "operator", _AUTHOR_PASSWORD)
     assert (await client.get("/manage/reports")).status_code == 200
     assert (await client.get("/api/v1/analytics/reports")).status_code == 200

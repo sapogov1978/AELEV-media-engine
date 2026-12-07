@@ -11,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
 from test_automatic_delivery_app import _TICK_SECRET, _tick
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_editorial_fact_check import Checker
 from test_editorial_translation import TranslationFixture
 from test_publication_targets import Sessions, _choose, _confirm, _platform, _register
@@ -229,7 +229,7 @@ async def test_adapter_requests_follow_enabled_platforms_and_survive_restart(
         assert (await client.get(queue_path)).status_code == 401
         await create_owner(client)
         await login(client, "owner", _OWNER_PASSWORD)
-        author = await _author(client, "adapter-request-author")
+        author = await _editorial_token(client, "adapter-request-author")
         assert (await client.get(queue_path, headers=author)).status_code == 403
         initial = await client.get(queue_path)
         assert initial.status_code == 200 and initial.json() == []

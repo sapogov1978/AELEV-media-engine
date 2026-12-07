@@ -7,8 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import attach_image
+from aelev_media_engine.editorial.language_settings import read_language_settings
+from aelev_media_engine.editorial.language_tags import LEGACY_LANGUAGES
 from aelev_media_engine.editorial.material_probe import detect_material_language
-from aelev_media_engine.editorial.models import Draft, Language, MaterialKind, MaterialLanguage
+from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TEXT,
     MAX_DRAFT_TITLE,
@@ -21,13 +23,13 @@ from aelev_media_engine.editorial.service import (
     get_draft_for_edit,
 )
 from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_button
-from aelev_media_engine.editorial_bot.dialog_views import LANGUAGE_LABELS, home, reply
+from aelev_media_engine.editorial_bot.dialog_views import home, language_name, language_page, reply
 from aelev_media_engine.editorial_bot.ingress import TelegramAnswer
 from aelev_media_engine.editorial_bot.input_state import begin_input, clear_input
 from aelev_media_engine.editorial_bot.intake import make_forwarded_draft
 from aelev_media_engine.editorial_bot.models import EditorialBotInput
 from aelev_media_engine.editorial_bot.photo_transport import read_telegram_photo
-from aelev_media_engine.security.access import AuthorizationError, Principal
+from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.sources.editorial import get_editorial_source
 from aelev_media_engine.sources.schemas import SourceKind
 
@@ -35,12 +37,7 @@ type CompositionKind = Literal["own", "external", "forward", "edit"]
 type CompositionStep = Literal["compose_title", "compose_body"]
 
 COMPOSITION_STEPS = {"compose_title", "compose_body"}
-COMPOSITION_CALLBACKS = {"ctbody", "ctsave", "ctlang"}
-_DETECTED = {
-    MaterialLanguage.RU: Language.RU,
-    MaterialLanguage.SR: Language.SR_LATN,
-    MaterialLanguage.EN: Language.EN,
-}
+COMPOSITION_CALLBACKS = {"ctbody", "ctsave", "ctlang", "ctlangpage"}
 
 
 class _Input(BaseModel):
@@ -52,17 +49,22 @@ class _Input(BaseModel):
     subject: UUID | None = None
     version: int | None = None
     language: Language | None = None
+    languages: tuple[Language, ...] = LEGACY_LANGUAGES
+    language_page: int = 0
     title: str | None = None
     body: str = ""
     kept_body: bool = False
     photo_id: str | None = None
     awaiting_photo: bool = False
 
-    def selected_language(self) -> Language | None:
+    def selected_language(self) -> Language:
         if self.language is not None:
             return self.language
         detected = detect_material_language(self.body)
-        return _DETECTED.get(detected) if detected is not None else None
+        return next(
+            (item for item in self.languages if detected and item.base == detected.base),
+            self.languages[0],
+        )
 
 
 def _subject(value: UUID | None) -> UUID:
@@ -102,6 +104,8 @@ class Composition:
         language: Language | None = None,
         version: int | None = None,
     ) -> TelegramAnswer:
+        if kind == "own":
+            authorize(self.principal, Action.CREATE_CONTENT)
         request_id = uuid5(
             NAMESPACE_URL, f"aelev:telegram-composition:{self.chat_id}:{self.update_id}"
         )
@@ -111,6 +115,7 @@ class Composition:
             after=self.update_id,
             subject=target,
             language=language,
+            languages=(await read_language_settings(self.session)).languages,
         )
         if kind == "edit":
             draft_id = _subject(target)
@@ -119,7 +124,7 @@ class Composition:
                 raise DraftConflict("Черновик изменился. Откройте его ещё раз.")
             selected = language or draft.language
             revisions = await current_revisions(self.session, draft.id)
-            revision = next((item for item in revisions if item.language is selected), None)
+            revision = next((item for item in revisions if item.language == selected), None)
             data = data.model_copy(
                 update={
                     "version": draft.version,
@@ -187,10 +192,14 @@ class Composition:
             return await self._body_step(current, data, action.position)
         if current.action != "compose_body":
             return self._stale()
+        if action.operation == "ctlangpage" and data.kind != "edit":
+            return await self._keep(
+                "compose_body", data.model_copy(update={"language_page": action.position})
+            )
         if action.operation == "ctlang":
-            if data.kind == "edit" or not 0 <= action.position < len(LANGUAGE_LABELS):
+            if data.kind == "edit" or not 0 <= action.position < len(data.languages):
                 return self._stale()
-            language = tuple(LANGUAGE_LABELS)[action.position]
+            language = data.languages[action.position]
             return await self._keep("compose_body", data.model_copy(update={"language": language}))
         if action.operation == "ctsave" and action.position == 0:
             return await self._save(data)
@@ -201,7 +210,7 @@ class Composition:
     ) -> TelegramAnswer:
         if position == 5:
             await clear_input(self.session, self.principal.actor_id)
-            return home(self.chat_id, self._navigation_button)
+            return home(self.principal, self._navigation_button)
         if position == 0 and current.action == "compose_title":
             return await self._keep("compose_body", data)
         if current.action != "compose_body":
@@ -285,18 +294,20 @@ class Composition:
             else:
                 text += "\n\nОтправьте ещё одно сообщение, чтобы добавить текст."
             language = data.selected_language()
-            if language is None:
-                text += "\nВыберите язык текста."
-            else:
-                text += f"\nЯзык текста — {LANGUAGE_LABELS[language]}."
-                save = "Сохранить и проверить" if data.kind == "forward" else "Сохранить черновик"
-                rows.append([self._button(save, "ctsave", flow)])
+            text += f"\nЯзык текста — {language_name(language)}."
+            save = "Сохранить и проверить" if data.kind == "forward" else "Сохранить черновик"
+            rows.append([self._button(save, "ctsave", flow)])
             if data.kind != "edit":
-                rows.append(
-                    [
-                        self._button(name, "ctlang", flow, number)
-                        for number, name in enumerate(LANGUAGE_LABELS.values())
-                    ]
+                options = [
+                    [self._button(language_name(tag), "ctlang", flow, number)]
+                    for number, tag in enumerate(data.languages)
+                ]
+                rows.extend(
+                    language_page(
+                        options,
+                        data.language_page,
+                        lambda label, page: self._button(label, "ctlangpage", flow, page),
+                    )
                 )
             if data.kind == "own" and self.image_storage is not None and self.bot_token is not None:
                 if data.photo_id is not None:
@@ -319,7 +330,7 @@ class Composition:
 
     async def _save(self, data: _Input) -> Draft:
         language = data.selected_language()
-        if not data.body or language is None or data.awaiting_photo:
+        if not data.body or data.awaiting_photo:
             raise DraftConflict("Введите текст, подтвердите язык и завершите выбор фото.")
         if data.kind == "edit":
             if data.version is None:

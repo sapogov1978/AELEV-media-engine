@@ -150,7 +150,7 @@ uv run pytest -q --cov=aelev_media_engine --cov-report=term-missing
 
 Запросы с явным `Authorization: Bearer <token>` проверяются по выданному Bearer-токену. Запросы с браузерной сессией проверяют cookie и CSRF на изменениях. Смена пароля и отключение учётной записи отзывают все её сессии и токены. Миграция `0006_bearer_sessions` сохраняет существующие браузерные сессии.
 
-Администратор просматривает учётные записи через `GET /api/v1/auth/actors`, создаёт через `POST /api/v1/auth/actors` и обновляет через `PATCH /api/v1/auth/actors/{actor_id}`. Swagger показывает роли `author`, `editor`, `administrator`, их назначение и примеры JSON. Если в `PATCH` передан массив `roles`, он целиком заменяет прежний набор. Чтобы сохранить роли, опустите поле. В учётной записи хранится числовой ID Telegram-пользователя. [Границы полномочий](security-contracts.md)
+Администратор просматривает учётные записи через `GET /api/v1/auth/actors`, создаёт через `POST /api/v1/auth/actors` и обновляет через `PATCH /api/v1/auth/actors/{actor_id}`. Swagger показывает роли `operator`, `editor`, `administrator`. Поле `roles` в запросе `PATCH` заменяет весь набор ролей. Чтобы сохранить роли, опустите поле. Сервер защищает последнего действующего администратора, у которого установлен пароль. [Границы полномочий](security-contracts.md)
 
 Веб-панель создаёт пользователя с приглашением через `POST /api/v1/auth/actors/invitations`. Список запросов в бот открывает `GET /api/v1/telegram/access-requests`. Личный кабинет читает и обновляет данные через `GET` и `PATCH /api/v1/auth/profile`. Запросы личного кабинета используют текущую сессию. [Сценарии доступа](editorial-drafts.md#доступ-к-панели-и-боту)
 

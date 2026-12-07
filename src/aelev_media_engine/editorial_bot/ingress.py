@@ -58,9 +58,10 @@ from aelev_media_engine.security.access import (
     AuthorizationError,
     Principal,
     authorize,
+    permits,
     principal_for_actor,
 )
-from aelev_media_engine.security.models import Actor, Role
+from aelev_media_engine.security.models import Actor
 from aelev_media_engine.source_adapters.contracts import (
     SourceAdapterError,
     json_value,
@@ -140,7 +141,7 @@ async def _linked_operator(
     if actor is None:
         return None
     principal = await principal_for_actor(session, actor)
-    return principal if principal.roles & {Role.EDITOR, Role.ADMINISTRATOR} else None
+    return principal if permits(principal, Action.PROCESS_INBOX) else None
 
 
 async def _actor_management_update(
@@ -182,7 +183,7 @@ async def _prepare_forward_in_background(
         return
     async with sessions() as session:
         principal = await _linked_operator(session, user_id)
-        if principal is None or Role.EDITOR not in principal.roles:
+        if principal is None:
             return
         post = await session.get(ForwardedPost, post_id)
         if post is None:
@@ -232,7 +233,7 @@ async def _handle_private_update(
         linked = await _linked_operator(session, contact.user_id)
         if linked is None:
             return _reply(contact.user_id, status)
-        menu = home(contact.user_id, partial(dialog_button, secret, linked.actor_id))
+        menu = home(linked, partial(dialog_button, secret, linked.actor_id))
         menu["text"] = (
             f"{status}\nЛогин веб-панели: {linked.login}.\n\n"
             "Выберите раздел или перешлите материал в этот чат."
@@ -267,9 +268,9 @@ async def _handle_private_update(
         return None
     if forwarded is not None:
         try:
-            authorize(principal, Action.MANAGE_PUBLICATIONS)
+            authorize(principal, Action.PROCESS_INBOX)
         except AuthorizationError:
-            return _reply(contact.user_id, "Для пересылок нужен доступ редактора.")
+            return _reply(contact.user_id, "Для пересылок нужен доступ к входящим материалам.")
         post = await accept_forwarded_post(session, principal, update_id, forwarded, now=now)
         if post is None:
             return _reply(contact.user_id, "Не удалось определить источник пересылки.")

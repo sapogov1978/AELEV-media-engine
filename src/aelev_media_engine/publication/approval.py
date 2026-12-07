@@ -821,5 +821,6 @@ async def _save_approval(
         )
     else:
         schedule.approval_id = approved.id
+    draft.editor_requested_at = None
     await session.flush()
     return approved

@@ -407,7 +407,7 @@ async def decide_external_candidate(
     revision_id: UUID,
     decision: CandidateDecision,
 ) -> EditorialCandidateDecision:
-    authorize(principal, Action.APPROVE_PUBLICATION)
+    authorize(principal, Action.PROCESS_INBOX)
     access = await _locked_editorial_source(
         session, revision_id, operations=(SourceOperation.STORE, SourceOperation.MODEL)
     )

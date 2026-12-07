@@ -6,9 +6,9 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, DraftReviewSession
-from aelev_media_engine.editorial.service import DraftConflict, _authorized_draft
+from aelev_media_engine.editorial.service import DraftConflict, _authorized_draft, can_edit_draft
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.security.access import Action, Principal, Resource, authorize, permits
+from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.models import Actor
 
 _DURATION = timedelta(minutes=5)
@@ -42,9 +42,7 @@ async def list_review_presence(
             DraftReviewSession.expires_at > utc_now(),
         )
     )
-    if not permits(principal, Action.READ_CONTENT):
-        authorize(principal, Action.READ_CONTENT, Resource(principal.actor_id))
-        statement = statement.where(Draft.owner_id == principal.actor_id)
+    authorize(principal, Action.READ_CONTENT)
     rows = (await session.execute(statement)).tuples()
     return [
         ReviewPresence(lock.draft_id, login, lock.expires_at, lock.actor_id == principal.actor_id)
@@ -58,7 +56,7 @@ async def start_review_session(
     draft = await _authorized_draft(
         session, principal, draft_id, Action.READ_CONTENT, exclusive=True
     )
-    if not permits(principal, Action.EDIT_CONTENT, Resource(draft.owner_id)):
+    if not await can_edit_draft(session, principal, draft):
         authorize(principal, Action.APPROVE_PUBLICATION)
     if draft.archived_at is not None:
         raise DraftConflict("Пост находится в архиве")

@@ -1,4 +1,4 @@
-import { api, bindForm, button, element, externalLink, form, label, languages, records, showStatus, submitButton } from "./ui.js";
+import { api, bindForm, button, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
 
 const labels = {
   pending: "Ждёт отправки", queued: "В очереди", running: "Отправляем", reserved: "Готовится",
@@ -104,7 +104,7 @@ export async function deliveryDetails(draftId, refresh, allowTime = false, timeZ
   for (const target of targets) {
     if (deliveries.some((entry) => currentDelivery(entry) && entry.destination_id === target.destination_id)) continue;
     const row = element("div", undefined, { className: "stack" });
-    row.append(element("h3", `${target.platform_name} · ${languages[target.language]}`),
+    row.append(element("h3", `${target.platform_name} · ${languageName(target.language)}`),
       externalLink(target.url), element("p", labels.pending));
     if (schedule.approval_current) row.append(cancelControl(path, schedule, target.destination_id, refresh));
     panel.append(row);
@@ -115,7 +115,7 @@ export async function deliveryDetails(draftId, refresh, allowTime = false, timeZ
     const target = currentDelivery(item)
       ? targets.find((candidate) => candidate.destination_id === item.destination_id)
       : null;
-    row.append(element("h3", target ? `${target.platform_name} · ${languages[target.language]}` : "Прежняя отправка"),
+    row.append(element("h3", target ? `${target.platform_name} · ${languageName(target.language)}` : "Прежняя отправка"),
       externalLink(item.destination_url),
       element("p", labels[state] || "Ожидает результата"));
     if (target && schedule.approval_current && !item.cancelled_at && !item.attempt_id) {
@@ -153,7 +153,7 @@ function planEntry(item, timeZone) {
   if (status) card.append(element("p", status));
   if (item.scheduled_at) card.append(element("p", timeText(item.scheduled_at, timeZone)));
   for (const account of item.destinations) {
-    card.append(element("p", `${account.platform} · ${languages[account.language]} · ${labels[account.state] || ""}`));
+    card.append(element("p", `${account.platform} · ${languageName(account.language)} · ${labels[account.state] || ""}`));
     if (account.publication_url) card.append(externalLink(account.publication_url));
   }
   card.append(element("a", "Открыть пост", {

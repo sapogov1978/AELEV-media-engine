@@ -74,16 +74,16 @@ _SETUP_HEADERS = {
 }
 
 _ROLE_DESCRIPTIONS = {
-    Role.AUTHOR: "создаёт материалы и редактирует собственные",
-    Role.EDITOR: "ведёт редакцию, управляет источниками и площадками, согласует публикации",
-    Role.ADMINISTRATOR: "управляет пользователями и настройками, просматривает отчёты",
+    Role.OPERATOR: "обрабатывает входящие материалы и передаёт черновики редактору",
+    Role.EDITOR: "выполняет работу оператора, пишет свои посты и управляет выпуском",
+    Role.ADMINISTRATOR: "выполняет все операции и управляет пользователями и настройками",
 }
 _ROLE_CHOICES = "**Роли Media Engine**\n\n" + "\n".join(
     f"- `{role.value}` — {_ROLE_DESCRIPTIONS[role]}." for role in Role
 )
 _ROLE_REPLACEMENT = (
     "Переданный массив `roles` заменяет весь набор ролей пользователя. "
-    "Чтобы сохранить роли, опустите поле."
+    "Чтобы сохранить роли, опустите поле. В редакции должен остаться действующий администратор."
 )
 
 type LoginName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")]
@@ -389,6 +389,8 @@ async def update_actor_account(
                 ActorRole.role == Role.ADMINISTRATOR,
                 ActorRole.actor_id != subject.id,
                 Actor.enabled.is_(True),
+                Actor.password_hash != "",
+                ~Actor.password_hash.startswith(_SETUP_PREFIX + "$"),
             )
             .limit(1)
         )
@@ -415,7 +417,7 @@ async def update_actor_account(
         "telegram_user_id" in data.model_fields_set
         or telegram_name_changed
         or not subject.enabled
-        or not roles.intersection((Role.EDITOR, Role.ADMINISTRATOR))
+        or roles != before.roles
     ):
         await session.execute(
             delete(TelegramInvitation).where(TelegramInvitation.actor_id == subject.id)
@@ -629,7 +631,7 @@ def build_security_router(
                 session,
                 login=data.login.lower(),
                 hashed_password=password,
-                roles=frozenset(Role),
+                roles=frozenset({Role.ADMINISTRATOR}),
                 telegram_user_id=data.telegram_user_id,
                 created_by=None,
                 now=utc_now(),
@@ -798,9 +800,9 @@ def build_security_router(
                     "summary": "Совместить роли администратора и редактора",
                     "value": {"roles": [Role.ADMINISTRATOR.value, Role.EDITOR.value]},
                 },
-                "author": {
-                    "summary": "Назначить автора",
-                    "value": {"roles": [Role.AUTHOR.value]},
+                "operator": {
+                    "summary": "Назначить оператора",
+                    "value": {"roles": [Role.OPERATOR.value]},
                 },
             },
         ),

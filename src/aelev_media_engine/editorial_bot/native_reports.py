@@ -22,7 +22,8 @@ from aelev_media_engine.analytics.reports import (
     ReportPeriod,
     read_report,
 )
-from aelev_media_engine.editorial_bot.dialog_views import LANGUAGE_LABELS
+from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.editorial_bot.dialog_views import language_name
 from aelev_media_engine.editorial_bot.input_state import current_input
 from aelev_media_engine.security.access import Action, authorize
 
@@ -57,7 +58,6 @@ _REASONS = {
     "unverified_link": "Переходы не подтверждены",
     "not_collected": "Замеров пока нет",
 }
-_LANGUAGES = {language.value: label for language, label in LANGUAGE_LABELS.items()}
 _LIMIT = 5
 
 
@@ -72,7 +72,7 @@ def _title(item: PublicationView) -> str:
 def _profile(report: AnalyticsReport, group: ReportGroup) -> str:
     label = group.label
     if report.group_by is ReportDimension.LANGUAGE:
-        label = _LANGUAGES.get(label, label)
+        label = language_name(Language(label))
     if report.group_by is ReportDimension.PUBLICATION and label == group.key:
         label = "Публикация без заголовка"
     lines = [
@@ -218,7 +218,7 @@ async def _publication(dialog: _Dialog, target: UUID) -> TelegramAnswer:
     item = await read_publication(dialog.session, dialog.principal, target)
     zone = await dialog.zone()
     local = item.confirmed_at.astimezone(zone)
-    description = [f"{_title(item)}", f"{item.platform_name} · {LANGUAGE_LABELS[item.language]}"]
+    description = [f"{_title(item)}", f"{item.platform_name} · {language_name(item.language)}"]
     description.append(f"{local:%d.%m.%Y %H:%M} · {zone.key}")
     tags = [part for part in (item.topic, *item.tags) if part]
     if tags:

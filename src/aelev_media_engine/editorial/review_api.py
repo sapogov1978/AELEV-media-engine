@@ -62,9 +62,6 @@ class ReviewInput(BaseModel):
     approve_single_language: StrictBool = Field(
         default=False, description="Завершить согласование текстов, если готов единственный текст."
     )
-    author_approved: StrictBool = Field(
-        default=False, description="Подтвердить оригинал сохранённого собственного черновика."
-    )
 
 
 class FindingView(BaseModel):
@@ -241,7 +238,6 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                     reason=data.reason,
                     include_fact_citations=data.include_fact_citations,
                     archive=data.archive,
-                    author_approved=data.author_approved,
                 )
                 if (
                     data.approve_single_language

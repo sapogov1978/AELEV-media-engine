@@ -164,7 +164,7 @@ async def test_daily_job_is_unique_per_editor_and_local_day_during_repeated_hour
     editor = await _add_recipient(session, "active-editor", 1234, enabled=True, role=Role.EDITOR)
     await _add_recipient(session, "unlinked-editor", None, enabled=True, role=Role.EDITOR)
     await _add_recipient(session, "blocked-editor", 1235, enabled=False, role=Role.EDITOR)
-    await _add_recipient(session, "linked-author", 1236, enabled=True, role=Role.AUTHOR)
+    await _add_recipient(session, "linked-author", 1236, enabled=True, role=Role.OPERATOR)
     settings = DigestSettings(token=_TOKEN, at=time(2, 30))
     # В Белграде 02:30 повторяется в день осеннего перевода часов.
     before = datetime(2026, 10, 25, 0, 29, tzinfo=UTC)

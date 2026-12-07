@@ -28,7 +28,7 @@ from aelev_media_engine.security.api import (
     read_actor_accounts,
     update_actor_account,
 )
-from aelev_media_engine.security.models import Actor, Role
+from aelev_media_engine.security.models import ROLE_LABELS, Actor, Role
 
 if TYPE_CHECKING:
     from aelev_media_engine.editorial_bot.commands import _Dialog
@@ -36,12 +36,6 @@ if TYPE_CHECKING:
     from aelev_media_engine.editorial_bot.ingress import TelegramAnswer
     from aelev_media_engine.editorial_bot.models import EditorialBotInput
 
-_ROLE_LABELS = {
-    Role.AUTHOR: "Автор",
-    Role.EDITOR: "Редактор",
-    Role.ADMINISTRATOR: "Администратор",
-}
-_BOT_ROLES = {Role.EDITOR, Role.ADMINISTRATOR}
 _LOGIN = TypeAdapter(cast(type[str], LoginName))
 _LIMIT = 5
 
@@ -126,7 +120,7 @@ def _account_card(
         actions.append(_Change.PASSWORD)
     if actor.telegram_user_id is not None:
         actions.append(_Change.UNLINK)
-    elif actor.enabled and account.roles.intersection(_BOT_ROLES):
+    elif actor.enabled and account.roles:
         actions.append(_Change.INVITE)
     if account.invitation is not None:
         actions.append(_Change.REVOKE)
@@ -143,7 +137,7 @@ def _account_card(
         for action in actions
     ]
     rows.append([dialog.button("К пользователям", "mulist")])
-    roles = ", ".join(_ROLE_LABELS[role] for role in sorted(account.roles))
+    roles = ", ".join(ROLE_LABELS[role] for role in sorted(account.roles))
     status = "Учётная запись включена" if actor.enabled else "Учётная запись выключена"
     telegram = (
         "Telegram подключён" if actor.telegram_user_id is not None else "Telegram не подключён"
@@ -165,7 +159,7 @@ def _choose_roles(
 ) -> TelegramAnswer:
     rows = [
         [_flow_button(dialog, flow, ("✓ " if role in roles else "") + label, "murole", index)]
-        for index, (role, label) in enumerate(_ROLE_LABELS.items())
+        for index, (role, label) in enumerate(ROLE_LABELS.items())
     ]
     if roles:
         rows.append([_flow_button(dialog, flow, "Сохранить", "musave")])
@@ -221,7 +215,9 @@ def _setup_notice(dialog: _Dialog, login: str, code: SecretStr) -> TelegramAnswe
 
 def _roles(state: EditorialBotInput) -> frozenset[Role]:
     roles = state.data.get("roles")
-    return frozenset(Role(str(role)) for role in roles) if isinstance(roles, list) else frozenset()
+    if not isinstance(roles, list):
+        return frozenset()
+    return frozenset(Role.OPERATOR if role == "author" else Role(str(role)) for role in roles)
 
 
 async def _save(dialog: _Dialog, state: EditorialBotInput) -> TelegramAnswer:
@@ -330,9 +326,9 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
     ):
         return dialog.stale()
     if operation == "murole" and state.action in {"mu_roles", "mu_newroles"}:
-        if action.position >= len(_ROLE_LABELS):
+        if action.position >= len(ROLE_LABELS):
             return dialog.stale()
-        roles = _roles(state) ^ {tuple(_ROLE_LABELS)[action.position]}
+        roles = _roles(state) ^ {tuple(ROLE_LABELS)[action.position]}
         flow = await dialog.begin(state.action, **(state.data | {"roles": list(sorted(roles))}))
         return _choose_roles(dialog, flow, str(state.data["login"]), roles)
     if operation == "musave":

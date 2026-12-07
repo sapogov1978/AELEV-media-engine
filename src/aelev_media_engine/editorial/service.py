@@ -6,12 +6,14 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.fact_check_jobs import enqueue_fact_check
 from aelev_media_engine.editorial.image_storage import ImageStorage
+from aelev_media_engine.editorial.language_settings import read_language_settings
+from aelev_media_engine.editorial.language_tags import LEGACY_LANGUAGES
 from aelev_media_engine.editorial.material_policy import material_audiences, release_languages
 from aelev_media_engine.editorial.material_probe import inspect_material
 from aelev_media_engine.editorial.models import (
@@ -30,8 +32,9 @@ from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
     Principal,
-    Resource,
     authorize,
+    permits,
+    record_audit,
 )
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.sources.schemas import WebURL
@@ -171,16 +174,19 @@ def _normal_material(material: ExternalMaterial) -> ExternalMaterial:
     if selected is not None:
         if not selected or len(set(selected)) != len(selected):
             raise DraftConflict("Укажите языки выпуска без повторов")
-        selected = tuple(language for language in Language if language in selected)
+        legacy = tuple(language for language in LEGACY_LANGUAGES if language in selected)
+        selected = (*legacy, *sorted(set(selected) - set(legacy)))
     return replace(material, article_url=url, release_languages=selected)
 
 
-async def _resolve_material(source_url: str, material: ExternalMaterial) -> ExternalMaterial:
+async def _resolve_material(
+    source_url: str, material: ExternalMaterial, working_languages: tuple[Language, ...]
+) -> ExternalMaterial:
     article_url, language = await inspect_material(
         source_url, material.article_url, language=material.language
     )
     if material.release_languages is not None and not set(material.release_languages).issubset(
-        material_audiences(language)
+        material_audiences(language, working_languages)
     ):
         raise DraftConflict("Языки выпуска должны соответствовать языку внешнего материала")
     return replace(material, article_url=article_url, language=language)
@@ -236,7 +242,9 @@ async def _resolve_origin(
     )
 
 
-def _fingerprint(language: Language, text: str, origin: DraftOrigin, title: str | None) -> bytes:
+def _fingerprint(
+    language: Language | None, text: str, origin: DraftOrigin, title: str | None
+) -> bytes:
     if origin.source_revision_id is not None:
         return _source_fingerprint(
             language,
@@ -248,7 +256,7 @@ def _fingerprint(language: Language, text: str, origin: DraftOrigin, title: str 
             origin.material,
         )
     request = [
-        language.value,
+        str(language) if language is not None else None,
         text,
         origin.kind.value,
         origin.source_url,
@@ -261,7 +269,7 @@ def _fingerprint(language: Language, text: str, origin: DraftOrigin, title: str 
 
 
 def _source_fingerprint(
-    language: Language,
+    language: Language | None,
     text: str,
     revision_id: UUID,
     reader_impact: str | None,
@@ -270,7 +278,14 @@ def _source_fingerprint(
     material: ExternalMaterial = ExternalMaterial(),
 ) -> bytes:
     return _hash_request(
-        ["source", language.value, text, str(revision_id), reader_impact, attribution or "link"],
+        [
+            "source",
+            str(language) if language is not None else None,
+            text,
+            str(revision_id),
+            reader_impact,
+            attribution or "link",
+        ],
         title,
         material,
     )
@@ -330,8 +345,9 @@ async def replay_sourced_draft(
     title: str | None = None,
     material: ExternalMaterial = ExternalMaterial(),
 ) -> Draft | None:
-    authorize(principal, Action.CREATE_CONTENT)
-    authorize(principal, Action.MANAGE_SOURCES)
+    authorize(principal, Action.PROCESS_INBOX)
+    if material.release_languages is not None:
+        authorize(principal, Action.MANAGE_PUBLICATIONS)
     text = _draft_text(text)
     impact = (
         _checked_text(reader_impact.strip(), MAX_READER_IMPACT, "Укажите результат для читателя")
@@ -358,7 +374,7 @@ async def create_draft(
     session: AsyncSession,
     principal: Principal,
     *,
-    language: Language,
+    language: Language | None,
     text: str,
     origin: DraftOrigin,
     request_id: UUID,
@@ -366,22 +382,28 @@ async def create_draft(
     image_storage: ImageStorage | None = None,
     author_approved: bool = False,
     _material_verified: bool = False,
+    _working_languages: tuple[Language, ...] | None = None,
 ) -> Draft:
-    authorize(principal, Action.CREATE_CONTENT)
-    if origin.kind != MaterialKind.OWN:
-        authorize(principal, Action.MANAGE_SOURCES)
-        if author_approved:
-            raise DraftConflict("Подтверждение при сохранении доступно для собственного поста")
-    language = _language(language)
+    action = Action.CREATE_CONTENT if origin.kind is MaterialKind.OWN else Action.PROCESS_INBOX
+    authorize(principal, action)
+    if origin.material.release_languages is not None:
+        authorize(principal, Action.MANAGE_PUBLICATIONS)
+    if origin.kind is not MaterialKind.OWN and author_approved:
+        raise DraftConflict("Этот режим проверки фактов доступен для собственного поста")
+    working_languages = _working_languages or (await read_language_settings(session)).languages
+    requested_language = _language(language) if language is not None else None
+    language = requested_language or working_languages[0]
     origin = _normal_origin(origin)
     text = _draft_text(text)
     title = _draft_title(title)
-    fingerprint = _fingerprint(language, text, origin, title)
+    fingerprint = _fingerprint(requested_language, text, origin, title)
     if author_approved:
         fingerprint = sha256(fingerprint + b":author-approved").digest()
     existing = await _existing_draft(session, principal.actor_id, request_id, fingerprint)
     if existing is not None:
         return existing
+    if language not in working_languages:
+        raise DraftConflict("Добавьте язык текста в настройки редакции")
 
     now = utc_now()
     origin = await _resolve_origin(session, origin, now=now)
@@ -391,7 +413,7 @@ async def create_draft(
         and origin.source_url is not None
         and not _material_verified
     ):
-        material = await _resolve_material(origin.source_url, material)
+        material = await _resolve_material(origin.source_url, material, working_languages)
     original = _draft_text(text, origin.reader_impact)
     records = await session.scalars(
         insert(Draft)
@@ -406,6 +428,7 @@ async def create_draft(
             source_url=origin.source_url,
             article_url=material.article_url,
             material_language=material.language,
+            working_languages=list(working_languages),
             release_languages=(
                 [language.value for language in material.release_languages]
                 if material.release_languages is not None
@@ -442,10 +465,6 @@ async def create_draft(
     session.add(revision)
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
-    if draft.author_approved:
-        from aelev_media_engine.editorial.review import accept_own_original
-
-        await accept_own_original(session, draft, revision)
     if origin.kind is MaterialKind.EXTERNAL and image_storage is not None:
         from aelev_media_engine.editorial.original_photo import attach_initial_original_photo
 
@@ -471,8 +490,23 @@ async def _authorized_draft(
     draft = results.one_or_none()
     if draft is None:
         raise DraftNotFound("Черновик не найден")
-    authorize(principal, action, Resource(draft.owner_id))
+    if action is Action.EDIT_CONTENT:
+        if not await can_edit_draft(session, principal, draft):
+            raise AuthorizationError("Недостаточно полномочий для правки черновика")
+    else:
+        authorize(principal, action)
     return draft
+
+
+async def can_edit_draft(session: AsyncSession, principal: Principal, draft: Draft) -> bool:
+    if permits(principal, Action.EDIT_CONTENT):
+        return True
+    return (
+        permits(principal, Action.PROCESS_INBOX)
+        and draft.kind is not MaterialKind.OWN
+        and draft.editor_requested_at is None
+        and await session.get(PublicationSchedule, draft.id) is None
+    )
 
 
 async def get_draft(
@@ -512,6 +546,32 @@ async def get_draft_for_change(
     return draft
 
 
+async def request_editor_review(
+    session: AsyncSession, principal: Principal, draft_id: UUID, *, version: int
+) -> Draft:
+    draft = await get_draft_for_change(session, principal, draft_id, Action.PROCESS_INBOX)
+    if draft.version != version:
+        raise DraftConflict("Черновик изменился. Откройте актуальную карточку.")
+    if (
+        draft.kind is MaterialKind.OWN
+        or await session.get(PublicationSchedule, draft.id) is not None
+    ):
+        raise DraftConflict("Передать можно черновик из входящих материалов до выпуска")
+    if draft.editor_requested_at is None:
+        draft.editor_requested_at = utc_now()
+        await session.execute(
+            delete(DraftReviewSession).where(DraftReviewSession.draft_id == draft.id)
+        )
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=draft.id,
+            action="draft.editor_requested",
+            now=draft.editor_requested_at,
+        )
+    return draft
+
+
 def _page(limit: int, offset: int) -> None:
     if not 1 <= limit <= 100 or not 0 <= offset <= 2_147_483_647:
         raise DraftConflict("Некорректные параметры страницы")
@@ -532,11 +592,7 @@ async def list_drafts(
     statement = select(Draft).where(
         Draft.archived_at.is_not(None) if archived else Draft.archived_at.is_(None)
     )
-    try:
-        authorize(principal, Action.READ_CONTENT)
-    except AuthorizationError:
-        authorize(principal, Action.READ_CONTENT, Resource(principal.actor_id))
-        statement = statement.where(Draft.owner_id == principal.actor_id)
+    authorize(principal, Action.READ_CONTENT)
     if source_group == "external":
         statement = statement.where(Draft.kind == MaterialKind.EXTERNAL)
     elif source_group == "internal":
@@ -569,6 +625,8 @@ async def list_drafts(
                 statement = statement.where(~expired_release)
         else:
             statement = statement.where(approved_at.is_(None))
+    if not archived and release_approved is not True:
+        statement = statement.order_by(Draft.editor_requested_at.desc().nulls_last())
     if search:
         title = (
             select(DraftRevision.title)
@@ -640,7 +698,9 @@ async def edit_draft(
     original = await _current_revision(session, draft_id, draft.language)
     if original is None:
         raise DraftConflict("Отсутствует исходная ревизия черновика")
-    is_original = language is draft.language
+    is_original = language == draft.language
+    if not is_original:
+        authorize(principal, Action.EDIT_CONTENT)
     if not is_original and language not in release_languages(draft):
         raise DraftConflict("Этот язык не входит в выпуск материала")
     previous = original if is_original else await _current_revision(session, draft_id, language)
@@ -666,10 +726,6 @@ async def edit_draft(
     draft.version += 1
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
-    if draft.author_approved and is_original:
-        from aelev_media_engine.editorial.review import accept_own_original
-
-        await accept_own_original(session, draft, revision)
     return draft
 
 
@@ -687,7 +743,11 @@ async def configure_material(
         raise DraftConflict("Черновик уже изменился. Обновите версию и повторите запрос.")
     if draft.kind is not MaterialKind.EXTERNAL or draft.source_url is None:
         raise DraftConflict("Языки материала задаются для внешнего черновика")
-    material = await _resolve_material(draft.source_url, _normal_material(material))
+    material = await _resolve_material(
+        draft.source_url,
+        _normal_material(material),
+        tuple(Language(tag) for tag in draft.working_languages),
+    )
     selected = (
         [language.value for language in material.release_languages]
         if material.release_languages is not None
@@ -760,3 +820,30 @@ async def current_revisions(session: AsyncSession, draft_id: UUID) -> list[Draft
         .order_by(DraftRevision.language, DraftRevision.number.desc())
     )
     return list(records)
+
+
+@dataclass(frozen=True, slots=True)
+class DraftEdit:
+    created_at: datetime
+    login: str
+
+
+async def list_draft_edits(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    *,
+    limit: int,
+    offset: int = 0,
+) -> list[DraftEdit]:
+    _page(limit, offset)
+    await get_draft(session, principal, draft_id, lock=False)
+    rows = await session.execute(
+        select(DraftRevision.created_at, Actor.login)
+        .join(Actor, Actor.id == DraftRevision.author_id)
+        .where(DraftRevision.draft_id == draft_id, DraftRevision.translation_job_id.is_(None))
+        .order_by(DraftRevision.created_at.desc(), DraftRevision.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return [DraftEdit(as_utc(created_at), login) for created_at, login in rows.tuples()]

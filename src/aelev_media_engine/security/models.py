@@ -19,12 +19,17 @@ from aelev_media_engine.db import Base
 
 
 class Role(StrEnum):
-    AUTHOR = "author"
+    OPERATOR = "operator"
     EDITOR = "editor"
     ADMINISTRATOR = "administrator"
 
 
-ROLE_LABELS = {Role.AUTHOR: "Автор", Role.EDITOR: "Редактор", Role.ADMINISTRATOR: "Администратор"}
+ROLE_LABELS = {
+    Role.OPERATOR: "Оператор",
+    Role.EDITOR: "Редактор",
+    Role.ADMINISTRATOR: "Администратор",
+}
+EDITOR_ROLES = (Role.EDITOR, Role.ADMINISTRATOR)
 
 
 class Actor(Base):

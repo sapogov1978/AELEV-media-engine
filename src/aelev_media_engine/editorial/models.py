@@ -20,6 +20,9 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
+from aelev_media_engine.editorial.language_tags import LANGUAGE_LENGTH, LanguageColumn
+from aelev_media_engine.editorial.language_tags import Language as Language
+from aelev_media_engine.editorial.language_tags import MaterialLanguage as MaterialLanguage
 
 
 class MaterialKind(StrEnum):
@@ -28,30 +31,26 @@ class MaterialKind(StrEnum):
     DEVELOPMENT = "development"
 
 
-class Language(StrEnum):
-    RU = "ru"
-    SR_LATN = "sr-Latn"
-    EN = "en"
-
-
-class MaterialLanguage(StrEnum):
-    EN = "en"
-    RU = "ru"
-    SR = "sr"
-
-
-_LANGUAGE_TYPE = Enum(
-    Language,
-    values_callable=lambda enum: [item.value for item in enum],
-    native_enum=False,
-    length=8,
-)
+_LANGUAGE_TYPE = LanguageColumn()
 _KIND_TYPE = Enum(
     MaterialKind,
     values_callable=lambda enum: [item.value for item in enum],
     native_enum=False,
     length=16,
 )
+
+
+class EditorialLanguageSettings(Base):
+    __tablename__ = "editorial_language_settings"
+    __table_args__ = (
+        CheckConstraint("id", name="ck_editorial_language_settings_singleton"),
+        CheckConstraint("cardinality(languages) > 0", name="ck_editorial_languages_nonempty"),
+        CheckConstraint("version > 0", name="ck_editorial_language_settings_version"),
+    )
+
+    id: Mapped[bool] = mapped_column(primary_key=True)
+    languages: Mapped[list[str]] = mapped_column(ARRAY(String(LANGUAGE_LENGTH)))
+    version: Mapped[int]
 
 
 class EditorialTag(Base):
@@ -76,10 +75,6 @@ class Draft(Base):
         ),
         CheckConstraint(
             "octet_length(request_fingerprint) = 32", name="ck_editorial_drafts_fingerprint"
-        ),
-        CheckConstraint("language IN ('ru', 'sr-Latn', 'en')", name="ck_editorial_drafts_language"),
-        CheckConstraint(
-            "material_language IN ('en', 'ru', 'sr')", name="ck_editorial_drafts_material_language"
         ),
         CheckConstraint(
             "kind = 'external' OR (material_language IS NULL AND article_url IS NULL)",
@@ -109,20 +104,18 @@ class Draft(Base):
     kind: Mapped[MaterialKind] = mapped_column(_KIND_TYPE)
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
     version: Mapped[int]
+    # Legacy field name for the own-post workflow with fact-checking on request.
     author_approved: Mapped[bool] = mapped_column(server_default=false())
+    editor_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     tags: Mapped[list[str]] = mapped_column(JSONB, server_default=sql_text("'[]'::jsonb"))
     source_revision_id: Mapped[UUID | None] = mapped_column(ForeignKey("source_revisions.id"))
     source_url: Mapped[str | None] = mapped_column(String(2048))
     article_url: Mapped[str | None] = mapped_column(String(2048))
-    material_language: Mapped[MaterialLanguage | None] = mapped_column(
-        Enum(
-            MaterialLanguage,
-            values_callable=lambda enum: [item.value for item in enum],
-            native_enum=False,
-            length=2,
-        )
+    material_language: Mapped[MaterialLanguage | None] = mapped_column(_LANGUAGE_TYPE)
+    working_languages: Mapped[list[str]] = mapped_column(
+        ARRAY(String(LANGUAGE_LENGTH)), server_default=sql_text("'{ru,sr-Latn,en}'")
     )
-    release_languages: Mapped[list[str] | None] = mapped_column(ARRAY(String(8)))
+    release_languages: Mapped[list[str] | None] = mapped_column(ARRAY(String(LANGUAGE_LENGTH)))
     source_name: Mapped[str | None] = mapped_column(String(300))
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reader_impact: Mapped[str | None] = mapped_column(Text)
@@ -161,9 +154,6 @@ class DraftRevision(Base):
             name="ck_editorial_draft_revisions_original",
         ),
         CheckConstraint("number > 0", name="ck_editorial_draft_revisions_number"),
-        CheckConstraint(
-            "language IN ('ru', 'sr-Latn', 'en')", name="ck_editorial_draft_revisions_language"
-        ),
         CheckConstraint(
             "length(text) BETWEEN 1 AND 100000", name="ck_editorial_draft_revisions_text"
         ),

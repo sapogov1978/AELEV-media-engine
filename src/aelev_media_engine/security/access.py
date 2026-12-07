@@ -11,6 +11,8 @@ from aelev_media_engine.security.models import Actor, ActorRole, Role, SecurityA
 
 class Action(StrEnum):
     CREATE_CONTENT = "create_content"
+    PROCESS_INBOX = "process_inbox"
+    MANAGE_LANGUAGES = "manage_languages"
     READ_CONTENT = "read_content"
     EDIT_CONTENT = "edit_content"
     PREVIEW_CONTENT = "preview_content"
@@ -32,58 +34,38 @@ class Principal:
     roles: frozenset[Role]
 
 
-@dataclass(frozen=True)
-class Resource:
-    owner_id: UUID
-
-
 class AuthorizationError(PermissionError):
     pass
 
 
-_CONTENT_ACTIONS = {Action.READ_CONTENT, Action.EDIT_CONTENT, Action.PREVIEW_CONTENT}
-_PUBLICATION_ACTIONS = {
+_OPERATOR_ACTIONS = {
+    Action.READ_CONTENT,
+    Action.PREVIEW_CONTENT,
+    Action.PROCESS_INBOX,
+    Action.MANAGE_LANGUAGES,
+}
+_EDITOR_ACTIONS = _OPERATOR_ACTIONS | {
+    Action.CREATE_CONTENT,
+    Action.EDIT_CONTENT,
     Action.APPROVE_PUBLICATION,
     Action.MANAGE_PUBLICATIONS,
     Action.MANAGE_DESTINATIONS,
     Action.VIEW_OPERATIONAL_METRICS,
-}
-_EDITOR_ACTIONS = (
-    _CONTENT_ACTIONS
-    | _PUBLICATION_ACTIONS
-    | {
-        Action.CREATE_CONTENT,
-        Action.MANAGE_SOURCES,
-    }
-)
-_ADMINISTRATOR_ACTIONS = _PUBLICATION_ACTIONS | {
-    Action.READ_CONTENT,
-    Action.PREVIEW_CONTENT,
-    Action.MANAGE_ACTORS,
-    Action.MANAGE_SETTINGS,
+    Action.MANAGE_SOURCES,
 }
 MAX_TELEGRAM_USER_ID = (1 << 63) - 1
 
 
-def permits(principal: Principal, action: Action, resource: Resource | None = None) -> bool:
-    if action is Action.VIEW_REPORTS:
-        return True
-    if Role.ADMINISTRATOR in principal.roles and action in _ADMINISTRATOR_ACTIONS:
+def permits(principal: Principal, action: Action) -> bool:
+    if action is Action.VIEW_REPORTS or Role.ADMINISTRATOR in principal.roles:
         return True
     if Role.EDITOR in principal.roles and action in _EDITOR_ACTIONS:
         return True
-    return Role.AUTHOR in principal.roles and (
-        action is Action.CREATE_CONTENT
-        or (
-            action in _CONTENT_ACTIONS
-            and resource is not None
-            and resource.owner_id == principal.actor_id
-        )
-    )
+    return Role.OPERATOR in principal.roles and action in _OPERATOR_ACTIONS
 
 
-def authorize(principal: Principal, action: Action, resource: Resource | None = None) -> None:
-    if not permits(principal, action, resource):
+def authorize(principal: Principal, action: Action) -> None:
+    if not permits(principal, action):
         raise AuthorizationError("Недостаточно полномочий")
 
 

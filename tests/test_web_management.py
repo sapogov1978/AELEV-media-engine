@@ -24,7 +24,7 @@ async def test_draft_review_session_protects_against_concurrent_changes(
 ) -> None:
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    for name, role in [("second-editor", "editor"), ("other-author", "author")]:
+    for name, role in [("second-editor", "editor"), ("other-author", "operator")]:
         response = await client.post(
             "/api/v1/auth/actors",
             headers=csrf(client),
@@ -133,7 +133,8 @@ async def test_draft_review_session_protects_against_concurrent_changes(
         assert updated.status_code == 200, updated.text
 
     await login(client, "other-author", _AUTHOR_PASSWORD)
-    assert not (await client.get(presence_path)).json()
+    [visible] = (await client.get(presence_path)).json()
+    assert not visible["mine"]
     assert (
         await client.put(path, headers=csrf(client), json={"workspace_id": str(uuid4())})
     ).status_code == 403
@@ -158,6 +159,7 @@ async def test_panel_uses_browser_session_and_private_pages(
     page = await client.get("/manage")
     assert page.status_code == 200, page.text
     assert "<h1>Обзор</h1>" in page.text
+    assert 'id="language-settings"' not in page.text
     for section in (
         "users",
         "internal-sources",
@@ -175,6 +177,13 @@ async def test_panel_uses_browser_session_and_private_pages(
     assert client.cookies[SESSION_COOKIE] not in page.text
     assert client.cookies[CSRF_COOKIE] not in page.text
     assert _OWNER_PASSWORD not in page.text
+
+    languages = await client.get("/manage/languages")
+    assert languages.status_code == 200
+    assert "<h1>Языки редакции</h1>" in languages.text
+    assert 'href="/manage/languages" aria-current="page"' in languages.text
+    assert 'id="language-settings"' in languages.text
+    assert (await client.get("/manage/assets/languages.js")).status_code == 200
 
     media_plan = await client.get("/manage/distribution")
     assert media_plan.status_code == 200
@@ -291,7 +300,7 @@ async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: Async
 async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: AsyncClient) -> None:
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    for login_name, role in (("editor", "editor"), ("author", "author")):
+    for login_name, role in (("editor", "editor"), ("operator", "operator")):
         created = await client.post(
             "/api/v1/auth/actors",
             headers=csrf(client),
@@ -299,7 +308,7 @@ async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: Asy
         )
         assert created.status_code == 201, created.text
     tags_url = "/api/v1/tags"
-    await login(client, "author", _AUTHOR_PASSWORD)
+    await login(client, "operator", _AUTHOR_PASSWORD)
     tag_page = await client.get("/manage/tags")
     assert tag_page.status_code == 200 and 'id="add-tag"' not in tag_page.text
     tag_input = {"name": "#EditorialPanel"}
@@ -325,7 +334,7 @@ async def test_panel_menu_and_post_approval_follow_roles(
 ) -> None:
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    for role in ("administrator", "editor", "author"):
+    for role in ("administrator", "editor", "operator"):
         created = await client.post(
             "/api/v1/auth/actors",
             headers=csrf(client),
@@ -338,17 +347,17 @@ async def test_panel_menu_and_post_approval_follow_roles(
         "administrator": [
             ["overview"],
             [*common, "platforms", "distribution"],
-            ["reports", "adapter-requests"],
+            ["reports", "adapter-requests", "languages"],
             ["users"],
             ["profile"],
         ],
         "editor": [
             ["overview"],
             [*common, "platforms", "distribution"],
-            ["reports", "adapter-requests"],
+            ["reports", "adapter-requests", "languages"],
             ["profile"],
         ],
-        "author": [["overview"], common, ["reports"], ["profile"]],
+        "operator": [["overview"], common, ["reports", "languages"], ["profile"]],
     }
     for role, expected_menu in scenarios.items():
         await login(client, role, _AUTHOR_PASSWORD)
@@ -364,6 +373,7 @@ async def test_panel_menu_and_post_approval_follow_roles(
             "distribution",
             "reports",
             "adapter-requests",
+            "languages",
             "users",
         ):
             response = await client.get(f"/manage/{section}")
@@ -372,14 +382,15 @@ async def test_panel_menu_and_post_approval_follow_roles(
         assert (await client.get("/api/v1/sources/external")).status_code == 200
         for path in ("/channels", "/channels/adapter-requests", "/content/media-plan"):
             response = await client.get(f"/api/v1{path}")
-            assert response.status_code == (403 if role == "author" else 200)
+            assert response.status_code == (403 if role == "operator" else 200)
 
-    created = await client.post(
-        "/api/v1/content",
-        headers=csrf(client),
-        json={"language": "ru", "title": "Проверка роли автора", "text": "Черновик автора."},
-    )
+    content = {"language": "ru", "title": "Проверка ролей", "text": "Черновик редактора."}
+    forbidden = await client.post("/api/v1/content", headers=csrf(client), json=content)
+    assert forbidden.status_code == 403
+    await login(client, "editor", _AUTHOR_PASSWORD)
+    created = await client.post("/api/v1/content", headers=csrf(client), json=content)
     assert created.status_code == 201, created.text
+    await login(client, "operator", _AUTHOR_PASSWORD)
     restricted = await client.post(
         "/api/v1/sources/external/preview",
         headers=csrf(client),
@@ -407,12 +418,57 @@ async def test_panel_menu_and_post_approval_follow_roles(
     preview = (await client.get(approval_path)).json()
     approval = {"expected_preview_token": preview["preview_token"]}
 
-    await login(client, "author", _AUTHOR_PASSWORD)
+    await login(client, "operator", _AUTHOR_PASSWORD)
     assert (
         await client.post(approval_path, headers=csrf(client), json=approval)
     ).status_code == 403
     await login(client, "administrator", _AUTHOR_PASSWORD)
     shown = (await client.get(f"/api/v1/content/{draft['id']}")).json()
-    assert shown["id"] == draft["id"] and not shown["can_edit"]
+    assert shown["id"] == draft["id"] and shown["can_edit"]
     approved = await client.post(approval_path, headers=csrf(client), json=approval)
     assert approved.status_code == 200, approved.text
+
+
+async def test_operator_hands_off_draft_to_editor_without_approving(client: AsyncClient) -> None:
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    operator = await client.post(
+        "/api/v1/auth/actors",
+        headers=csrf(client),
+        json={"login": "operator", "password": _AUTHOR_PASSWORD, "roles": ["operator"]},
+    )
+    assert operator.status_code == 201, operator.text
+    await login(client, "operator", _AUTHOR_PASSWORD)
+    material = {
+        "url": "https://research.test/liquidity",
+        "language": "ru",
+        "text": "Обзор методов анализа ликвидности.",
+        "published_at": utc_now().isoformat(),
+    }
+    created = await client.post("/api/v1/content/external", headers=csrf(client), json=material)
+    assert created.status_code == 201, created.text
+    draft = created.json()
+    assert draft["can_edit"]
+    path = f"/api/v1/content/{draft['id']}"
+    claim = await client.put(
+        path + "/review-session", headers=csrf(client), json={"workspace_id": str(uuid4())}
+    )
+    assert claim.status_code == 200 and claim.json()["acquired"]
+    result = await client.put(
+        path + "/editor-review-request", params={"version": draft["version"]}, headers=csrf(client)
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["editor_requested_at"] and not result.json()["can_edit"]
+    changed = {"version": draft["version"], "language": "ru", "text": "Текст после разбора."}
+    denied = await client.patch(path, headers=csrf(client), json=changed)
+    assert denied.status_code == 403
+    review = (await client.get(path + "/review")).json()
+    assert review["original_decision"] is None
+
+    await login(client, "owner", _OWNER_PASSWORD)
+    card = await client.put(
+        path + "/review-session", headers=csrf(client), json={"workspace_id": str(uuid4())}
+    )
+    assert card.status_code == 200 and card.json()["acquired"]
+    edited = await client.patch(path, headers=csrf(client), json=changed)
+    assert edited.status_code == 200, edited.text

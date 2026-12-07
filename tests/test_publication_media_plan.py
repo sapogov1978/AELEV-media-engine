@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
-from test_editorial_api import _author
+from test_editorial_api import _editorial_token
 from test_publication_targets import (
     PUBLICATION_FIXTURE_KEY,
     PublicationFixturePublisher,
@@ -155,7 +155,7 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
     _set_clock(monkeypatch, clock)
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    read_only = await _author(client, "another-author")
+    read_only = await _editorial_token(client, "another-author")
     platform = await _register_platform(client, database_sessions, "Площадка ленты", "feed")
     other = await _register_platform(client, database_sessions, "Другая площадка", "other")
     original = now - timedelta(days=14) + timedelta(minutes=5)
@@ -196,7 +196,7 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
     [item] = (await client.get(archives)).json()
     assert item["id"] == draft_id
     assert datetime.fromisoformat(item["expires_at"]) == original + timedelta(days=14)
-    assert (await client.get(archives, headers=read_only)).json() == []
+    assert (await client.get(archives, headers=read_only)).json() == [item]
     assert (await client.post(requeue_path, headers=read_only, json=payload)).status_code == 403
     wrong = await client.post(
         requeue_path, headers=csrf(client), json={"approval_id": str(uuid4())}
@@ -315,7 +315,7 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     assert (await client.get(_PLAN)).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
-    author = await _author(client, "plan-author")
+    author = await _editorial_token(client, "plan-author")
     assert (await client.get(_PLAN, headers=author)).status_code == 403
     for invalid_date in ("0001-01-01", "9999-12-18", "9999-12-31"):
         invalid = await client.get(f"{_PLAN}?start_date={invalid_date}")

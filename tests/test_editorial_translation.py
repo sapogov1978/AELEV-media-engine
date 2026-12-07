@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -98,7 +99,10 @@ async def _accept_original(client: AsyncClient, sessions: Sessions, url: str) ->
         if revision["language"] == draft["language"]
     )
     await _record_passed(sessions, UUID(draft["id"]), UUID(original_id))
+    return await _approve_original(client, url)
 
+
+async def _approve_original(client: AsyncClient, url: str) -> UUID:
     snapshot_response = await client.get(url + "/review")
     assert snapshot_response.status_code == 200, snapshot_response.text
     snapshot = snapshot_response.json()
@@ -172,6 +176,9 @@ async def test_signed_tick_writes_versioned_translations_only_after_approval(
     ready = (await client.get(url)).json()
     assert ready["id"] == draft["id"]
     versions = {item["language"]: item for item in ready["revisions"]}
+    history = await client.get(url + "/edit-history")
+    assert history.status_code == 200
+    assert history.json() == [{"created_at": versions["ru"]["created_at"], "login": "owner"}]
     original_id = versions["ru"]["id"]
     assert ready["version"] == 3 and versions["ru"]["translation_provider"] is None
     for language, text in _TEXTS.items():
@@ -241,7 +248,7 @@ async def test_manual_translation_wins_during_provider_call(
     await _accept_original(client, database_sessions, url)
 
     async def manual_edit(request: TranslationRequest) -> None:
-        if request.target_language is Language.EN:
+        if request.target_language == Language.EN:
             current = await client.get(url)
             assert current.status_code == 200, current.text
             edited = await client.patch(
@@ -300,6 +307,49 @@ async def test_stale_approvals_and_legacy_jobs_finish_without_model_access(
     assert translator.requests == []
     revisions = (await client.get(url)).json()["revisions"]
     assert [item["id"] for item in revisions] == [current_original_id]
+
+
+async def test_own_post_jobs_require_explicit_approval_after_migration_and_edit(
+    translation_client: AsyncClient,
+    translator: TranslationFixture,
+    database_sessions: Sessions,
+    migrated_schema: Settings,
+) -> None:
+    client = translation_client
+    created = await client.post(
+        _CONTENT,
+        headers=csrf(client),
+        json={"language": "ru", "text": _ORIGINAL_TEXT, "author_approved": True},
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    url = f"{_CONTENT}/{draft_id}"
+    assert await _jobs_for(database_sessions, draft_id) == []
+    old_approval = await _approve_original(client, url)
+    assert len(await _jobs_for(database_sessions, draft_id)) == 2
+
+    # An older database has the same rows without the provenance of the approval.
+    run_cli(migrated_schema, "alembic", "downgrade", "0051_author_approved_own_posts")
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    snapshot = (await client.get(url + "/review")).json()
+    assert snapshot["stage"] == "original" and snapshot["original_decision"] is None
+    assert await _process(client) == 2
+    assert translator.requests == []
+
+    assert await _approve_original(client, url) != old_approval
+    edited = await client.patch(
+        url,
+        headers=csrf(client),
+        json={"version": 1, "language": "ru", "text": _REVISED_TEXT},
+    )
+    assert edited.status_code == 200, edited.text
+    assert len(await _jobs_for(database_sessions, draft_id)) == 4
+    assert await _process(client) == 2
+    assert translator.requests == []
+    await _approve_original(client, url)
+    assert await _process(client) == 2
+    assert len(translator.requests) == 2
+    assert {request.text for request in translator.requests} == {_REVISED_TEXT}
 
 
 async def test_running_job_cannot_save_after_approved_report_changes(
