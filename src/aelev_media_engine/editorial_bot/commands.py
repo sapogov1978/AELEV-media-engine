@@ -536,11 +536,12 @@ class _Dialog:
             warning = LanguageReviewState.WARNING in states
             operation = "warn" if warning else "accept"
             if external:
+                label = "Согласовать комментарий" if original else "Согласовать тексты"
                 actions.extend(
-                    self.button(label, action, draft.id, choice, version=snapshot.review_token)
-                    for choice, action, label in (
-                        (1, operation, "Согласовать"),
-                        (2, "accept", "Согласовать без публикации фактчекинга"),
+                    self.button(caption, action, draft.id, choice, version=snapshot.review_token)
+                    for choice, action, caption in (
+                        (1, operation, label),
+                        (2, "accept", f"{label} без ссылок фактчекинга"),
                     )
                 )
             else:
@@ -1063,7 +1064,7 @@ class _Dialog:
             else:
                 notice = "Оригинал утверждён. Готовим языковые версии."
         else:
-            notice = "Тексты утверждены. Можно подготовить выпуск."
+            notice = "Тексты утверждены. Согласуйте выпуск в предпросмотре."
         return await self.draft_card(draft_id, notice)
 
     async def material(self, draft_id: UUID) -> TelegramAnswer:

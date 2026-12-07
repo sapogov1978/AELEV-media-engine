@@ -1,5 +1,5 @@
 import { action, api, bindForm, button, can, element, externalLink, form, label, languages, records, showStatus, submitButton } from "./ui.js";
-import { deliveryDetails, editorialInstant, timeText } from "./distribution.js";
+import { editorialInstant, timeText } from "./distribution.js";
 
 const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость AELEV" };
 const reviewStates = {
@@ -20,7 +20,7 @@ const sourceGroups = {
   internal: "Посты из внутренних источников", external: "Посты из внешних источников",
 };
 const blockers = {
-  material_language_required: "Укажите язык материала.", choose_destinations: "Ждёт выбора площадок.",
+  choose_destinations: "Ждёт выбора площадок.",
   unavailable_platforms: "Ждёт доступных площадок.", duplicate_destinations: "Выберите разные аккаунты.",
   review_pending: "Ждёт согласования текстов.", expired: "Срок публикации прошёл.",
   source_unavailable: "Источник недоступен.", automatic_route_unavailable: "Ждёт автоматического маршрута.",
@@ -42,6 +42,14 @@ function card(title) {
   const section = element("section", undefined, { className: "card stack" });
   section.append(element("h2", title));
   return section;
+}
+
+function postColumn(title, id, rows, empty) {
+  const panel = element("section", undefined, { className: "editorial-column", id });
+  const heading = element("h2", title, { id: `${id}-title` });
+  panel.setAttribute("aria-labelledby", heading.id);
+  panel.append(heading, ...(rows.length ? rows : [copy(empty)]));
+  return panel;
 }
 
 function actions(...controls) {
@@ -73,13 +81,13 @@ function textForm(title, submit, onSave, original = {}, extra = []) {
     ? fieldInput("language", original.language, { type: "hidden" })
     : label("Язык текста", select("language", languages, "ru", { required: true }));
   node.append(
-    ...extra,
     language,
     label("Заголовок", fieldInput("title", original.title || "", { maxLength: 300 })),
     label("Текст", element("textarea", undefined, {
       name: "text", value: original.text || "", required: true, maxLength: 100000,
       className: "editorial-text",
     })),
+    ...extra,
     actions(submitButton(submit)),
   );
   let last, requestKey;
@@ -88,7 +96,7 @@ function textForm(title, submit, onSave, original = {}, extra = []) {
       language: field(current, "language"), title: field(current, "title") || null,
       text: field(current, "text"),
     };
-    const identity = JSON.stringify([...new FormData(current)]);
+    const identity = JSON.stringify(data);
     if (identity !== last) {
       requestKey = crypto.randomUUID();
       last = identity;
@@ -116,73 +124,105 @@ function image(draft) {
   return element("img", undefined, { src: allowed.href, alt: "Фото публикации", className: "editorial-media" });
 }
 
-function materialControls(draft, refresh) {
+function addOrigin(parent, caption, address) {
+  if (!address) return;
+  const row = element("div", undefined, { className: "editorial-origin" });
+  const link = externalLink(address);
+  if (link instanceof HTMLAnchorElement) {
+    const { host, pathname } = new URL(link.href);
+    link.textContent = `${host}${pathname}`;
+    link.title = address;
+  }
+  row.append(element("strong", caption), link);
+  parent.append(row);
+}
+
+function draftEditor(draft, review, editable, refresh) {
+  const node = form();
   const path = `/content/${encodeURIComponent(draft.id)}`;
-  const result = [];
-  if (draft.kind === "external") {
-    const language = select("language", {
-      "": "Определить по источнику", en: "Английский", ru: "Русский", sr: "Сербский",
-    }, draft.material_language || "");
-    const available = { en: Object.keys(languages), ru: ["ru"], sr: ["sr-Latn"] };
-    const current = available[draft.material_language] || [];
-    const all = fieldInput("all", "", {
-      type: "checkbox", checked: !current.length || draft.release_languages.length === current.length,
-    });
-    const list = element("fieldset", undefined, { className: "roles" });
-    list.append(element("legend", "Языки выпуска"));
-    const checkboxes = new Map();
-    for (const [value, title] of Object.entries(languages)) {
-      const checkbox = fieldInput("release", value, {
-        type: "checkbox", checked: draft.release_languages.includes(value),
-      });
-      checkboxes.set(value, checkbox);
-      list.append(label(title, checkbox));
-    }
-    function updateOptions() {
-      for (const [value, checkbox] of checkboxes) {
-        checkbox.disabled = all.checked || !available[language.value]?.includes(value);
+  const localized = review.stage === "localized" ? Object.keys(review.languages) : [draft.language];
+  const selected = select("language", Object.fromEntries(localized.map((lang) => [lang, languages[lang]])), draft.language);
+  const title = fieldInput("title", "", { maxLength: 300, readOnly: !editable });
+  const text = element("textarea", undefined, {
+    name: "text", required: true, maxLength: 100000, readOnly: !editable, className: "editorial-text",
+  });
+  const save = submitButton("Сохранить черновик");
+  let language = draft.language;
+  let originalTitle, originalText;
+  const dirty = () => editable && (
+    field(node, "title") !== originalTitle || field(node, "text") !== originalText
+  );
+  const updateButton = () => { save.disabled = !dirty() || !field(node, "text"); };
+  function renderFields(nextLanguage) {
+    language = nextLanguage;
+    originalTitle = review.languages[language].title || "";
+    originalText = review.languages[language].text || "";
+    title.value = originalTitle;
+    text.value = originalText;
+    updateButton();
+  }
+  if (editable && localized.length > 1) {
+    selected.addEventListener("change", () => {
+      if (dirty() && !window.confirm("Отменить несохранённые правки?")) {
+        selected.value = language;
+        return;
       }
-    }
-    language.addEventListener("change", updateOptions);
-    all.addEventListener("change", updateOptions);
-    updateOptions();
-    result.push(choiceForm("Язык и ссылка на статью", [
-      label("Язык материала", language),
-      label("Ссылка на статью", fieldInput("article", draft.article_url || "", { type: "url" })),
-      label("Все доступные языки", all), list,
-    ], "Сохранить", async (node) => {
-      const chosen = new FormData(node).getAll("release");
-      if (!all.checked && !chosen.length) throw new Error("Выберите хотя бы один язык выпуска.");
-      await api(`${path}/material`, "PUT", {
-        version: draft.version, material_language: field(node, "language") || null,
-        article_url: field(node, "article") || null,
-        release_languages: all.checked ? null : chosen,
-      });
-      await refresh();
-    }));
+      renderFields(selected.value);
+    });
+    node.append(label("Язык текста", selected));
   }
+  node.append(label("Заголовок", title), label("Текст", text));
   const photo = image(draft);
-  if (photo) result.push(photo);
-  if (draft.kind === "own") {
-    result.push(choiceForm(draft.image ? "Заменить фото" : "Добавить фото", [
-      label("Фото PNG или JPEG", fieldInput("image", "", {
-        type: "file", accept: "image/png,image/jpeg", required: true,
-      })),
-    ], "Сохранить фото", async (node) => {
-      await api(`${path}/image?version=${draft.version}`, "PUT", new FormData(node));
-      await refresh();
-    }));
-  } else if (draft.kind === "external") {
-    result.push(actions(button("Получить фото оригинала", async () => {
-      await api(`${path}/image/original?version=${draft.version}`, "POST");
-      await refresh();
-    })));
+  if (photo) {
+    if (draft.kind === "external") photo.alt = "Фото оригинала";
+    node.append(photo);
   }
-  if (draft.image) result.push(actions(button("Убрать фото", async () => {
-    await api(`${path}/image?version=${draft.version}`, "DELETE");
+  if (editable) {
+    node.append(actions(save));
+    node.addEventListener("input", updateButton);
+    node.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (save.disabled || !dirty()) return;
+      const newTitle = field(node, "title");
+      const newText = field(node, "text");
+      save.disabled = true;
+      title.readOnly = text.readOnly = selected.disabled = true;
+      void action(null, async () => {
+        try {
+          await api(path, "PATCH", {
+            version: draft.version, language, title: newTitle || null, text: newText,
+          });
+          originalTitle = newTitle;
+          originalText = newText;
+          await refresh();
+        } finally {
+          title.readOnly = text.readOnly = selected.disabled = false;
+          updateButton();
+        }
+      });
+    });
+  } else node.addEventListener("submit", (event) => event.preventDefault());
+  renderFields(draft.language);
+  return { node, dirty };
+}
+
+function ownPhotoControls(draft, refresh, requireSaved) {
+  const path = `/content/${encodeURIComponent(draft.id)}/image?version=${draft.version}`;
+  const controls = [choiceForm(draft.image ? "Заменить фото" : "Добавить фото", [
+    label("Фото PNG или JPEG", fieldInput("image", "", {
+      type: "file", accept: "image/png,image/jpeg", required: true,
+    })),
+  ], "Сохранить фото", async (node) => {
+    requireSaved();
+    await api(path, "PUT", new FormData(node));
+    await refresh();
+  })];
+  if (draft.image) controls.push(actions(button("Убрать фото", async () => {
+    requireSaved();
+    await api(path, "DELETE");
     await refresh();
   })));
-  return result;
+  return controls;
 }
 
 function reviewVersions(draft, review) {
@@ -190,11 +230,14 @@ function reviewVersions(draft, review) {
 }
 
 function factReportPanel(versions) {
-  const reports = versions.filter(([, item]) => item.report?.presentation);
-  if (!reports.length) return null;
   const area = card("Проверка фактов");
   area.id = "fact-report";
-  for (const [lang, item] of reports) {
+  for (const [lang, item] of versions) {
+    if (!item.text) continue;
+    if (!item.report?.presentation) {
+      area.append(copy(`${languages[lang]} · ${reviewStates[item.state]}`));
+      continue;
+    }
     const { verdict, findings } = item.report.presentation;
     const counts = { passed: 0, warning: 0, failed: 0 };
     for (const finding of findings) counts[finding.verdict]++;
@@ -243,42 +286,52 @@ function factReportPanel(versions) {
   return area;
 }
 
-function reviewPanel(draft, review, refresh, versions, hasReport, canDecide) {
+function reviewControls(draft, review, refresh, versions, canDecide, requireSaved, citationMode, queued, onArchive) {
   const original = review.stage === "original";
-  const heading = original && draft.kind === "external" ? "Комментарий" : "Тексты публикации";
-  const area = card(heading);
-  for (const [lang, item] of versions) {
-    area.append(element("h3", `${languages[lang]} · ${reviewStates[item.state]}`));
-    if (item.title) area.append(element("strong", item.title));
-    if (item.text) area.append(copy(item.text));
-  }
-  if (hasReport) area.append(element("a", "Смотреть проверку фактов", { href: "#fact-report" }));
+  const area = element("div", undefined, { className: "stack" });
   const decision = review.decision || review.original_decision;
+  if (draft.archived_at) return area;
   if (decision?.decision === "rejected") area.append(copy(`На доработке. ${decision.reason}`));
-  if (!canDecide || review.decision?.decision === "accepted") return area;
+  const approved = review.decision?.decision === "accepted";
+  if (approved) {
+    area.append(copy("Тексты согласованы."));
+    if (queued) return area;
+  }
+  if (!original && versions.some(([, item]) => ["missing", "stale"].includes(item.state))) {
+    area.append(copy("Исходный текст согласован. Ожидаются переводы."),
+      actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
+  } else if (versions.some(([, item]) => item.state === "pending")) {
+    area.append(actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
+  }
+  if (!canDecide) return area;
   const ready = versions.every(([, item]) => ["optional", "passed", "warning"].includes(item.state))
     && (draft.kind !== "external" || draft.material_language);
   const warning = versions.some(([, item]) => item.state === "warning");
   const node = form();
   const reason = element("textarea", undefined, { name: "reason", maxLength: 2000, required: true });
-  let pendingDecision;
   node.hidden = true;
   node.append(label("Причина решения", reason), actions(submitButton("Сохранить"), button("Отмена", () => {
     node.hidden = true;
     reason.value = "";
   })));
-  const save = async (accepted, citations, explanation) => {
-    await api(`/content/${encodeURIComponent(draft.id)}/review`, "POST", {
+  const save = async (citations, explanation) => {
+    requireSaved();
+    const result = await api(`/content/${encodeURIComponent(draft.id)}/review`, "POST", {
       expected_version: review.version, expected_review_token: review.review_token,
-      decision: accepted ? "accepted" : "rejected", reason: explanation,
+      decision: "accepted", reason: explanation,
       include_fact_citations: citations,
+      approve_single_language: true,
     });
     await refresh();
-    showStatus(accepted && original ? "Комментарий согласован. Приложение подготовит переводы." : "Решение сохранено.");
+    showStatus(result.decision?.decision === "accepted"
+      ? "Тексты согласованы. Выберите способ публикации."
+      : "Исходный текст согласован. Ожидаются переводы.");
   };
-  const apply = async (accepted, citations) => {
-    if (accepted && (!warning || citations === false)) return save(accepted, citations, null);
-    pendingDecision = { accepted, citations };
+  const apply = async (citations) => {
+    requireSaved();
+    citationMode.value = String(citations);
+    citationMode.dispatchEvent(new Event("change"));
+    if (!warning || !citations) return save(citations, null);
     node.hidden = false;
     reason.value = "";
     reason.focus();
@@ -286,41 +339,132 @@ function reviewPanel(draft, review, refresh, versions, hasReport, canDecide) {
   bindForm(node, () => {
     const explanation = reason.value.trim();
     if (!explanation) throw new Error("Укажите причину решения.");
-    return save(pendingDecision.accepted, pendingDecision.citations, explanation);
+    return save(true, explanation);
   });
-  const choices = [];
-  if (ready) {
-    choices.push(button("Согласовать", () => apply(true, true), "primary"));
-    if (draft.kind === "external") {
-      choices.push(button("Согласовать без публикации фактчекинга", () => apply(true, false)));
-    }
-  }
-  choices.push(button("Не согласовано", () => apply(false, null)));
+  const accept = button("Согласовано", () => apply(true), "primary");
+  const without = button("Согласовано без фактчекинга", () => apply(false));
+  accept.disabled = without.disabled = !ready;
+  accept.hidden = approved && review.include_fact_citations;
+  without.hidden = approved && !review.include_fact_citations;
+  citationMode.addEventListener("change", () => { node.hidden = true; });
+  const choices = [accept, without];
+  if (!draft.has_release_approval) choices.push(button("Отказать и в архив", async () => {
+    requireSaved();
+    await api(`/content/${encodeURIComponent(draft.id)}/review`, "POST", {
+      expected_version: review.version, expected_review_token: review.review_token,
+      decision: "rejected", archive: true,
+    });
+    await onArchive();
+    showStatus("Пост перемещён в архив.");
+  }, "danger"));
   area.append(actions(...choices), node);
   return area;
 }
 
-function releasePanel(draft, review, preview, refresh, afterApproval, timeZone, canChange) {
+function previewPanel(draft, review, preview, canDecide) {
   const area = card("Предпросмотр выпуска");
+  const photo = image(preview || draft);
+  const versions = review.languages;
+  const selected = draft.release_languages.length ? draft.release_languages : [draft.language];
+  const view = select("preview_language", Object.fromEntries(selected.map((lang) => [lang, languages[lang]])),
+    selected.includes(draft.language) ? draft.language : selected[0]);
+  const citationMode = select("fact_citations", {
+    true: "Со ссылками фактчекинга", false: "Без ссылок фактчекинга",
+  }, String(review.include_fact_citations));
+  const showCitationMode = Object.values(versions).some((item) => item.text_with_fact_citations)
+    || (canDecide && reviewVersions(draft, review).some(([, item]) => item.state === "warning"));
+  const content = element("div", undefined, { className: "stack" });
+  function render() {
+    content.replaceChildren();
+    const item = versions[view.value];
+    if (item?.text) {
+      if (item.title) content.append(element("strong", item.title));
+      const text = citationMode.value === "true" ? item.text_with_fact_citations || item.text : item.text;
+      content.append(copy(text));
+      if (photo) content.append(photo);
+      const source = preview?.source?.url || draft.article_url || draft.source_url;
+      if (source) content.append(externalLink(source));
+      const tags = preview?.tags || draft.tags;
+      if (tags.length) content.append(copy(tags.join(" ")));
+    } else content.append(copy("Перевод для этого языка ещё не готов."));
+  }
+  view.addEventListener("change", render);
+  citationMode.addEventListener("change", render);
+  if (selected.length > 1) area.append(label("Язык предпросмотра", view));
+  if (showCitationMode) area.append(label("Ссылки фактчекинга", citationMode));
+  area.append(content);
+  render();
+  return { area, photo, citationMode };
+}
+
+function checkboxGroup(caption, values, selected, name, allLabel) {
+  const group = element("fieldset", undefined, { className: "roles" });
+  group.append(element("legend", caption));
+  const inputs = values.map(([value, title]) => {
+    const input = fieldInput(name, value, { type: "checkbox", checked: selected.includes(value) });
+    return { input, row: label(title, input) };
+  });
+  if (inputs.length > 1) {
+    const all = fieldInput("", "", { type: "checkbox" });
+    const update = () => {
+      all.checked = inputs.every(({ input }) => input.checked);
+      all.indeterminate = !all.checked && inputs.some(({ input }) => input.checked);
+    };
+    all.addEventListener("change", () => {
+      for (const { input } of inputs) input.checked = all.checked;
+      update();
+    });
+    for (const { input } of inputs) input.addEventListener("change", update);
+    update();
+    group.append(label(allLabel, all));
+  }
+  group.append(...inputs.map(({ row }) => row));
+  return group;
+}
+
+function publicationPanel(draft, review, preview, { photo, citationMode }, refresh, afterApproval, timeZone,
+    canChange, requireSaved, sourceDetails) {
+  const area = card("Публикация");
   const path = `/approvals/${encodeURIComponent(draft.id)}`;
-  const photo = image(preview);
-  if (photo) area.append(photo);
-  for (const [lang, item] of Object.entries(preview.languages)) {
-    if (!item.text) continue;
-    area.append(element("h3", languages[lang]));
-    if (item.title) area.append(element("strong", item.title));
-    area.append(copy(item.text));
-    if (preview.source) area.append(externalLink(preview.source.url));
-    if (preview.tags.length) area.append(copy(preview.tags.join(" ")));
+  const draftPath = `/content/${encodeURIComponent(draft.id)}`;
+  const allowed = draft.available_release_languages || draft.release_languages;
+  if (canChange && allowed.length > 1) {
+    const node = form();
+    node.append(
+      checkboxGroup("Языки публикации", allowed.map((lang) => [lang, languages[lang]]),
+        draft.release_languages, "language", "Все языки"),
+      actions(submitButton("Сохранить языки")),
+    );
+    bindForm(node, async (current) => {
+      requireSaved();
+      const chosen = new FormData(current).getAll("language");
+      if (!chosen.length) throw new Error("Выберите хотя бы один язык публикации.");
+      await api(`${draftPath}/release-languages`, "PUT", { version: draft.version, languages: chosen });
+      await refresh();
+    });
+    area.append(node);
+  } else if (allowed.length === 1) {
+    area.append(copy(`Язык публикации · ${languages[allowed[0]]}`));
+  } else if (canChange && !preview.approval) {
+    area.append(choiceForm("Язык оригинала", [
+      label("Язык исходной статьи", select("language", {
+        "": "Выберите язык", en: "Английский", ru: "Русский", sr: "Сербский",
+      }, sourceDetails?.material_language || "", { required: true })),
+    ], "Подтвердить язык", async (node) => {
+      requireSaved();
+      await api(`${draftPath}/material`, "PUT", {
+        version: draft.version, material_language: field(node, "language"),
+        article_url: draft.article_url || sourceDetails?.article_url || null,
+      });
+      await refresh();
+    }));
   }
   const selected = new Set(preview.selected_platform_names);
   const platforms = [...new Set([...preview.available_platform_names, ...selected])];
   if (canChange && platforms.length) {
-    const controls = platforms.map((name) => label(
-      name, fieldInput("platform", name, { type: "checkbox", checked: selected.has(name) }),
-    ));
+    const controls = [checkboxGroup("Площадки", platforms.map((name) => [name, name]),
+      [...selected], "platform", "Все площадки")];
     const scope = element("fieldset", undefined, { className: "roles" });
-    scope.append(element("legend", "Точный выбор языковых аккаунтов"));
     const byAccount = new Map();
     for (const route of preview.available_automatic_routes) {
       byAccount.set(route.destination_id, route);
@@ -330,9 +474,12 @@ function releasePanel(draft, review, preview, refresh, afterApproval, timeZone, 
         })));
     }
     if (byAccount.size) {
-      controls.push(scope, copy("Без точного выбора используются все доступные аккаунты выбранной площадки."));
+      const accounts = element("details");
+      accounts.append(element("summary", "Выбрать аккаунты"), scope);
+      controls.push(accounts);
     }
     area.append(choiceForm("Выбрать площадки", controls, "Сохранить выбор", async (node) => {
+      requireSaved();
       const names = new FormData(node).getAll("platform");
       const selectedAccounts = new FormData(node).getAll("account");
       const preserved = Object.entries(preview.selected_automatic_routes).filter(([destination]) =>
@@ -351,41 +498,57 @@ function releasePanel(draft, review, preview, refresh, afterApproval, timeZone, 
       await refresh();
     }));
   }
-  for (const target of preview.targets) {
-    area.append(copy(`${target.platform_name} · ${languages[target.language]}`), externalLink(target.url));
+  if (preview.blocker && !["material_language_required", "review_pending"].includes(preview.blocker)) {
+    area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
   }
-  if (preview.blocker) area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
-  if (preview.approval?.current) area.append(copy("Пост в очереди."));
   const ready = review.decision?.decision === "accepted" && review.version === preview.draft_version;
-  const canQueue = canChange && ready && !preview.approval?.current && (
-    !preview.blocker || ["choose_destinations", "unavailable_platforms", "automatic_route_unavailable"].includes(preview.blocker)
-  );
-  if (canQueue) {
+  const queueAllowed = !preview.blocker
+    || ["choose_destinations", "unavailable_platforms", "automatic_route_unavailable"].includes(preview.blocker);
+  if (canChange && ready && !preview.approval?.current) {
     const time = draft.kind === "own" ? fieldInput("time", "", { type: "datetime-local" }) : null;
     if (time) area.append(label(`Дата и время выпуска · ${timeZone}`, time));
-    const confirm = button("Согласовать выпуск", async () => {
-      await api(path, "POST", {
-        expected_preview_token: preview.preview_token,
-        scheduled_at: editorialInstant(time?.value, timeZone),
-      });
-      await afterApproval();
-      showStatus("Пост в очереди.");
-    }, "primary");
-    if (preview.image) {
-      const state = copy("Загружаем фото выпуска.");
-      state.setAttribute("role", "status");
-      const updatePhoto = () => {
-        confirm.disabled = !photo?.complete || !photo.naturalWidth;
-        state.hidden = !confirm.disabled;
-        const unavailable = !photo || (photo.complete && !photo.naturalWidth);
-        if (unavailable) state.textContent = "Фото выпуска недоступно. Откройте предпросмотр снова.";
-      };
-      photo?.addEventListener("load", updatePhoto);
-      photo?.addEventListener("error", updatePhoto);
-      updatePhoto();
-      area.append(state);
-    }
-    area.append(actions(confirm));
+    let publishing = false;
+    const publish = async (now) => {
+      requireSaved();
+      if (citationMode.value !== String(preview.include_fact_citations)) {
+        throw new Error("Согласуйте выбранный вариант в предпросмотре.");
+      }
+      if (publishing) return;
+      publishing = true;
+      update();
+      try {
+        await api(path, "POST", {
+          expected_preview_token: preview.preview_token,
+          publish_now: now,
+          scheduled_at: now ? null : editorialInstant(time?.value, timeZone),
+        });
+        await afterApproval();
+        showStatus(now ? "Отправка запрошена. Результат появится в медиаплане." : "Пост в очереди.");
+      } finally {
+        publishing = false;
+        update();
+      }
+    };
+    const immediate = button("Опубликовать сейчас", () => publish(true), "primary");
+    const queue = button("Опубликовать в очередь", () => publish(false));
+    const state = copy("");
+    state.setAttribute("role", "status");
+    const update = () => {
+      const changed = citationMode.value !== String(preview.include_fact_citations);
+      const photoMissing = preview.image && (!photo?.complete || !photo.naturalWidth);
+      queue.disabled = publishing || !queueAllowed || Boolean(changed || photoMissing);
+      immediate.disabled = queue.disabled || Boolean(preview.blocker);
+      state.hidden = !(changed || photoMissing);
+      if (changed) state.textContent = "Согласуйте выбранный вариант в предпросмотре.";
+      else if (photoMissing) state.textContent = !photo || photo.complete
+        ? "Фото выпуска недоступно. Откройте предпросмотр снова."
+        : "Загружаем фото выпуска.";
+    };
+    citationMode.addEventListener("change", update);
+    photo?.addEventListener("load", update);
+    photo?.addEventListener("error", update);
+    update();
+    area.append(state, actions(immediate, queue));
   }
   return area;
 }
@@ -405,11 +568,15 @@ export async function mountEditorial() {
   let search = "";
   let reviewSession;
   let timer;
+  const sourceLookups = new Map();
+  const photoLookups = new Set();
   let feedFilters = { platform_id: "", from_date: "", to_date: "", search: "" };
 
   function endReview() {
     const previous = reviewSession;
     reviewSession = undefined;
+    sourceLookups.clear();
+    photoLookups.clear();
     if (!previous) return;
     const release = () => api(`${previous.path}?workspace_id=${previous.workspaceId}`,
       "DELETE", undefined, {}, { keepalive: true }).catch(() => {});
@@ -446,25 +613,27 @@ export async function mountEditorial() {
     }
   }
 
-  async function open(id, tryClaim = true) {
+  async function open(id, tryClaim = true, onClose) {
     const current = ++generation;
     clearInterval(timer);
     if (reviewSession?.id !== id) await endReview();
     if (current !== generation) return;
     try {
-      await renderDraft(id, current, tryClaim);
+      await renderDraft(id, current, tryClaim, onClose);
     } catch (error) {
       if (current === generation) await endReview();
       throw error;
     }
   }
 
-  async function renderDraft(id, current, tryClaim) {
+  async function renderDraft(id, current, tryClaim, onClose) {
     const encoded = encodeURIComponent(id);
-    const draft = await api(`/content/${encoded}`);
+    const draftPath = `/content/${encoded}`;
+    const previewPath = `/approvals/${encoded}`;
+    let draft = await api(draftPath);
     if (current !== generation) return;
     const canApprove = can("approve_publication");
-    const canReview = draft.can_edit || canApprove;
+    const canReview = !draft.archived_at && (draft.can_edit || canApprove);
     if (canReview) {
       reviewSession ??= { id, workspaceId: crypto.randomUUID(), path: `/content/${encoded}/review-session` };
     }
@@ -474,9 +643,43 @@ export async function mountEditorial() {
     if (current !== generation) return;
     const editable = draft.can_edit && status.acquired;
     const canDecide = canApprove && status.acquired;
-    const [review, preview, tagItems, quota] = await Promise.all([
-      api(`/content/${encoded}/review`),
-      canApprove ? api(`/approvals/${encoded}`) : null,
+    const telegram = /^https:\/\/(?:t\.me|telegram\.me)\//i.test(draft.source_url || "");
+    const needSource = draft.kind === "external" && (
+      !draft.material_language || (telegram && !draft.article_url)
+    );
+    if (needSource && !sourceLookups.has(id)) {
+      sourceLookups.set(id, api(`${draftPath}/source-details`).catch(() => null));
+    }
+    let [preview, sourceDetails] = await Promise.all([
+      canApprove && !draft.archived_at ? api(previewPath) : null, needSource ? sourceLookups.get(id) : null,
+    ]);
+    if (current !== generation) return;
+    if (editable && draft.kind === "external" && !draft.has_release_approval) {
+      const article = draft.article_url || sourceDetails?.article_url;
+      const language = sourceDetails ? sourceDetails.material_language : draft.material_language;
+      let changed = false;
+      if (can("manage_sources") && ((article && article !== draft.article_url)
+          || (language && language !== draft.material_language))) {
+        const narrowed = draft.release_languages.length < draft.available_release_languages.length;
+        const kept = narrowed && language === draft.material_language ? draft.release_languages : null;
+        const updated = await api(`${draftPath}/material`, "PUT", {
+          version: draft.version, article_url: article || null, material_language: language || null,
+          release_languages: kept,
+        }).catch(() => null);
+        if (updated) { draft = updated; changed = true; }
+      }
+      if (current !== generation) return;
+      if (telegram && !draft.image && !photoLookups.has(id)) {
+        photoLookups.add(id);
+        const attached = await api(`${draftPath}/image/original?version=${draft.version}`, "POST")
+          .catch(() => null);
+        if (attached) { draft = { ...draft, ...attached }; changed = true; }
+      }
+      if (current !== generation) return;
+      if (changed && canApprove) preview = await api(previewPath);
+    }
+    const [review, tagItems, quota] = await Promise.all([
+      api(`${draftPath}/review`),
       editable ? api("/tags") : [],
       canApprove ? api("/distribution/external-quota") : null,
     ]);
@@ -486,59 +689,63 @@ export async function mountEditorial() {
       if (source !== group) search = "";
       source = group;
     }
-    const refresh = () => open(id);
-    const info = card(draft.title || "Черновик без заголовка");
+    const refresh = () => current === generation ? open(id) : undefined;
+    const info = element("section", undefined, { className: "card stack" });
     const badge = element("p", undefined, { className: "editorial-review-badge" });
     badge.setAttribute("aria-live", "polite");
-    info.append(badge, copy(kinds[draft.kind]));
-    showReviewPresence(badge, status.presence, status.acquired);
+    info.append(draft.archived_at ? copy("В архиве") : badge);
+    if (!draft.archived_at) {
+      showReviewPresence(badge, status.presence, status.acquired);
+    }
+    addOrigin(info, "Оригинал", draft.source_url);
+    addOrigin(info, "Статья", draft.article_url || sourceDetails?.article_url);
     let take;
     if (canReview && !status.acquired) {
       take = button("Взять в работу", () => open(id));
       take.disabled = Boolean(status.presence);
       info.append(actions(take));
     }
-    if (draft.source_url) info.append(externalLink(draft.source_url));
-    if (editable) {
-      for (const [language, item] of Object.entries(review.languages)) {
-        if (item.text === null && language !== draft.language && review.stage === "original") continue;
-        const title = item.text === null ? "Добавить перевод" : "Изменить текст";
-        info.append(textForm(`${title} · ${languages[language]}`, "Сохранить", async (body) => {
-          await api(`/content/${encoded}`, "PATCH", { ...body, version: draft.version });
-          await refresh();
-        }, { ...item, language }));
-      }
-      info.append(...materialControls(draft, refresh));
-    }
+    const editor = draftEditor(draft, review, editable, refresh);
+    const requireSaved = () => {
+      if (editor.dirty()) throw new Error("Сохраните изменения заголовка и текста.");
+    };
+    info.append(editor.node);
+    if (editable && draft.kind === "own") info.append(...ownPhotoControls(draft, refresh, requireSaved));
     if (tagItems.length) info.append(choiceForm("Хештеги", tagItems.map((tag) => label(
       tag.name, fieldInput("tag", tag.name, { type: "checkbox", checked: draft.tags.includes(tag.name) }),
     )), "Сохранить теги", async (node) => {
+      requireSaved();
       await api(`/content/${encoded}/tags`, "PUT", {
         version: draft.version, tags: new FormData(node).getAll("tag"),
       });
       await refresh();
     }));
-    if (canDecide && draft.kind === "development") info.append(actions(button("Проверить факты", async () => {
-      await api(`/content/${encoded}/fact-check`, "POST");
-      await refresh();
-    })));
     const visibleVersions = reviewVersions(draft, review);
     const factReport = factReportPanel(visibleVersions);
-    const back = status.acquired ? "Завершить обзор" : "К списку";
-    const backToPosts = draft.kind === "own" && can("create_content") ? compose : () => list();
-    const panels = [actions(button(back, backToPosts)), info,
-      reviewPanel(draft, review, refresh, visibleVersions, Boolean(factReport), canDecide)];
-    if (factReport) panels.push(factReport);
+    if (canDecide && draft.kind === "development") factReport.append(actions(button("Проверить факты", async () => {
+      requireSaved();
+      await api(`${draftPath}/fact-check`, "POST");
+      await refresh();
+    })));
+    const shownPreview = previewPanel(draft, review, preview, canDecide);
+    shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
+      canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired));
+    const backToPosts = onClose || (draft.archived_at ? expired
+      : draft.kind === "own" && can("create_content") ? compose : list);
+    const panels = [info, factReport, shownPreview.area];
     if (preview) {
       const afterApproval = draft.kind === "own" ? async () => { await endReview(); return open(id, false); }
         : () => list({ searchText: "" });
-      panels.push(releasePanel(draft, review, preview, refresh, afterApproval, quota.timezone, canDecide));
+      panels.push(publicationPanel(draft, review, preview, shownPreview, refresh, afterApproval,
+        quota.timezone, canDecide, requireSaved, sourceDetails));
     }
-    if (preview?.approval) {
-      panels.push(await deliveryDetails(draft.id, refresh, canDecide && draft.kind === "own", quota.timezone));
-      if (current !== generation) return;
-    }
+    panels.push(actions(button("Закрыть карточку", () => {
+      if (!editor.dirty() || window.confirm("Закрыть карточку и отменить несохранённые правки?")) {
+        return backToPosts();
+      }
+    })));
     area.replaceChildren(...panels);
+    if (draft.archived_at) return;
     let updating = false;
     timer = setInterval(async () => {
       if (updating || current !== generation || (!status.acquired && document.hidden)) return;
@@ -569,10 +776,27 @@ export async function mountEditorial() {
     clearInterval(timer);
     await endReview();
     if (current !== generation) return;
+    const photo = fieldInput("image", "", { type: "file", accept: "image/png,image/jpeg" });
     const editor = textForm(null, "Сохранить черновик", async (data, _node, key) => {
+      const file = photo.files[0];
+      if (file && file.size > 5 * 1024 * 1024) {
+        throw new Error("Максимальный размер изображения — 5 МиБ.");
+      }
       const draft = await api("/content", "POST", data, { "Idempotency-Key": key });
-      if (current === generation) await open(draft.id);
-    });
+      let uploadError;
+      if (file) {
+        const upload = new FormData();
+        upload.append("image", file);
+        try {
+          await api(`/content/${encodeURIComponent(draft.id)}/image?version=${draft.version}`, "PUT", upload);
+        } catch (error) {
+          uploadError = error.message;
+        }
+      }
+      if (current !== generation) return;
+      await open(draft.id);
+      if (uploadError) showStatus(`Текст сохранён. Не удалось подтвердить загрузку изображения. ${uploadError}`, true);
+    }, {}, [label("Изображение (PNG или JPEG, до 5 МиБ)", photo)]);
     area.replaceChildren(tabs("own"), editor);
   }
 
@@ -634,13 +858,18 @@ export async function mountEditorial() {
       counter(result.posts, offset, (next) => feed(filters, next)));
   }
 
-  async function expired(offset = 0) {
+  async function expired({ expiredOffset = 0, archiveOffset = 0 } = {}) {
     const current = ++generation;
     clearInterval(timer);
     await endReview();
-    const items = await api(`/content/expired?limit=${PAGE + 1}&offset=${offset}`);
     if (current !== generation) return;
-    const cards = items.slice(0, PAGE).map((item) => {
+    const [expiredItems, archivedItems] = await Promise.all([
+      api(`/content/expired?limit=${PAGE + 1}&offset=${expiredOffset}`),
+      api(`/content?archived=true&limit=${PAGE + 1}&offset=${archiveOffset}`),
+    ]);
+    if (current !== generation) return;
+    const state = { expiredOffset, archiveOffset };
+    const expiredCards = expiredItems.slice(0, PAGE).map((item) => {
       const row = card(item.title || "Пост без заголовка");
       if (item.source_name) row.append(copy(item.source_name));
       if (item.source_url) row.append(externalLink(item.source_url));
@@ -648,13 +877,29 @@ export async function mountEditorial() {
       if (can("approve_publication")) row.append(actions(button("Вернуть в очередь", async () => {
         await api(`/content/${encodeURIComponent(item.id)}/requeue`, "POST",
           { approval_id: item.approval_id });
-        await expired(items.length === 1 ? Math.max(0, offset - PAGE) : offset);
+        if (current !== generation) return;
+        const next = expiredItems.length === 1 ? Math.max(0, expiredOffset - PAGE) : expiredOffset;
+        await expired({ ...state, expiredOffset: next });
         showStatus("Пост возвращён в очередь.");
       })));
       return row;
     });
-    area.replaceChildren(tabs("expired"), ...(cards.length ? cards : [copy("Скисших постов нет.")]),
-      counter(items, offset, expired));
+    const archiveCards = archivedItems.slice(0, PAGE).map((item) => {
+      const row = card(item.title || "Пост без заголовка");
+      row.append(copy(timeText(item.archived_at)), actions(
+        button("Открыть пост", () => open(item.id, false, () => expired(state))),
+      ));
+      return row;
+    });
+    const left = postColumn("Скисшие", "expired-posts", expiredCards, "Скисших постов нет.");
+    left.append(counter(expiredItems, expiredOffset, (next) => expired({ ...state, expiredOffset: next }),
+      " по скисшим"));
+    const right = postColumn("Архив несогласованных материалов", "archived-posts", archiveCards, "Архив пуст.");
+    right.append(counter(archivedItems, archiveOffset, (next) => expired({ ...state, archiveOffset: next }),
+      " по архиву"));
+    const board = element("div", undefined, { className: "editorial-board" });
+    board.append(left, right);
+    area.replaceChildren(tabs("expired"), board);
   }
 
   async function list({ group = source, searchText = search, draftsOffset = 0, postsOffset = 0, forwardsOffset = 0 } = {}) {
@@ -714,22 +959,15 @@ export async function mountEditorial() {
       return row;
     });
     const board = element("div", undefined, { className: "editorial-board" });
-    function column(title, id, rows, empty) {
-      const panel = element("section", undefined, { className: "editorial-column", id });
-      const heading = element("h2", title, { id: `${id}-title` });
-      panel.setAttribute("aria-labelledby", heading.id);
-      panel.append(heading, ...(rows.length ? rows : [copy(empty)]));
-      return panel;
-    }
     const draftCards = drafts.slice(0, PAGE).map((item) => postCard(item, false));
-    const left = column("Черновики", "post-drafts", draftCards.length ? draftCards : intake, "Черновиков пока нет.");
+    const left = postColumn("Черновики", "post-drafts", draftCards.length ? draftCards : intake, "Черновиков пока нет.");
     left.append(counter(drafts, draftsOffset, (next) => list({ ...state, draftsOffset: next })));
     if (draftCards.length) left.append(...intake);
     if (intake.length || forwardsOffset) {
       left.append(actions(button("Обновить пересылки", () => list(state))),
         counter(forwards, forwardsOffset, (next) => list({ ...state, forwardsOffset: next }), " по пересылкам"));
     }
-    const right = column("Согласованные посты", "approved-posts", posts.slice(0, PAGE).map((item) => postCard(item, true)), "Согласованных постов пока нет.");
+    const right = postColumn("Согласованные посты", "approved-posts", posts.slice(0, PAGE).map((item) => postCard(item, true)), "Согласованных постов пока нет.");
     right.append(counter(posts, postsOffset, (next) => list({ ...state, postsOffset: next })));
     board.append(left, right);
     area.replaceChildren(tabs(group), ...(forwardForm ? [forwardForm] : []), searchForm, board);

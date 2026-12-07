@@ -100,7 +100,9 @@ _WAITING_DEVELOPMENT = {
 async def _review_state(session: AsyncSession, principal: Principal, draft_id: UUID) -> QueueState:
     review = await get_review(session, principal, draft_id)
     current = review.decision or review.original_decision
-    if current is not None and current.decision is ReviewDecision.REJECTED:
+    if review.draft.archived_at is not None or (
+        current is not None and current.decision is ReviewDecision.REJECTED
+    ):
         return QueueState.REJECTED
     return QueueState.REVIEWED if review.decision is not None else QueueState.REVIEW_PENDING
 

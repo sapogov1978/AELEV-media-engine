@@ -173,6 +173,9 @@ button.danger { color: #96343b; }
 }
 /* Editorial workspace */
 .editorial-copy { white-space: pre-wrap; overflow-wrap: anywhere; }
+.editorial-origin { display: flex; align-items: baseline; gap: .5rem; }
+.editorial-origin strong { flex-shrink: 0; }
+.editorial-origin a, .editorial-origin span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .editorial-media { display: block; max-width: 100%; max-height: 24rem; object-fit: contain; }
 .editorial-text { width: 100%; min-height: 8rem; resize: vertical; }
 .editorial-actions { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }

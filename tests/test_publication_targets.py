@@ -25,8 +25,10 @@ from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication import api as publication_api
 from aelev_media_engine.publication import approval
 from aelev_media_engine.publication.automatic_content import publication_source
+from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.control_routes import propose_control_route
@@ -205,6 +207,91 @@ async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str)
         revision = next(item for item in current["revisions"] if item["language"] == language)
         await _record_passed(sessions, UUID(draft_id), UUID(revision["id"]))
     return await _accept_localized(client, url)
+
+
+async def test_publish_now_dispatches_only_the_selected_post(
+    publication_client: AsyncClient, database_sessions: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = publication_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    sent: list[str] = []
+    publish = PublicationFixturePublisher.publish
+
+    async def collect(
+        adapter: PublicationFixturePublisher, request: AutomaticDeliveryRequest
+    ) -> ControlObservation:
+        sent.append(request.text)
+        return await publish(adapter, request)
+
+    monkeypatch.setattr(PublicationFixturePublisher, "publish", collect)
+    held: set[UUID] = set()
+
+    async def dispatch_during_read(sessions: Sessions, approval_id: UUID, **kwargs: Any) -> None:
+        if approval_id in held:
+            await dispatch_publication_now(sessions, approval_id, **kwargs)
+            return
+        held.add(approval_id)
+        async with database_sessions.begin() as session:
+            draft_id = await session.scalar(
+                select(Draft.id)
+                .join(PublicationApproval, PublicationApproval.draft_id == Draft.id)
+                .where(PublicationApproval.id == approval_id)
+                .with_for_update(read=True, of=Draft)
+            )
+            assert draft_id is not None
+            task = asyncio.create_task(dispatch_publication_now(sessions, approval_id, **kwargs))
+            await asyncio.wait({task}, timeout=0.15)
+            assert not task.done()
+        await task
+
+    monkeypatch.setattr(publication_api, "dispatch_publication_now", dispatch_during_read)
+    platform = await _register(client, _platform("Редакция", "editor-actions"))
+    await _qualify_fixture_routes(database_sessions, platform)
+    for text, immediate in (("Обычный выпуск.", False), ("Немедленный выпуск.", True)):
+        draft_id = await _new_draft(client, text)
+        result = await client.put(
+            f"{_CONTENT}/{draft_id}/release-languages",
+            headers=csrf(client),
+            json={"version": 1, "languages": ["ru"]},
+        )
+        assert result.status_code == 200, result.text
+        await _approve_texts(client, database_sessions, draft_id)
+        path = f"{_APPROVALS}/{draft_id}"
+        preview = (await client.get(path)).json()
+        if immediate:
+            unavailable = await client.post(
+                path,
+                headers=csrf(client),
+                json={
+                    "expected_preview_token": preview["preview_token"],
+                    "publish_now": True,
+                },
+            )
+            assert unavailable.status_code == 409, unavailable.text
+        preview = await _choose(client, draft_id, 0, [platform["name"]])
+        approved = await client.post(
+            path,
+            headers=csrf(client),
+            json={
+                "expected_preview_token": preview["preview_token"],
+                "publish_now": immediate,
+            },
+        )
+        assert approved.status_code == 200, approved.text
+        assert sent == ([text] if immediate else [])
+        if immediate:
+            repeated = await client.post(
+                path,
+                headers=csrf(client),
+                json={
+                    "expected_preview_token": preview["preview_token"],
+                    "publish_now": True,
+                },
+            )
+            assert repeated.status_code == 200, repeated.text
+            assert repeated.json()["id"] == approved.json()["id"]
+            assert sent == [text]
 
 
 async def _accept_localized(client: AsyncClient, url: str) -> dict[str, Any]:

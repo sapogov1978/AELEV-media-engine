@@ -1,10 +1,11 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from math import isfinite
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -87,6 +88,7 @@ async def run_batch(
     schedule_due: ScheduleDue | None = None,
     checkpoint: Checkpoint | None = None,
     background_kinds: frozenset[str] = frozenset(),
+    job_ids: Collection[UUID] | None = None,
 ) -> BatchResult:
     """Обработать ограниченную порцию задач с транзакционным завершением."""
     if max_jobs < 1 or not isfinite(max_seconds) or max_seconds <= 0:
@@ -106,6 +108,7 @@ async def run_batch(
                         lease_for=lease_for,
                         kinds=tuple(handlers),
                         background_kinds=background_kinds,
+                        job_ids=job_ids,
                     )
                     if checkpoint is not None:
                         if claimed is None:

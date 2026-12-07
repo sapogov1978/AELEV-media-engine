@@ -8,7 +8,7 @@ import pytest
 from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import insert, select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -16,9 +16,9 @@ from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
-from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.security.sessions import hash_password
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
     SourceDraft,
@@ -357,51 +357,72 @@ async def test_editorial_upgrade_preserves_existing_queue(postgres_schema: Setti
 @pytest.mark.postgres
 async def test_review_upgrade_preserves_existing_draft(postgres_schema: Settings) -> None:
     run_cli(postgres_schema, "alembic", "upgrade", "0007_editorial_drafts")
-    app = create_app(
-        postgres_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
-    )
+    actor_id, draft_id, revision_id = uuid4(), uuid4(), uuid4()
+    now = utc_now()
+    original = "Черновик до обновления."
+    password_hash = await hash_password(SecretStr(_OWNER_PASSWORD))
+    engine = create_engine(postgres_schema)
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text("""
+                    INSERT INTO actors (id, login, password_hash, enabled, created_at)
+                    VALUES (:id, 'owner', :password_hash, true, :created_at)
+                """),
+                {"id": actor_id, "password_hash": password_hash, "created_at": now},
+            )
+            await connection.execute(
+                text("INSERT INTO actor_roles (actor_id, role) VALUES (:id, 'author')"),
+                {"id": actor_id},
+            )
+            await connection.execute(
+                text("""
+                    INSERT INTO editorial_drafts
+                        (id, owner_id, kind, language, version, request_id,
+                         request_fingerprint, created_at)
+                    VALUES (:id, :actor_id, 'own', 'ru', 1, :request_id,
+                            :fingerprint, :created_at)
+                """),
+                {
+                    "id": draft_id,
+                    "actor_id": actor_id,
+                    "request_id": uuid4(),
+                    "fingerprint": bytes(32),
+                    "created_at": now,
+                },
+            )
+            await connection.execute(
+                text("""
+                    INSERT INTO editorial_draft_revisions
+                        (id, draft_id, language, number, text, author_id, created_at)
+                    VALUES (:id, :draft_id, 'ru', 1, :text, :actor_id, :created_at)
+                """),
+                {
+                    "id": revision_id,
+                    "draft_id": draft_id,
+                    "text": original,
+                    "actor_id": actor_id,
+                    "created_at": now,
+                },
+            )
+    finally:
+        await engine.dispose()
+
+    run_cli(postgres_schema, "alembic", "upgrade", "head")
+    app = create_app(postgres_schema)
     async with (
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
     ):
-        actor_id = UUID(await create_owner(client))
         await login(client, "owner", _OWNER_PASSWORD)
-        draft_id, revision_id, now = uuid4(), uuid4(), utc_now()
-        engine = create_engine(postgres_schema)
-        try:
-            async with engine.begin() as connection:
-                await connection.execute(
-                    insert(Draft).values(
-                        id=draft_id,
-                        owner_id=actor_id,
-                        kind=MaterialKind.OWN,
-                        language=Language.RU,
-                        version=1,
-                        request_id=uuid4(),
-                        request_fingerprint=bytes(32),
-                        created_at=now,
-                    )
-                )
-                await connection.execute(
-                    insert(DraftRevision).values(
-                        id=revision_id,
-                        draft_id=draft_id,
-                        language=Language.RU,
-                        number=1,
-                        text="Черновик до обновления.",
-                        author_id=actor_id,
-                        created_at=now,
-                    )
-                )
-        finally:
-            await engine.dispose()
-        run_cli(postgres_schema, "alembic", "upgrade", "head")
         url = f"{_CONTENT}/{draft_id}"
         assert (await client.get("/readyz")).status_code == 200
-        saved = (await client.get(url)).json()
+        response = await client.get(url)
+        assert response.status_code == 200, response.text
+        saved = response.json()
         assert saved["id"] == str(draft_id) and saved["version"] == 1
         assert saved["revisions"][0]["id"] == str(revision_id)
-        assert saved["revisions"][0]["text"] == "Черновик до обновления."
+        assert saved["revisions"][0]["text"] == original
         assert saved["title"] is None and saved["revisions"][0]["title"] is None
         assert saved["revisions"][0]["translation_provider"] is None
         review = await client.get(url + "/review")

@@ -141,6 +141,7 @@ def create_app(
             control_validators=publication.control_validators,
             controls_without_lookup=publication.controls_without_lookup,
             refresh_adapters=publication.refresh,
+            job_handlers=publication.handlers,
         )
     )
     app.include_router(build_image_router(sessions, image_storage or configured_storage))

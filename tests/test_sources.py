@@ -249,6 +249,8 @@ async def test_source_registry_authorization_and_history(
     assert all(record.text is None for record in await _revisions(database_sessions, source.id))
     assert changes[1].settings["access"] == "revoked"
 
+    readable = await _register(editor_client, database_sessions, "readable")
+    readable = await _confirm(editor_client, database_sessions, readable.id)
     create_author = await editor_client.post(
         "/api/v1/auth/actors",
         headers=_csrf(editor_client),
@@ -259,7 +261,27 @@ async def test_source_registry_authorization_and_history(
         "/api/v1/auth/login", json={"login": "author", "password": _PASSWORD}
     )
     assert login_author.status_code == 200
-    assert (await editor_client.get(_BASE)).status_code == 403
+    readable_url = f"{_BASE}/{readable.id}"
+    expected = {
+        "id": str(readable.id),
+        "url": readable.url,
+        "display_name": readable.display_name,
+        "enabled": True,
+    }
+    listing = await editor_client.get(_BASE)
+    assert listing.status_code == 200 and listing.json() == [expected]
+    visible = await editor_client.get(readable_url)
+    assert visible.status_code == 200 and visible.json() == expected
+
+    for method, path, body in (
+        ("POST", _BASE, {"url": readable.url}),
+        ("PATCH", readable_url, {"url": readable.url}),
+        ("PUT", f"{readable_url}/enabled", {"enabled": False}),
+        ("DELETE", readable_url, None),
+    ):
+        denied = await editor_client.request(method, path, headers=_csrf(editor_client), json=body)
+        assert denied.status_code == 403, denied.text
+    assert (await editor_client.get(readable_url)).json() == expected
 
 
 @pytest.mark.postgres

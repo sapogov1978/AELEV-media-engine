@@ -12,7 +12,11 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import get_draft_image
-from aelev_media_engine.editorial.material_policy import release_languages
+from aelev_media_engine.editorial.material_policy import (
+    available_release_languages,
+    release_languages,
+)
+from aelev_media_engine.editorial.material_probe import inspect_material
 from aelev_media_engine.editorial.models import (
     Draft,
     DraftRevision,
@@ -26,6 +30,7 @@ from aelev_media_engine.editorial.queues import (
     read_development_queue,
     read_external_queue,
 )
+from aelev_media_engine.editorial.review import set_release_languages
 from aelev_media_engine.editorial.review_presence import (
     ReviewPresence,
     ReviewSession,
@@ -50,6 +55,7 @@ from aelev_media_engine.editorial.service import (
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -122,6 +128,16 @@ class MaterialUpdate(MaterialInput):
     version: Annotated[int, Field(ge=1)]
 
 
+class ReleaseLanguagesInput(BaseModel):
+    version: Annotated[int, Field(ge=1)]
+    languages: Annotated[tuple[Language, ...], Field(min_length=1, max_length=3)]
+
+
+class SourceDetails(BaseModel):
+    article_url: str | None
+    material_language: MaterialLanguage | None
+
+
 class ExternalInput(TextInput, MaterialInput):
     text: DraftText = Field(description="Комментарий о том, что в материале стоит внимания.")
     url: WebURL
@@ -169,6 +185,7 @@ class DraftSummary(BaseModel):
     reader_impact: str | None
     attribution: Attribution | None
     created_at: datetime
+    archived_at: datetime | None
 
     @field_validator("release_languages", mode="before")
     @classmethod
@@ -191,6 +208,8 @@ class RevisionView(BaseModel):
 class DraftView(DraftSummary):
     image: DraftImageView | None
     revisions: list[RevisionView]
+    available_release_languages: tuple[Language, ...]
+    has_release_approval: bool
     can_edit: bool = Field(description="Пользователь может изменить этот черновик.")
 
 
@@ -247,7 +266,10 @@ async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal)
     image = await get_draft_image(session, draft.id)
     return DraftView(
         image=image_view(image) if image is not None else None,
-        can_edit=permits(principal, Action.EDIT_CONTENT, Resource(draft.owner_id)),
+        available_release_languages=available_release_languages(draft),
+        has_release_approval=await session.get(PublicationSchedule, draft.id) is not None,
+        can_edit=draft.archived_at is None
+        and permits(principal, Action.EDIT_CONTENT, Resource(draft.owner_id)),
         **DraftSummary.model_validate(draft)
         .model_copy(update={"title": original.title, "release_languages": release_languages(draft)})
         .model_dump(),
@@ -295,6 +317,7 @@ def build_editorial_router(
         release_approved: Annotated[
             bool | None, Query(description="Есть согласование выпуска для текущей версии поста.")
         ] = None,
+        archived: Annotated[bool, Query(description="Показать посты из архива.")] = False,
     ) -> list[DraftSummary]:
         async with actor(request, bearer) as (session, principal):
             drafts = await list_drafts(
@@ -305,6 +328,7 @@ def build_editorial_router(
                 search=search,
                 source_group=source_group,
                 release_approved=release_approved,
+                archived=archived,
             )
             return [
                 DraftSummary.model_validate(draft).model_copy(
@@ -549,6 +573,36 @@ def build_editorial_router(
                     attribution=None if development else data.attribution,
                     material=data.material(),
                 ),
+            )
+            return await _draft_view(session, draft, principal)
+
+    @router.get("/{draft_id:uuid}/source-details", summary="Определить статью и язык оригинала")
+    async def source_details(
+        request: Request, bearer: BearerCredentials, draft_id: UUID
+    ) -> SourceDetails:
+        async with actor(request, bearer) as (session, principal):
+            draft = await get_draft(session, principal, draft_id, lock=False)
+            source_url, article, language = (
+                draft.source_url,
+                draft.article_url,
+                draft.material_language,
+            )
+            if draft.kind is not MaterialKind.EXTERNAL or not source_url:
+                return SourceDetails(article_url=article, material_language=language)
+        if article is not None and language is not None:
+            return SourceDetails(article_url=article, material_language=language)
+        discovered, detected = await inspect_material(source_url, article)
+        if discovered is not None and discovered != article:
+            return SourceDetails(article_url=discovered, material_language=detected)
+        return SourceDetails(article_url=article, material_language=detected or language)
+
+    @router.put("/{draft_id:uuid}/release-languages", summary="Выбрать языки публикации")
+    async def change_release_languages(
+        request: Request, bearer: BearerCredentials, draft_id: UUID, data: ReleaseLanguagesInput
+    ) -> DraftView:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            draft = await set_release_languages(
+                session, principal, draft_id, version=data.version, selected=data.languages
             )
             return await _draft_view(session, draft, principal)
 

@@ -86,6 +86,7 @@ async def enqueue_translations(
     *,
     approval_id: UUID,
     now: datetime,
+    added_languages: set[Language] | None = None,
 ) -> list[EnqueuedJob]:
     """Поставить локализации из транзакции согласования исходной ревизии."""
     if (
@@ -99,6 +100,8 @@ async def enqueue_translations(
     enqueued: list[EnqueuedJob] = []
     for language in release_languages(draft):
         if language == original.language:
+            continue
+        if added_languages is not None and language not in added_languages:
             continue
         target = by_language.get(language)
         if target is not None and target.original_revision_id == original.id:
@@ -115,7 +118,10 @@ async def enqueue_translations(
             await enqueue(
                 session,
                 kind=TRANSLATION_KIND,
-                idempotency_key=f"v2:{approval_id}:{original.id}:{language.value}",
+                idempotency_key=(
+                    f"v2:{approval_id}:{original.id}:{language.value}"
+                    + (f":release:{draft.version}" if added_languages is not None else "")
+                ),
                 payload=translation._payload(),
                 now=now,
             )

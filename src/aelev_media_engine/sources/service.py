@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
 from sqlalchemy.sql.selectable import Exists
 
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, utc_now
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.models import Credential
+from aelev_media_engine.source_adapters.contracts import revision_digest
 from aelev_media_engine.source_adapters.runtime import source_adapters
 from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
@@ -35,6 +37,7 @@ SOURCE_REVISION_KIND = "sources.prepare_revision"
 SOURCE_CREDENTIAL_OPERATION = "source.read"
 _DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
 _EXTERNAL_REGISTRATION_LOCK = 0x4145_4C45_5654_454C
+_DEVELOPMENT_ANALYSIS = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
 
 
 class SourceNotFound(LookupError):
@@ -469,6 +472,14 @@ async def update_source(
         if source.status == SourceStatus.ACTIVE:
             source.status = SourceStatus.PAUSED.value
     if update.permissions is not None:
+        if (
+            source.kind == SourceKind.DEVELOPMENT
+            and not _DEVELOPMENT_ANALYSIS.issubset(source.permissions)
+            and _DEVELOPMENT_ANALYSIS.issubset(update.permissions)
+        ):
+            source.cursor = None
+            source.last_read_at = None
+            source.poll_job_id = None
         source.permissions = sorted(operation.value for operation in update.permissions)
     if "poll_interval_seconds" in update.model_fields_set:
         source.poll_interval_seconds = update.poll_interval_seconds
@@ -547,10 +558,17 @@ async def reconfigure_internal_source(
         raise SourceConflict("Источник изменился во время проверки. Повторите запрос.")
     if source.external_id != draft.external_id:
         raise SourceConflict("Это другой репозиторий. Добавьте его отдельным источником.")
+    update = SourceUpdate(
+        url=draft.url, display_name=draft.display_name, access=SourceAccess.PUBLIC
+    )
+    if source.access == SourceAccess.UNVERIFIED and not source.permissions:
+        update = update.model_copy(
+            update={"permissions": _DEVELOPMENT_ANALYSIS | {SourceOperation.VIEW}}
+        )
     return await update_source(
         session,
         source_id,
-        SourceUpdate(url=draft.url, display_name=draft.display_name, access=SourceAccess.PUBLIC),
+        update,
         principal,
         kind=kind,
     )
@@ -698,6 +716,58 @@ async def _existing_revisions(
     return {(revision.external_id, revision.revision): revision for revision in matches}
 
 
+async def _development_reobservations(
+    session: AsyncSession,
+    source: Source,
+    records: tuple[SourceImportEvent, ...],
+    existing: dict[tuple[str, str], SourceRevision],
+) -> tuple[SourceImportEvent, ...]:
+    if source.kind != SourceKind.DEVELOPMENT or not _DEVELOPMENT_ANALYSIS.issubset(
+        source.permissions
+    ):
+        return records
+    versions = {revision.source_version for revision in existing.values()}
+    if not versions:
+        return records
+    policies = dict(
+        (
+            await session.execute(
+                select(SourceHistory.version, SourceHistory.settings).where(
+                    SourceHistory.source_id == source.id,
+                    SourceHistory.version.in_(versions),
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    reread = {}
+    for event in records:
+        previous = existing.get((event.external_id, event.revision))
+        if previous is not None and event.text and not event.deleted:
+            policy = policies.get(previous.source_version)
+            if not all(_snapshot_allows(policy, operation) for operation in _DEVELOPMENT_ANALYSIS):
+                reread[(event.external_id, event.revision)] = previous
+    if not reread:
+        return records
+    used_revisions = set(
+        await session.scalars(
+            select(Draft.source_revision_id).where(
+                Draft.source_revision_id.in_([item.id for item in reread.values()])
+            )
+        )
+    )
+    observations = []
+    for event in records:
+        previous = reread.get((event.external_id, event.revision))
+        if previous is not None and previous.id not in used_revisions:
+            _check_replay(previous, event, may_store=True)
+            observed_revision = revision_digest("development-analysis", event.revision)
+            event = event.model_copy(update={"revision": observed_revision})
+        observations.append(event)
+    return tuple(observations)
+
+
 async def _store_revision(
     session: AsyncSession,
     source: Source,
@@ -747,16 +817,19 @@ async def import_source_batch(
         _check_version(source, batch.expected_version)
         await _require_available(session, source, now)
         existing = await _existing_revisions(session, source.id, batch.records)
+        records = await _development_reobservations(session, source, batch.records, existing)
+        if records != batch.records:
+            existing.update(await _existing_revisions(session, source.id, records))
         stale_checkpoint = batch.advance_cursor and source.cursor != batch.expected_cursor
         if stale_checkpoint and (
             source.cursor != batch.next_cursor
             or (batch.initial_complete and source.initial_completed_at is None)
-            or any((event.external_id, event.revision) not in existing for event in batch.records)
+            or any((event.external_id, event.revision) not in existing for event in records)
         ):
             raise SourceConflict("Курсор источника изменился")
         may_store = SourceOperation.STORE.value in source.permissions
         results: list[ImportedSourceRevision] = []
-        for event in batch.records:
+        for event in records:
             key = (event.external_id, event.revision)
             revision = existing.get(key)
             created = revision is None

@@ -496,6 +496,8 @@ async def get_draft_for_change(
     session: AsyncSession, principal: Principal, draft_id: UUID, action: Action
 ) -> Draft:
     draft = await _authorized_draft(session, principal, draft_id, action, exclusive=True)
+    if draft.archived_at is not None:
+        raise DraftConflict("Пост находится в архиве")
     await ensure_draft_review_available(session, principal, draft.id)
     return draft
 
@@ -514,9 +516,12 @@ async def list_drafts(
     search: str | None = None,
     source_group: Literal["internal", "external"] | None = None,
     release_approved: bool | None = None,
+    archived: bool = False,
 ) -> list[tuple[Draft, str | None]]:
     _page(limit, offset)
-    statement = select(Draft)
+    statement = select(Draft).where(
+        Draft.archived_at.is_not(None) if archived else Draft.archived_at.is_(None)
+    )
     try:
         authorize(principal, Action.READ_CONTENT)
     except AuthorizationError:
@@ -526,7 +531,7 @@ async def list_drafts(
         statement = statement.where(Draft.kind == MaterialKind.EXTERNAL)
     elif source_group == "internal":
         statement = statement.where(Draft.kind == MaterialKind.DEVELOPMENT)
-    order = Draft.created_at.desc()
+    order = Draft.archived_at.desc() if archived else Draft.created_at.desc()
     if release_approved is not None:
         approved_at = (
             select(PublicationApproval.created_at)
@@ -543,13 +548,13 @@ async def list_drafts(
             statement = statement.where(approved_at.is_not(None))
             order = approved_at.desc()
             if source_group == "external":
-                archived = (
+                expired_release = (
                     select(PublicationSchedule.draft_id)
                     .where(PublicationSchedule.draft_id == Draft.id, expired_unpublished(utc_now()))
                     .correlate(Draft)
                     .exists()
                 )
-                statement = statement.where(~archived)
+                statement = statement.where(~expired_release)
         else:
             statement = statement.where(approved_at.is_(None))
     if search:

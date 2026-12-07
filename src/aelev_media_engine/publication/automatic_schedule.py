@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from collections.abc import Set
 from datetime import datetime
 from typing import Literal
@@ -5,12 +7,13 @@ from uuid import UUID
 
 from sqlalchemy import String, Uuid, case, cast, column, func, or_, select, true
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.job_models import Job, JobAttempt, JobState
-from aelev_media_engine.jobs import Failure
+from aelev_media_engine.jobs import Failure, utc_now
 from aelev_media_engine.publication.automatic_models import (
     OCCUPIED_AUTOMATIC_STATES,
     AutomaticDeliveryAttempt,
@@ -32,6 +35,9 @@ from aelev_media_engine.publication.models import (
 )
 from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.models import SecurityAudit
+from aelev_media_engine.worker import JobHandler, run_batch
+
+logger = logging.getLogger(__name__)
 
 
 async def _wake_due_deferred_deliveries(session: AsyncSession, now: datetime, limit: int) -> None:
@@ -111,9 +117,15 @@ async def _rebind_job_action(
 
 
 async def enqueue_due_automatic_deliveries(
-    session: AsyncSession, now: datetime, limit: int, *, adapter_keys: Set[str]
+    session: AsyncSession,
+    now: datetime,
+    limit: int,
+    *,
+    adapter_keys: Set[str],
+    only_approval: UUID | None = None,
 ) -> None:
-    await _wake_due_deferred_deliveries(session, now, limit)
+    if only_approval is None:
+        await _wake_due_deferred_deliveries(session, now, limit)
     targets = (
         func.jsonb_array_elements(PublicationApproval.targets)
         .table_valued(column("value", JSONB))
@@ -152,7 +164,7 @@ async def enqueue_due_automatic_deliveries(
         .exists()
     )
     needs_requeue = PublicationSchedule.requeued_at.is_not(None) & ~has_delivery_for_window
-    rows = await session.execute(
+    statement = (
         select(
             PublicationSchedule.draft_id,
             PublicationApproval.id,
@@ -183,6 +195,7 @@ async def enqueue_due_automatic_deliveries(
             target["mode"].as_string() == "automatic",
             target["revision_id"].as_string().is_not(None),
             Draft.version == PublicationApproval.draft_version,
+            Draft.archived_at.is_(None),
             func.coalesce(PublicationSelection.version, 0) == PublicationApproval.selection_version,
             Platform.id == cast(target["platform_id"].as_string(), Uuid),
             Platform.enabled,
@@ -226,8 +239,11 @@ async def enqueue_due_automatic_deliveries(
             destination_id,
         )
         .limit(limit)
-        .with_for_update(of=Draft, skip_locked=True)
+        .with_for_update(of=Draft, skip_locked=only_approval is None)
     )
+    if only_approval is not None:
+        statement = statement.where(PublicationSchedule.approval_id == only_approval)
+    rows = await session.execute(statement)
     for draft_id, approval_id, values, route_id, route_version, prior_intent_id, requeue in rows:
         current = await session.get(PublicationSchedule, draft_id, populate_existing=True)
         if current is None or current.approval_id != approval_id:
@@ -255,3 +271,45 @@ async def enqueue_due_automatic_deliveries(
                 if prior_intent_id is not None and requeue
                 else None,
             )
+
+
+async def dispatch_publication_now(
+    sessions: async_sessionmaker[AsyncSession],
+    approval_id: UUID,
+    *,
+    handler: JobHandler,
+    adapter_keys: Set[str],
+) -> None:
+    try:
+        async with asyncio.timeout(20), sessions.begin() as session:
+            await enqueue_due_automatic_deliveries(
+                session, utc_now(), 20, adapter_keys=adapter_keys, only_approval=approval_id
+            )
+            job_ids = list(
+                await session.scalars(
+                    select(Job.id)
+                    .join(
+                        AutomaticDeliveryIntent,
+                        Job.payload["intent_id"].as_string()
+                        == cast(AutomaticDeliveryIntent.id, String),
+                    )
+                    .where(
+                        AutomaticDeliveryIntent.approval_id == approval_id,
+                        Job.kind == AUTOMATIC_DELIVERY_KIND,
+                        Job.state == JobState.QUEUED,
+                        Job.payload["publication_url"].as_string().is_(None),
+                    )
+                    .order_by(Job.available_at, Job.id)
+                    .limit(20)
+                )
+            )
+        if job_ids:
+            await run_batch(
+                sessions,
+                {AUTOMATIC_DELIVERY_KIND: handler},
+                max_jobs=len(job_ids),
+                max_seconds=20,
+                job_ids=job_ids,
+            )
+    except (SQLAlchemyError, TimeoutError):
+        logger.warning("Немедленный выпуск %s ожидает планового запуска", approval_id)

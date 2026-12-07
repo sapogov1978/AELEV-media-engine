@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.editorial.citations import publication_text_with_citations
 from aelev_media_engine.editorial.fact_check import (
     ManualFactCheckStatus,
     request_development_fact_check,
@@ -57,6 +58,10 @@ class ReviewInput(BaseModel):
             "По умолчанию система добавляет ссылки. Без значения система сохраняет текущий выбор."
         ),
     )
+    archive: StrictBool = Field(default=False, description="Переместить отклонённый пост в архив.")
+    approve_single_language: StrictBool = Field(
+        default=False, description="Завершить согласование текстов, если готов единственный текст."
+    )
 
 
 class FindingView(BaseModel):
@@ -93,6 +98,9 @@ class LanguageReviewView(BaseModel):
     revision_id: UUID | None
     title: str | None
     text: str | None
+    text_with_fact_citations: str | None = Field(
+        description="Текст со ссылками проверки фактов. Пустое значение, если тексты совпадают."
+    )
     state: LanguageReviewState
     report: FactCheckReportView | None
 
@@ -137,12 +145,22 @@ def _report_view(draft: Draft, report: FactCheckReport) -> FactCheckReportView:
 
 def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
     languages = {}
+    origin_urls = tuple(
+        url for url in (snapshot.draft.source_url, snapshot.draft.article_url) if url
+    )
     for language, item in snapshot.languages.items():
         revision = item.revision if item.state is not LanguageReviewState.STALE else None
+        text = revision.text if revision is not None else None
+        cited = (
+            publication_text_with_citations(text, item.report, origin_urls=origin_urls)
+            if text is not None
+            else None
+        )
         languages[language] = LanguageReviewView(
             revision_id=revision.id if revision is not None else None,
             title=revision.title if revision is not None else None,
-            text=revision.text if revision is not None else None,
+            text=text,
+            text_with_fact_citations=cited if cited != text else None,
             state=item.state,
             report=(_report_view(snapshot.draft, item.report) if item.report is not None else None),
         )
@@ -219,7 +237,25 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                     decision=data.decision,
                     reason=data.reason,
                     include_fact_citations=data.include_fact_citations,
+                    archive=data.archive,
                 )
+                if (
+                    data.approve_single_language
+                    and data.decision is ReviewDecision.ACCEPTED
+                    and snapshot.stage is ReviewStage.LOCALIZED
+                    and snapshot.decision is None
+                    and len(snapshot.languages) == 1
+                ):
+                    snapshot = await decide_review(
+                        session,
+                        principal,
+                        draft_id,
+                        expected_version=snapshot.draft.version,
+                        expected_review_token=snapshot.review_token,
+                        decision=data.decision,
+                        reason=data.reason,
+                        include_fact_citations=data.include_fact_citations,
+                    )
                 return _review_view(snapshot)
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None

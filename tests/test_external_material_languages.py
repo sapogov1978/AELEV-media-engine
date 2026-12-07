@@ -124,6 +124,9 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     draft_path = f"{_CONTENT}/{draft_id}"
     review = (await client.get(f"{draft_path}/review")).json()
     assert review["include_fact_citations"] is True
+    cited_text = f"{claim} ({_EVIDENCE_URL}) {suffix}"
+    assert review["languages"]["ru"]["text"] == comment
+    assert review["languages"]["ru"]["text_with_fact_citations"] == cited_text
     choice = (
         {} if include_fact_citations is None else {"include_fact_citations": include_fact_citations}
     )
@@ -141,7 +144,6 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     approval_path = f"/api/v1/approvals/{draft_id}"
     schedule_path = f"/api/v1/distribution/{draft_id}/schedule"
     with_links = include_fact_citations is not False
-    cited_text = f"{claim} ({_EVIDENCE_URL}) {suffix}"
     expected_text = cited_text if with_links else comment
     original_snapshot = original_review.json()
     assert original_snapshot["original_decision"]["include_fact_citations"] is with_links
@@ -150,6 +152,8 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     assert original_preview["languages"]["ru"]["text"] == expected_text
     localized = await _accept_localized(client, draft_path)
     assert localized["decision"]["include_fact_citations"] is with_links
+    assert localized["languages"]["ru"]["text"] == comment
+    assert localized["languages"]["ru"]["text_with_fact_citations"] == cited_text
     assert localized["languages"]["ru"]["report"]["findings"][0]["evidence_urls"] == [_EVIDENCE_URL]
     empty = (await client.get(approval_path)).json()
     assert empty["blocker"] == "choose_destinations"
@@ -303,6 +307,158 @@ async def test_unknown_language_requires_editor_input(editorial_client: AsyncCli
         },
     )
     assert incompatible.status_code == 409, incompatible.text
+
+
+@pytest.mark.postgres
+async def test_source_details_finds_article_under_read_link_without_changing_draft(
+    editorial_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = "https://t.me/marketresearch/25"
+    article = "https://publisher.test/articles/stream?utm_source=telegram&utm_medium=post"
+    available = False
+    prose = "Автор объясняет, как сохранить состояние рынка и воспроизвести его при проверке. "
+
+    async def fetch(url: str) -> str | None:
+        if not available:
+            return None
+        if url == f"{original}?embed=1":
+            return (
+                '<div data-post="marketresearch/25"><div class="tgme_widget_message_text">'
+                f'<a href="{article.replace("&", "&amp;amp;")}">читай</a> '
+                '<a href="https://publisher.test/articles/related">Недавняя публикация</a>'
+                "</div></div>"
+            )
+        assert url == article
+        return (
+            '<html lang="ru"><title>Как сохранить и воспроизвести поток рыночных данных</title>'
+            f"<article>{prose * 30}"
+            + "This code example shows how to process and serialize a stream. " * 180
+            + "</article></html>"
+        )
+
+    monkeypatch.setattr(material_probe, "fetch_material_page", fetch)
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    response = await client.post(
+        f"{_CONTENT}/external",
+        headers=csrf(client),
+        json={"url": original, "language": "ru", "text": "Комментарий редактора."},
+    )
+    assert response.status_code == 201, response.text
+    draft = response.json()
+    assert draft["article_url"] is None and draft["material_language"] is None
+    available = True
+    path = f"{_CONTENT}/{draft['id']}"
+    inspected = await client.get(f"{path}/source-details")
+    assert inspected.status_code == 200, inspected.text
+    assert inspected.json() == {"article_url": article, "material_language": "ru"}
+    assert (await client.get(path)).json() == draft
+
+
+@pytest.mark.postgres
+async def test_language_selection_preserves_original_and_queues_added_translation(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    response = await client.post(
+        _CONTENT, headers=csrf(client), json={"language": "ru", "text": "Текст редактора."}
+    )
+    assert response.status_code == 201, response.text
+    draft = response.json()
+    path = f"{_CONTENT}/{draft['id']}"
+    assert set(draft["available_release_languages"]) == {"ru", "en", "sr-Latn"}
+    reduced = await client.put(
+        f"{path}/release-languages",
+        headers=csrf(client),
+        json={"version": draft["version"], "languages": ["ru"]},
+    )
+    assert reduced.status_code == 200, reduced.text
+    assert reduced.json()["release_languages"] == ["ru"]
+    await _accept_original(client, database_sessions, path)
+    snapshot = (await client.get(f"{path}/review")).json()
+    assert snapshot["original_decision"] is not None
+    updated = await client.put(
+        f"{path}/release-languages",
+        headers=csrf(client),
+        json={"version": snapshot["version"], "languages": ["ru", "en"]},
+    )
+    assert updated.status_code == 200, updated.text
+    assert set(updated.json()["release_languages"]) == {"ru", "en"}
+    assert updated.json()["revisions"] == draft["revisions"]
+    review = (await client.get(f"{path}/review")).json()
+    assert review["original_decision"] == snapshot["original_decision"]
+    async with database_sessions() as session:
+        [job] = await session.scalars(select(Job).where(Job.kind == TRANSLATION_KIND))
+        assert job.payload["target_language"] == "en"
+        assert job.payload["approval_id"] == review["original_decision"]["id"]
+
+
+@pytest.mark.postgres
+async def test_editor_can_approve_single_language_or_archive_before_publication(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    from test_editorial_translation import _record_passed
+
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    for choice in ("accepted", "rejected"):
+        created = await client.post(
+            _CONTENT,
+            headers=csrf(client),
+            json={"language": "ru", "text": "Комментарий редактора."},
+        )
+        assert created.status_code == 201, created.text
+        draft = created.json()
+        path = f"{_CONTENT}/{draft['id']}"
+        reduced = await client.put(
+            f"{path}/release-languages",
+            headers=csrf(client),
+            json={"version": draft["version"], "languages": ["ru"]},
+        )
+        assert reduced.status_code == 200, reduced.text
+        await _record_passed(
+            database_sessions, UUID(draft["id"]), UUID(draft["revisions"][0]["id"])
+        )
+        snapshot = (await client.get(f"{path}/review")).json()
+        decision = await client.post(
+            f"{path}/review",
+            headers=csrf(client),
+            json={
+                "expected_version": snapshot["version"],
+                "expected_review_token": snapshot["review_token"],
+                "decision": choice,
+                "include_fact_citations": False,
+                "approve_single_language": True,
+                "archive": choice == "rejected",
+            },
+        )
+        assert decision.status_code == 200, decision.text
+        if choice == "accepted":
+            assert decision.json()["decision"]["decision"] == "accepted"
+            assert decision.json()["include_fact_citations"] is False
+            preview = (await client.get(f"/api/v1/approvals/{draft['id']}")).json()
+            assert preview["approval"] is None
+        else:
+            [archived] = (await client.get(_CONTENT, params={"archived": True})).json()
+            assert archived["id"] == draft["id"] and archived["archived_at"]
+            active = (await client.get(_CONTENT)).json()
+            assert draft["id"] not in {item["id"] for item in active}
+            stored = (await client.get(path)).json()
+            assert stored["archived_at"] and stored["can_edit"] is False
+            edit = await client.patch(
+                path,
+                headers=csrf(client),
+                json={
+                    "version": stored["version"],
+                    "language": "ru",
+                    "text": "Правка.",
+                },
+            )
+            assert edit.status_code == 409, edit.text
 
 
 @pytest.mark.postgres

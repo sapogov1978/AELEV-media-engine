@@ -633,6 +633,7 @@ async def approve(
     *,
     expected_preview_token: str,
     scheduled_at: datetime | None = None,
+    publish_now: bool = False,
     automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> ApprovalView:
@@ -667,6 +668,18 @@ async def approve(
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     if editorial_block is not None or review.decision is None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
+    if publish_now:
+        if scheduled_at is not None:
+            raise PublicationConflict("Выберите немедленный выпуск или время публикации")
+        if preview.blocker is not None:
+            raise PublicationConflict("Выберите площадку с готовым автоматическим маршрутом")
+        current = await session.get(PublicationSchedule, draft_id)
+        if (
+            current is not None
+            and current.scheduled_at is not None
+            and current.scheduled_at > utc_now()
+        ):
+            raise PublicationConflict("Измените время запланированного выпуска в медиаплане")
     return await _save_approval(session, principal, review, preview, scheduled_at=scheduled_at)
 
 

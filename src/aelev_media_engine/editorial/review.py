@@ -9,7 +9,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.material_policy import release_languages
+from aelev_media_engine.editorial.material_policy import (
+    available_release_languages,
+    release_languages,
+)
 from aelev_media_engine.editorial.models import Draft, DraftRevision, Language, MaterialKind
 from aelev_media_engine.editorial.review_models import (
     CheckVerdict,
@@ -33,6 +36,7 @@ from aelev_media_engine.editorial.service import (
 )
 from aelev_media_engine.editorial.translation_jobs import enqueue_translations
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.security.access import Action, Principal, authorize
 
 _MAX_FINDINGS = 100
@@ -357,9 +361,10 @@ def _check_decision(
     reason: str | None,
     *,
     include_fact_citations: bool,
+    archive: bool,
 ) -> None:
     if decision is ReviewDecision.REJECTED:
-        if reason is None:
+        if reason is None and not archive:
             raise DraftConflict("Укажите причину отклонения")
         return
 
@@ -401,6 +406,7 @@ async def decide_review(
     decision: ReviewDecision,
     reason: str | None = None,
     include_fact_citations: bool | None = None,
+    archive: bool = False,
 ) -> ReviewSnapshot:
     """Зафиксировать внутреннее решение редактора по показанным текстам и отчётам."""
     authorize(principal, Action.APPROVE_PUBLICATION)
@@ -423,6 +429,12 @@ async def decide_review(
     else:
         reason = None
     now = utc_now()
+    if archive:
+        if decision is not ReviewDecision.REJECTED:
+            raise DraftConflict("Архивировать можно только отклонённый пост")
+        if await session.get(PublicationSchedule, draft.id) is not None:
+            raise DraftConflict("Пост уже поставлен на выпуск")
+        draft.archived_at = now
     if decision is ReviewDecision.ACCEPTED:
         check_external_freshness(draft.kind, draft.published_at, now)
     citations = (
@@ -430,7 +442,7 @@ async def decide_review(
         if include_fact_citations is None
         else include_fact_citations
     )
-    _check_decision(snapshot, decision, reason, include_fact_citations=citations)
+    _check_decision(snapshot, decision, reason, include_fact_citations=citations, archive=archive)
     original = snapshot.languages[draft.language]
     revision_ids, report_ids = _pinned_ids(
         (original,) if snapshot.stage is ReviewStage.ORIGINAL else snapshot.languages.values()
@@ -465,3 +477,47 @@ async def decide_review(
         )
     latest[stored.stage] = stored
     return _review_snapshot(draft, snapshot.languages, latest)
+
+
+async def set_release_languages(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    *,
+    version: int,
+    selected: tuple[Language, ...],
+) -> Draft:
+    draft = await get_draft_for_change(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    if draft.version != version:
+        raise DraftConflict("Черновик изменился. Откройте актуальную карточку.")
+    allowed = available_release_languages(draft)
+    if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(allowed):
+        raise DraftConflict("Выберите допустимые языки публикации без повторов.")
+    ordered = tuple(language for language in allowed if language in selected)
+    previous = release_languages(draft)
+    if ordered == previous:
+        return draft
+
+    snapshot = await get_review(session, principal, draft_id)
+    draft.release_languages = (
+        None if ordered == allowed else [language.value for language in ordered]
+    )
+    draft.version += 1
+    original = snapshot.languages[draft.language].revision
+    approval = snapshot.original_decision
+    await session.flush()
+    if (
+        original is not None
+        and approval is not None
+        and approval.decision is ReviewDecision.ACCEPTED
+    ):
+        await enqueue_translations(
+            session,
+            draft,
+            original,
+            await current_revisions(session, draft_id),
+            approval_id=approval.id,
+            now=utc_now(),
+            added_languages=set(ordered) - set(previous),
+        )
+    return draft

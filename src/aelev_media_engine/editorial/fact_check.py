@@ -233,6 +233,8 @@ async def request_development_fact_check(
     draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None or draft.source_revision_id != source_revision_id:
         raise DraftConflict("Источник черновика изменился. Откройте новость заново")
+    if draft.archived_at is not None:
+        raise DraftConflict("Пост находится в архиве")
     await ensure_draft_review_available(session, principal, draft_id)
     revision = await _current_revision(session, draft_id, draft.language)
     if revision is None:
@@ -315,6 +317,7 @@ async def _input(
     )
     if (
         draft is None
+        or draft.archived_at is not None
         or draft.source_revision_id != source_revision_id
         or draft.request_id != request_id
         or draft.source_url != source_url

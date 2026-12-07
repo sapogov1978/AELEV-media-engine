@@ -39,3 +39,5 @@
 | [0034](20261206-0034-editorial-access.md) | Доступ к разделам веб-панели и согласованию | Принят. Уточняет роли из [0004](20261201-0004-publication-approval-and-delivery.md) и [0031](20261205-0031-independent-editorial-interfaces.md) |
 | [0035](20261206-0035-exclusive-platform-access.md) | Один режим доступа на площадку | Принят. Уточняет [0026](20261204-0026-platform-credentials.md) |
 | [0036](20261207-0036-expired-post-requeue.md) | Возврат скисшего согласованного поста | Принят. Дополняет [0008](20261201-0008-editorial-streams-and-scheduling.md) |
+| [0037](20261207-0037-publication-language-selection.md) | Выбор языков публикации | Принят. Дополняет [0028](20261205-0028-external-material-language.md) |
+| [0038](20261207-0038-editorial-decisions-and-release.md) | Согласование, архив и выпуск | Принят. Дополняет [0008](20261201-0008-editorial-streams-and-scheduling.md) и [0032](20261206-0032-independent-fact-check.md) |
