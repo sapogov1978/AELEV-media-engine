@@ -11,6 +11,7 @@ const blockers = {
   choose_destinations: "Ждёт выбора площадок", development_head_pending: "Ждёт более ранней новости",
   development_import_pending: "Ждёт импорта ченджлога", duplicate_destinations: "Проверьте адреса площадок",
   expired: "Срок публикации прошёл", expires_before_slot: "Срок пройдёт до ближайшего выпуска",
+  external_rank_pending: "Ждёт оценки", external_selection_pending: "Ждёт отбора на выпуск",
   material_language_required: "Укажите язык материала", missing_source_date: "Нужна дата оригинала",
   paused: "Выпуск на паузе", quota_unavailable: "Ждёт свободного места в плане",
   review_pending: "Ждёт согласования текстов", source_not_current: "Источник изменился",
@@ -151,6 +152,11 @@ function planEntry(item, timeZone) {
   const status = blockers[item.blocker] || timing[item.timing];
   card.append(element("h3", title));
   if (status) card.append(element("p", status));
+  if (item.external_plan?.ranking) {
+    const rating = item.external_plan.ranking;
+    card.append(element("p", `Оценка ${item.external_plan.score}/30 · трендовость ${rating.trend}, важность ${rating.importance}, интерес ${rating.interest}`));
+    card.append(element("p", rating.reason));
+  }
   if (item.scheduled_at) card.append(element("p", timeText(item.scheduled_at, timeZone)));
   for (const account of item.destinations) {
     card.append(element("p", `${account.platform} · ${languageName(account.language)} · ${labels[account.state] || ""}`));

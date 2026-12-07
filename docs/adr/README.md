@@ -45,3 +45,4 @@
 | [0040](20261207-0040-explicit-original-approval.md) | Переводы после согласования исходного текста | Принят |
 | [0041](20261207-0041-editorial-operator-roles.md) | Роли редакции и передача черновика | Принят |
 | [0042](20261207-0042-editorial-languages.md) | Основной и дополнительные языки редакции | Принят. Уточняет [0009](20261201-0009-configurable-publication-platforms.md), [0028](20261205-0028-external-material-language.md) и [0037](20261207-0037-publication-language-selection.md) |
+| [0043](20261207-0043-ranked-external-release.md) | Оценка внешних постов и перевод после назначения слота | Принят |

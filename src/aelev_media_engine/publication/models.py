@@ -173,6 +173,33 @@ class ExternalRelease(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class ExternalPublicationPlan(Base):
+    __tablename__ = "publication_external_plan"
+    __table_args__ = (
+        CheckConstraint(
+            "(score IS NOT NULL AND score BETWEEN 0 AND 30 AND ranking IS NOT NULL) "
+            "OR (score IS NULL AND ranking IS NULL)",
+            name="ck_external_plan_rank",
+        ),
+        CheckConstraint(
+            "(slot_at IS NULL) = (slot_until IS NULL) AND "
+            "(slot_at IS NULL OR slot_at < slot_until) AND (NOT urgent OR slot_at IS NOT NULL)",
+            name="ck_external_plan_slot",
+        ),
+        Index("ix_external_plan_slot", "slot_at"),
+    )
+
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
+    original_review_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_reviews.id"))
+    queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    score: Mapped[int | None]
+    ranking: Mapped[dict[str, JsonValue] | None] = mapped_column(JSONB(none_as_null=True))
+    slot_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    slot_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    urgent: Mapped[bool] = mapped_column(server_default=text("false"))
+    requeued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class DevelopmentRelease(Base):
     __tablename__ = "publication_development_releases"
     __table_args__ = (UniqueConstraint("draft_id", name="uq_development_release_draft"),)

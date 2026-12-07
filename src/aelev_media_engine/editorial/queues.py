@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, exists, select
+from sqlalchemy import ColumnElement, Select, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.development_news import Decision, DevelopmentProposal
@@ -17,6 +17,7 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.external_quota import read_external_quota
 from aelev_media_engine.publication.models import (
     DevelopmentRelease,
+    ExternalPublicationPlan,
     ExternalRelease,
     PublicationSchedule,
 )
@@ -310,9 +311,16 @@ async def read_external_queue(
     rows = (
         (
             await session.execute(
-                select(Draft, ExternalRelease.started_at, PublicationSchedule.requeued_at)
+                select(
+                    Draft,
+                    ExternalRelease.started_at,
+                    func.coalesce(
+                        ExternalPublicationPlan.requeued_at, PublicationSchedule.requeued_at
+                    ),
+                )
                 .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
                 .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+                .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
                 .where(Draft.kind == MaterialKind.EXTERNAL)
                 .order_by(Draft.published_at.asc().nulls_last(), Draft.created_at, Draft.id)
                 .limit(limit)

@@ -7,6 +7,11 @@ from aelev_media_engine.ai.editorial import OpenAIEditorialProvider
 from aelev_media_engine.ai.responses import OpenAIResponses
 from aelev_media_engine.ai.settings import OpenAISettings, microusd
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
+from aelev_media_engine.editorial.external_ranking import (
+    RANKING_KIND,
+    ExternalRankingProvider,
+    build_external_ranking_handler,
+)
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.translation import TranslationProvider
@@ -65,6 +70,7 @@ def build_configured_job_handlers(
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
     forward_comment_provider: ForwardCommentProvider | None = None,
+    external_ranking_provider: ExternalRankingProvider | None = None,
     image_storage: ImageStorage | None = None,
 ) -> Mapping[str, JobHandler]:
     configured = (
@@ -73,6 +79,7 @@ def build_configured_job_handlers(
         or fact_check_provider is None
         or development_news_provider is None
         or forward_comment_provider is None
+        or external_ranking_provider is None
         else None
     )
     handlers = dict(
@@ -87,6 +94,9 @@ def build_configured_job_handlers(
             selection_provider=configured,
         )
     )
+    ranker = external_ranking_provider if external_ranking_provider is not None else configured
+    if ranker is not None:
+        handlers[RANKING_KIND] = build_external_ranking_handler(ranker)
     forward_provider = (
         forward_comment_provider if forward_comment_provider is not None else configured
     )

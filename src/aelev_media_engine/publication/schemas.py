@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     SecretStr,
     StrictBool,
     StrictInt,
@@ -241,6 +242,17 @@ class PublicationSource(BaseModel):
     attribution: Literal["link", "forward"] | None
 
 
+class ExternalPlanView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    score: int | None
+    ranking: dict[str, JsonValue] | None
+    slot_at: datetime | None
+    slot_until: datetime | None
+    urgent: bool
+    started: bool = False
+
+
 class PublicationPreview(BaseModel):
     draft_id: UUID
     draft_version: int
@@ -261,6 +273,7 @@ class PublicationPreview(BaseModel):
     approval: ApprovalView | None
     available_automatic_routes: list[AutomaticRouteOption] = Field(default_factory=list)
     selected_automatic_routes: dict[str, str] = Field(default_factory=dict)
+    external_plan: ExternalPlanView | None = None
 
 
 class DeliveryPause(Input):

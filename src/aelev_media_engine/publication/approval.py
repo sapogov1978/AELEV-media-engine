@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.citations import publication_text_with_citations
+from aelev_media_engine.editorial.external_ranking import enqueue_external_ranking
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.material_policy import release_languages
@@ -33,9 +34,12 @@ from aelev_media_engine.publication.automatic_content import (
 )
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.external_planning import clear_slot, reserve_urgent_external
 from aelev_media_engine.publication.freshness import expired_unpublished
 from aelev_media_engine.publication.models import (
     Destination,
+    ExternalPublicationPlan,
+    ExternalRelease,
     Platform,
     PublicationApproval,
     PublicationSchedule,
@@ -52,6 +56,7 @@ from aelev_media_engine.publication.schemas import (
     ApprovalBlock,
     ApprovalView,
     AutomaticRouteOption,
+    ExternalPlanView,
     PublicationPreview,
     PublicationText,
     SelectionInput,
@@ -335,6 +340,7 @@ async def _preview(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
     draft = review.draft
+    plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
     selected_languages = release_languages(draft)
     selection = await session.get(PublicationSelection, draft.id, populate_existing=True)
     platform_ids = selection.platform_ids if selection is not None else []
@@ -351,7 +357,11 @@ async def _preview(
     attachment = image_view(image) if image is not None else None
     source_material = publication_source(draft)
     available_automatic_routes = await _automatic_route_options(
-        session, automatic_adapter_keys, review, attachment, automatic_adapters
+        session,
+        automatic_adapter_keys,
+        review,
+        attachment,
+        None if plan is not None and not review.release_ready else automatic_adapters,
     )
     available_ids = {option.route_id for option in available_automatic_routes}
     targets = [
@@ -375,7 +385,14 @@ async def _preview(
         else None
     )
     editorial_block = _editorial_block(
-        review, targets, source, schedule.requeued_at if schedule else None
+        review,
+        targets,
+        source,
+        plan.requeued_at
+        if plan and plan.requeued_at
+        else schedule.requeued_at
+        if schedule
+        else None,
     )
     delivery_block = _delivery_block(
         targets,
@@ -461,6 +478,12 @@ async def _preview(
             current=editorial_block is None
             and latest.preview_token == token_for(approved_snapshot),
         )
+    external_plan = None
+    if plan is not None:
+        started = await session.get(ExternalRelease, draft.id) is not None
+        external_plan = ExternalPlanView.model_validate(plan).model_copy(
+            update={"started": started}
+        )
     return PublicationPreview(
         draft_id=draft.id,
         draft_version=draft.version,
@@ -488,6 +511,7 @@ async def _preview(
         approval=approval,
         available_automatic_routes=available_automatic_routes,
         selected_automatic_routes=selected_routes,
+        external_plan=external_plan,
     )
 
 
@@ -613,6 +637,14 @@ async def set_selection(
             now=utc_now(),
         )
         await session.flush()
+        plan = await session.get(
+            ExternalPublicationPlan, draft_id, with_for_update=True, populate_existing=True
+        )
+        if plan is not None and await session.get(ExternalRelease, draft_id) is None:
+            if not requested:
+                clear_slot(plan)
+            elif plan.score is None:
+                await enqueue_external_ranking(session, plan, utc_now())
     preview = await _preview(
         session,
         review,
@@ -670,8 +702,16 @@ async def approve(
         if review.draft.kind is MaterialKind.EXTERNAL
         else None
     )
+    plan = await session.get(ExternalPublicationPlan, draft_id, populate_existing=True)
     editorial_block = _editorial_block(
-        review, preview.targets, source, schedule.requeued_at if schedule else None
+        review,
+        preview.targets,
+        source,
+        plan.requeued_at
+        if plan and plan.requeued_at
+        else schedule.requeued_at
+        if schedule
+        else None,
     )
     if editorial_block == "source_unavailable":
         raise PublicationConflict("Источник недоступен или ограничивает пересылку")
@@ -686,6 +726,12 @@ async def approve(
             raise PublicationConflict("Выберите немедленный выпуск или время публикации")
         if preview.blocker is not None:
             raise PublicationConflict("Выберите площадку с готовым автоматическим маршрутом")
+        if plan is not None and (
+            not plan.urgent or plan.slot_until is None or plan.slot_until <= utc_now()
+        ):
+            await reserve_urgent_external(
+                session, review.draft, adapter_keys=automatic_adapter_keys
+            )
         current = await session.get(PublicationSchedule, draft_id)
         if (
             current is not None
@@ -713,6 +759,41 @@ async def approve(
     return await _save_approval(session, principal, review, preview, scheduled_at=scheduled_at)
 
 
+async def finalize_ranked_review(
+    session: AsyncSession,
+    principal: Principal,
+    review: ReviewSnapshot,
+    *,
+    automatic_adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+) -> tuple[ApprovalView, bool] | None:
+    draft = review.draft
+    if draft.kind is not MaterialKind.EXTERNAL or not review.release_ready:
+        return None
+    plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
+    if plan is None:
+        return None
+    source = await _publication_source_policy(session, draft.id, lock=False)
+    preview = await _preview(
+        session,
+        review,
+        source,
+        automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
+    )
+    if not source.available or preview.blocker in {
+        "duplicate_destinations",
+        "material_language_required",
+        "review_pending",
+        "expired",
+        "source_unavailable",
+    }:
+        return None
+    approval = await _save_approval(session, principal, review, preview, scheduled_at=None)
+    urgent = plan.urgent and plan.slot_until is not None and plan.slot_until > utc_now()
+    return approval, urgent
+
+
 async def requeue_expired_post(
     session: AsyncSession,
     principal: Principal,
@@ -726,6 +807,38 @@ async def requeue_expired_post(
     source = await _publication_source_policy(session, draft_id)
     await get_draft_for_change(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     now = utc_now()
+    plan = await session.get(ExternalPublicationPlan, draft_id, with_for_update=True)
+    if plan is not None:
+        from aelev_media_engine.editorial.review import current_translation_approval
+
+        expired = await session.scalar(
+            select(Draft.id)
+            .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+            .join(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
+            .where(Draft.id == draft_id, expired_unpublished(now, ranked=True))
+        )
+        if (
+            expired is None
+            or approval_id != plan.original_review_id
+            or not source.available
+            or not await current_translation_approval(
+                session, await session.get_one(Draft, draft_id), approval_id
+            )
+        ):
+            raise PublicationConflict("Согласование или источник изменились. Проверьте пост.")
+        plan.requeued_at = plan.queued_at = now
+        clear_slot(plan)
+        selection = await session.get(PublicationSelection, draft_id)
+        if plan.score is None and selection is not None and selection.platform_ids:
+            await enqueue_external_ranking(session, plan, now)
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=draft_id,
+            action="publication.expired_requeued",
+            now=now,
+        )
+        return
     schedule = await session.scalar(
         select(PublicationSchedule)
         .join(Draft, Draft.id == PublicationSchedule.draft_id)

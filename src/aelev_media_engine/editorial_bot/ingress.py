@@ -1,5 +1,5 @@
 import hmac
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -52,6 +52,8 @@ from aelev_media_engine.inbound import (
     _webhook_response,
 )
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
+from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.security.access import (
     MAX_TELEGRAM_USER_ID,
     Action,
@@ -74,6 +76,7 @@ type TelegramAnswer = dict[str, JsonValue]
 type CommandHandler = Callable[
     [AsyncSession, Principal, TelegramUpdate], Awaitable[TelegramAnswer | None]
 ]
+URGENT_APPROVAL = "editorial_bot.urgent_approval"
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +300,7 @@ def build_editorial_bot_router(
     max_body_bytes: int = 1_048_576,
     command_handler: CommandHandler | None = None,
     job_handlers: Mapping[str, JobHandler] | None = None,
+    automatic_adapter_keys: Set[str] = frozenset(),
     image_storage: ImageStorage | None = None,
     bot_token: SecretStr | None = None,
     clock: Clock = utc_now,
@@ -334,9 +338,10 @@ def build_editorial_bot_router(
         answer: TelegramAnswer | None = None
         reply: JSONResponse | None = None
         post_id: UUID | None = None
+        urgent_approval: UUID | None = None
 
         async def apply(session: AsyncSession, _name: str, _body: bytes, now: datetime) -> None:
-            nonlocal answer, reply, post_id
+            nonlocal answer, reply, post_id, urgent_approval
             result = await _handle_private_update(
                 session, update_id, update, now=now, secret=secret, command_handler=command_handler
             )
@@ -344,6 +349,7 @@ def build_editorial_bot_router(
                 answer, post_id = result.answer, result.post_id
             else:
                 answer = result
+            urgent_approval = session.info.get(URGENT_APPROVAL)
             if answer is not None:
                 reply = JSONResponse(answer)
 
@@ -352,6 +358,15 @@ def build_editorial_bot_router(
         )
         callback = update.get("callback_query")
         contact = _private_contact(update)
+        urgent_handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
+        if accepted and urgent_approval is not None and urgent_handler is not None:
+            background_tasks.add_task(
+                dispatch_publication_now,
+                sessions,
+                urgent_approval,
+                handler=urgent_handler,
+                adapter_keys=automatic_adapter_keys,
+            )
         if (
             accepted
             and post_id is not None

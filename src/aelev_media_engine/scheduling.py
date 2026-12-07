@@ -9,6 +9,7 @@ from aelev_media_engine.editorial.development_news import (
     DEVELOPMENT_NEWS_KIND,
     enqueue_next_development_proposal,
 )
+from aelev_media_engine.editorial.external_ranking import RANKING_KIND
 from aelev_media_engine.editorial.selection import SELECTION_KIND, enqueue_due_selection
 from aelev_media_engine.editorial_bot.digest import (
     DIGEST_KIND,
@@ -18,6 +19,7 @@ from aelev_media_engine.editorial_bot.digest import (
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, enqueue_daily_backup
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
+from aelev_media_engine.publication.external_planning import assign_external_slots
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import JobHandler, ScheduleDue
 
@@ -41,8 +43,16 @@ def schedule_for(
         if digest is not None:
             await enqueue_due_editorial_digest(session, now, limit, settings=digest)
         if automatic_adapter_keys and AUTOMATIC_DELIVERY_KIND in handlers:
+            if RANKING_KIND in handlers:
+                await assign_external_slots(
+                    session, now, limit, adapter_keys=automatic_adapter_keys
+                )
             await enqueue_due_automatic_deliveries(
-                session, now, limit, adapter_keys=automatic_adapter_keys
+                session,
+                now,
+                limit,
+                adapter_keys=automatic_adapter_keys,
+                ranked_external=RANKING_KIND in handlers,
             )
         if BACKUP_JOB_KIND in handlers:
             await enqueue_daily_backup(session, now)

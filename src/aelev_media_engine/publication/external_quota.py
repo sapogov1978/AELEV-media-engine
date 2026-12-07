@@ -1,5 +1,6 @@
 from datetime import date, datetime, time, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement, DateTime, Interval, case, cast, func, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
+    ExternalPublicationPlan,
     ExternalRelease,
     PublicationDeliveryControl,
 )
@@ -15,6 +17,8 @@ from aelev_media_engine.publication.schemas import ExternalQuotaInput, ExternalQ
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 
 _EXTERNAL_QUOTA_LOCK = 205_112_155_807
+EXTERNAL_WINDOW_START = time(8)
+EXTERNAL_WINDOW_END = time(20)
 
 
 class UnknownEditorialTimezone(ValueError):
@@ -126,6 +130,7 @@ async def reserve_external_release(
     *,
     published_at: datetime,
     expires_at: datetime,
+    ranked_external: bool = False,
 ) -> datetime:
     """Вызывать с удерживаемой блокировкой строки паузы и черновика."""
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_QUOTA_LOCK)))
@@ -135,8 +140,45 @@ async def reserve_external_release(
     if as_utc(expires_at) <= now:
         raise PublicationConflict("Срок актуальности внешнего материала истёк")
     if await session.get(ExternalRelease, draft_id) is None:
-        quota = await _quota(session, await _control(session), now)
-        if quota.used >= quota.daily_limit:
+        plan = await session.get(ExternalPublicationPlan, draft_id, populate_existing=True)
+        if (ranked_external or plan is not None) and (
+            plan is None
+            or plan.slot_at is None
+            or plan.slot_until is None
+            or not plan.slot_at <= now < plan.slot_until
+        ):
+            raise PublicationDeferred("Внешний пост ждёт назначенного времени")
+        control = await _control(session)
+        local_time = now.astimezone(ZoneInfo(control.editorial_timezone)).time()
+        if (
+            plan is not None
+            and not plan.urgent
+            and not EXTERNAL_WINDOW_START <= local_time < EXTERNAL_WINDOW_END
+        ):
+            raise PublicationDeferred("Внешний пост ждёт дневного окна выпуска")
+        quota = await _quota(session, control, now)
+        reserved = 0
+        if plan is None or not plan.urgent:
+            start, end = editorial_day_bounds(control.editorial_timezone, now)
+            reserved = (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(ExternalPublicationPlan)
+                    .outerjoin(
+                        ExternalRelease,
+                        ExternalRelease.draft_id == ExternalPublicationPlan.draft_id,
+                    )
+                    .where(
+                        ExternalRelease.draft_id.is_(None),
+                        ExternalPublicationPlan.urgent,
+                        ExternalPublicationPlan.slot_at >= start,
+                        ExternalPublicationPlan.slot_at < end,
+                        ExternalPublicationPlan.slot_until > now,
+                    )
+                )
+                or 0
+            )
+        if quota.used + reserved >= quota.daily_limit:
             raise PublicationDeferred("Суточный лимит внешних материалов исчерпан")
         session.add(ExternalRelease(draft_id=draft_id, started_at=now))
     return now
