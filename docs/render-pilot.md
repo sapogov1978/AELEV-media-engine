@@ -657,3 +657,11 @@ Render развернул `e50be69` в 10:54:45 по времени Белгра
 Render развернул `c59ea2e` в 13:57:32 по времени Белграда. `/healthz`, `/readyz`, Swagger и OpenAPI вернули HTTP `200`. Chromium подтвердил вход и отдельный пункт «Языки редакции». Панель прочитала три рабочих языка. Telegram подтвердил обновлённое меню бота. [Выкладка Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dcbaq0c9v7es7386ap1g), [языки редакции](https://aelev-media-engine.onrender.com/manage/languages)
 
 На PostgreSQL 18 прошли 599 тестов. Также прошли CodeQL, Ruff, mypy, сборка Docker-образа и 12 тестов Cloudflare Worker.
+
+## Отбор внешних постов 7 декабря 2026 года
+
+Копия рабочей схемы Neon без строк прошла миграцию с `0054` на `0055_ranked_external_release` в PostgreSQL 18. Оператор применил ту же миграцию в Neon перед слиянием PR №70. `alembic check` подтвердил схему. Роль приложения прочитала таблицу отбора и получила права на добавление и изменение записей. [PR №70](https://github.com/sapogov1978/AELEV-media-engine/pull/70)
+
+Render развернул `71108ad` в 16:00:55 по времени Белграда. Проверки `/healthz`, `/readyz`, Swagger и входа вернули HTTP `200`. Панель загрузила код карточки, медиаплана и языков из этой версии. После входа медиаплан вернул 14 дней. OpenAPI показал оценку, слот, команду срочного выпуска и группу `languages`. [Выкладка Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dcbcjot9el5s73c7o6l0), [медиаплан](https://aelev-media-engine.onrender.com/manage/distribution)
+
+На PostgreSQL 18 прошли 65 целевых тестов. Заключение CodeQL для PR №70 — `pass`. Сквозной тест использовал управляемые ответы модели и тестовый адаптер отправки. [CodeQL](https://github.com/sapogov1978/AELEV-media-engine/actions/runs/47847897804), [сценарий проверки](adr/20261207-0043-ranked-external-release.md#переход-и-проверка)
