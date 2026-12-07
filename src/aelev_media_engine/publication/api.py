@@ -563,6 +563,7 @@ def build_publication_router(
                 expected_preview_token=data.expected_preview_token,
                 scheduled_at=data.scheduled_at,
                 publish_now=data.publish_now,
+                include_fact_citations=data.include_fact_citations,
                 automatic_adapter_keys=automatic_adapter_keys,
                 automatic_adapters=automatic_adapters,
             )

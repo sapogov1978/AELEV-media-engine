@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy import text as sql_text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -68,6 +69,9 @@ class Draft(Base):
         UniqueConstraint("owner_id", "request_id", name="uq_editorial_drafts_request"),
         CheckConstraint("version > 0", name="ck_editorial_drafts_version"),
         CheckConstraint(
+            "kind = 'own' OR NOT author_approved", name="ck_editorial_drafts_author_approved"
+        ),
+        CheckConstraint(
             "jsonb_array_length(tags) IN (0, 2, 3)", name="ck_editorial_drafts_tag_count"
         ),
         CheckConstraint(
@@ -105,6 +109,7 @@ class Draft(Base):
     kind: Mapped[MaterialKind] = mapped_column(_KIND_TYPE)
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
     version: Mapped[int]
+    author_approved: Mapped[bool] = mapped_column(server_default=false())
     tags: Mapped[list[str]] = mapped_column(JSONB, server_default=sql_text("'[]'::jsonb"))
     source_revision_id: Mapped[UUID | None] = mapped_column(ForeignKey("source_revisions.id"))
     source_url: Mapped[str | None] = mapped_column(String(2048))

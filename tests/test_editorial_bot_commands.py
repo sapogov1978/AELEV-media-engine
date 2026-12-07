@@ -369,6 +369,13 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert saved["language"] == "ru" and saved["title"] == "Порядок выпуска"
     draft_url = f"/api/v1/content/{draft_id}"
     details = (await client.get(draft_url)).json()
+    assert details["author_approved"]
+    review_url = f"{draft_url}/review"
+    status = (await client.get(review_url)).json()
+    assert status["original_decision"]["decision"] == "accepted"
+    assert status["decision"] is None
+    proof = await chat.press(created, "Проверить факты")
+    assert "провер" in proof["text"].casefold()
     await _stage_warning(database_sessions, draft_id, details["revisions"][0]["id"])
 
     review = await chat.press(created, "Тексты и факты")
@@ -382,25 +389,8 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     following = await chat.press(detail, "Далее")
     assert "Проверьте время выхода поста." in following["text"]
     assert (await chat.press(following, "Назад"))["text"] == detail["text"]
-    assert "Утвердить с обоснованием" in _bot_buttons(review)
-    reject = "Вернуть на доработку"
-    foreign_review = await chat.press(review, reject, user=_EDITOR + 1)
-    assert "устарела" in foreign_review["text"]
-    prompt = await chat.press(review, reject)
-    assert "причину" in prompt["text"].casefold()
-    review_url = f"{draft_url}/review"
-    reason_preview = await chat.type("Уточняем срок.", reply_to_message={"text": prompt["text"]})
-    assert "Уточняем срок." in reason_preview["text"]
-    assert (await client.get(review_url)).json()["original_decision"] is None
-    rejected = await chat.press(reason_preview, "Сохранить")
-    assert "доработку" in rejected["text"]
-    stale = await chat.press(review, reject)
-    assert "устарела" in stale["text"]
-    rejected_review = (await client.get(review_url)).json()
-    assert rejected_review["original_decision"]["decision"] == "rejected"
-    assert rejected_review["original_decision"]["reason"] == "Уточняем срок."
-
-    edit = await chat.press(rejected, "Изменить текст")
+    assert "Утвердить с обоснованием" not in _bot_buttons(review)
+    edit = await chat.press(created, "Изменить текст")
     edit_title = await chat.press(edit, "Русский")
     await chat.press(edit_title, "Далее")
     revised_body = await chat.type("Уточнили срок выпуска. Редакция подготовила новый план.")
@@ -409,16 +399,9 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert details["revisions"][0]["text"].startswith("Уточнили срок выпуска.")
     await _stage_warning(database_sessions, draft_id, details["revisions"][0]["id"])
 
-    revised_review = await chat.press(edited, "Тексты и факты")
-    reason = await chat.press(revised_review, "Утвердить с обоснованием")
-    acceptance_preview = await chat.type(
-        "Сверили время с планом редакции.", reply_to_message={"text": reason["text"]}
-    )
-    original_accepted = await chat.press(acceptance_preview, "Сохранить")
-    assert "готовим" in original_accepted["text"].casefold()
     assert (await client.get(review_url)).json()["original_decision"]["decision"] == "accepted"
 
-    # Состояние переводов и проверки поступает из фона. Решения остаются в сценарии бота.
+    # Фоновая подготовка сохраняет переводы до команды выпуска.
     for language, localized_text in (
         ("en", "We adjusted the release time."),
         ("sr-Latn", "Uskladili smo vreme objavljivanja."),
@@ -440,22 +423,11 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
         )
         await _record_passed(database_sessions, UUID(draft_id), UUID(revision["id"]))
 
-    localized_review = await chat.press(original_accepted, "Тексты и факты")
+    localized_review = await chat.press(edited, "Тексты и факты")
     assert "We adjusted the release time." in localized_review["text"]
     assert "Uskladili smo vreme objavljivanja." in localized_review["text"]
-    localized_prompt = await chat.press(localized_review, "Утвердить с обоснованием")
-    localized_acceptance = await chat.type(
-        "Предупреждение относится к проверенному сроку.",
-        reply_to_message={"text": localized_prompt["text"]},
-    )
-    all_accepted = await chat.press(localized_acceptance, "Сохранить")
-    assert "Тексты утверждены" in all_accepted["text"]
-    final_review = (await client.get(review_url)).json()
-    assert final_review["stage"] == "localized"
-    assert final_review["decision"]["decision"] == "accepted"
-    assert final_review["decision"]["reason"] == "Предупреждение относится к проверенному сроку."
-
-    rendered = await chat.press(all_accepted, "Подготовить выпуск")
+    assert (await client.get(review_url)).json()["decision"] is None
+    rendered = await chat.press(localized_review, "Подготовить выпуск")
     assert "площадки" in rendered["text"].casefold()
     await chat.press(rendered, "Выбрать время")
     local = (utc_now().astimezone(ZoneInfo("Europe/Belgrade")) + timedelta(days=2)).replace(
@@ -473,6 +445,9 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert preview["approval"]["current"] is True
     assert preview["selected_platform_names"] == []
     assert preview["approval"]["targets"] == []
+    final_review = (await client.get(review_url)).json()
+    assert final_review["stage"] == "localized"
+    assert final_review["decision"]["decision"] == "accepted"
     schedule = (await client.get(f"/api/v1/distribution/{draft_id}/schedule")).json()
     assert datetime.fromisoformat(schedule["scheduled_at"]) == scheduled
 

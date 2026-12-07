@@ -5,7 +5,15 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StringConstraints,
+    field_validator,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
@@ -101,6 +109,12 @@ class TextInput(BaseModel):
         default=None, title="Заголовок", description="Заголовок будущей публикации."
     )
     text: DraftText
+
+
+class OwnPostInput(TextInput):
+    author_approved: StrictBool = Field(
+        default=False, description="Подтвердить исходный текст при сохранении."
+    )
 
 
 class MaterialInput(BaseModel):
@@ -207,6 +221,7 @@ class RevisionView(BaseModel):
 
 class DraftView(DraftSummary):
     image: DraftImageView | None
+    author_approved: bool
     revisions: list[RevisionView]
     available_release_languages: tuple[Language, ...]
     has_release_approval: bool
@@ -266,6 +281,7 @@ async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal)
     image = await get_draft_image(session, draft.id)
     return DraftView(
         image=image_view(image) if image is not None else None,
+        author_approved=draft.author_approved,
         available_release_languages=available_release_languages(draft),
         has_release_approval=await session.get(PublicationSchedule, draft.id) is not None,
         can_edit=draft.archived_at is None
@@ -311,8 +327,8 @@ def build_editorial_router(
         offset: PageOffset = 0,
         search: Annotated[str | None, Query(max_length=120)] = None,
         source_group: Annotated[
-            Literal["internal", "external"] | None,
-            Query(description="Новости из внутренних источников или внешние материалы."),
+            Literal["internal", "external", "own"] | None,
+            Query(description="Новости AELEV, внешние материалы или собственные посты."),
         ] = None,
         release_approved: Annotated[
             bool | None, Query(description="Есть согласование выпуска для текущей версии поста.")
@@ -367,7 +383,7 @@ def build_editorial_router(
         status_code=201,
         summary="Создать собственный пост",
         openapi_extra=json_request_body(
-            TextInput,
+            OwnPostInput,
             examples={
                 "post": {
                     "summary": "Исходный текст",
@@ -384,7 +400,7 @@ def build_editorial_router(
         request: Request, bearer: BearerCredentials, request_key: RequestKey = None
     ) -> DraftView:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            data = await read_json_request(request, TextInput, invalid_detail=_INVALID_REQUEST)
+            data = await read_json_request(request, OwnPostInput, invalid_detail=_INVALID_REQUEST)
             draft = await create_draft(
                 session,
                 principal,
@@ -392,6 +408,7 @@ def build_editorial_router(
                 title=data.title,
                 text=data.text,
                 origin=DraftOrigin(kind=MaterialKind.OWN),
+                author_approved=data.author_approved,
                 request_id=request_key or uuid4(),
             )
             return await _draft_view(session, draft, principal)

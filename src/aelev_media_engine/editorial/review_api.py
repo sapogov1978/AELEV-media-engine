@@ -10,7 +10,7 @@ from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.citations import publication_text_with_citations
 from aelev_media_engine.editorial.fact_check import (
     ManualFactCheckStatus,
-    request_development_fact_check,
+    request_manual_fact_check,
 )
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.review import (
@@ -61,6 +61,9 @@ class ReviewInput(BaseModel):
     archive: StrictBool = Field(default=False, description="Переместить отклонённый пост в архив.")
     approve_single_language: StrictBool = Field(
         default=False, description="Завершить согласование текстов, если готов единственный текст."
+    )
+    author_approved: StrictBool = Field(
+        default=False, description="Подтвердить оригинал сохранённого собственного черновика."
     )
 
 
@@ -238,6 +241,7 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                     reason=data.reason,
                     include_fact_citations=data.include_fact_citations,
                     archive=data.archive,
+                    author_approved=data.author_approved,
                 )
                 if (
                     data.approve_single_language
@@ -267,10 +271,9 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
     @router.post(
         "/{draft_id:uuid}/fact-check",
         status_code=202,
-        summary="Проверить факты новости разработки",
+        summary="Проверить факты новости AELEV или собственного поста",
         description=(
-            "Ставит проверку текущего оригинала в очередь. "
-            "Отчёт доступен при просмотре согласования той же новости."
+            "Ставит проверку текущего оригинала в очередь. Отчёт доступен в карточке того же поста."
         ),
     )
     async def start_fact_check(
@@ -281,7 +284,7 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                 _, principal = await require_api_session(
                     session, request, bearer, now=utc_now(), mutation=True
                 )
-                status = await request_development_fact_check(session, principal, draft_id)
+                status = await request_manual_fact_check(session, principal, draft_id)
                 response.headers["Location"] = f"/api/v1/content/{draft_id}/review"
                 return {"status": status}
         except AuthorizationError as error:

@@ -232,6 +232,39 @@ async def test_check_original_and_generated_localizations(
     assert len(checker.checks) == 3
 
 
+async def test_author_approved_post_translates_and_checks_original_only_on_request(
+    fact_client: AsyncClient, checker: Checker
+) -> None:
+    created = await fact_client.post(
+        _CONTENT,
+        headers=csrf(fact_client),
+        json={"language": "ru", "text": _COMMENT, "author_approved": True},
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    path = f"{_CONTENT}/{draft_id}"
+    preview = f"/api/v1/approvals/{draft_id}"
+    assert not (await fact_client.get(preview)).json()["texts_ready"]
+
+    await _tick(fact_client, succeeded=2)
+    assert not checker.checks
+    assert (await fact_client.get(preview)).json()["texts_ready"]
+    review = (await fact_client.get(path + "/review")).json()
+    assert review["original_decision"]["decision"] == "accepted"
+    assert review["decision"] is None
+
+    for _ in range(2):
+        requested = await fact_client.post(path + "/fact-check", headers=csrf(fact_client))
+        assert requested.status_code == 202 and requested.json()["status"] == "queued"
+    assert not (await fact_client.get(preview)).json()["texts_ready"]
+    await _tick(fact_client, succeeded=1)
+    assert [item.language.value for item in checker.checks] == ["ru"]
+    ready = (await fact_client.get(preview)).json()
+    assert ready["texts_ready"] and ready["languages"]["ru"]["review_state"] == "passed"
+    assert ready["languages"]["ru"]["report_id"]
+    assert ready["approval"] is None
+
+
 async def test_external_check_skips_stale_revision_and_refuses_unfound_link(
     fact_client: AsyncClient, checker: Checker
 ) -> None:

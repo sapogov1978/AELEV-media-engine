@@ -364,16 +364,21 @@ async def create_draft(
     request_id: UUID,
     title: str | None = None,
     image_storage: ImageStorage | None = None,
+    author_approved: bool = False,
     _material_verified: bool = False,
 ) -> Draft:
     authorize(principal, Action.CREATE_CONTENT)
     if origin.kind != MaterialKind.OWN:
         authorize(principal, Action.MANAGE_SOURCES)
+        if author_approved:
+            raise DraftConflict("Подтверждение при сохранении доступно для собственного поста")
     language = _language(language)
     origin = _normal_origin(origin)
     text = _draft_text(text)
     title = _draft_title(title)
     fingerprint = _fingerprint(language, text, origin, title)
+    if author_approved:
+        fingerprint = sha256(fingerprint + b":author-approved").digest()
     existing = await _existing_draft(session, principal.actor_id, request_id, fingerprint)
     if existing is not None:
         return existing
@@ -396,6 +401,7 @@ async def create_draft(
             kind=origin.kind,
             language=language,
             version=1,
+            author_approved=author_approved,
             source_revision_id=origin.source_revision_id,
             source_url=origin.source_url,
             article_url=material.article_url,
@@ -436,6 +442,10 @@ async def create_draft(
     session.add(revision)
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
+    if draft.author_approved:
+        from aelev_media_engine.editorial.review import accept_own_original
+
+        await accept_own_original(session, draft, revision)
     if origin.kind is MaterialKind.EXTERNAL and image_storage is not None:
         from aelev_media_engine.editorial.original_photo import attach_initial_original_photo
 
@@ -514,7 +524,7 @@ async def list_drafts(
     limit: int,
     offset: int = 0,
     search: str | None = None,
-    source_group: Literal["internal", "external"] | None = None,
+    source_group: Literal["internal", "external", "own"] | None = None,
     release_approved: bool | None = None,
     archived: bool = False,
 ) -> list[tuple[Draft, str | None]]:
@@ -531,6 +541,8 @@ async def list_drafts(
         statement = statement.where(Draft.kind == MaterialKind.EXTERNAL)
     elif source_group == "internal":
         statement = statement.where(Draft.kind == MaterialKind.DEVELOPMENT)
+    elif source_group == "own":
+        statement = statement.where(Draft.kind == MaterialKind.OWN)
     order = Draft.archived_at.desc() if archived else Draft.created_at.desc()
     if release_approved is not None:
         approved_at = (
@@ -654,6 +666,10 @@ async def edit_draft(
     draft.version += 1
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
+    if draft.author_approved and is_original:
+        from aelev_media_engine.editorial.review import accept_own_original
+
+        await accept_own_original(session, draft, revision)
     return draft
 
 

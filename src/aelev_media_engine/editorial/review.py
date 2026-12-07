@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND, fact_check_on_request
 from aelev_media_engine.editorial.material_policy import (
     available_release_languages,
     release_languages,
@@ -35,6 +36,7 @@ from aelev_media_engine.editorial.service import (
     get_draft_for_change,
 )
 from aelev_media_engine.editorial.translation_jobs import enqueue_translations
+from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.security.access import Action, Principal, authorize
@@ -78,6 +80,31 @@ class ReviewSnapshot:
             if decision is not None and decision.decision is ReviewDecision.ACCEPTED:
                 return decision.include_fact_citations
         return True
+
+    @property
+    def release_ready(self) -> bool:
+        if not self.draft.author_approved:
+            return self.decision is not None and self.decision.decision is ReviewDecision.ACCEPTED
+        if self.stage is not ReviewStage.LOCALIZED or (
+            self.decision is not None and self.decision.decision is ReviewDecision.REJECTED
+        ):
+            return False
+        try:
+            _check_decision(
+                self, ReviewDecision.ACCEPTED, None, include_fact_citations=False, archive=False
+            )
+        except DraftConflict:
+            return False
+        return True
+
+    def before_release_decision(self) -> "ReviewSnapshot":
+        return replace(
+            self,
+            decision=None,
+            review_token=_review_token(
+                self.draft, self.stage, self.languages, self.original_decision, None
+            ),
+        )
 
 
 def _normalize_findings(
@@ -188,6 +215,8 @@ def _language_review(
     revision: DraftRevision | None,
     original: DraftRevision | None,
     report: FactCheckReport | None,
+    *,
+    check_pending: bool = False,
 ) -> LanguageReview:
     if revision is None:
         return LanguageReview(None, LanguageReviewState.MISSING, None)
@@ -200,7 +229,7 @@ def _language_review(
         return LanguageReview(revision, LanguageReviewState(verdict.value), report)
     state = (
         LanguageReviewState.OPTIONAL
-        if draft.kind is MaterialKind.DEVELOPMENT
+        if fact_check_on_request(draft) and not check_pending
         else LanguageReviewState.PENDING
     )
     return LanguageReview(revision, state, None)
@@ -262,14 +291,46 @@ async def _latest_decisions(
     return {decision.stage: decision for decision in decisions}
 
 
+async def accept_own_original(session: AsyncSession, draft: Draft, revision: DraftRevision) -> None:
+    latest = await _latest_decisions(session, draft.id)
+    previous = latest.get(ReviewStage.ORIGINAL)
+    now = _next_created_at(previous.created_at if previous is not None else None)
+    decision = EditorialReview(
+        id=uuid4(),
+        draft_id=draft.id,
+        draft_version=None,
+        editor_id=revision.author_id,
+        stage=ReviewStage.ORIGINAL,
+        decision=ReviewDecision.ACCEPTED,
+        reason=None,
+        include_fact_citations=True,
+        revision_ids=[str(revision.id)],
+        report_ids=[],
+        created_at=now,
+    )
+    session.add(decision)
+    await session.flush()
+    await enqueue_translations(
+        session,
+        draft,
+        revision,
+        await current_revisions(session, draft.id),
+        approval_id=decision.id,
+        now=now,
+    )
+
+
 def _matches(
-    decision: EditorialReview | None, languages: Iterable[LanguageReview]
+    decision: EditorialReview | None,
+    languages: Iterable[LanguageReview],
+    *,
+    match_reports: bool = True,
 ) -> EditorialReview | None:
     revision_ids, report_ids = _pinned_ids(languages)
     if (
         decision is not None
         and decision.revision_ids == revision_ids
-        and decision.report_ids == report_ids
+        and (not match_reports or decision.report_ids == report_ids)
     ):
         return decision
     return None
@@ -280,7 +341,11 @@ def _review_snapshot(
     languages: dict[Language, LanguageReview],
     latest: dict[ReviewStage, EditorialReview],
 ) -> ReviewSnapshot:
-    original_decision = _matches(latest.get(ReviewStage.ORIGINAL), (languages[draft.language],))
+    original_decision = _matches(
+        latest.get(ReviewStage.ORIGINAL),
+        (languages[draft.language],),
+        match_reports=not draft.author_approved,
+    )
     decision = _matches(latest.get(ReviewStage.LOCALIZED), languages.values())
     if decision is not None and decision.draft_version != draft.version:
         decision = None
@@ -319,6 +384,18 @@ async def _snapshot(
     reports = {report.revision_id: report for report in records}
     by_language = {revision.language: revision for revision in revisions}
     original = by_language.get(draft.language)
+    own_check = None
+    if draft.author_approved and original is not None and original.id not in reports:
+        own_check = await session.scalar(
+            select(Job.id)
+            .where(
+                Job.kind == FACT_CHECK_KIND,
+                Job.payload["revision_id"].as_string() == str(original.id),
+                Job.payload["schema_version"].as_integer() == 2,
+                Job.state.in_((JobState.QUEUED, JobState.RUNNING)),
+            )
+            .limit(1)
+        )
     languages: dict[Language, LanguageReview] = {}
     selected = set(release_languages(draft)) | {draft.language}
     for language in Language:
@@ -326,7 +403,13 @@ async def _snapshot(
             continue
         revision = by_language.get(language)
         report = reports.get(revision.id) if revision is not None else None
-        languages[language] = _language_review(draft, revision, original, report)
+        languages[language] = _language_review(
+            draft,
+            revision,
+            original,
+            report,
+            check_pending=language is draft.language and own_check is not None,
+        )
     return _review_snapshot(draft, languages, latest)
 
 
@@ -392,7 +475,12 @@ def _check_decision(
         raise DraftConflict("Подготовьте заголовки на языках выпуска")
     if states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}:
         raise DraftConflict("Устраните ошибки и дождитесь завершения проверки фактов")
-    if include_fact_citations and LanguageReviewState.WARNING in states and reason is None:
+    if (
+        include_fact_citations
+        and LanguageReviewState.WARNING in states
+        and reason is None
+        and not snapshot.draft.author_approved
+    ):
         raise DraftConflict("Объясните решение по предупреждениям проверки фактов")
 
 
@@ -407,6 +495,7 @@ async def decide_review(
     reason: str | None = None,
     include_fact_citations: bool | None = None,
     archive: bool = False,
+    author_approved: bool = False,
 ) -> ReviewSnapshot:
     """Зафиксировать внутреннее решение редактора по показанным текстам и отчётам."""
     authorize(principal, Action.APPROVE_PUBLICATION)
@@ -417,6 +506,26 @@ async def decide_review(
     snapshot = await _snapshot(session, draft, latest)
     if expected_review_token != snapshot.review_token:
         raise DraftConflict("Проверка материала изменилась. Повторно откройте редакторское ревью.")
+    if author_approved:
+        if (
+            draft.kind is not MaterialKind.OWN
+            or decision is not ReviewDecision.ACCEPTED
+            or archive
+            or await session.get(PublicationSchedule, draft.id) is not None
+        ):
+            raise DraftConflict("Подтвердить оригинал можно для собственного черновика до выпуска")
+        original_revision = snapshot.languages[draft.language].revision
+        if original_revision is None:
+            raise DraftConflict("Подготовьте исходный текст")
+        if not draft.author_approved:
+            draft.author_approved = True
+            draft.version += 1
+            if (
+                snapshot.original_decision is None
+                or snapshot.original_decision.decision is not ReviewDecision.ACCEPTED
+            ):
+                await accept_own_original(session, draft, original_revision)
+        return await get_review(session, principal, draft_id)
     try:
         decision = ReviewDecision(decision)
     except ValueError:

@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aelev_media_engine.adapters.telegram.formatting import render_telegram_post
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.editorial.api import MaterialInput
-from aelev_media_engine.editorial.fact_check import request_development_fact_check
+from aelev_media_engine.editorial.fact_check import request_manual_fact_check
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import (
@@ -397,6 +397,8 @@ class _Dialog:
         ]
         if draft.kind == MaterialKind.OWN:
             rows[1].append(self.button("Фото", "photo", draft_id))
+            if draft.author_approved:
+                rows[1].append(self.button("Проверить факты", "proof", draft_id))
         elif draft.kind == MaterialKind.EXTERNAL:
             return await self.review_card(draft_id, notice=notice, snapshot=snapshot)
         elif draft.kind == MaterialKind.DEVELOPMENT:
@@ -481,6 +483,10 @@ class _Dialog:
             sections.append("\n".join(part for part in section if part))
         actions = self.review_buttons(snapshot)
         tools = report_controls(self, snapshot)
+        if snapshot.draft.author_approved and not original:
+            tools.insert(0, [self.button("Обновить", "reviews", draft_id)])
+            if snapshot.release_ready:
+                actions.append(self.button("Подготовить выпуск", "release", draft_id))
         heading = "Исходный текст" if original else "Тексты публикации"
         if external:
             if original:
@@ -519,6 +525,8 @@ class _Dialog:
             return []
         draft = snapshot.draft
         original = snapshot.stage is ReviewStage.ORIGINAL
+        if draft.author_approved and not original:
+            return []
         external = draft.kind is MaterialKind.EXTERNAL
         languages = (
             [snapshot.languages[draft.language]] if original else snapshot.languages.values()
@@ -654,7 +662,7 @@ class _Dialog:
             sections.append("Выпуск · при первой возможности")
         if preview.blocker is not None:
             sections.append(_BLOCKERS[preview.blocker])
-        ready = review.decision is not None and review.decision.decision == ReviewDecision.ACCEPTED
+        ready = preview.texts_ready
         if not ready and preview.blocker != "review_pending":
             sections.append("Сначала согласуйте тексты.")
         sections.extend(
@@ -1294,7 +1302,7 @@ class _Dialog:
         if name == "matlangs":
             return await self.material_languages(target)
         if name == "proof":
-            state = await request_development_fact_check(self.session, self.principal, target)
+            state = await request_manual_fact_check(self.session, self.principal, target)
             notice = (
                 "Проверка фактов поставлена в очередь."
                 if state == "queued"
