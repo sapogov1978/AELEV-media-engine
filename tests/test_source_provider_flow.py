@@ -192,6 +192,7 @@ async def test_source_crud_is_scoped_in_api(
         record = await get_source(session, UUID(internal_id))
         assert record.adapter == "github" and record.external_id == "106"
         assert record.access == "public"
+        assert set(record.permissions) == {"view", "store", "model"}
         assert record.url == "https://github.com/AELEV/Example/blob/stable/CHANGELOG.md"
 
     invalid = await source_client.post(

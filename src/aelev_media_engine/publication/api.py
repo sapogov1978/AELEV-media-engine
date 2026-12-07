@@ -4,7 +4,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,10 +25,12 @@ from aelev_media_engine.publication.automatic_operator import (
     list_automatic_deliveries,
     reconcile_automatic_delivery,
 )
+from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
 from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdapter,
     PublicationURLVerifier,
 )
+from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.publication.control_route_schemas import (
     ControlApprovalInput,
     ControlApprovalView,
@@ -89,6 +91,7 @@ from aelev_media_engine.publication.schemas import (
 )
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
+from aelev_media_engine.worker import JobHandler
 
 _PLATFORM_EXAMPLE: dict[str, JsonValue] = {
     "name": "Редакционная площадка",
@@ -137,6 +140,7 @@ def build_publication_router(
     control_validators: Mapping[str, Callable[[str | None, str], str]] | None = None,
     controls_without_lookup: Set[str] = frozenset(),
     refresh_adapters: Callable[[], Awaitable[None]] | None = None,
+    job_handlers: Mapping[str, JobHandler] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
 
@@ -534,7 +538,7 @@ def build_publication_router(
     @router.post(
         "/approvals/{draft_id:uuid}",
         tags=["approvals"],
-        summary="Согласовать пост и поставить в очередь",
+        summary="Опубликовать согласованный пост сразу или поставить в очередь",
         description=(
             "Передайте `preview_token` из предпросмотра. "
             "Пост ждёт выбора площадок и готовых маршрутов. "
@@ -542,7 +546,9 @@ def build_publication_router(
         ),
         openapi_extra=json_request_body(ApproveInput),
     )
-    async def confirm(request: Request, bearer: BearerCredentials, draft_id: UUID) -> ApprovalView:
+    async def confirm(
+        request: Request, bearer: BearerCredentials, draft_id: UUID, tasks: BackgroundTasks
+    ) -> ApprovalView:
         async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
             session,
             principal,
@@ -550,15 +556,26 @@ def build_publication_router(
             data = await read_json_request(
                 request, ApproveInput, invalid_detail="Укажите токен предпросмотра"
             )
-            return await approve(
+            approved = await approve(
                 session,
                 principal,
                 draft_id,
                 expected_preview_token=data.expected_preview_token,
                 scheduled_at=data.scheduled_at,
+                publish_now=data.publish_now,
                 automatic_adapter_keys=automatic_adapter_keys,
                 automatic_adapters=automatic_adapters,
             )
+        handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
+        if data.publish_now and handler is not None:
+            tasks.add_task(
+                dispatch_publication_now,
+                sessions,
+                approved.id,
+                handler=handler,
+                adapter_keys=automatic_adapter_keys,
+            )
+        return approved
 
     @router.get(
         "/distribution/pause", tags=["distribution"], summary="Проверить общую паузу публикаций"

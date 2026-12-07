@@ -6,7 +6,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, DraftReviewSession
-from aelev_media_engine.editorial.service import _authorized_draft
+from aelev_media_engine.editorial.service import DraftConflict, _authorized_draft
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, Principal, Resource, authorize, permits
 from aelev_media_engine.security.models import Actor
@@ -60,6 +60,8 @@ async def start_review_session(
     )
     if not permits(principal, Action.EDIT_CONTENT, Resource(draft.owner_id)):
         authorize(principal, Action.APPROVE_PUBLICATION)
+    if draft.archived_at is not None:
+        raise DraftConflict("Пост находится в архиве")
     now = utc_now()
     lock = await session.get(DraftReviewSession, draft_id, populate_existing=True)
     if lock is not None and lock.expires_at > now:

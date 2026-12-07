@@ -29,6 +29,8 @@ from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.models import SecurityAudit
+from aelev_media_engine.source_adapters.contracts import SourceBatch
+from aelev_media_engine.source_adapters.runtime import SourceSnapshot
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
     SourceDraft,
@@ -418,11 +420,21 @@ async def test_news_fact_check_requires_an_editor_request_and_current_source_per
     fact_client: AsyncClient,
     checker: Checker,
     database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = fact_client
     editor = await editor_principal(client, database_sessions)
     changelog = "https://github.com/aelev/example/blob/main/CHANGELOG.md"
     model_permissions = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
+    reads: list[SourceSnapshot] = []
+
+    async def read_changelog(
+        source: SourceSnapshot, *, sessions: async_sessionmaker[AsyncSession]
+    ) -> SourceBatch:
+        reads.append(source)
+        return SourceBatch((), "same-commit", advance_cursor=True, initial_complete=True)
+
+    monkeypatch.setattr("aelev_media_engine.source_sync._read_public_source", read_changelog)
     async with database_sessions.begin() as session:
         source = await register_source(
             session,
@@ -498,7 +510,9 @@ async def test_news_fact_check_requires_an_editor_request_and_current_source_per
         assert requested.status_code == 202 and requested.json()["status"] == "queued"
         assert requested.headers["Location"] == review_url
 
-    await _tick(client, succeeded=1)
+    await _tick(client, succeeded=2)
+    [read] = reads
+    assert read.id == source_id and read.cursor is None and read.may_store
     assert [request.text for request in checker.searches] == [text]
     assert [request.text for request in checker.checks] == [text]
     reviewed = (await client.get(review_url)).json()["languages"]["ru"]

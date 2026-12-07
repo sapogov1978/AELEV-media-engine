@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import Message
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import pycld2  # type: ignore[import-untyped]
 
@@ -31,6 +31,7 @@ _ARTICLE_MARKER = re.compile(
     r"(?:извештај|чланак|преглед))\s*[:：–—-]?\s*$",
     re.IGNORECASE,
 )
+_SHORT_ARTICLE_LABEL = re.compile(r"(?:читай|читайте|read more|pročitajte|procitajte)", re.I)
 _ARTICLE_PATHS = frozenset(
     {
         "article",
@@ -162,12 +163,14 @@ class _TelegramPost(HTMLParser):
             self.date_link = False
             if self._link is not None:
                 url, primary, label = self._link
-                if "".join(label).strip():
+                visible_label = " ".join("".join(label).split())
+                if visible_label:
                     self.text_links.append(
                         _TextLink(
                             url,
                             primary
-                            or bool(_ARTICLE_MARKER.fullmatch(" ".join("".join(label).split()))),
+                            or bool(_ARTICLE_MARKER.fullmatch(visible_label))
+                            or bool(_SHORT_ARTICLE_LABEL.fullmatch(visible_label)),
                         )
                     )
                 self._link = None
@@ -466,6 +469,10 @@ async def inspect_material(
                 return None, language
             if post.matches == 1 and not post.card and not post.nested_card:
                 article_url, _ambiguous = _primary_article(post.text_links)
+                if article_url is not None:
+                    address = urlsplit(article_url)
+                    query = _ESCAPED_TRACKING_SEPARATOR.sub("&", address.query)
+                    article_url = urlunsplit(address._replace(query=query))
             if not post.links and not post.nested_card and post.matches == 1:
                 return None, language or detect_material_language(" ".join(post.text))
         if article_url is None:
@@ -489,6 +496,15 @@ async def inspect_material(
             return article_url, None
     except ValueError:
         return article_url, None
-    return article_url, detect_material_language(
-        page.article_text or page.text or page.title, page.language
-    )
+    text = page.article_text or page.text or page.title
+    detected = detect_material_language(text, page.language)
+    declared = _known_language(page.language)
+    if (
+        detected is None
+        and declared is not None
+        and page.article_text
+        and detect_material_language(page.article_text[:2_000], page.language) is declared
+        and detect_material_language(page.title, page.language) is declared
+    ):
+        detected = declared
+    return article_url, detected

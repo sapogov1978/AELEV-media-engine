@@ -78,8 +78,7 @@ class Draft(Base):
             "material_language IN ('en', 'ru', 'sr')", name="ck_editorial_drafts_material_language"
         ),
         CheckConstraint(
-            "kind = 'external' OR (material_language IS NULL AND article_url IS NULL "
-            "AND release_languages IS NULL)",
+            "kind = 'external' OR (material_language IS NULL AND article_url IS NULL)",
             name="ck_editorial_drafts_external_language",
         ),
         CheckConstraint(
@@ -126,6 +125,7 @@ class Draft(Base):
     request_id: Mapped[UUID]
     request_fingerprint: Mapped[bytes] = mapped_column(LargeBinary)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class DraftReviewSession(Base):

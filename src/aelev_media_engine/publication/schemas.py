@@ -178,6 +178,9 @@ class SelectionInput(Input):
 
 class ApproveInput(Input):
     expected_preview_token: PreviewToken
+    publish_now: StrictBool = Field(
+        default=False, description="Начать отправку в готовые назначения сразу после согласования."
+    )
     scheduled_at: Annotated[
         AwareDatetime | None, Field(description="Плановое время выпуска собственного поста")
     ] = None

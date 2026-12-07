@@ -211,9 +211,11 @@ async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     )
     assert shown["entities"] == [{"type": "bold", "offset": 0, "length": len(_FORWARDED_TITLE)}]
     assert shown["chat_id"] == _EDITOR
-    assert {"Согласовать", "Согласовать без публикации фактчекинга", "Не согласовано"} <= (
-        _bot_buttons(shown).keys()
-    )
+    assert {
+        "Согласовать комментарий",
+        "Согласовать комментарий без ссылок фактчекинга",
+        "Не согласовано",
+    } <= _bot_buttons(shown).keys()
     result = await chat.press(shown, "Проверка фактов")
     assert _EDITORIAL_COMMENT not in result["text"]
     assert "Подтверждено · 1" in result["text"]
@@ -223,19 +225,20 @@ async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     assert _bot_buttons(detail)["Источник · sec.gov"]["url"] == _EVIDENCE_URL
     assert (await chat.press(detail, "Итоги проверки"))["text"] == result["text"]
 
-    original = await chat.press(shown, "Согласовать без публикации фактчекинга")
+    original = await chat.press(shown, "Согласовать комментарий без ссылок фактчекинга")
     assert "Готовим переводы" in original["text"]
+    assert "Согласовать выпуск" not in _bot_buttons(original)
     await _tick(chat.client, succeeded=4)
     assert len(translator.requests) == 2
     localized = await chat.press(original, "Обновить")
-    assert "Согласовать" in _bot_buttons(localized)
+    assert "Согласовать тексты" in _bot_buttons(localized)
     report = await chat.press(localized, "Проверка фактов")
     assert {"Русский", "Английский", "Сербский латиницей"} <= _bot_buttons(report).keys()
     localized_detail = await chat.press(report, "Сербский латиницей")
     assert "Сербский латиницей" in localized_detail["text"]
     stale = await chat.press(detail, "Итоги проверки")
     assert "устарела" in stale["text"]
-    texts = await chat.press(localized, "Согласовать без публикации фактчекинга")
+    texts = await chat.press(localized, "Согласовать тексты без ссылок фактчекинга")
     release = await chat.press(texts, "Подготовить выпуск")
     assert "Согласовать выпуск" in _bot_buttons(release)
     assert _EVIDENCE_URL not in release["text"]
@@ -261,12 +264,12 @@ async def test_forward_warning_does_not_require_reason_without_fact_citations(
 
     preview = await chat.press(card, "Предпросмотр в Telegram")
     shown = await chat.press(preview, "Английский")
-    original = await chat.press(shown, "Согласовать без публикации фактчекинга")
+    original = await chat.press(shown, "Согласовать комментарий без ссылок фактчекинга")
     assert "Готовим переводы" in original["text"]
     await _tick(chat.client, succeeded=4)
     assert len(translator.requests) == 2
     localized = await chat.press(original, "Обновить")
-    texts = await chat.press(localized, "Согласовать без публикации фактчекинга")
+    texts = await chat.press(localized, "Согласовать тексты без ссылок фактчекинга")
     assert "Подготовить выпуск" in _bot_buttons(texts)
 
     [draft] = (await chat.client.get("/api/v1/content")).json()

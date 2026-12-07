@@ -117,7 +117,9 @@ async def pending_development_news(
         if draft_id is not None:
             review = await get_review(session, principal, draft_id)
             decision = review.decision or review.original_decision
-            if decision is not None and decision.decision is ReviewDecision.REJECTED:
+            if review.draft.archived_at is not None or (
+                decision is not None and decision.decision is ReviewDecision.REJECTED
+            ):
                 continue
         yield PendingDevelopmentNews(
             draft_id, revision_id, url, published_at, preparation, job_state

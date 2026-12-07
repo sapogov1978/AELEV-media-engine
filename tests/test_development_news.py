@@ -172,8 +172,6 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
                     advance_cursor=True,
                 ),
             )
-        await update_source(session, sources[2].id, SourceUpdate(permissions=_ANALYSIS), editor)
-
     await _tick(client)
     assert provider.calls == []
     assert (await client.get(_PROPOSALS)).json() == []
@@ -217,6 +215,47 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
         assert set(stored_sources) == {old.url, denied.url}
         [stored] = list(await session.scalars(select(Draft)))
         assert stored.owner_id == editor.actor_id
+
+
+@pytest.mark.postgres
+async def test_reread_after_grant_creates_draft_once_and_preserves_old_observation(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        await update_source(session, source.id, SourceUpdate(permissions=frozenset()), editor)
+        event = _event(source, _EFFECT, days_ago=1, name="recovery")
+        original_read = SourceImportBatch(
+            source_id=source.id,
+            records=(event,),
+            advance_cursor=True,
+            next_cursor="same-github-commit",
+            initial_complete=True,
+        )
+        imported = await import_source_batch(session, original_read)
+        historical_id = imported.records[0].revision_id
+        await update_source(session, source.id, SourceUpdate(permissions=_ANALYSIS), editor)
+        assert source.cursor is None
+        assert source.last_read_at is None
+        replay = await import_source_batch(session, original_read)
+        revision_id = replay.records[0].revision_id
+        assert replay.records[0].created and revision_id != historical_id
+        assert (await session.get_one(SourceRevision, historical_id)).text is None
+        assert (await session.get_one(SourceRevision, revision_id)).text == _EFFECT
+        duplicate = await import_source_batch(session, original_read)
+        assert not duplicate.records[0].created and duplicate.records[0].revision_id == revision_id
+
+    legacy = await client.post(
+        _PROPOSALS, headers=csrf(client), json={"source_revision_id": str(historical_id)}
+    )
+    assert legacy.status_code == 409
+    await _tick(client)
+    await _tick(client)
+    assert len(provider.calls) == 1
+    [draft] = (await client.get("/api/v1/content", params={"source_group": "internal"})).json()
+    assert draft["source_revision_id"] == str(revision_id)
 
 
 @pytest.mark.postgres
