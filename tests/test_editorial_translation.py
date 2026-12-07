@@ -170,7 +170,7 @@ async def test_signed_tick_writes_versioned_translations_only_after_approval(
             "title": None,
             "text": _ORIGINAL_TEXT,
             "schema_version": 2,
-            "prompt_version": "v3",
+            "prompt_version": "v4",
         }
 
     ready = (await client.get(url)).json()

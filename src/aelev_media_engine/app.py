@@ -15,6 +15,7 @@ from aelev_media_engine.db import Base, create_engine, create_sessions
 from aelev_media_engine.editorial.api import build_editorial_router
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.development_news_api import build_development_news_router
+from aelev_media_engine.editorial.external_ranking import RANKING_KIND, ExternalRankingProvider
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.image_api import build_image_router
 from aelev_media_engine.editorial.image_storage import (
@@ -53,6 +54,7 @@ def create_app(
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
     forward_comment_provider: ForwardCommentProvider | None = None,
+    external_ranking_provider: ExternalRankingProvider | None = None,
     image_storage: ImageStorage | None = None,
     control_adapters: Mapping[str, ControlDeliveryAdapter] | None = None,
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
@@ -77,6 +79,7 @@ def create_app(
             fact_check_provider=fact_check_provider,
             development_news_provider=development_news_provider,
             forward_comment_provider=forward_comment_provider,
+            external_ranking_provider=external_ranking_provider,
             image_storage=image_storage or configured_storage,
         ),
         control_adapters=control_adapters,
@@ -108,6 +111,7 @@ def create_app(
                 "name": "content",
                 "description": "Приём материалов, языковые версии и редакторская проверка.",
             },
+            {"name": "languages", "description": "Основной и рабочие языки редакции."},
             {"name": "tags", "description": "Реестр хештегов публикаций."},
             {"name": "channels", "description": "Площадки и адреса на языках редакции."},
             {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
@@ -133,7 +137,16 @@ def create_app(
     app.include_router(build_editorial_router(sessions, image_storage or configured_storage))
     app.include_router(build_language_router(sessions))
     app.include_router(build_tags_router(sessions))
-    app.include_router(build_review_router(sessions))
+    ranked_external = RANKING_KIND in publication.handlers
+    app.include_router(
+        build_review_router(
+            sessions,
+            ranked_external=ranked_external,
+            automatic_adapter_keys=publication.automatic_adapter_keys,
+            automatic_adapters=publication.automatic_adapters,
+            job_handlers=publication.handlers,
+        )
+    )
     app.include_router(
         build_publication_router(
             sessions,
@@ -161,10 +174,12 @@ def create_app(
                 automatic_adapters=publication.automatic_adapters,
                 image_storage=image_storage or configured_storage,
                 bot_token=editorial_bot_token,
+                ranked_external=ranked_external,
             ),
             image_storage=image_storage or configured_storage,
             bot_token=editorial_bot_token,
             job_handlers=publication.handlers,
+            automatic_adapter_keys=publication.automatic_adapter_keys,
             max_body_bytes=inbound.webhook_max_bytes,
         )
     )

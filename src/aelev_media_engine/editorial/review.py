@@ -37,8 +37,8 @@ from aelev_media_engine.editorial.service import (
 )
 from aelev_media_engine.editorial.translation_jobs import enqueue_translations
 from aelev_media_engine.job_models import Job, JobState
-from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.models import PublicationSchedule
+from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.models import ExternalPublicationPlan, PublicationSchedule
 from aelev_media_engine.security.access import Action, Principal, authorize
 
 _MAX_FINDINGS = 100
@@ -477,6 +477,7 @@ async def decide_review(
     reason: str | None = None,
     include_fact_citations: bool | None = None,
     archive: bool = False,
+    ranked_external: bool = False,
 ) -> ReviewSnapshot:
     """Зафиксировать внутреннее решение редактора по показанным текстам и отчётам."""
     authorize(principal, Action.APPROVE_PUBLICATION)
@@ -506,7 +507,10 @@ async def decide_review(
             raise DraftConflict("Пост уже поставлен на выпуск")
         draft.archived_at = now
     if decision is ReviewDecision.ACCEPTED:
-        check_external_freshness(draft.kind, draft.published_at, now)
+        plan = await session.get(ExternalPublicationPlan, draft.id)
+        check_external_freshness(
+            draft.kind, draft.published_at, now, requeued_at=plan.requeued_at if plan else None
+        )
     else:
         draft.editor_requested_at = None
     citations = (
@@ -545,9 +549,14 @@ async def decide_review(
         current = [
             item.revision for item in snapshot.languages.values() if item.revision is not None
         ]
-        await enqueue_translations(
-            session, draft, original.revision, current, approval_id=stored.id, now=now
-        )
+        if draft.kind is MaterialKind.EXTERNAL and ranked_external:
+            from aelev_media_engine.publication.external_planning import queue_external
+
+            await queue_external(session, draft, stored, now)
+        else:
+            await enqueue_translations(
+                session, draft, original.revision, current, approval_id=stored.id, now=now
+            )
     latest[stored.stage] = stored
     return _review_snapshot(draft, snapshot.languages, latest)
 
@@ -585,6 +594,9 @@ async def set_release_languages(
         and approval.decision is ReviewDecision.ACCEPTED
         and approval.confirmed_explicitly
     ):
+        plan = await session.get(ExternalPublicationPlan, draft_id)
+        if plan is not None and (plan.slot_until is None or plan.slot_until <= utc_now()):
+            return draft
         await enqueue_translations(
             session,
             draft,
@@ -593,5 +605,8 @@ async def set_release_languages(
             approval_id=approval.id,
             now=utc_now(),
             added_languages=set(ordered) - set(previous),
+            slot_key=as_utc(plan.slot_at).isoformat()
+            if plan is not None and plan.slot_at
+            else None,
         )
     return draft

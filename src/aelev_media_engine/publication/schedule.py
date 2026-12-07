@@ -17,6 +17,7 @@ from aelev_media_engine.publication.automatic_models import (
 )
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.models import (
+    ExternalPublicationPlan,
     ManualDeliveryAttempt,
     PublicationApproval,
     PublicationSchedule,
@@ -148,13 +149,16 @@ async def _schedule_view(
                 target = Target.model_validate(payload)
                 if target.mode == "manual":
                     manual_targets[(approval.id, target.destination_id, target.url)] = target
+    plan = await session.get(ExternalPublicationPlan, draft.id)
     return ScheduleView(
         draft_id=schedule.draft_id,
         approval_id=schedule.approval_id,
         approval_current=current,
-        scheduled_at=_scheduled_at(schedule),
+        scheduled_at=plan.slot_at if plan is not None else _scheduled_at(schedule),
         expires_at=external_expires_at(
-            draft.kind, draft.published_at, requeued_at=schedule.requeued_at
+            draft.kind,
+            draft.published_at,
+            requeued_at=plan.requeued_at if plan and plan.requeued_at else schedule.requeued_at,
         ),
         destinations=[
             _destination(recorded_target, attempt)

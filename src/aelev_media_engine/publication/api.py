@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
-from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound
+from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound, get_draft_for_change
 from aelev_media_engine.job_models import JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import (
@@ -51,6 +51,7 @@ from aelev_media_engine.publication.control_worker import (
 )
 from aelev_media_engine.publication.delivery import get_pause, set_pause
 from aelev_media_engine.publication.expired import ExpiredPost, list_expired_posts
+from aelev_media_engine.publication.external_planning import reserve_urgent_external
 from aelev_media_engine.publication.external_quota import (
     UnknownEditorialTimezone,
     read_external_quota,
@@ -63,6 +64,7 @@ from aelev_media_engine.publication.registry import (
     PlatformAccountUnavailable,
     PlatformNotFound,
     PublicationConflict,
+    PublicationDeferred,
     create_platform,
     list_adapter_requests,
     list_platform_adapters,
@@ -77,6 +79,7 @@ from aelev_media_engine.publication.schemas import (
     ApprovalView,
     ApproveInput,
     DeliveryPause,
+    ExternalPlanView,
     ExternalQuotaInput,
     ExternalQuotaView,
     Input,
@@ -84,6 +87,7 @@ from aelev_media_engine.publication.schemas import (
     PlatformInput,
     PlatformUpdate,
     PlatformView,
+    PreviewToken,
     PublicationPreview,
     ScheduleInput,
     ScheduleView,
@@ -129,6 +133,10 @@ class RequeuePostInput(Input):
     approval_id: UUID
 
 
+class UrgentExternalInput(Input):
+    expected_preview_token: PreviewToken
+
+
 def build_publication_router(
     sessions: async_sessionmaker[AsyncSession],
     *,
@@ -161,7 +169,7 @@ def build_publication_router(
             raise HTTPException(503, str(error)) from None
         except (PlatformNotFound, DraftNotFound, ScheduleNotFound) as error:
             raise HTTPException(404, str(error)) from None
-        except (PublicationConflict, DraftConflict) as error:
+        except (PublicationConflict, PublicationDeferred, DraftConflict) as error:
             raise HTTPException(409, str(error)) from None
 
     @router.get("/content/feed", tags=["content"], summary="Посмотреть ленту публикаций")
@@ -575,6 +583,51 @@ def build_publication_router(
                 adapter_keys=automatic_adapter_keys,
             )
         return approved
+
+    @router.post(
+        "/approvals/{draft_id:uuid}/urgent",
+        tags=["approvals"],
+        summary="Выделить место для срочного внешнего поста",
+    )
+    async def urgent_external(
+        request: Request,
+        draft_id: UUID,
+        bearer: BearerCredentials,
+        data: UrgentExternalInput,
+        tasks: BackgroundTasks,
+    ) -> ExternalPlanView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            preview = await get_preview(
+                session,
+                principal,
+                draft_id,
+                lock_for_release=True,
+                automatic_adapter_keys=automatic_adapter_keys,
+                automatic_adapters=automatic_adapters,
+            )
+            if preview.preview_token != data.expected_preview_token:
+                raise PublicationConflict("Карточка выпуска изменилась. Откройте её повторно.")
+            draft = await get_draft_for_change(
+                session, principal, draft_id, Action.APPROVE_PUBLICATION
+            )
+            plan = await reserve_urgent_external(
+                session, draft, adapter_keys=automatic_adapter_keys
+            )
+            view = ExternalPlanView.model_validate(plan)
+            if preview.approval is not None and preview.approval.current:
+                handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
+                if handler is not None:
+                    tasks.add_task(
+                        dispatch_publication_now,
+                        sessions,
+                        preview.approval.id,
+                        handler=handler,
+                        adapter_keys=automatic_adapter_keys,
+                    )
+            return view
 
     @router.get(
         "/distribution/pause", tags=["distribution"], summary="Проверить общую паузу публикаций"

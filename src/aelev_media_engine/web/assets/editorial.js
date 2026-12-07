@@ -318,7 +318,8 @@ function factReportPanel(versions) {
   return area;
 }
 
-function reviewControls(draft, review, refresh, versions, canDecide, requireSaved, citationMode, queued, onArchive) {
+function reviewControls(draft, review, refresh, versions, canDecide, requireSaved, citationMode, queued, onArchive,
+    externalPlan) {
   const original = review.stage === "original";
   const area = element("div", undefined, { className: "stack" });
   const decision = review.decision || review.original_decision;
@@ -330,7 +331,9 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
     if (queued) return area;
   }
   if (!original && versions.some(([, item]) => ["missing", "stale"].includes(item.state))) {
-    area.append(copy("Исходный текст согласован. Ожидаются переводы."),
+    area.append(copy(externalPlan && !externalPlan.slot_at
+      ? "Переводы начнутся после назначения времени выпуска."
+      : "Исходный текст согласован. Ожидаются переводы."),
       actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
   } else if (versions.some(([, item]) => item.state === "pending")) {
     area.append(actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
@@ -355,9 +358,10 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
       approve_single_language: true,
     });
     await refresh();
-    showStatus(result.decision?.decision === "accepted"
-      ? "Тексты согласованы. Выберите способ публикации."
-      : "Исходный текст согласован. Ожидаются переводы.");
+    showStatus(draft.kind === "external" ? "Решение редактора сохранено."
+      : result.decision?.decision === "accepted"
+        ? "Тексты согласованы. Выберите способ публикации."
+        : "Исходный текст согласован. Ожидаются переводы.");
   };
   const apply = async (citations) => {
     requireSaved();
@@ -533,6 +537,34 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   }
   if (preview.blocker && !["material_language_required", "review_pending"].includes(preview.blocker)) {
     area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
+  }
+  if (preview.external_plan) {
+    const plan = preview.external_plan;
+    if (plan.ranking) {
+      area.append(copy(`Оценка ${plan.score}/30 · трендовость ${plan.ranking.trend}, важность ${plan.ranking.importance}, интерес ${plan.ranking.interest}.`));
+      area.append(copy(plan.ranking.reason));
+      if (!plan.ranking.trend_supported) area.append(copy("Мало данных о тренде."));
+    }
+    const active = plan.slot_until && new Date(plan.slot_until) > new Date();
+    if (plan.started) {
+      area.append(copy("Отправка началась. Результаты доступны в медиаплане."));
+    } else if (active) {
+      const slot = new Intl.DateTimeFormat("ru", {
+        dateStyle: "short", timeStyle: "short", timeZone,
+      }).format(new Date(plan.slot_at));
+      area.append(copy(plan.urgent ? "Место для срочного выпуска выделено." : `Выпуск · ${slot}`));
+    } else {
+      area.append(copy(plan.score === null ? "Пост ждёт оценки." : "Пост ждёт отбора на выпуск."));
+    }
+    if (canChange && !plan.started && preview.targets.length && !(active && plan.urgent)) {
+      area.append(actions(button("Опубликовать сейчас", async () => {
+        requireSaved();
+        await api(`${path}/urgent`, "POST", { expected_preview_token: preview.preview_token });
+        await refresh();
+        showStatus("Место для срочного выпуска выделено.");
+      }, "primary")));
+    }
+    return area;
   }
   const own = draft.author_approved;
   const ready = preview.texts_ready && review.version === preview.draft_version;
@@ -775,7 +807,7 @@ export async function mountEditorial() {
     }
     const shownPreview = previewPanel(draft, review, preview, canDecide);
     shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
-      canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired));
+      canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired, preview?.external_plan));
     const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);
     const panels = own ? [tabs("own"), info, factReport, shownPreview.area] : [info, factReport, shownPreview.area];
     if (preview) {

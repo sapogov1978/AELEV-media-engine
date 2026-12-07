@@ -1,8 +1,9 @@
+from collections.abc import Mapping, Set
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -28,8 +29,14 @@ from aelev_media_engine.editorial.review_models import (
 from aelev_media_engine.editorial.review_presentation import present_fact_check
 from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.approval import finalize_ranked_review
+from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
+from aelev_media_engine.publication.registry import PublicationConflict
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
+from aelev_media_engine.worker import JobHandler
 
 type ReviewToken = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", max_length=64)]
 
@@ -185,7 +192,14 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
     )
 
 
-def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
+def build_review_router(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    ranked_external: bool = False,
+    automatic_adapter_keys: Set[str] = frozenset(),
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
+    job_handlers: Mapping[str, JobHandler] | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/api/v1/content", tags=["content"])
 
     @router.get(
@@ -218,7 +232,7 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
         openapi_extra=json_request_body(ReviewInput),
     )
     async def save_review(
-        request: Request, draft_id: UUID, bearer: BearerCredentials
+        request: Request, draft_id: UUID, bearer: BearerCredentials, tasks: BackgroundTasks
     ) -> EditorialReviewView:
         try:
             async with sessions.begin() as session:
@@ -238,6 +252,7 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                     reason=data.reason,
                     include_fact_citations=data.include_fact_citations,
                     archive=data.archive,
+                    ranked_external=ranked_external,
                 )
                 if (
                     data.approve_single_language
@@ -256,10 +271,26 @@ def build_review_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter
                         reason=data.reason,
                         include_fact_citations=data.include_fact_citations,
                     )
+                finalized = await finalize_ranked_review(
+                    session,
+                    principal,
+                    snapshot,
+                    automatic_adapter_keys=automatic_adapter_keys,
+                    automatic_adapters=automatic_adapters,
+                )
+                handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
+                if finalized is not None and finalized[1] and handler is not None:
+                    tasks.add_task(
+                        dispatch_publication_now,
+                        sessions,
+                        finalized[0].id,
+                        handler=handler,
+                        adapter_keys=automatic_adapter_keys,
+                    )
                 return _review_view(snapshot)
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
-        except DraftConflict as error:
+        except (DraftConflict, PublicationConflict) as error:
             raise HTTPException(409, str(error)) from None
         except DraftNotFound as error:
             raise HTTPException(404, str(error)) from None

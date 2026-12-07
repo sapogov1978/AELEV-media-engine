@@ -85,7 +85,12 @@ from aelev_media_engine.editorial_bot.forward_preparation import (
     enqueue_forward_preparation,
     read_forward_preparation,
 )
-from aelev_media_engine.editorial_bot.ingress import CommandHandler, TelegramAnswer, TelegramUpdate
+from aelev_media_engine.editorial_bot.ingress import (
+    URGENT_APPROVAL,
+    CommandHandler,
+    TelegramAnswer,
+    TelegramUpdate,
+)
 from aelev_media_engine.editorial_bot.input_state import (
     begin_input,
     clear_input,
@@ -107,10 +112,16 @@ from aelev_media_engine.editorial_bot.photo_transport import (
 )
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.approval import approve, get_preview, set_selection
+from aelev_media_engine.publication.approval import (
+    approve,
+    finalize_ranked_review,
+    get_preview,
+    set_selection,
+)
 from aelev_media_engine.publication.automatic_operator import list_automatic_deliveries
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
+from aelev_media_engine.publication.external_planning import reserve_urgent_external
 from aelev_media_engine.publication.external_quota import read_external_quota
 from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.publication.publisher_runtime import ControlValidator
@@ -266,6 +277,7 @@ class _Dialog:
         controls_without_lookup: Set[str] = frozenset(),
         refresh_adapters: Callable[[], Awaitable[None]] | None = None,
         incoming_message_id: int | None = None,
+        ranked_external: bool = False,
     ) -> None:
         if principal.telegram_user_id is None:
             raise AuthorizationError("Для работы нужен личный чат редактора")
@@ -281,6 +293,7 @@ class _Dialog:
         self.controls_without_lookup = controls_without_lookup
         self.refresh_adapters = refresh_adapters
         self.incoming_message_id = incoming_message_id
+        self.ranked_external = ranked_external
         self.adapters: _Adapters = {
             "automatic_adapter_keys": automatic_adapter_keys,
             "automatic_adapters": automatic_adapters,
@@ -703,6 +716,21 @@ class _Dialog:
         if scheduled is not None:
             zone = await self.zone()
             sections.append(f"Выпуск · {scheduled.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})")
+        elif preview.external_plan is not None:
+            external = preview.external_plan
+            if external.score is not None:
+                sections.append(f"Оценка · {external.score}/30")
+            if external.started:
+                sections.append("Отправка началась. Результаты доступны в медиаплане.")
+            elif (
+                external.slot_at is not None
+                and external.slot_until is not None
+                and external.slot_until > self.now
+            ):
+                zone = await self.zone()
+                sections.append(f"Выпуск · {external.slot_at.astimezone(zone):%d.%m.%Y в %H:%M}")
+            else:
+                sections.append("Пост ждёт отбора на выпуск.")
         elif preview.approval is not None and preview.approval.current:
             sections.append("Пост уже в очереди. Время и результат доступны в статусе отправки.")
         elif review.draft.kind == MaterialKind.OWN:
@@ -724,6 +752,17 @@ class _Dialog:
         elif review.draft.kind == MaterialKind.OWN:
             tools.append(self.button("Выбрать время", "time", draft_id))
         actions = []
+        if (
+            preview.external_plan is not None
+            and preview.targets
+            and not preview.external_plan.started
+            and (
+                not preview.external_plan.urgent
+                or preview.external_plan.slot_until is None
+                or preview.external_plan.slot_until <= self.now
+            )
+        ):
+            actions.append(self.button("Опубликовать сейчас", "urgrel", draft_id, version=version))
         if not ready:
             actions.append(self.button("Тексты и факты", "reviews", draft_id))
         elif (
@@ -1107,7 +1146,7 @@ class _Dialog:
         snapshot = await get_review(self.session, self.principal, draft_id, lock=False)
         if version != snapshot.review_token:
             return self.stale(draft_id)
-        await decide_review(
+        decided = await decide_review(
             self.session,
             self.principal,
             draft_id,
@@ -1116,6 +1155,10 @@ class _Dialog:
             decision=ReviewDecision.REJECTED if reject else ReviewDecision.ACCEPTED,
             reason=reason,
             include_fact_citations=include_fact_citations,
+            ranked_external=self.ranked_external,
+        )
+        finalized = await finalize_ranked_review(
+            self.session, self.principal, decided, **self.adapters
         )
         await self.clear()
         if reject:
@@ -1126,11 +1169,18 @@ class _Dialog:
                 if snapshot.draft.kind is MaterialKind.EXTERNAL
                 else "Оригинал утверждён."
             )
-            if any(language != snapshot.draft.language for language in snapshot.languages):
+            if self.ranked_external and snapshot.draft.kind is MaterialKind.EXTERNAL:
+                notice += " Переводы начнутся после назначения времени."
+            elif any(language != snapshot.draft.language for language in snapshot.languages):
                 notice += " Готовим переводы для языков выпуска."
+        elif finalized is not None:
+            notice = "Тексты утверждены. Пост готов к выпуску."
         else:
             notice = "Тексты утверждены. Согласуйте выпуск в предпросмотре."
-        return await self.draft_card(draft_id, notice)
+        answer = await self.draft_card(draft_id, notice)
+        if finalized is not None and finalized[1]:
+            self.session.info[URGENT_APPROVAL] = finalized[0].id
+        return answer
 
     async def material(self, draft_id: UUID, page: int = 0) -> TelegramAnswer:
         draft = await get_draft(self.session, self.principal, draft_id)
@@ -1263,6 +1313,7 @@ class _Dialog:
             "pvts",
             "approve",
             "aps",
+            "urgrel",
             "toggle",
             "pickroute",
             "showpost",
@@ -1552,6 +1603,18 @@ class _Dialog:
             return await self.publication_card(
                 target, action=action, supplied=supplied, scheduled=scheduled, state=state
             )
+        if name == "urgrel":
+            review = await get_review(self.session, self.principal, target)
+            await reserve_urgent_external(
+                self.session, review.draft, adapter_keys=self.adapters["automatic_adapter_keys"]
+            )
+            finalized = await finalize_ranked_review(
+                self.session, self.principal, review, **self.adapters
+            )
+            answer = await self.publication_card(target)
+            if finalized is not None and finalized[1]:
+                self.session.info[URGENT_APPROVAL] = finalized[0].id
+            return answer
         await approve(
             self.session,
             self.principal,
@@ -1827,6 +1890,7 @@ def build_command_handler(
     control_validators: Mapping[str, ControlValidator] | None = None,
     controls_without_lookup: Set[str] = frozenset(),
     refresh_adapters: Callable[[], Awaitable[None]] | None = None,
+    ranked_external: bool = False,
 ) -> CommandHandler | None:
     if webhook_secret is None:
         return None
@@ -1857,6 +1921,7 @@ def build_command_handler(
             controls_without_lookup=controls_without_lookup,
             refresh_adapters=refresh_adapters,
             incoming_message_id=message_id if type(message_id) is int and message_id > 0 else None,
+            ranked_external=ranked_external,
         )
         await lock_editorial_input(session, principal.actor_id)
         try:

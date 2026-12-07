@@ -150,6 +150,12 @@ WHERE schemaname = 'aelev_media' AND tablename <> 'alembic_version'
 \gexec
 ```
 
+После применения `0055_ranked_external_release` к существующей базе выдайте приложению права на таблицу отбора.
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON aelev_media.publication_external_plan TO aelev_media_app;
+```
+
 Проверьте строку подключения `aelev_media_app` до выкладки. Команда читает версию, схему, имя роли и проверяет чтение таблиц очереди. Ожидаются PostgreSQL 18, схема `aelev_media` и роль `aelev_media_app`. Права создания объектов схемы и чтения `alembic_version` должны быть недоступны роли приложения.
 
 ```sh

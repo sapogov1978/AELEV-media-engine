@@ -42,6 +42,10 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
     paths = schema["paths"]
     tags = {tag["name"]: tag["description"] for tag in schema["tags"]}
     assert tags["distribution"] == "Расписание, автоматические отправки, пауза и сверка."
+    assert tags["languages"] == "Основной и рабочие языки редакции."
+    language_path = "/api/v1/content/languages"
+    assert set(paths[language_path]) == {"get", "put"}
+    assert "409" in paths[language_path]["put"]["responses"]
     assert not any(
         path.startswith("/api/v1/distribution/")
         and (path.endswith("/manual") or "/manual/" in path)
@@ -64,6 +68,7 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
             tags = operation["tags"]
             assert ("default" in tags) == (path in {"/healthz", "/readyz"})
             assert ("authorization" in tags) == path.startswith("/api/v1/auth/")
+            assert ("languages" in tags) == (path == language_path)
 
 
 async def test_swagger_serves_login_form_script_and_describes_bearer_api() -> None:

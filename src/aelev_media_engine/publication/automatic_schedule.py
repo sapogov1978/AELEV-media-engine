@@ -28,6 +28,8 @@ from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.freshness import publication_deadline
 from aelev_media_engine.publication.models import (
     Destination,
+    ExternalPublicationPlan,
+    ExternalRelease,
     Platform,
     PublicationApproval,
     PublicationSchedule,
@@ -123,6 +125,7 @@ async def enqueue_due_automatic_deliveries(
     *,
     adapter_keys: Set[str],
     only_approval: UUID | None = None,
+    ranked_external: bool = False,
 ) -> None:
     if only_approval is None:
         await _wake_due_deferred_deliveries(session, now, limit)
@@ -181,6 +184,8 @@ async def enqueue_due_automatic_deliveries(
             & (PublicationApproval.draft_id == PublicationSchedule.draft_id),
         )
         .join(Draft, Draft.id == PublicationSchedule.draft_id)
+        .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
+        .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
         .outerjoin(PublicationSelection, PublicationSelection.draft_id == Draft.id)
         .join(targets, true())
         .join(Destination, Destination.id == destination_id)
@@ -219,7 +224,14 @@ async def enqueue_due_automatic_deliveries(
             ),
             or_(Draft.kind == MaterialKind.OWN, Draft.published_at.is_not(None)),
             or_(Draft.kind != MaterialKind.EXTERNAL, Draft.material_language.is_not(None)),
-            or_(Draft.kind != MaterialKind.EXTERNAL, publication_deadline() > now),
+            or_(Draft.kind != MaterialKind.EXTERNAL, publication_deadline(ranked=True) > now),
+            or_(
+                Draft.kind != MaterialKind.EXTERNAL,
+                ExternalRelease.draft_id.is_not(None),
+                ExternalPublicationPlan.draft_id.is_(None) & (not ranked_external),
+                (ExternalPublicationPlan.slot_at <= now)
+                & (ExternalPublicationPlan.slot_until > now),
+            ),
             or_(
                 AutomaticDeliveryIntent.id.is_(None),
                 or_(AutomaticDeliveryIntent.route_id != ControlRoute.id, needs_requeue)
@@ -233,6 +245,7 @@ async def enqueue_due_automatic_deliveries(
                 (Draft.kind == MaterialKind.OWN, 1),
                 else_=2,
             ),
+            ExternalPublicationPlan.slot_at.asc().nulls_last(),
             Draft.published_at.asc().nulls_last(),
             PublicationSchedule.scheduled_at.asc().nulls_last(),
             PublicationSchedule.draft_id,
@@ -307,6 +320,7 @@ async def dispatch_publication_now(
             await run_batch(
                 sessions,
                 {AUTOMATIC_DELIVERY_KIND: handler},
+                clock=utc_now,
                 max_jobs=len(job_ids),
                 max_seconds=20,
                 job_ids=job_ids,

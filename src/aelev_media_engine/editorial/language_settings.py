@@ -28,9 +28,16 @@ class LanguageSettingsView(BaseModel):
 class LanguageSettingsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    expected_version: int = Field(ge=1)
-    primary_language: Language
-    languages: tuple[Language, ...] = Field(min_length=1)
+    expected_version: int = Field(ge=1, description="Значение version из ответа GET.")
+    primary_language: Language = Field(
+        description="Код основного языка. Укажите его также в списке languages.",
+        examples=["ru"],
+    )
+    languages: tuple[Language, ...] = Field(
+        min_length=1,
+        description="Полный список рабочих языков.",
+        examples=[["ru", "en"]],
+    )
 
     @model_validator(mode="after")
     def validate_languages(self) -> "LanguageSettingsInput":
@@ -102,15 +109,19 @@ async def set_language_settings(
 
 
 def build_language_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
-    router = APIRouter(prefix="/api/v1/content/languages", tags=["content"])
+    router = APIRouter(prefix="/api/v1/content/languages", tags=["languages"])
 
-    @router.get("", summary="Языки редакции")
+    @router.get("", summary="Получить языки редакции")
     async def read(request: Request, bearer: BearerCredentials) -> LanguageSettingsView:
         async with sessions.begin() as session:
             await require_api_session(session, request, bearer, now=utc_now(), mutation=False)
             return await read_language_settings(session)
 
-    @router.put("", summary="Изменить языки редакции")
+    @router.put(
+        "",
+        summary="Изменить языки редакции",
+        responses={409: {"description": "Настройки изменились. Получите текущую версию."}},
+    )
     async def save(
         request: Request, bearer: BearerCredentials, data: LanguageSettingsInput
     ) -> LanguageSettingsView:

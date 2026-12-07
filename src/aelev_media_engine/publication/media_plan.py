@@ -26,16 +26,23 @@ from aelev_media_engine.publication.development_queue import (
     pending_development_news,
 )
 from aelev_media_engine.publication.external_quota import editorial_midnight
+from aelev_media_engine.publication.freshness import publication_deadline
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
     DevelopmentRelease,
+    ExternalPublicationPlan,
     ExternalRelease,
     ManualDeliveryAttempt,
     PublicationApproval,
     PublicationDeliveryControl,
     PublicationSchedule,
 )
-from aelev_media_engine.publication.schemas import ApprovalBlock, PublicationPreview, Target
+from aelev_media_engine.publication.schemas import (
+    ApprovalBlock,
+    ExternalPlanView,
+    PublicationPreview,
+    Target,
+)
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.service import active_development_sources, development_history_ready
@@ -53,6 +60,8 @@ type PlanBlock = (
         "source_not_current",
         "quota_unavailable",
         "expires_before_slot",
+        "external_rank_pending",
+        "external_selection_pending",
     ]
 )
 type DeliveryState = Literal[
@@ -82,7 +91,7 @@ class PlanEntry(BaseModel):
     draft_id: UUID
     kind: MaterialKind
     title: str | None = None
-    approval_id: UUID
+    approval_id: UUID | None
     timing: PlanTiming | None = None
     scheduled_at: datetime | None = None
     started_at: datetime | None = None
@@ -91,6 +100,7 @@ class PlanEntry(BaseModel):
     expires_at: datetime | None = None
     blocker: PlanBlock | None = None
     destinations: list[PlanDestination]
+    external_plan: ExternalPlanView | None = None
 
 
 class PlanQuota(BaseModel):
@@ -595,10 +605,81 @@ async def read_media_plan(
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
     )
+    existing = {entry.draft_id for entry, _ in entries}
+    planned = (
+        (
+            await session.execute(
+                select(ExternalPublicationPlan, Draft, ExternalRelease.started_at)
+                .join(Draft, Draft.id == ExternalPublicationPlan.draft_id)
+                .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
+                .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+                .where(
+                    Draft.archived_at.is_(None),
+                    or_(
+                        Draft.id.in_(existing),
+                        ExternalRelease.draft_id.is_(None)
+                        & (publication_deadline(ranked=True) > now),
+                    ),
+                )
+                .order_by(
+                    ExternalPublicationPlan.score.desc().nulls_last(), Draft.published_at, Draft.id
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    ranked = {plan.draft_id: plan for plan, _, _ in planned}
+    for plan, draft, release_started in planned:
+        if draft.id in existing or release_started is not None:
+            continue
+        expiration = external_expires_at(
+            draft.kind, draft.published_at, requeued_at=plan.requeued_at
+        )
+        if expiration is None or expiration <= now:
+            continue
+        entries.append(
+            (
+                PlanEntry(
+                    draft_id=draft.id,
+                    kind=draft.kind,
+                    approval_id=None,
+                    source_revision_id=draft.source_revision_id,
+                    source_published_at=draft.published_at,
+                    expires_at=expiration,
+                    blocker="review_pending",
+                    destinations=[],
+                ),
+                None,
+            )
+        )
     unscheduled: list[PlanEntry] = []
     development: dict[UUID, PlanEntry] = {}
     external = []
     for entry, scheduled_start in entries:
+        reservation = ranked.get(entry.draft_id)
+        if reservation is not None:
+            entry.external_plan = ExternalPlanView.model_validate(reservation).model_copy(
+                update={"started": entry.started_at is not None}
+            )
+            if entry.started_at is None:
+                if entry.expires_at is not None and entry.expires_at <= now:
+                    continue
+                if reservation.slot_until is not None and reservation.slot_until > now:
+                    entry.scheduled_at = reservation.slot_at
+                    _place_scheduled(entry, days, calendar, unscheduled)
+                    assert entry.scheduled_at is not None
+                    scheduled_day = calendar.day_of(entry.scheduled_at)
+                    if scheduled_day is not None:
+                        days[scheduled_day].external.forecast += 1
+                else:
+                    entry.blocker = (
+                        "external_rank_pending"
+                        if reservation.score is None
+                        else "external_selection_pending"
+                    )
+                    unscheduled.append(entry)
+                continue
         if entry.blocker == "choose_destinations" and not entry.destinations:
             unscheduled.append(entry)
             continue

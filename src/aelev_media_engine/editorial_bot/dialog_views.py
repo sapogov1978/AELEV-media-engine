@@ -118,6 +118,8 @@ _PLAN_BLOCK_LABELS = {
     "duplicate_destinations": "Проверьте совпадающие адреса площадок",
     "expired": "Срок публикации прошёл",
     "expires_before_slot": "Срок пройдёт до ближайшего выпуска",
+    "external_rank_pending": "Ждёт оценки",
+    "external_selection_pending": "Ждёт отбора на выпуск",
     "material_language_required": "Укажите язык оригинала",
     "missing_source_date": "Дата оригинала неизвестна",
     "paused": "Выпуск на паузе",

@@ -20,6 +20,7 @@ from aelev_media_engine.editorial.service import (
     external_expires_at,
 )
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.models import ExternalPublicationPlan
 from aelev_media_engine.sources.editorial import get_editorial_source_for_model
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -108,7 +109,18 @@ async def translation_input(
 
     if access is not None and access.source.kind.value != draft.kind.value:
         return None
-    deadlines = [external_expires_at(draft.kind, draft.published_at)]
+    plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
+    if plan is not None and (
+        plan.original_review_id != approval_id
+        or plan.slot_until is None
+        or plan.slot_until <= utc_now()
+    ):
+        return None
+    deadlines = [
+        external_expires_at(
+            draft.kind, draft.published_at, requeued_at=plan.requeued_at if plan else None
+        )
+    ]
     if access is not None:
         deadlines.extend((access.source.expires_at, access.credential_expires_at))
     source = TranslationInput(

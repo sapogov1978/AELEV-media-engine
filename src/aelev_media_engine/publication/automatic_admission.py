@@ -21,6 +21,7 @@ from aelev_media_engine.publication.development_queue import (
 )
 from aelev_media_engine.publication.external_quota import reserve_external_release
 from aelev_media_engine.publication.models import (
+    ExternalPublicationPlan,
     ManualDeliveryAttempt,
     PublicationApproval,
     PublicationSchedule,
@@ -65,6 +66,7 @@ async def admit_automatic_delivery(
     attempt_id: UUID,
     now: datetime,
     automatic_adapter_keys: Set[str],
+    ranked_external: bool = False,
 ) -> AutomaticDeliveryAdmission:
     """Проверить выпуск и занять квоту в транзакции попытки с действующей арендой."""
     try:
@@ -170,13 +172,20 @@ async def admit_automatic_delivery(
 
     try:
         if origin.kind is MaterialKind.EXTERNAL:
+            plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
             expires_at = external_expires_at(
-                draft.kind, draft.published_at, requeued_at=schedule.requeued_at
+                draft.kind,
+                draft.published_at,
+                requeued_at=plan.requeued_at if plan is not None else schedule.requeued_at,
             )
             if expires_at is None or draft.published_at is None:
                 raise PublicationConflict("Укажите дату исходного материала перед выпуском")
             await reserve_external_release(
-                session, draft.id, published_at=draft.published_at, expires_at=expires_at
+                session,
+                draft.id,
+                published_at=draft.published_at,
+                expires_at=expires_at,
+                ranked_external=ranked_external,
             )
         elif origin.kind is MaterialKind.DEVELOPMENT:
             await reserve_development_release(session, principal, draft, development_sources)

@@ -3,6 +3,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol, cast
 
 from pydantic import JsonValue
@@ -19,6 +20,7 @@ from aelev_media_engine.adapters.publication import (
 )
 from aelev_media_engine.analytics.contracts import MetricsProvider
 from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND, build_metrics_handler
+from aelev_media_engine.editorial.external_ranking import RANKING_KIND
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
@@ -114,7 +116,9 @@ def configure_publication_runtime(
     control_handler = build_control_delivery_handler(
         control, without_lookup=controls_without_lookup
     )
-    automatic_handler = build_automatic_delivery_handler(automatic, admit=admit_automatic_delivery)
+    automatic_handler = build_automatic_delivery_handler(
+        automatic, admit=partial(admit_automatic_delivery, ranked_external=RANKING_KIND in handlers)
+    )
     configured[METRICS_COLLECTION_KIND] = build_metrics_handler(metrics)
 
     def load(stored: Mapping[str, list[_StoredAccount]]) -> None:
