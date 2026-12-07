@@ -644,4 +644,10 @@ Render развернул коммит `df62b4d` в 09:37:53 по времени
 
 Render развернул `e50be69` в 10:54:45 по времени Белграда. Проверки доступности, готовности, Swagger и OpenAPI вернули HTTP `200`. Chrome открыл форму и список собственных постов после входа. API вернул один собственный черновик. Раздел внешних источников открыл список подключений. [Выкладка Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dcb848k9v7es73cjtj3g), [панель](https://aelev-media-engine.onrender.com/manage/posts)
 
+## Языки и роли редакции 7 декабря 2026 года
+
+Перед слиянием PR №69 оператор сохранил зашифрованную копию схемы `0051` с данными. Отдельная PostgreSQL 18 восстановила копию и прошла миграции `0052`–`0054`. Проверка подтвердила сохранность черновиков, текстов, решений редактора, назначений и задач. Затем оператор применил те же миграции в Neon. Alembic подтвердил схему. Оператор проверил чтение языков и право их изменения у роли приложения. [PR №69](https://github.com/sapogov1978/AELEV-media-engine/pull/69)
+
+Render развернул `c59ea2e` в 13:57:32 по времени Белграда. `/healthz`, `/readyz`, Swagger и OpenAPI вернули HTTP `200`. Chromium подтвердил вход и отдельный пункт «Языки редакции». Панель прочитала три рабочих языка. Telegram подтвердил обновлённое меню бота. [Выкладка Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dcbaq0c9v7es7386ap1g), [языки редакции](https://aelev-media-engine.onrender.com/manage/languages)
+
 На PostgreSQL 18 прошли 599 тестов. Также прошли CodeQL, Ruff, mypy, сборка Docker-образа и 12 тестов Cloudflare Worker.
