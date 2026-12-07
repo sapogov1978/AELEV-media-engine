@@ -178,6 +178,9 @@ class SelectionInput(Input):
 
 class ApproveInput(Input):
     expected_preview_token: PreviewToken
+    include_fact_citations: StrictBool | None = Field(
+        default=None, description="Добавить ссылки фактчекинга к собственному посту."
+    )
     publish_now: StrictBool = Field(
         default=False, description="Начать отправку в готовые назначения сразу после согласования."
     )
@@ -240,6 +243,7 @@ class PublicationPreview(BaseModel):
     draft_id: UUID
     draft_version: int
     selection_version: int
+    texts_ready: bool
     include_fact_citations: bool = True
     tags: list[str] = Field(default_factory=list)
     available_platform_names: list[str]

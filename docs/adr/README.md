@@ -41,3 +41,4 @@
 | [0036](20261207-0036-expired-post-requeue.md) | Возврат скисшего согласованного поста | Принят. Дополняет [0008](20261201-0008-editorial-streams-and-scheduling.md) |
 | [0037](20261207-0037-publication-language-selection.md) | Выбор языков публикации | Принят. Дополняет [0028](20261205-0028-external-material-language.md) |
 | [0038](20261207-0038-editorial-decisions-and-release.md) | Согласование, архив и выпуск | Принят. Дополняет [0008](20261201-0008-editorial-streams-and-scheduling.md) и [0032](20261206-0032-independent-fact-check.md) |
+| [0039](20261207-0039-own-post-release.md) | Сохранение и выпуск собственного поста | Принят. Уточняет [0038](20261207-0038-editorial-decisions-and-release.md) и [0032](20261206-0032-independent-fact-check.md) |

@@ -13,7 +13,12 @@ from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.material_policy import release_languages
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
-from aelev_media_engine.editorial.review import LanguageReviewState, ReviewSnapshot, get_review
+from aelev_media_engine.editorial.review import (
+    LanguageReviewState,
+    ReviewSnapshot,
+    decide_review,
+    get_review,
+)
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
     DraftConflict,
@@ -281,11 +286,7 @@ def _editorial_block(
 ) -> ApprovalBlock | None:
     if review.draft.kind is MaterialKind.EXTERNAL and review.draft.material_language is None:
         return "material_language_required"
-    if (
-        review.decision is None
-        or review.decision.decision is not ReviewDecision.ACCEPTED
-        or any(target.revision_id is None for target in targets)
-    ):
+    if not review.release_ready or any(target.revision_id is None for target in targets):
         return "review_pending"
     try:
         check_external_freshness(
@@ -464,6 +465,7 @@ async def _preview(
         draft_id=draft.id,
         draft_version=draft.version,
         selection_version=selection_version,
+        texts_ready=review.release_ready,
         include_fact_citations=include_fact_citations,
         tags=draft.tags,
         available_platform_names=await available_platform_names(session, selected_languages),
@@ -634,6 +636,7 @@ async def approve(
     expected_preview_token: str,
     scheduled_at: datetime | None = None,
     publish_now: bool = False,
+    include_fact_citations: bool | None = None,
     automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> ApprovalView:
@@ -641,14 +644,24 @@ async def approve(
     source = await _publication_source_policy(session, draft_id)
     await get_draft_for_change(session, principal, draft_id, Action.APPROVE_PUBLICATION)
     review = await get_review(session, principal, draft_id)
-    preview = await _preview(
-        session,
-        review,
-        source,
-        automatic_adapter_keys=automatic_adapter_keys,
-        automatic_adapters=automatic_adapters,
-    )
-    if preview.preview_token != expected_preview_token:
+
+    async def preview_for(snapshot: ReviewSnapshot) -> PublicationPreview:
+        return await _preview(
+            session,
+            snapshot,
+            source,
+            automatic_adapter_keys=automatic_adapter_keys,
+            automatic_adapters=automatic_adapters,
+        )
+
+    preview = await preview_for(review)
+    own = review.draft.author_approved
+    matches = preview.preview_token == expected_preview_token
+    if not matches and own and preview.approval is not None and preview.approval.current:
+        # Повтор после сохранения решения проверяет тот же комплект и назначения.
+        before = await preview_for(review.before_release_decision())
+        matches = before.preview_token == expected_preview_token
+    if not matches:
         raise PublicationConflict(
             "Тексты, источник или назначения изменились. Перечитайте предпросмотр."
         )
@@ -666,7 +679,7 @@ async def approve(
         raise PublicationConflict("Укажите язык внешнего материала перед согласованием")
     if preview.blocker == "duplicate_destinations":
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
-    if editorial_block is not None or review.decision is None:
+    if editorial_block is not None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
     if publish_now:
         if scheduled_at is not None:
@@ -680,6 +693,23 @@ async def approve(
             and current.scheduled_at > utc_now()
         ):
             raise PublicationConflict("Измените время запланированного выпуска в медиаплане")
+    if own and (
+        review.decision is None
+        or (
+            include_fact_citations is not None
+            and include_fact_citations != review.include_fact_citations
+        )
+    ):
+        review = await decide_review(
+            session,
+            principal,
+            draft_id,
+            expected_version=review.draft.version,
+            expected_review_token=review.review_token,
+            decision=ReviewDecision.ACCEPTED,
+            include_fact_citations=include_fact_citations,
+        )
+        preview = await preview_for(review)
     return await _save_approval(session, principal, review, preview, scheduled_at=scheduled_at)
 
 

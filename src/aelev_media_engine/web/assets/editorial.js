@@ -72,7 +72,7 @@ function choiceForm(title, controls, submit, change) {
   const node = form();
   node.append(...controls, actions(submitButton(submit)));
   bindForm(node, change);
-  return disclosure(title, node);
+  return title ? disclosure(title, node) : node;
 }
 
 function textForm(title, submit, onSave, original = {}, extra = []) {
@@ -465,6 +465,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     const controls = [checkboxGroup("Площадки", platforms.map((name) => [name, name]),
       [...selected], "platform", "Все площадки")];
     const scope = element("fieldset", undefined, { className: "roles" });
+    scope.append(element("legend", "Языковые аккаунты"));
     const byAccount = new Map();
     for (const route of preview.available_automatic_routes) {
       byAccount.set(route.destination_id, route);
@@ -473,12 +474,8 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
           type: "checkbox", checked: preview.selected_automatic_routes[route.destination_id] === route.route_id,
         })));
     }
-    if (byAccount.size) {
-      const accounts = element("details");
-      accounts.append(element("summary", "Выбрать аккаунты"), scope);
-      controls.push(accounts);
-    }
-    area.append(choiceForm("Выбрать площадки", controls, "Сохранить выбор", async (node) => {
+    if (byAccount.size) controls.push(scope);
+    area.append(choiceForm(null, controls, "Сохранить выбор", async (node) => {
       requireSaved();
       const names = new FormData(node).getAll("platform");
       const selectedAccounts = new FormData(node).getAll("account");
@@ -501,16 +498,17 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   if (preview.blocker && !["material_language_required", "review_pending"].includes(preview.blocker)) {
     area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
   }
-  const ready = review.decision?.decision === "accepted" && review.version === preview.draft_version;
+  const own = draft.author_approved;
+  const ready = preview.texts_ready && review.version === preview.draft_version;
   const queueAllowed = !preview.blocker
     || ["choose_destinations", "unavailable_platforms", "automatic_route_unavailable"].includes(preview.blocker);
-  if (canChange && ready && !preview.approval?.current) {
-    const time = draft.kind === "own" ? fieldInput("time", "", { type: "datetime-local" }) : null;
+  if (canChange && !preview.approval?.current) {
+    const time = ready && draft.kind === "own" ? fieldInput("time", "", { type: "datetime-local" }) : null;
     if (time) area.append(label(`Дата и время выпуска · ${timeZone}`, time));
     let publishing = false;
     const publish = async (now) => {
       requireSaved();
-      if (citationMode.value !== String(preview.include_fact_citations)) {
+      if (!own && citationMode.value !== String(preview.include_fact_citations)) {
         throw new Error("Согласуйте выбранный вариант в предпросмотре.");
       }
       if (publishing) return;
@@ -521,6 +519,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
           expected_preview_token: preview.preview_token,
           publish_now: now,
           scheduled_at: now ? null : editorialInstant(time?.value, timeZone),
+          ...(own ? { include_fact_citations: citationMode.value === "true" } : {}),
         });
         await afterApproval();
         showStatus(now ? "Отправка запрошена. Результат появится в медиаплане." : "Пост в очереди.");
@@ -534,12 +533,15 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     const state = copy("");
     state.setAttribute("role", "status");
     const update = () => {
-      const changed = citationMode.value !== String(preview.include_fact_citations);
+      const changed = !own && citationMode.value !== String(preview.include_fact_citations);
       const photoMissing = preview.image && (!photo?.complete || !photo.naturalWidth);
-      queue.disabled = publishing || !queueAllowed || Boolean(changed || photoMissing);
+      queue.disabled = !ready || publishing || !queueAllowed || Boolean(changed || photoMissing);
       immediate.disabled = queue.disabled || Boolean(preview.blocker);
-      state.hidden = !(changed || photoMissing);
-      if (changed) state.textContent = "Согласуйте выбранный вариант в предпросмотре.";
+      state.hidden = ready && !(changed || photoMissing);
+      if (!ready) state.textContent = own
+        ? "Подготовьте тексты на выбранных языках и завершите начатую проверку фактов."
+        : "Согласуйте тексты перед публикацией.";
+      else if (changed) state.textContent = "Согласуйте выбранный вариант в предпросмотре.";
       else if (photoMissing) state.textContent = !photo || photo.complete
         ? "Фото выпуска недоступно. Откройте предпросмотр снова."
         : "Загружаем фото выпуска.";
@@ -678,18 +680,26 @@ export async function mountEditorial() {
       if (current !== generation) return;
       if (changed && canApprove) preview = await api(previewPath);
     }
-    const [review, tagItems, quota] = await Promise.all([
+    let [review, tagItems, quota] = await Promise.all([
       api(`${draftPath}/review`),
       editable ? api("/tags") : [],
       canApprove ? api("/distribution/external-quota") : null,
     ]);
     if (current !== generation) return;
+    if (draft.kind === "own" && !draft.author_approved && !draft.has_release_approval && canDecide) {
+      review = await api(`${draftPath}/review`, "POST", {
+        expected_version: review.version, expected_review_token: review.review_token,
+        decision: "accepted", author_approved: true,
+      });
+      [draft, preview] = await Promise.all([api(draftPath), api(previewPath)]);
+      if (current !== generation) return;
+    }
     if (draft.kind !== "own") {
       const group = draft.kind === "external" ? "external" : "internal";
       if (source !== group) search = "";
       source = group;
     }
-    const refresh = () => current === generation ? open(id) : undefined;
+    const refresh = () => current === generation ? open(id, true, onClose) : undefined;
     const info = element("section", undefined, { className: "card stack" });
     const badge = element("p", undefined, { className: "editorial-review-badge" });
     badge.setAttribute("aria-live", "polite");
@@ -701,7 +711,7 @@ export async function mountEditorial() {
     addOrigin(info, "Статья", draft.article_url || sourceDetails?.article_url);
     let take;
     if (canReview && !status.acquired) {
-      take = button("Взять в работу", () => open(id));
+      take = button("Взять в работу", () => open(id, true, onClose));
       take.disabled = Boolean(status.presence);
       info.append(actions(take));
     }
@@ -722,25 +732,30 @@ export async function mountEditorial() {
     }));
     const visibleVersions = reviewVersions(draft, review);
     const factReport = factReportPanel(visibleVersions);
-    if (canDecide && draft.kind === "development") factReport.append(actions(button("Проверить факты", async () => {
-      requireSaved();
-      await api(`${draftPath}/fact-check`, "POST");
-      await refresh();
-    })));
+    const own = draft.kind === "own";
+    if (canDecide && (draft.author_approved || draft.kind === "development")) {
+      factReport.append(actions(button("Проверить факты", async () => {
+        requireSaved();
+        const result = await api(`${draftPath}/fact-check`, "POST");
+        await refresh();
+        showStatus(result.status === "queued" ? "Проверка фактов в очереди." : "Проверка фактов завершена.");
+      })));
+    }
+    if (own && visibleVersions.some(([, item]) => ["pending", "missing", "stale"].includes(item.state))) {
+      factReport.append(actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
+    }
     const shownPreview = previewPanel(draft, review, preview, canDecide);
-    shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
+    if (!draft.author_approved) shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
       canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired));
-    const backToPosts = onClose || (draft.archived_at ? expired
-      : draft.kind === "own" && can("create_content") ? compose : list);
-    const panels = [info, factReport, shownPreview.area];
+    const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);
+    const panels = own ? [tabs("own"), info, factReport, shownPreview.area] : [info, factReport, shownPreview.area];
     if (preview) {
-      const afterApproval = draft.kind === "own" ? async () => { await endReview(); return open(id, false); }
-        : () => list({ searchText: "" });
+      const afterApproval = own ? compose : () => list({ searchText: "" });
       panels.push(publicationPanel(draft, review, preview, shownPreview, refresh, afterApproval,
         quota.timezone, canDecide, requireSaved, sourceDetails));
     }
-    panels.push(actions(button("Закрыть карточку", () => {
-      if (!editor.dirty() || window.confirm("Закрыть карточку и отменить несохранённые правки?")) {
+    panels.push(actions(button("Назад к списку", () => {
+      if (!editor.dirty() || window.confirm("Отменить несохранённые правки и вернуться к списку?")) {
         return backToPosts();
       }
     })));
@@ -754,7 +769,7 @@ export async function mountEditorial() {
         if (status.acquired) {
           const renewed = await claim(workspace);
           if (current === generation && !renewed.acquired) {
-            await open(id, false);
+            await open(id, false, onClose);
             showStatus("Обзор завершён. Черновик открыл другой редактор.");
           }
         } else {
@@ -771,10 +786,12 @@ export async function mountEditorial() {
     }, status.acquired ? 30_000 : 5_000);
   }
 
-  async function compose() {
+  async function compose(offset = 0) {
     const current = ++generation;
     clearInterval(timer);
     await endReview();
+    if (current !== generation) return;
+    const drafts = await api(`/content?source_group=own&release_approved=false&limit=${PAGE + 1}&offset=${offset}`);
     if (current !== generation) return;
     const photo = fieldInput("image", "", { type: "file", accept: "image/png,image/jpeg" });
     const editor = textForm(null, "Сохранить черновик", async (data, _node, key) => {
@@ -782,7 +799,7 @@ export async function mountEditorial() {
       if (file && file.size > 5 * 1024 * 1024) {
         throw new Error("Максимальный размер изображения — 5 МиБ.");
       }
-      const draft = await api("/content", "POST", data, { "Idempotency-Key": key });
+      const draft = await api("/content", "POST", { ...data, author_approved: true }, { "Idempotency-Key": key });
       let uploadError;
       if (file) {
         const upload = new FormData();
@@ -794,10 +811,27 @@ export async function mountEditorial() {
         }
       }
       if (current !== generation) return;
-      await open(draft.id);
-      if (uploadError) showStatus(`Текст сохранён. Не удалось подтвердить загрузку изображения. ${uploadError}`, true);
+      if (uploadError) {
+        await open(draft.id);
+        showStatus(`Текст сохранён. Не удалось подтвердить загрузку изображения. ${uploadError}`, true);
+      } else {
+        await compose();
+        showStatus("Черновик сохранён.");
+      }
     }, {}, [label("Изображение (PNG или JPEG, до 5 МиБ)", photo)]);
-    area.replaceChildren(tabs("own"), editor);
+    if (can("approve_publication")) editor.append(actions(
+      element("button", "Опубликовать сейчас", { type: "button", className: "primary", disabled: true }),
+      element("button", "Опубликовать в очередь", { type: "button", disabled: true }),
+    ));
+    const draftList = card("Черновики своих постов");
+    const rows = drafts.slice(0, PAGE).map((draft) => {
+      const row = element("div", undefined, { className: "editorial-actions" });
+      row.append(element("strong", draft.title || "Черновик без заголовка"),
+        button("Открыть черновик", () => open(draft.id, true, () => compose(offset))));
+      return row;
+    });
+    draftList.append(...(rows.length ? rows : [copy("Черновиков пока нет.")]), counter(drafts, offset, compose));
+    area.replaceChildren(tabs("own"), editor, draftList);
   }
 
   function tabs(active) {
@@ -922,6 +956,7 @@ export async function mountEditorial() {
     source = group;
     search = searchText;
     const state = { draftsOffset, postsOffset, forwardsOffset };
+    const openFromList = (id) => open(id, true, () => list({ group, searchText, ...state }));
     const canCreate = can("create_content");
     const forwardForm = canReadForwards && canCreate ? choiceForm("Добавить сообщение Telegram", [
       label("Ссылка на сообщение", fieldInput("url", "", { type: "url", required: true })),
@@ -943,7 +978,8 @@ export async function mountEditorial() {
       const badge = element("p", undefined, { className: "editorial-review-badge", hidden: true });
       badge.setAttribute("aria-live", "polite");
       badges.set(item.id, badge);
-      row.append(badge, copy(info), actions(button(approved ? "Открыть пост" : "Открыть черновик", () => open(item.id))));
+      row.append(badge, copy(info), actions(button(approved ? "Открыть пост" : "Открыть черновик",
+        () => openFromList(item.id))));
       return row;
     }
     const intake = forwards.slice(0, PAGE).filter((item) => !item.draft_id).map((item) => {
@@ -967,6 +1003,7 @@ export async function mountEditorial() {
       left.append(actions(button("Обновить пересылки", () => list(state))),
         counter(forwards, forwardsOffset, (next) => list({ ...state, forwardsOffset: next }), " по пересылкам"));
     }
+    if (canReadForwards && can("manage_sources")) left.append(externalSourceIntake(openFromList));
     const right = postColumn("Согласованные посты", "approved-posts", posts.slice(0, PAGE).map((item) => postCard(item, true)), "Согласованных постов пока нет.");
     right.append(counter(posts, postsOffset, (next) => list({ ...state, postsOffset: next })));
     board.append(left, right);
@@ -995,16 +1032,18 @@ export async function mountEditorial() {
   else await list();
 }
 
-export function mountSourceIntake() {
-  const panel = document.querySelector("#source-materials");
-  if (!panel) return;
-  const area = panel.querySelector(".source-materials-list");
+function externalSourceIntake(openDraft) {
+  const area = element("div", undefined, { className: "source-materials-list stack" });
+  area.setAttribute("aria-live", "polite");
+  const panel = disclosure("Материалы из источников", area);
   let generation = 0;
 
   async function load(view, offset = 0) {
     const current = ++generation;
-    const items = await api(`/content/inbox?view=${view}&limit=${PAGE + 1}&offset=${offset}`);
-    if (current !== generation) return;
+    const page = `limit=${PAGE + 1}&offset=${offset}`;
+    const items = view === "manual" ? await api(`/content/inbox?view=manual&${page}`)
+      : (await api(`/content/external?${page}`)).candidates;
+    if (current !== generation || !panel.isConnected) return;
     const cards = items.slice(0, PAGE).map((item) => {
       const row = card(item.source_name);
       row.append(externalLink(item.url));
@@ -1019,7 +1058,7 @@ export function mountSourceIntake() {
         row.append(textForm("Написать комментарий", "Сохранить и проверить", async (body, _node, key) => {
           const draft = await api("/content/from-source", "POST", { ...body, source_revision_id: item.id },
             { "Idempotency-Key": key });
-          window.location.assign(`/manage/posts?post=${encodeURIComponent(draft.id)}`);
+          if (panel.isConnected) await openDraft(draft.id);
         }));
       }
       return row;
@@ -1032,4 +1071,5 @@ export function mountSourceIntake() {
   panel.addEventListener("toggle", () => {
     if (panel.open && !area.childElementCount) void action(null, () => load("editorial"));
   });
+  return panel;
 }

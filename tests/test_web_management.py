@@ -180,6 +180,11 @@ async def test_panel_uses_browser_session_and_private_pages(
     assert media_plan.status_code == 200
     assert "<h1>Медиаплан</h1>" in media_plan.text
 
+    sources = await client.get("/manage/external-sources")
+    assert sources.status_code == 200, sources.text
+    assert "Добавить источник" in sources.text
+    assert "Отбор материалов" not in sources.text
+
     expired = utc_now() + SESSION_LIFETIME + timedelta(seconds=1)
     monkeypatch.setattr(web, "utc_now", lambda: expired)
     session_expired = await client.get("/manage/users")

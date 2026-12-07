@@ -249,16 +249,26 @@ async def test_publish_now_dispatches_only_the_selected_post(
     platform = await _register(client, _platform("Редакция", "editor-actions"))
     await _qualify_fixture_routes(database_sessions, platform)
     for text, immediate in (("Обычный выпуск.", False), ("Немедленный выпуск.", True)):
-        draft_id = await _new_draft(client, text)
+        created = await client.post(
+            _CONTENT,
+            headers=csrf(client),
+            json={"language": "ru", "title": "Заголовок", "text": text, "author_approved": True},
+        )
+        assert created.status_code == 201, created.text
+        draft_id = created.json()["id"]
         result = await client.put(
             f"{_CONTENT}/{draft_id}/release-languages",
             headers=csrf(client),
             json={"version": 1, "languages": ["ru"]},
         )
         assert result.status_code == 200, result.text
-        await _approve_texts(client, database_sessions, draft_id)
+        own_drafts = await client.get(
+            _CONTENT, params={"source_group": "own", "release_approved": False}
+        )
+        assert [item["id"] for item in own_drafts.json()] == [draft_id]
         path = f"{_APPROVALS}/{draft_id}"
         preview = (await client.get(path)).json()
+        assert preview["texts_ready"] and preview["approval"] is None
         if immediate:
             unavailable = await client.post(
                 path,
@@ -279,6 +289,10 @@ async def test_publish_now_dispatches_only_the_selected_post(
             },
         )
         assert approved.status_code == 200, approved.text
+        own_drafts = await client.get(
+            _CONTENT, params={"source_group": "own", "release_approved": False}
+        )
+        assert own_drafts.json() == []
         assert sent == ([text] if immediate else [])
         if immediate:
             repeated = await client.post(

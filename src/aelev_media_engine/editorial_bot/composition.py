@@ -367,6 +367,7 @@ class Composition:
                 text=data.body,
                 request_id=data.request_id,
                 origin=origin,
+                author_approved=data.kind == "own",
                 image_storage=self.image_storage,
             )
             if data.kind == "own" and data.photo_id is not None:

@@ -7,13 +7,6 @@ const PAGE_SIZE = 30;
 function showPreview(panel, preview) {
   panel.replaceChildren(element("strong", preview.display_name), externalLink(preview.url));
   if (preview.description) panel.append(element("p", preview.description));
-  if (preview.latest_post_url) {
-    const post = externalLink(preview.latest_post_url);
-    post.textContent = preview.latest_post_at
-      ? `Последняя публикация · ${new Date(preview.latest_post_at).toLocaleDateString("ru")}`
-      : "Последняя публикация";
-    panel.append(post);
-  }
   if (!preview.publicly_readable) {
     panel.append(element("p", "Публичный предпросмотр недоступен. Источник можно сохранить выключенным."));
   }

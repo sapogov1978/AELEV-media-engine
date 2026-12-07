@@ -25,6 +25,7 @@ from aelev_media_engine.editorial.fact_check_jobs import (
     FACT_CHECK_KIND,
     FactCheckJob,
     enqueue_fact_check,
+    fact_check_on_request,
     parse_fact_check_job,
 )
 from aelev_media_engine.editorial.forward_model_policy import (
@@ -213,7 +214,7 @@ class _CheckInput:
 type ManualFactCheckStatus = Literal["queued", "completed"]
 
 
-async def request_development_fact_check(
+async def request_manual_fact_check(
     session: AsyncSession, principal: Principal, draft_id: UUID
 ) -> ManualFactCheckStatus:
     authorize(principal, Action.APPROVE_PUBLICATION)
@@ -221,14 +222,17 @@ async def request_development_fact_check(
     if draft is None:
         raise DraftNotFound("Черновик не найден")
     source_revision_id = draft.source_revision_id
-    if draft.kind is not MaterialKind.DEVELOPMENT or source_revision_id is None:
-        raise DraftConflict("Ручной запуск доступен для новостей разработки")
-    try:
-        await get_editorial_source_for_model(session, source_revision_id)
-    except (SourceConflict, SourceNotFound, SourcePermissionDenied):
-        raise DraftConflict(
-            "Для этой записи ченджлога требуется действующий допуск к автоматической проверке"
-        ) from None
+    if not fact_check_on_request(draft):
+        raise DraftConflict("Ручной запуск доступен для новостей AELEV и собственных постов")
+    if draft.kind is MaterialKind.DEVELOPMENT:
+        if source_revision_id is None:
+            raise DraftConflict("У новости AELEV нет записи ченджлога")
+        try:
+            await get_editorial_source_for_model(session, source_revision_id)
+        except (SourceConflict, SourceNotFound, SourcePermissionDenied):
+            raise DraftConflict(
+                "Для этой записи ченджлога требуется действующий допуск к автоматической проверке"
+            ) from None
 
     draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
     if draft is None or draft.source_revision_id != source_revision_id:
@@ -238,7 +242,7 @@ async def request_development_fact_check(
     await ensure_draft_review_available(session, principal, draft_id)
     revision = await _current_revision(session, draft_id, draft.language)
     if revision is None:
-        raise DraftConflict("Исходный текст новости отсутствует")
+        raise DraftConflict("Исходный текст отсутствует")
     if await session.scalar(select(exists().where(FactCheckReport.revision_id == revision.id))):
         return "completed"
     previous = await session.scalar(
@@ -322,7 +326,7 @@ async def _input(
         or draft.request_id != request_id
         or draft.source_url != source_url
         or draft.article_url != article_url
-        or (draft.kind is MaterialKind.DEVELOPMENT) != job.manual
+        or fact_check_on_request(draft) != job.manual
         or (access is not None and access.source.kind.value != draft.kind.value)
     ):
         return None

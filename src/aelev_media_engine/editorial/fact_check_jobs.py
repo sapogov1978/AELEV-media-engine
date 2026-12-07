@@ -12,6 +12,10 @@ _FIELDS = {"schema_version", "draft_id", "revision_id", "language"}
 _INVALID = "Некорректные данные задачи фактчекинга"
 
 
+def fact_check_on_request(draft: Draft) -> bool:
+    return draft.kind is MaterialKind.DEVELOPMENT or draft.author_approved
+
+
 @dataclass(frozen=True, slots=True)
 class FactCheckJob:
     draft_id: UUID
@@ -52,7 +56,7 @@ async def enqueue_fact_check(
     manual: bool = False,
     retry_of: UUID | None = None,
 ) -> EnqueuedJob | None:
-    if (draft.kind is MaterialKind.DEVELOPMENT) != manual:
+    if fact_check_on_request(draft) != manual:
         return None
     key = str(revision.id)
     if retry_of is not None:

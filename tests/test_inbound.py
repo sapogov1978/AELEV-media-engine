@@ -599,9 +599,8 @@ async def test_tick_time_limit_acknowledges_partial_batch_without_changing_job_l
         raise AssertionError("provider fixture must time out")
 
     headers = _tick_headers(str(uuid4()))
-    settings = _settings().model_copy(update={"tick_max_seconds": 0.2})
     async with _client(
-        settings, migrated_schema, job_handlers={PROBE_KIND: PreparedHandler(wait_on_provider)}
+        _settings(), migrated_schema, job_handlers={PROBE_KIND: PreparedHandler(wait_on_provider)}
     ) as client:
         timed_out = await client.post("/internal/tick", headers=headers)
         replay = await client.post("/internal/tick", headers=headers)

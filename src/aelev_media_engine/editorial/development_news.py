@@ -1,4 +1,5 @@
 import asyncio
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
@@ -49,6 +50,7 @@ from aelev_media_engine.worker import (
 DEVELOPMENT_NEWS_KIND = "editorial.development_news"
 _MODEL_ADMISSION_ACTION = "development_news.model_admitted"
 _MODEL_TIMEOUT = 20.0
+_SENTENCE_BREAK = re.compile(r"""[.!?…]+[»”'"]?(?=\s|$)|\n+""")
 type Assessment = Literal["significant", "technical_only", "unconfirmed_impact"]
 type Decision = Literal[
     "draft_created", "technical_only", "unconfirmed_impact", "unavailable", "already_prepared"
@@ -92,7 +94,7 @@ class DevelopmentNewsRequest:
     source_date: datetime
     text: str = field(repr=False)
     schema_version: Literal[1] = 1
-    prompt_version: Literal["v2"] = "v2"
+    prompt_version: Literal["v3"] = "v3"
 
 
 def _valid_text(value: str) -> str:
@@ -137,10 +139,19 @@ class DevelopmentNewsResult(BaseModel):
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
-        elements = (self.title, self.text, self.reader_impact, self.evidence_excerpt)
+        prose = (self.title, self.text, self.reader_impact)
+        elements = (*prose, self.evidence_excerpt)
         if self.assessment == "significant":
             if any(element is None for element in elements):
                 raise ValueError("Для новости требуются текст, практический эффект и цитата")
+            for part in prose:
+                assert part is not None
+                if ";" in part:
+                    raise ValueError("В тексте новости недопустима точка с запятой")
+                if self.language is Language.RU and any(
+                    len(sentence.split()) > 20 for sentence in _SENTENCE_BREAK.split(part)
+                ):
+                    raise ValueError("Предложение в новости должно содержать не более 20 слов")
         elif any(element is not None for element in elements):
             raise ValueError("Пропущенное изменение не формирует новость")
         return self

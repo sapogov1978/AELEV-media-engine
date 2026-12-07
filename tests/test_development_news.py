@@ -47,6 +47,7 @@ from aelev_media_engine.worker import run_batch
 _PROPOSALS = "/api/v1/content/development-proposals"
 _TECHNICAL = "Версия 0.2.2. Сборки AMD64 и ARM64. Исправлена запятая."
 _EFFECT = "Публикация восстанавливается с последней подтверждённой отправки после перезапуска."
+_NEWS_TEXT = "Media Engine теперь восстанавливает очередь после перезапуска."
 _IMPACT = "Редакция продолжает выпуск с сохранённого результата вместо повторной отправки."
 _ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
 
@@ -57,6 +58,7 @@ class _Provider:
         self.before_admission: Callable[[], Awaitable[None]] | None = None
         self.before_reply: Callable[[], Awaitable[None]] | None = None
         self.quote = _EFFECT
+        self.text = _NEWS_TEXT
 
     async def propose_development_news(
         self, request: DevelopmentNewsRequest, admit: ModelAdmission
@@ -81,7 +83,7 @@ class _Provider:
             language=request.language,
             assessment="significant",
             title="Выпуск выдерживает перезапуск",
-            text="Media Engine теперь восстанавливает очередь после перезапуска.",
+            text=self.text,
             reader_impact=_IMPACT,
             evidence_excerpt=self.quote,
         )
@@ -205,7 +207,7 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
     assert draft.status_code == 200
     assert draft.json()["revisions"][0]["title"] == "Выпуск выдерживает перезапуск"
     assert draft.json()["revisions"][0]["text"].count(_IMPACT) == 1
-    assert all(request.prompt_version == "v2" for request in provider.calls)
+    assert all(request.prompt_version == "v3" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:
@@ -308,18 +310,36 @@ async def test_manual_news_rejects_unobserved_model_permission_and_revoked_polic
 
 
 @pytest.mark.postgres
-async def test_news_retries_unverifiable_model_output_without_creating_a_duplicate(
-    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+@pytest.mark.parametrize(
+    ("quote", "text"),
+    [
+        pytest.param("Такого утверждения нет в ченджлоге.", _NEWS_TEXT, id="unknown-quote"),
+        pytest.param(None, "Очередь восстановлена; выпуск можно продолжить.", id="semicolon"),
+        pytest.param(
+            None,
+            "Теперь после любого перезапуска приложение снова может самостоятельно продолжать "
+            "выпуск из очереди с последней успешной отправки без повторного размещения "
+            "ранее опубликованного поста.",
+            id="long-sentence",
+        ),
+    ],
+)
+async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+    quote: str | None,
+    text: str,
 ) -> None:
     client, provider = editorial
     editor = await editor_principal(client, database_sessions)
+    changelog = "Очередь запоминает последнюю успешную отправку; выпуск продолжится с этого места."
     async with database_sessions.begin() as session:
         source = await _source(session, editor, 1)
         imported = await import_source_batch(
             session,
             SourceImportBatch(
                 source_id=source.id,
-                records=(_event(source, _EFFECT, days_ago=1, name="recovery"),),
+                records=(_event(source, changelog, days_ago=1, name="recovery"),),
             ),
         )
     await _tick(client)
@@ -329,14 +349,16 @@ async def test_news_retries_unverifiable_model_output_without_creating_a_duplica
         json={"source_revision_id": str(imported.records[0].revision_id)},
     )
     assert response.status_code == 202
-    provider.quote = "Такого утверждения нет в ченджлоге."
+    provider.quote = quote if quote is not None else changelog
+    provider.text = text
     await _tick(client)
     assert (await client.get("/api/v1/content")).json() == []
     async with database_sessions() as session:
         [job] = list(await session.scalars(select(Job).where(Job.kind == DEVELOPMENT_NEWS_KIND)))
         assert job.state == JobState.QUEUED and job.attempts == 1
         due_at = job.available_at
-    provider.quote = _EFFECT
+    provider.quote = changelog
+    provider.text = _NEWS_TEXT
     recovered = await run_batch(
         database_sessions,
         build_job_handlers(None, development_news_provider=provider),
