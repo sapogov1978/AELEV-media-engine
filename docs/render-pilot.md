@@ -637,3 +637,11 @@ Chrome показал таблицу подписчиков, блок «Сбор
 Render развернул коммит `df62b4d` в 09:37:53 по времени Белграда. Проверки доступности и готовности вернули HTTP `200`. Панель загрузила код карточки из этого коммита. После входа открылись списки постов, обзор черновика и архив. API вернул семь черновиков из внутренних источников и два из внешних. [Выкладка Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dcb70840916s73dvqd3g), [панель](https://aelev-media-engine.onrender.com/manage/posts)
 
 На PostgreSQL 18 прошли все 596 тестов. Также прошли CodeQL, Ruff, mypy, сборка Docker-образа и 12 тестов Cloudflare Worker.
+
+## Собственные посты 7 декабря 2026 года
+
+Перед слиянием PR №68 оператор применил миграцию `0051_author_approved_own_posts` в Neon PostgreSQL 18. Команда `alembic check` подтвердила схему. Роль приложения прочитала новое поле. Переход с `0050` на тестовой базе сохранил версию, заголовок и текст прежнего черновика. [PR №68](https://github.com/sapogov1978/AELEV-media-engine/pull/68)
+
+Render развернул `e50be69` в 10:54:45 по времени Белграда. Проверки доступности, готовности, Swagger и OpenAPI вернули HTTP `200`. Chrome открыл форму и список собственных постов после входа. API вернул один собственный черновик. Раздел внешних источников открыл список подключений. [Выкладка Render](https://dashboard.render.com/web/srv-dc7kon15efls739vanug/deploys/dep-dcb848k9v7es73cjtj3g), [панель](https://aelev-media-engine.onrender.com/manage/posts)
+
+На PostgreSQL 18 прошли 599 тестов. Также прошли CodeQL, Ruff, mypy, сборка Docker-образа и 12 тестов Cloudflare Worker.
