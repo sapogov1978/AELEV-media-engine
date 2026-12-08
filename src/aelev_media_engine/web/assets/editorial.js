@@ -91,8 +91,9 @@ function textForm(title, submit, profile, onSave, original = {}, extra = []) {
     ...extra,
     actions(submitButton(submit)),
   );
-  let last, requestKey;
-  bindForm(node, async (current) => {
+  let last, requestKey, saving = false;
+  bindForm(node, async (current, submitter) => {
+    if (saving) return;
     const data = {
       language: field(current, "language"), title: field(current, "title") || null,
       text: field(current, "text"),
@@ -102,7 +103,12 @@ function textForm(title, submit, profile, onSave, original = {}, extra = []) {
       requestKey = crypto.randomUUID();
       last = identity;
     }
-    await onSave(data, current, requestKey);
+    saving = true;
+    try {
+      await onSave(data, current, requestKey, submitter);
+    } finally {
+      saving = false;
+    }
   });
   if (title) return disclosure(title, node);
   node.classList.add("card");
@@ -549,6 +555,13 @@ function checkboxGroup(caption, values, selected, name, allLabel) {
 function publicationPanel(draft, review, preview, { photo, citationMode }, refresh, afterApproval, timeZone,
     canChange, requireSaved, sourceDetails, profile) {
   const area = card("Публикация");
+  const selections = new Map();
+  function addSelectionForm(node) {
+    selections.set(node, new URLSearchParams(new FormData(node)).toString());
+    area.append(node);
+  }
+  const selectionChanged = () => Array.from(selections).some(([node, initial]) =>
+    new URLSearchParams(new FormData(node)).toString() !== initial);
   const path = `/approvals/${encodeURIComponent(draft.id)}`;
   const draftPath = `/content/${encodeURIComponent(draft.id)}`;
   const allowed = draft.available_release_languages || draft.release_languages;
@@ -566,7 +579,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       await api(`${draftPath}/release-languages`, "PUT", { version: draft.version, languages: chosen });
       await refresh();
     });
-    area.append(node);
+    addSelectionForm(node);
   } else if (allowed.length === 1) {
     area.append(copy(`Язык публикации · ${languageName(allowed[0])}`));
   } else if (draft.material_language) {
@@ -604,7 +617,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
         })));
     }
     if (byAccount.size) controls.push(scope);
-    area.append(choiceForm(null, controls, "Сохранить выбор", async (node) => {
+    addSelectionForm(choiceForm(null, controls, "Сохранить выбор", async (node) => {
       requireSaved();
       const names = new FormData(node).getAll("platform");
       const selectedAccounts = new FormData(node).getAll("account");
@@ -691,11 +704,13 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     state.setAttribute("role", "status");
     const update = () => {
       const changed = !own && citationMode.value !== String(preview.include_fact_citations);
+      const unsavedSelection = selectionChanged();
       const photoMissing = preview.image && (!photo?.complete || !photo.naturalWidth);
-      queue.disabled = !ready || publishing || !queueAllowed || Boolean(changed || photoMissing);
+      queue.disabled = !ready || publishing || !queueAllowed || Boolean(changed || photoMissing || unsavedSelection);
       immediate.disabled = queue.disabled || Boolean(preview.blocker);
-      state.hidden = ready && !(changed || photoMissing);
-      if (!ready) {
+      state.hidden = ready && !(changed || photoMissing || unsavedSelection);
+      if (unsavedSelection) state.textContent = "Сохраните выбор площадок и языков перед выпуском.";
+      else if (!ready) {
         state.textContent = review.stage === "original" && draft.kind === "own"
           ? "Согласуйте исходный текст. После согласования начнутся переводы."
           : own ? "Дождитесь подготовки текстов и завершения начатой проверки фактов."
@@ -705,6 +720,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
         ? "Фото выпуска недоступно. Откройте предпросмотр снова."
         : "Загружаем фото выпуска.";
     };
+    for (const node of selections.keys()) node.addEventListener("change", update);
     citationMode.addEventListener("change", update);
     photo?.addEventListener("load", update);
     photo?.addEventListener("error", update);
@@ -950,38 +966,69 @@ export async function mountEditorial(initialPost) {
     clearInterval(timer);
     await endReview();
     if (current !== generation) return;
-    const drafts = await api(`/content?source_group=own&release_approved=false&limit=${PAGE + 1}&offset=${offset}`);
+    const canPublish = can("approve_publication");
+    const [drafts, channels] = await Promise.all([
+      api(`/content?source_group=own&release_approved=false&limit=${PAGE + 1}&offset=${offset}`),
+      canPublish ? api("/channels").catch(() => null) : [],
+    ]);
     if (current !== generation) return;
     const photo = fieldInput("image", "", { type: "file", accept: "image/png,image/jpeg" });
-    const editor = textForm(null, "Сохранить черновик", profile, async (data, _node, key) => {
+    const extra = [label("Изображение (PNG или JPEG, до 5 МиБ)", photo)];
+    if (canPublish) {
+      const available = (channels || []).filter((platform) => platform.enabled && platform.destinations.some(
+        (account) => account.enabled && account.url && profile.languages.includes(account.language),
+      ));
+      if (available.length) {
+        extra.push(checkboxGroup("Площадки публикации", available.map(({ name }) => [name, name]),
+          [], "platform", "Все площадки"));
+      } else {
+        extra.push(copy(channels ? "Нет включённых площадок с аккаунтом на рабочих языках редакции."
+          : "Не удалось загрузить площадки. Вы сможете выбрать их в сохранённом черновике."));
+      }
+    }
+    const editor = textForm(null, "Сохранить черновик", profile, async (data, node, key, submitter) => {
       const file = photo.files[0];
+      const platformNames = new FormData(node).getAll("platform");
+      const prepareRelease = submitter?.value === "prepare";
       if (file && file.size > 5 * 1024 * 1024) {
         throw new Error("Максимальный размер изображения — 5 МиБ.");
       }
       const draft = await api("/content", "POST", { ...data, author_approved: true }, { "Idempotency-Key": key });
-      let uploadError;
+      const path = `/content/${encodeURIComponent(draft.id)}`;
+      const problems = [];
+      if (platformNames.length) {
+        try {
+          await api(`/approvals/${encodeURIComponent(draft.id)}/destinations`, "PUT", {
+            expected_version: 0, platform_names: platformNames,
+          });
+        } catch (error) {
+          problems.push(`Проверьте выбор площадок. ${error.message}`);
+        }
+      }
       if (file) {
         const upload = new FormData();
         upload.append("image", file);
         try {
-          await api(`/content/${encodeURIComponent(draft.id)}/image?version=${draft.version}`, "PUT", upload);
+          await api(`${path}/image?version=${draft.version}`, "PUT", upload);
         } catch (error) {
-          uploadError = error.message;
+          problems.push(`Проверьте загрузку изображения. ${error.message}`);
         }
       }
       if (current !== generation) return;
-      if (uploadError) {
-        await open(draft.id);
-        showStatus(`Текст сохранён. Не удалось подтвердить загрузку изображения. ${uploadError}`, true);
+      if (problems.length || prepareRelease) {
+        await open(draft.id, true, () => compose(offset));
+        if (problems.length) showStatus(`Черновик сохранён. ${problems.join(" ")}`, true);
+        else showStatus("Проверьте предпросмотр и согласуйте оригинал.");
       } else {
         await compose();
         showStatus("Черновик сохранён.");
       }
-    }, {}, [label("Изображение (PNG или JPEG, до 5 МиБ)", photo)]);
-    if (can("approve_publication")) editor.append(actions(
-      element("button", "Опубликовать сейчас", { type: "button", className: "primary", disabled: true }),
-      element("button", "Опубликовать в очередь", { type: "button", disabled: true }),
-    ));
+    }, {}, extra);
+    if (canPublish) {
+      const prepare = submitButton("К согласованию и публикации");
+      prepare.value = "prepare";
+      editor.querySelector(".editorial-actions").append(prepare);
+    }
     const draftList = card("Черновики своих постов");
     const rows = drafts.slice(0, PAGE).map((draft) => {
       const row = element("div", undefined, { className: "editorial-actions" });
