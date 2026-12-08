@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Проверка установки · AELEV Media Engine</title>
+  <link rel="stylesheet" href="/setup/finish/assets/manage.css">
+  <script type="module" src="/setup/finish/assets/setup_finish.js"></script>
+</head>
+<body>
+  <main class="workspace setup-workspace">
+    <h1>Завершение установки</h1>
+    {% if finished %}
+    <p>Установка завершена. <a href="{{ configuration.deployment.public_url or '' }}/manage/login" target="_blank" rel="noopener noreferrer">Открыть веб-панель</a></p>
+    {% else %}
+    <p class="card" id="setup-launch-help" role="status" hidden>Чтобы продолжить установку, откройте install.html из папки проекта.</p>
+    <div class="card stack" id="setup-finish" hidden>
+      {% if configuration.deployment.kind == "render" and not hosting_configured %}
+      <section class="stack">
+        <h2>Запуск на Render</h2>
+        <p>Скопируйте параметры подключения к базе для импорта в Render.</p>
+        <button type="button" class="primary" data-copy-render>{% if browser_setup %}Скопировать подключение к базе{% else %}Скопировать две строки для Render{% endif %}</button>
+        <textarea data-values="render" readonly hidden aria-label="Параметры для импорта в Render" rows="3"></textarea>
+        <p id="render-copy-status" class="status" role="status" hidden></p>
+        <ol>
+          <li>Откройте свой Web Service в <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панели Render</a>.</li>
+          <li>Выберите <strong>Environment</strong> в меню сервиса. Если видите кнопку <strong>Edit</strong>, нажмите её.</li>
+          <li>Откройте меню рядом с <strong>Add variable</strong>. Выберите <strong>Import from .env</strong>.</li>
+          <li>Вставьте скопированный текст в окно <strong>Import from .env</strong>. Нажмите <strong>Add variables</strong>.</li>
+          <li>Нажмите <strong>Save and deploy</strong>.</li>
+        </ol>
+      </section>
+      {% endif %}
+      {% if configuration.worker.mode == "external" %}
+      <section class="stack">
+        <h2>Фоновые задачи</h2>
+        {% if configuration.worker.provider == "cloudflare" %}
+        <ol>
+          <li>Откройте <a href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener noreferrer">Workers &amp; Pages в Cloudflare</a>. Создайте Worker из шаблона Hello World.</li>
+          <li>Скопируйте скрипт кнопкой ниже. Вставьте его в Edit code и нажмите Deploy.</li>
+          <li>Откройте Settings → Variables and Secrets. Скопируйте значения ниже в одноимённые поля. Для адреса выберите Text, для ключа выберите Secret.</li>
+          <li>В Settings → Triggers → Cron Triggers добавьте <code>*/20 * * * *</code>.</li>
+        </ol>
+        <button type="button" data-copy-worker-code>Скопировать скрипт Worker</button>
+        <textarea data-values="worker-code" readonly hidden aria-label="Скрипт Worker" rows="6"></textarea>
+        <p id="worker-code-status" role="status" hidden></p>
+        {% else %}
+        <ol>
+          {% if configuration.worker.settings_url %}
+          <li><a href="{{ configuration.worker.settings_url }}" target="_blank" rel="noopener noreferrer">Откройте настройки своего планировщика</a>.</li>
+          {% else %}
+          <li>
+            <label>Ссылка на настройки планировщика
+              <input id="scheduler-settings-url" type="url" placeholder="https://…">
+            </label>
+            <a id="scheduler-settings-link" target="_blank" rel="noopener noreferrer" hidden>Открыть настройки планировщика</a>
+          </li>
+          {% endif %}
+          <li>Скопируйте значения ниже в переменные задания с такими же именами.</li>
+          <li><a href="/setup/finish/assets/worker.mjs" download>Скачайте готовый скрипт</a>. Добавьте в расписание команду <code>node worker.mjs</code>. Нужен Node.js 24.2 или новее.</li>
+        </ol>
+        {% endif %}
+        <button type="button" data-parameters="worker">Показать адрес и ключ</button>
+        <div class="stack" data-values="worker" hidden>
+          <label>Адрес для запуска задач <code>AELEV_MEDIA_TICK_URL</code>
+            <input readonly data-parameter-name="AELEV_MEDIA_TICK_URL">
+          </label>
+          <button type="button" data-copy-parameter="AELEV_MEDIA_TICK_URL">Копировать адрес</button>
+          <label>Ключ доступа <code>AELEV_MEDIA_TICK_SECRET</code>
+            <input type="password" readonly data-parameter-name="AELEV_MEDIA_TICK_SECRET">
+          </label>
+          <button type="button" data-copy-parameter="AELEV_MEDIA_TICK_SECRET">Копировать ключ</button>
+          <p id="worker-copy-status" role="status" hidden></p>
+        </div>
+      </section>
+      {% elif configuration.worker.mode == "process" %}
+      <section class="stack">
+        <h2>Фоновые задачи</h2>
+        <p>Выполните команду в терминале на сервере из каталога приложения. Мастер проверит выполнение задачи.</p>
+        <pre>python -m aelev_media_engine worker</pre>
+        <a id="worker-hosting-panel" target="_blank" rel="noopener noreferrer" hidden>Открыть панель хостинга</a>
+      </section>
+      {% elif configuration.deployment.kind == "self_hosted" %}
+      <p>Нажмите «Далее», чтобы проверить запуск приложения и обработку задачи.</p>
+      {% endif %}
+      {% if configuration.components.get("AELEV_MEDIA_EDITORIAL_BOT_TOKEN") %}
+      <section class="stack" id="finish-telegram" hidden>
+        <h2>Подключение Telegram</h2>
+        <a id="telegram-invitation" target="_blank" rel="noopener noreferrer" hidden>Открыть бота в Telegram</a>
+        <p id="telegram-status" role="status" hidden></p>
+        <button type="button" id="attach-telegram" hidden>Получить новое приглашение</button>
+      </section>
+      {% endif %}
+      <p id="finish-status" role="status" aria-live="polite" hidden></p>
+      <button type="button" class="primary" id="finish-installation">Далее</button>
+    </div>
+    {% endif %}
+  </main>
+</body>
+</html>

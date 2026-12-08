@@ -11,10 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, lock_current_lease, utc_now
+from aelev_media_engine.operations.backup_key import archive_key_from_installation_key
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.worker import Handler, InvalidJobPayload, LostLease, PreparedHandler
 
 BACKUP_JOB_KIND = "operations.backup"
-_REQUIRED_ENV = (
+_BACKUP_ENV = (
+    "AELEV_MEDIA_DATABASE_URL",
     "AELEV_MEDIA_BACKUP_DATABASE_URL",
     "AELEV_MEDIA_BACKUP_KEY_B64",
     "AELEV_MEDIA_BACKUP_S3_ENDPOINT",
@@ -22,9 +25,6 @@ _REQUIRED_ENV = (
     "AELEV_MEDIA_BACKUP_S3_BUCKET",
     "AELEV_MEDIA_BACKUP_S3_ACCESS_KEY",
     "AELEV_MEDIA_BACKUP_S3_SECRET_KEY",
-)
-_BACKUP_ENV = (
-    *_REQUIRED_ENV,
     "AELEV_MEDIA_BACKUP_SCHEMA",
     "AELEV_MEDIA_IMAGE_S3_ENDPOINT",
     "AELEV_MEDIA_IMAGE_S3_REGION",
@@ -36,6 +36,7 @@ _BACKUP_ENV = (
     "LANG",
     "LC_ALL",
     "SSL_CERT_FILE",
+    "AWS_CA_BUNDLE",
     "SSL_CERT_DIR",
 )
 
@@ -43,22 +44,16 @@ _BACKUP_ENV = (
 class BackupJobSettings(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    enabled: bool = False
     timeout_seconds: float = Field(default=20, ge=1, le=55)
 
     @classmethod
     def from_environment(cls) -> Self:
-        settings = cls.model_validate(
+        return cls.model_validate(
             {
-                "enabled": os.environ.get("AELEV_MEDIA_BACKUP_ENABLED") or "false",
-                "timeout_seconds": os.environ.get("AELEV_MEDIA_BACKUP_TIMEOUT_SECONDS") or 20,
+                "timeout_seconds": runtime_environment().get("AELEV_MEDIA_BACKUP_TIMEOUT_SECONDS")
+                or 20,
             }
         )
-        if settings.enabled:
-            missing = [key for key in _REQUIRED_ENV if not os.environ.get(key, "").strip()]
-            if missing:
-                raise ValueError("Заполните настройки резервного копирования " + ", ".join(missing))
-        return settings
 
 
 async def enqueue_daily_backup(session: AsyncSession, now: datetime) -> None:
@@ -74,7 +69,14 @@ async def _stop_backup(process: asyncio.subprocess.Process) -> None:
 
 
 async def _run_backup(day: date, timeout: float) -> None:
-    environment = {key: os.environ[key] for key in _BACKUP_ENV if key in os.environ}
+    runtime = runtime_environment()
+    environment = {key: runtime[key] for key in _BACKUP_ENV if runtime.get(key)}
+    if not environment.get("AELEV_MEDIA_BACKUP_KEY_B64") and runtime.get(
+        "AELEV_MEDIA_INSTALLATION_KEY"
+    ):
+        environment["AELEV_MEDIA_BACKUP_KEY_B64"] = archive_key_from_installation_key(
+            runtime["AELEV_MEDIA_INSTALLATION_KEY"].encode()
+        )
     with TemporaryDirectory(prefix="aelev-backup-job-") as directory:
         # Родитель удаляет временные файлы после остановки группы процессов.
         environment["TMPDIR"] = directory
@@ -111,9 +113,6 @@ async def _done(_session: AsyncSession, _lease: Lease) -> None:
 
 
 def build_backup_handler(settings: BackupJobSettings) -> PreparedHandler:
-    if not settings.enabled:
-        raise ValueError("Включите резервное копирование перед запуском задачи")
-
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         now = utc_now()
         if lease.payload != {"day": now.date().isoformat()}:

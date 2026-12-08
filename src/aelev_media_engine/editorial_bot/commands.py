@@ -1100,7 +1100,7 @@ class _Dialog:
         else:
             item = await get_editorial_source(self.session, target)
             if item.kind is not SourceKind.EXTERNAL:
-                return self.message("Откройте новости AELEV в медиаплане.")
+                return self.message("Откройте новости разработки в медиаплане.")
             label, url = item.source_name, item.url
             candidates = await list_editorial_sources(
                 self.session,

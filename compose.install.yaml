@@ -1,0 +1,21 @@
+name: aelevmediaengine
+
+services:
+  web:
+    build: .
+    network_mode: ${AELEV_MEDIA_INSTALL_NETWORK:-bridge}
+    environment:
+      - AELEV_MEDIA_INSTALLATION_KEY
+    ports:
+      - "127.0.0.1:${AELEV_MEDIA_HTTP_PORT:-8080}:8000"
+    volumes:
+      - installation:/var/lib/media-engine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+volumes:
+  installation:

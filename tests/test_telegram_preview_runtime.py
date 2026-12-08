@@ -72,6 +72,7 @@ async def test_telegram_source_preview_is_read_only_and_registration_saves_the_t
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on_access_loss(
     source_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],

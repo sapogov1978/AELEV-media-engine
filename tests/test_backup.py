@@ -1,3 +1,4 @@
+import base64
 import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ with pytest.MonkeyPatch.context() as tools_path:
         Attachment,
         BackupError,
         Manifest,
+        archive_path,
         backup_object,
         database_fingerprint,
         database_parameters,
@@ -218,10 +220,18 @@ def test_backup_create_rejects_stale_day_before_storage_access(
 
 
 @pytest.mark.parametrize("concurrent", [False, True], ids=["first-copy", "conditional-conflict"])
+@pytest.mark.parametrize("shared", [False, True], ids=["dedicated", "automatic"])
 def test_backup_copies_images_before_committing_archive(
-    storage: S3Client, monkeypatch: pytest.MonkeyPatch, concurrent: bool
+    storage: S3Client, monkeypatch: pytest.MonkeyPatch, concurrent: bool, shared: bool
 ) -> None:
     source = _image_source(endpoint="https://images.example.test", bucket="source-images")
+    if shared:
+        source = _image_source(endpoint=storage.meta.endpoint_url, bucket="test-copies")
+        monkeypatch.setenv("AELEV_MEDIA_IMAGE_S3_BUCKET", source.bucket)
+        monkeypatch.delenv("AELEV_MEDIA_BACKUP_S3_BUCKET", raising=False)
+        monkeypatch.delenv("AELEV_MEDIA_BACKUP_KEY_B64", raising=False)
+        monkeypatch.setenv("AELEV_MEDIA_INSTALLATION_KEY", base64.urlsafe_b64encode(_KEY).decode())
+        assert archive_path(_ATTACHMENT.key).startswith("backups/")
     monkeypatch.setattr(backup, "storage_settings", lambda _prefix: source)
     monkeypatch.setattr(backup, "storage_client", lambda _settings: storage)
 
@@ -231,7 +241,7 @@ def test_backup_copies_images_before_committing_archive(
 
     monkeypatch.setattr(backup, "create_snapshot", snapshot)
     request = {"Bucket": "test-copies", "Key": backup_object(_DAY)}
-    target = {"Bucket": "test-copies", "Key": _ATTACHMENT.key}
+    target = {"Bucket": "test-copies", "Key": archive_path(_ATTACHMENT.key)}
     image_put = {
         **target,
         "Body": _IMAGE,

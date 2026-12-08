@@ -47,6 +47,7 @@ async def test_upgrade_from_foundation_keeps_queued_work(postgres_schema: Settin
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_signed_scheduler_tick_processes_work_once(
     migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

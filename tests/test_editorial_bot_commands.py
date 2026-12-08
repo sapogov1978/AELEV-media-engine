@@ -220,6 +220,7 @@ async def prepared_forward_chat(
         )
 
 
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     prepared_forward_chat: tuple[
         EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime, str
@@ -287,6 +288,7 @@ async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     assert len((await chat.client.get("/api/v1/content")).json()) == 1
 
 
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_forward_warning_does_not_require_reason_without_fact_citations(
     prepared_forward_chat: tuple[
         EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime, str

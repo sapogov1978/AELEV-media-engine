@@ -10,7 +10,6 @@ import subprocess
 import sys
 from contextlib import closing
 from datetime import UTC, date, datetime
-from hashlib import sha256
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
@@ -22,18 +21,24 @@ from botocore.exceptions import BotoCoreError, ClientError
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from tools.backup_common import (
     Attachment,
     BackupError,
     Manifest,
+    archive_path,
     backup_key,
     backup_object,
+    copy_attachment,
     database_fingerprint,
     database_parameters,
     object_head,
     postgres_command,
+    read_attachment,
     seal,
+    shared_backup_storage,
     storage_client,
     storage_settings,
     unseal,
@@ -44,7 +49,6 @@ if TYPE_CHECKING:
     from mypy_boto3_s3.type_defs import HeadObjectOutputTypeDef
 
 _FORMAT = "aelev-pg18-v1"
-_MISSING_OBJECT = frozenset({"404", "NoSuchKey", "NotFound"})
 _CONDITIONAL_CONFLICT = frozenset(
     {"412", "PreconditionFailed", "409", "ConditionalRequestConflict"}
 )
@@ -140,26 +144,6 @@ def _store_address(endpoint: str, bucket: str) -> tuple[str, int, str]:
     return url.hostname.rstrip("."), url.port or 443, bucket
 
 
-def _read_attachment(
-    client: S3Client, bucket: str, attachment: Attachment, *, missing_ok: bool = False
-) -> tuple[bytes, str] | None:
-    try:
-        response = client.get_object(Bucket=bucket, Key=attachment.key)
-        with closing(response["Body"]) as body:
-            if response.get("ContentLength") != attachment.size:
-                raise BackupError("Размер вложения отличается от манифеста")
-            content = body.read(attachment.size + 1)
-    except ClientError as error:
-        if missing_ok and error.response.get("Error", {}).get("Code") in _MISSING_OBJECT:
-            return None
-        raise BackupError("Не удалось прочитать вложение из S3") from None
-    except (BotoCoreError, OSError):
-        raise BackupError("Не удалось прочитать вложение из S3") from None
-    if len(content) != attachment.size or sha256(content).hexdigest() != attachment.sha256:
-        raise BackupError("Контрольная сумма вложения отличается от манифеста")
-    return content, response.get("ContentType") or "application/octet-stream"
-
-
 def _copy_attachments(client: S3Client, bucket: str, attachments: list[Attachment]) -> None:
     if not attachments:
         return
@@ -167,32 +151,22 @@ def _copy_attachments(client: S3Client, bucket: str, attachments: list[Attachmen
         source = storage_settings("AELEV_MEDIA_IMAGE_S3")
     except ValidationError:
         raise BackupError("Для копирования вложений заполните AELEV_MEDIA_IMAGE_S3_*") from None
-    if _store_address(source.endpoint, source.bucket) == _store_address(
-        client.meta.endpoint_url, bucket
-    ):
+    if not shared_backup_storage() and _store_address(
+        source.endpoint, source.bucket
+    ) == _store_address(client.meta.endpoint_url, bucket):
         raise BackupError("Для копирования вложений выберите отдельный бакет")
 
     with closing(storage_client(source)) as source_client:
         for attachment in attachments:
-            if _read_attachment(client, bucket, attachment, missing_ok=True) is not None:
-                continue
-            original = _read_attachment(source_client, source.bucket, attachment)
-            assert original is not None
-            content, media_type = original
-            try:
-                client.put_object(
-                    Bucket=bucket,
-                    Key=attachment.key,
-                    Body=content,
-                    ContentLength=attachment.size,
-                    ContentType=media_type,
-                    CacheControl="private, no-store",
-                    IfNoneMatch="*",
-                )
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") not in _CONDITIONAL_CONFLICT:
-                    raise
-                _read_attachment(client, bucket, attachment)
+            copy_attachment(
+                attachment,
+                source_client,
+                source.bucket,
+                attachment.key,
+                client,
+                bucket,
+                archive_path(attachment.key),
+            )
 
 
 def _describe_existing_backup(
@@ -223,7 +197,7 @@ def _describe_existing_backup(
     ):
         raise BackupError("Манифест не совпадает с записью копии")
     for attachment in manifest.attachments:
-        _read_attachment(client, bucket, attachment)
+        read_attachment(client, bucket, attachment, key=archive_path(attachment.key))
     return result
 
 
@@ -305,6 +279,48 @@ def create_backup(
     return result
 
 
+def database_source() -> tuple[dict[str, str], str]:
+    direct = os.environ.get("AELEV_MEDIA_BACKUP_DATABASE_URL")
+    schema = os.environ.get("AELEV_MEDIA_BACKUP_SCHEMA")
+    address = direct or os.environ.get("AELEV_MEDIA_DATABASE_URL")
+    if not address:
+        raise BackupError("Отсутствует подключение к базе приложения.")
+    if direct and "://" not in direct:
+        parameters = database_parameters(direct)
+        schema = schema or "aelev_media"
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,62}", schema):
+            raise BackupError("Проверьте имя схемы копии.")
+        return parameters, schema
+    try:
+        url = make_url(address)
+    except (ArgumentError, ValueError):
+        raise BackupError("Проверьте адрес базы для копирования.") from None
+    if url.drivername not in {"postgresql", "postgres", "postgresql+psycopg"}:
+        raise BackupError("Для копирования нужна база PostgreSQL.")
+    if not direct and url.host and url.host.endswith(".neon.tech"):
+        endpoint, domain = url.host.split(".", 1)
+        url = url.set(host=endpoint.removesuffix("-pooler") + "." + domain)
+    options = url.query.get("options", "")
+    if not isinstance(options, str) or (
+        options
+        and not re.fullmatch(r"-csearch_path=[A-Za-z_][A-Za-z_0-9]*(?:,pg_catalog)?", options)
+    ):
+        raise BackupError("Проверьте схему в строке подключения PostgreSQL.")
+    url = url.set(drivername="postgresql").difference_update_query(["options"])
+    parameters = database_parameters(url.render_as_string(hide_password=False))
+    if not schema and direct and not options:
+        schema = "aelev_media"
+    if not schema:
+        with psycopg.connect(
+            make_conninfo(**parameters, connect_timeout=10, options=options)
+        ) as connection:
+            row = connection.execute("SELECT current_schema()").fetchone()
+            schema = row[0] if row else None
+    if not schema or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,62}", schema):
+        raise BackupError("Проверьте имя схемы копии.")
+    return parameters, schema
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.backup")
     actions = parser.add_subparsers(dest="action", required=True)
@@ -327,15 +343,11 @@ def main() -> int:
                     return 1
                 result = describe_object(head, day)
             else:
-                schema = os.environ.get("AELEV_MEDIA_BACKUP_SCHEMA", "aelev_media")
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,62}", schema):
-                    raise BackupError("Проверьте имя схемы копии")
+                parameters, schema = database_source()
                 result = create_backup(
                     client,
                     settings.bucket,
-                    parameters=database_parameters(
-                        os.environ.get("AELEV_MEDIA_BACKUP_DATABASE_URL", "")
-                    ),
+                    parameters=parameters,
                     schema=schema,
                     key=backup_key(),
                     day=day,

@@ -37,6 +37,7 @@ pytestmark = pytest.mark.postgres
 
 
 @pytest.mark.parametrize("original", ["text", "photo", "wrong-post"])
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_external_telegram_release_sends_one_post_with_its_approved_original(
     monkeypatch: pytest.MonkeyPatch,
     migrated_schema: Settings,

@@ -17,7 +17,7 @@ const blockers = {
   review_pending: "Ждёт согласования текстов", source_not_current: "Источник изменился",
   source_unavailable: "Источник недоступен", unavailable_platforms: "Площадка недоступна",
 };
-const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость AELEV" };
+const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость разработки" };
 const timing = { started: "Выпуск начался", scheduled: "В расписании", forecast: "Прогноз" };
 
 export function timeText(value, timeZone) {

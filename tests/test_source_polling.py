@@ -59,6 +59,7 @@ async def _register(
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_signed_ticks_schedule_due_sources_and_resume_after_restart(
     source_client: AsyncClient,
     migrated_schema: Settings,

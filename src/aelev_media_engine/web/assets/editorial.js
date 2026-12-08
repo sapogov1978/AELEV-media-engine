@@ -1,7 +1,7 @@
 import { action, api, bindForm, button, can, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
 import { editorialInstant, timeText } from "./distribution.js";
 
-const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость AELEV" };
+const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость разработки" };
 const reviewStates = {
   missing: "Текст готовится", stale: "Требуется новый перевод", pending: "Проверяем факты",
   optional: "Проверка по запросу", passed: "Факты проверены", warning: "Есть замечания",

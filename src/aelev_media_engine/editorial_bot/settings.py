@@ -1,8 +1,9 @@
-import os
 import re
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
+
+from aelev_media_engine.runtime_environment import runtime_environment
 
 _BOT_USERNAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{4,31}")
 _WEBHOOK_SECRET = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -59,11 +60,11 @@ class EditorialBotSettings(BaseModel):
 
     @classmethod
     def from_environment(cls) -> "EditorialBotSettings":
-        secret = os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET")
+        secret = runtime_environment().get("AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET")
         return cls(
-            bot_username=os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_USERNAME") or None,
+            bot_username=runtime_environment().get("AELEV_MEDIA_EDITORIAL_BOT_USERNAME") or None,
             webhook_secret=SecretStr(secret) if secret else None,
-            public_origin=os.environ.get("AELEV_MEDIA_PUBLIC_URL")
-            or os.environ.get("RENDER_EXTERNAL_URL")
+            public_origin=runtime_environment().get("AELEV_MEDIA_PUBLIC_URL")
+            or runtime_environment().get("RENDER_EXTERNAL_URL")
             or None,
         )

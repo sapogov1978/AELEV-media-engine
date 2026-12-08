@@ -218,3 +218,37 @@ button.danger { color: #96343b; }
 .fact-finding { border: 1px solid var(--line); border-radius: .45rem; overflow-wrap: anywhere; padding: .65rem .8rem; }
 .fact-finding > .stack { gap: .5rem; margin-top: .7rem; }
 .fact-finding ul { margin: 0; padding-inline-start: 1.25rem; }
+
+.setup-workspace {
+  max-width: 54rem;
+  margin-inline: auto;
+}
+
+.setup-form fieldset {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.setup-form legend {
+  font-weight: 650;
+  margin-bottom: 0.75rem;
+}
+
+.setup-form fieldset + fieldset:not([hidden]) {
+  border-top: 1px solid currentColor;
+  padding-top: 0.7rem;
+}
+
+.setup-form [hidden] {
+  display: none;
+}
+
+.setup-form .fields > p {
+  grid-column: 1 / -1;
+}
+
+#model-list-status:empty {
+  display: none;
+}

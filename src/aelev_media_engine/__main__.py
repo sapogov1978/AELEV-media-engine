@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import timedelta
 from getpass import GetPassWarning
 from math import isfinite
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -22,8 +23,17 @@ from aelev_media_engine.jobs import enqueue, utc_now
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
+from aelev_media_engine.runtime_environment import runtime_overrides
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.security.access import Action, AuthorizationError
+from aelev_media_engine.setup_config import configured_store
+from aelev_media_engine.setup_db import _migrate
+from aelev_media_engine.setup_state import (
+    DatabaseSetupStore,
+    SettingsStore,
+    database_store_from_environment,
+)
+from aelev_media_engine.setup_web import openai_settings
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_sync import (
     canonical_external_source_address,
@@ -46,12 +56,19 @@ from aelev_media_engine.worker import run_batch
 
 
 async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSession]) -> None:
-    storage_settings = ImageStorageSettings.from_environment()
+    installation = args.installation
+    storage_settings = (
+        installation.storage if installation else ImageStorageSettings.from_environment()
+    )
     storage = S3ImageStorage(storage_settings) if storage_settings is not None else None
     try:
         publication = configure_publication_runtime(
             sessions,
-            build_configured_job_handlers(sessions, image_storage=storage),
+            build_configured_job_handlers(
+                sessions,
+                image_storage=storage,
+                openai_settings=openai_settings(installation.model) if installation else None,
+            ),
             image_storage=storage,
         )
         schedule_due = schedule_for(
@@ -74,7 +91,9 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
                 print(json.dumps(asdict(result)), flush=True)
             if args.once:
                 return
-            await asyncio.sleep(1)
+            await asyncio.sleep(installation.worker.interval if installation else 1)
+            if installation and await args.store.read() != installation:
+                return
     finally:
         if storage is not None:
             storage.close()
@@ -135,17 +154,57 @@ async def _enqueue_probe(
 
 
 async def _run(args: argparse.Namespace) -> None:
-    engine = create_engine(Settings.from_environment())
+    cloud_store = database_store_from_environment()
+    local_store = configured_store() if cloud_store is None else None
+    if local_store is not None and local_store.handoff.exists():
+        handoff = local_store.load()
+        if handoff is not None:
+            cloud_store = DatabaseSetupStore(
+                handoff.database_settings(), local_store.key.read_bytes()
+            )
     try:
-        handler: CommandHandler = args.handler
-        await handler(args, create_sessions(engine))
+        await _run_configured(args, cloud_store or local_store)
     finally:
-        await engine.dispose()
+        if cloud_store is not None:
+            await cloud_store.close()
+
+
+async def _run_configured(args: argparse.Namespace, store: SettingsStore | None) -> None:
+    args.store = store
+    while True:
+        args.installation = await store.read() if store else None
+        config = args.installation
+        if config and store:
+            active = config.database_settings()
+            environment = store.credential_environment() | config.runtime_values()
+        else:
+            active = Settings.from_environment()
+            environment = {}
+        if args.command == "migrate":
+            await asyncio.to_thread(_migrate, active.database_url, Path.cwd())
+            return
+        if (
+            config
+            and args.command == "worker"
+            and not args.once
+            and config.worker.mode != "process"
+        ):
+            return
+        engine = create_engine(active)
+        try:
+            handler: CommandHandler = args.handler
+            with runtime_overrides(environment):
+                await handler(args, create_sessions(engine))
+        finally:
+            await engine.dispose()
+        if not config or args.command != "worker" or args.once:
+            return
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m aelev_media_engine")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("migrate", help="Обновить схему базы установки")
     worker = commands.add_parser("worker", help="Обработать задачи")
     worker.add_argument("--once", action="store_true", help="Обработать одну порцию")
     worker.add_argument("--max-jobs", type=int, default=20)

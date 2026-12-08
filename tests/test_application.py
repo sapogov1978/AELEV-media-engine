@@ -238,6 +238,7 @@ async def test_ready_after_migration(postgres_schema: Settings) -> None:
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 def test_cli_probe_and_repeat_migration(migrated_schema: Settings) -> None:
     probe_command = ("aelev_media_engine", "enqueue-probe", "--key", "probe")
     original = json.loads(run_cli(migrated_schema, *probe_command))

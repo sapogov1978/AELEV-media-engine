@@ -3,13 +3,14 @@ import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
+from datetime import datetime
 from uuid import UUID, uuid4
 
 import pytest
 from httpx import AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import create_engine as create_sync_engine
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -17,7 +18,9 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.editorial import material_probe
 from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, enqueue_daily_backup
 from aelev_media_engine.security.access import Principal, principal_for_actor
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
@@ -144,6 +147,27 @@ async def database_sessions(
         yield create_sessions(engine)
     finally:
         await engine.dispose()
+
+
+async def finish_daily_backup(settings: Settings, day: datetime | None = None) -> None:
+    """Подготовить редакцию, которая уже сделала резервную копию за сегодня."""
+    engine = create_engine(settings)
+    now = day or utc_now()
+    try:
+        async with create_sessions(engine).begin() as session:
+            await enqueue_daily_backup(session, now)
+            await session.execute(
+                update(Job)
+                .where(Job.kind == BACKUP_JOB_KIND, Job.idempotency_key == now.date().isoformat())
+                .values(state=JobState.SUCCEEDED, attempts=1)
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+async def daily_backup_done(migrated_schema: Settings) -> None:
+    await finish_daily_backup(migrated_schema)
 
 
 async def editor_principal(

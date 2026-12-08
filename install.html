@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file:; connect-src https:; frame-src https:; form-action 'none'; base-uri 'none'">
+  <title>Установка AELEV Media Engine</title>
+  <link rel="stylesheet" href="src/aelev_media_engine/web/assets/manage.css">
+  <link rel="stylesheet" href="installer/browser.css">
+  <script src="installer/browser.js" defer></script>
+</head>
+<body>
+  <main class="workspace setup-workspace" id="starting">
+    <h1>Установка AELEV Media Engine</h1>
+    <p>Шаг 1 из 8</p>
+    <form class="card stack setup-form" id="hosting">
+      <h2>Развёртывание</h2>
+      <fieldset class="stack">
+        <legend>Где будет работать приложение</legend>
+        <label class="check"><input type="radio" name="hosting" value="render" checked> Render</label>
+        <label class="check"><input type="radio" name="hosting" value="self_hosted"> Свой сервер</label>
+      </fieldset>
+      <ol data-render>
+        <li>Откройте <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панель Render</a>. Выберите New → Web Service → Public Git Repository.</li>
+        <li>Укажите исходный репозиторий. В поле Runtime выберите Docker, затем выберите тариф Free. Render сам соберёт и запустит приложение.</li>
+        <li>Скопируйте параметры запуска ниже. В разделе Environment выберите Import from .env и вставьте их. Нажмите Save and deploy.</li>
+        <li>Введите публичный HTTPS-адрес сервиса и нажмите «Далее».</li>
+      </ol>
+      <div class="stack" data-own hidden>
+        <p>Откройте панель своего хостинга. Разместите приложение на сервере и добавьте параметры запуска в его окружение.</p>
+        <label>Ссылка на панель своего хостинга
+          <input name="portal" type="url" placeholder="https://hosting.example.org">
+        </label>
+        <a id="hosting-portal" target="_blank" rel="noopener noreferrer" hidden>Открыть панель своего хостинга</a>
+      </div>
+      <button type="button" id="copy-startup">Скопировать параметры запуска</button>
+      <textarea id="startup-parameters" aria-label="Параметры запуска" rows="2" readonly hidden></textarea>
+      <label>Публичный HTTPS-адрес приложения
+        <input type="url" name="origin" required placeholder="https://news.example.org">
+      </label>
+      <p class="status" id="hosting-status" role="status" hidden></p>
+      <button type="submit" class="primary">Далее</button>
+    </form>
+  </main>
+  <div id="working" hidden>
+    <div class="workspace setup-workspace"><button type="button" id="hosting-back">Вернуться к размещению</button></div>
+    <iframe id="wizard" title="Мастер установки" allow="clipboard-write"
+      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+      referrerpolicy="no-referrer"></iframe>
+  </div>
+  <main class="workspace setup-workspace" id="done" hidden>
+    <h1>Установка завершена</h1>
+    <a id="open-panel" target="_blank" rel="noopener noreferrer">Открыть веб-панель</a>
+  </main>
+  <noscript><p>Включите JavaScript в браузере, чтобы открыть мастер установки.</p></noscript>
+</body>
+</html>

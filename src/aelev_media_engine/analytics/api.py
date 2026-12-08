@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
@@ -9,6 +10,8 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.ai.budget import monthly_ai_usage
+from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.analytics.attribution import snapshot_metrics
 from aelev_media_engine.analytics.contracts import Metric, Reading
 from aelev_media_engine.analytics.models import AnalyticsPublication, MetricSnapshot
@@ -118,8 +121,18 @@ async def read_snapshots(
     return items
 
 
-def build_analytics_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
+class AiSpendingReport(BaseModel):
+    enabled: bool
+    monthly_budget_usd: Decimal
+    estimated_spending_usd: Decimal
+    unpriced_calls: int
+
+
+def build_analytics_router(
+    sessions: async_sessionmaker[AsyncSession], *, ai: OpenAISettings | None = None
+) -> APIRouter:
     router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
+    ai_settings = ai if ai is not None else OpenAISettings.from_environment()
 
     @asynccontextmanager
     async def viewer(
@@ -170,5 +183,16 @@ def build_analytics_router(sessions: async_sessionmaker[AsyncSession]) -> APIRou
                 )
             except OverflowError:
                 raise HTTPException(422, "Укажите дату внутри поддерживаемого периода") from None
+
+    @router.get("/ai-spending", summary="Посмотреть расходы на ИИ за текущий месяц")
+    async def ai_spending(request: Request, bearer: BearerCredentials) -> AiSpendingReport:
+        async with viewer(request, bearer) as (session, _):
+            usage = await monthly_ai_usage(session, utc_now())
+        return AiSpendingReport(
+            enabled=bool(ai_settings.api_key or ai_settings.api_base),
+            monthly_budget_usd=ai_settings.monthly_budget_usd,
+            estimated_spending_usd=Decimal(usage.spent_microusd) / 1_000_000,
+            unpriced_calls=usage.unpriced_calls,
+        )
 
     return router

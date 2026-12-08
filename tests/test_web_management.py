@@ -348,7 +348,7 @@ async def test_panel_menu_and_post_approval_follow_roles(
             ["overview"],
             [*common, "platforms", "distribution"],
             ["reports", "adapter-requests", "languages"],
-            ["users"],
+            ["users", "settings"],
             ["profile"],
         ],
         "editor": [
@@ -375,11 +375,17 @@ async def test_panel_menu_and_post_approval_follow_roles(
             "adapter-requests",
             "languages",
             "users",
+            "settings",
         ):
             response = await client.get(f"/manage/{section}")
             assert response.status_code == (200 if section in visible else 403)
         assert (await client.get("/api/v1/sources/internal")).status_code == 200
         assert (await client.get("/api/v1/sources/external")).status_code == 200
+        installed = await client.get("/api/v1/settings/installation")
+        if role == "administrator":
+            assert installed.status_code == 200 and not installed.json()["editable"]
+        else:
+            assert installed.status_code == 403
         for path in ("/channels", "/channels/adapter-requests", "/content/media-plan"):
             response = await client.get(f"/api/v1{path}")
             assert response.status_code == (403 if role == "operator" else 200)

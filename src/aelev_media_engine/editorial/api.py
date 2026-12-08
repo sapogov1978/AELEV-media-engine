@@ -169,7 +169,7 @@ class ExternalInput(TextInput, MaterialInput):
 class FromSourceInput(TextInput, MaterialInput):
     source_revision_id: UUID
     reader_impact: ReaderImpact | None = Field(
-        default=None, description="Что стало возможным и почему это важно для разработки AELEV."
+        default=None, description="Что стало возможным и почему это важно для разработки."
     )
     attribution: Literal["link"] = Field(default="link", description="Ссылка на оригинал.")
 
@@ -335,7 +335,7 @@ def build_editorial_router(
         search: Annotated[str | None, Query(max_length=120)] = None,
         source_group: Annotated[
             Literal["internal", "external", "own"] | None,
-            Query(description="Новости AELEV, внешние материалы или собственные посты."),
+            Query(description="Новости разработки, внешние материалы или собственные посты."),
         ] = None,
         release_approved: Annotated[
             bool | None, Query(description="Есть согласование выпуска для текущей версии поста.")
@@ -589,9 +589,7 @@ def build_editorial_router(
             item = await get_editorial_source(session, data.source_revision_id)
             development = item.kind is SourceKind.DEVELOPMENT
             if development and data.reader_impact is None:
-                raise HTTPException(
-                    422, "Опишите, что изменилось для пользователя или команды AELEV"
-                )
+                raise HTTPException(422, "Опишите, что изменилось для пользователя или команды")
             if not development and data.reader_impact is not None:
                 raise HTTPException(422, "Для внешнего материала напишите комментарий в text")
             draft = await create_draft(

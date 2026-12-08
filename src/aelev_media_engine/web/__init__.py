@@ -10,6 +10,7 @@ from aelev_media_engine.security.access import Action, permits
 from aelev_media_engine.security.api import require_api_session
 from aelev_media_engine.security.models import ROLE_LABELS
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
+from aelev_media_engine.setup_components import GROUPS
 
 _DIRECTORY = Path(__file__).parent
 _ASSET_DIRECTORY = _DIRECTORY / "assets"
@@ -38,7 +39,10 @@ _MENU = (
         ("adapter-requests", "Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
         ("languages", "Языки редакции", Action.MANAGE_LANGUAGES),
     ),
-    (("users", "Пользователи", Action.MANAGE_ACTORS),),
+    (
+        ("users", "Пользователи", Action.MANAGE_ACTORS),
+        ("settings", "Настройки", Action.MANAGE_SETTINGS),
+    ),
     (("profile", "Личный кабинет", None),),
 )
 _SECTION_PATHS = {name: f"/manage/{name}" for group in _MENU for name, _, _ in group}
@@ -59,6 +63,9 @@ _ASSETS = {
     "reports.js": (_ASSET_DIRECTORY / "reports.js", "text/javascript"),
     "overview.js": (_ASSET_DIRECTORY / "overview.js", "text/javascript"),
     "languages.js": (_ASSET_DIRECTORY / "languages.js", "text/javascript"),
+    "setup.js": (_ASSET_DIRECTORY / "setup.js", "text/javascript"),
+    "setup_access.js": (_ASSET_DIRECTORY / "setup_access.js", "text/javascript"),
+    "setup_links.js": (_ASSET_DIRECTORY / "setup_links.js", "text/javascript"),
     "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
 
@@ -139,6 +146,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 "permissions": permissions,
                 "login": principal.login,
                 "roles": _ROLES,
+                "component_groups": GROUPS,
                 "login_url": _login_url(section),
                 "csrf_cookie": CSRF_COOKIE,
                 "csrf_header": CSRF_HEADER,

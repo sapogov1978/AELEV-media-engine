@@ -12,7 +12,6 @@ from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
 from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial_bot.forward_preparation import ForwardCommentRequest
-from aelev_media_engine.worker import RetryJob
 
 _MODEL = "gpt-4.1-mini"
 _SOURCE = "The authors compare 3 data feeds for the same market event."
@@ -103,14 +102,11 @@ def controlled_comments(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, objec
     return responses
 
 
-def _provider(
-    sessions: async_sessionmaker[AsyncSession], *, limit: int | None = None
-) -> OpenAIEditorialProvider:
-    task_limits = {"forward_comment": limit} if limit is not None else {}
+def _provider(sessions: async_sessionmaker[AsyncSession]) -> OpenAIEditorialProvider:
     return OpenAIEditorialProvider(
         OpenAISettings(forward_comment_model=_MODEL),
         OpenAIResponses(SecretStr("controlled-test-key")),
-        AiBudget(sessions, monthly_limit_microusd=1_000_000, task_limits_microusd=task_limits),
+        AiBudget(sessions),
     )
 
 
@@ -179,7 +175,7 @@ async def test_forward_comment_uses_the_article_for_measures_and_telegram_for_co
 
 
 @pytest.mark.postgres
-async def test_forward_comment_denies_closed_admission_and_respects_the_task_budget(
+async def test_forward_comment_denies_closed_admission_before_request(
     database_sessions: async_sessionmaker[AsyncSession],
     controlled_comments: list[dict[str, object]],
 ) -> None:
@@ -187,8 +183,7 @@ async def test_forward_comment_denies_closed_admission_and_respects_the_task_bud
         return False
 
     assert await _provider(database_sessions).propose_forward_comment(_request(), closed) is None
-    with pytest.raises(RetryJob):
-        await _provider(database_sessions, limit=0).propose_forward_comment(_request(), _allow)
+    assert controlled_comments == []
 
     async with database_sessions() as session:
         [usage] = list(await session.scalars(select(AiUsage)))

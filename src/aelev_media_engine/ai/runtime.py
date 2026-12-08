@@ -3,9 +3,10 @@ from collections.abc import Mapping
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.ai.budget import AiBudget
+from aelev_media_engine.ai.compatible import ChatCompletions
 from aelev_media_engine.ai.editorial import OpenAIEditorialProvider
 from aelev_media_engine.ai.responses import OpenAIResponses
-from aelev_media_engine.ai.settings import OpenAISettings, microusd
+from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.external_ranking import (
     RANKING_KIND,
@@ -34,33 +35,25 @@ from aelev_media_engine.operations.backup_job import (
 from aelev_media_engine.worker import JobHandler
 
 
-def create_openai_provider(
-    sessions: async_sessionmaker[AsyncSession],
-) -> OpenAIEditorialProvider | None:
-    settings = OpenAISettings.from_environment()
+def model_client(settings: OpenAISettings) -> OpenAIResponses | None:
+    if settings.api_base:
+        return ChatCompletions(
+            settings.api_base, settings.api_key, response_format=settings.chat_format
+        )
     if settings.api_key is None or not settings.api_key.get_secret_value().strip():
         return None
-    for model in {
-        settings.translation_model,
-        settings.fact_check_model,
-        settings.evidence_model,
-        settings.development_news_model,
-        settings.selection_model,
-        settings.forward_comment_model,
-    }:
-        settings.price(model)
-    limits: dict[str, int] = {
-        task: microusd(amount) for task, amount in settings.task_limits_usd.items()
-    }
-    return OpenAIEditorialProvider(
-        settings,
-        OpenAIResponses(settings.api_key),
-        AiBudget(
-            sessions,
-            monthly_limit_microusd=microusd(settings.monthly_budget_usd),
-            task_limits_microusd=limits,
-        ),
-    )
+    return OpenAIResponses(settings.api_key)
+
+
+def create_openai_provider(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: OpenAISettings | None = None,
+) -> OpenAIEditorialProvider | None:
+    settings = settings or OpenAISettings.from_environment()
+    responses = model_client(settings)
+    if responses is None:
+        return None
+    return OpenAIEditorialProvider(settings, responses, AiBudget(sessions))
 
 
 def build_configured_job_handlers(
@@ -72,9 +65,10 @@ def build_configured_job_handlers(
     forward_comment_provider: ForwardCommentProvider | None = None,
     external_ranking_provider: ExternalRankingProvider | None = None,
     image_storage: ImageStorage | None = None,
+    openai_settings: OpenAISettings | None = None,
 ) -> Mapping[str, JobHandler]:
     configured = (
-        create_openai_provider(sessions)
+        create_openai_provider(sessions, openai_settings)
         if translation_provider is None
         or fact_check_provider is None
         or development_news_provider is None
@@ -107,7 +101,5 @@ def build_configured_job_handlers(
     digest = DigestSettings.from_environment()
     if digest.token is not None:
         handlers[DIGEST_KIND] = build_digest_handler(digest)
-    backup = BackupJobSettings.from_environment()
-    if backup.enabled:
-        handlers[BACKUP_JOB_KIND] = build_backup_handler(backup)
+    handlers[BACKUP_JOB_KIND] = build_backup_handler(BackupJobSettings.from_environment())
     return handlers

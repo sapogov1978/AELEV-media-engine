@@ -21,7 +21,7 @@ from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import enqueue, utc_now
 
-pytestmark = pytest.mark.postgres
+pytestmark = [pytest.mark.postgres, pytest.mark.usefixtures("daily_backup_done")]
 type Sessions = async_sessionmaker[AsyncSession]
 _CONTENT = "/api/v1/content"
 _TEXTS = {Language.EN: "Market research.", Language.SR_LATN: "Istraživanje tržišta."}

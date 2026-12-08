@@ -3,7 +3,11 @@ import asyncio
 from alembic import context
 from sqlalchemy.engine import Connection
 
-from aelev_media_engine import inbound_models, job_models  # noqa: F401
+from aelev_media_engine import (  # noqa: F401
+    inbound_models,
+    job_models,
+    setup_db,  # noqa: F401
+)
 from aelev_media_engine.ai import budget as ai_budget  # noqa: F401
 from aelev_media_engine.analytics import models as analytics_models  # noqa: F401
 from aelev_media_engine.config import Settings
@@ -35,7 +39,9 @@ def _run_migrations(connection: Connection) -> None:
 
 
 async def _run_online() -> None:
-    engine = create_engine(Settings.from_environment())
+    database_url = context.config.attributes.get("installation_database_url")
+    settings = Settings(database_url=database_url) if database_url else Settings.from_environment()
+    engine = create_engine(settings)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(_run_migrations)

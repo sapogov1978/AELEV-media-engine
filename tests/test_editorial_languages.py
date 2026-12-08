@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from uuid import uuid4
 
 import pytest
-from conftest import run_cli
+from conftest import finish_daily_backup, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from test_editorial_translation import TranslationFixture, _approve_original, _process
@@ -47,6 +47,7 @@ async def fresh_editorial_client(
 ) -> AsyncIterator[AsyncClient]:
     run_cli(postgres_schema, "alembic", "upgrade", "head")
     run_cli(postgres_schema, "alembic", "check")
+    await finish_daily_backup(postgres_schema)
     app = create_app(
         postgres_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),

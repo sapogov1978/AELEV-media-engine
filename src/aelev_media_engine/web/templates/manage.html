@@ -36,6 +36,12 @@
     </div>
     {% elif page == "languages" %}
     <div class="card stack" id="language-settings">Загружаем языки…</div>
+    {% elif page == "settings" %}
+    <form class="card stack setup-form" id="installation-form" hidden>
+      {% include "setup_fields.html" %}
+      <button class="primary" type="submit">Проверить и сохранить</button>
+    </form>
+    <script type="module" src="/manage/assets/setup.js"></script>
     {% elif page == "users" %}
     <details class="card">
       <summary>Добавить пользователя</summary>
@@ -121,7 +127,7 @@
     {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
-    {% if page not in ("overview", "reports", "adapter-requests", "languages") %}
+    {% if page not in ("overview", "reports", "adapter-requests", "languages", "settings") %}
     <div id="records" class="records"></div>
     {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>

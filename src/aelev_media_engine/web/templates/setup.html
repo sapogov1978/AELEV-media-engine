@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Установка · AELEV Media Engine</title>
+  <link rel="stylesheet" href="/setup/assets/manage.css">
+  <script type="module" src="/setup/assets/setup.js"></script>
+</head>
+<body>
+  <main class="workspace setup-workspace">
+    <h1>Установка AELEV Media Engine</h1>
+    <p id="setup-progress" aria-live="polite"></p>
+    <p class="status" id="status" role="status" hidden></p>
+    <p class="card" id="setup-launch-help" role="status" hidden>Откройте install.html из папки проекта.</p>
+    <form id="setup-form" class="card stack setup-form" method="post" hidden>
+      {% include "setup_fields.html" %}
+      <fieldset class="stack" data-step="owner">
+        <legend>Первый администратор</legend>
+        <label>Логин <input name="login" minlength="3" maxlength="64" required autocomplete="username"></label>
+        <label>Пароль <input name="password" type="password" minlength="12" maxlength="256" required autocomplete="new-password"></label>
+      </fieldset>
+      <div class="actions">
+        <button type="button" data-back>Назад</button>
+        <button type="submit" class="primary" data-next>Далее</button>
+        <button type="submit" data-skip-mail formnovalidate hidden>Пропустить</button>
+      </div>
+    </form>
+    <noscript><p>Для установки включите JavaScript.</p></noscript>
+  </main>
+</body>
+</html>

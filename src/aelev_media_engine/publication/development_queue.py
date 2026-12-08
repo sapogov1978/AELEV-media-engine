@@ -28,7 +28,7 @@ from aelev_media_engine.sources.service import (
     lock_development_selection,
 )
 
-DEFAULT_DEVELOPMENT_TAG = "AELEV-development"
+DEFAULT_DEVELOPMENT_TAG = "Development"
 
 
 @dataclass(frozen=True, slots=True)

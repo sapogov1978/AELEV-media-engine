@@ -21,7 +21,8 @@
 | [Архитектурные решения](docs/adr/README.md) | Действующие решения и их история |
 | [Разработка](docs/development.md) | Рабочая копия, локальный запуск, Git, Graphify и RMS |
 | [Инструкции для агентов](AGENTS.md) | Границы работы, правила согласования и оформления |
-| [Развёртывание](docs/render-pilot.md) | Neon, Render и Cloudflare Worker |
+| [Установка](docs/installation.md) | Мастер первого запуска и настройка через веб-панель |
+| [Развёртывание через окружение](docs/render-pilot.md) | Профиль Neon, Render Free и Cloudflare Worker |
 | [Эксплуатация](docs/operations.md) | Наблюдение, резервное копирование и восстановление |
 | [Квалификация интеграций](docs/integration-qualification.md) | Контракты поставщиков и результаты контрольных вызовов |
 
