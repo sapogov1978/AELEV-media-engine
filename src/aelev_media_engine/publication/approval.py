@@ -19,6 +19,7 @@ from aelev_media_engine.editorial.review import (
     ReviewSnapshot,
     decide_review,
     get_review,
+    set_release_languages,
 )
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.editorial.service import (
@@ -42,10 +43,16 @@ from aelev_media_engine.publication.models import (
     DevelopmentRelease,
     ExternalPublicationPlan,
     ExternalRelease,
+    OwnReleaseRequest,
     Platform,
     PublicationApproval,
     PublicationSchedule,
     PublicationSelection,
+)
+from aelev_media_engine.publication.own_release import (
+    original_accepted,
+    release_signature,
+    request_release,
 )
 from aelev_media_engine.publication.registry import (
     PublicationConflict,
@@ -61,6 +68,7 @@ from aelev_media_engine.publication.schemas import (
     AutomaticRouteOption,
     DestinationText,
     ExternalPlanView,
+    OwnReleaseView,
     PublicationPreview,
     PublicationText,
     SelectionInput,
@@ -583,6 +591,49 @@ async def _preview(
         external_plan = ExternalPlanView.model_validate(plan).model_copy(
             update={"started": started}
         )
+    own_release = None
+    own = draft.kind is MaterialKind.OWN and draft.archived_at is None
+    accepted = own and original_accepted(review)
+    states = {item.state for item in review.languages.values()}
+    needs_translations = bool(states & {LanguageReviewState.MISSING, LanguageReviewState.STALE})
+    own_ready = own and (
+        editorial_block is None
+        or (
+            accepted
+            and editorial_block == "review_pending"
+            and needs_translations
+            and not states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}
+        )
+    )
+    if accepted and review.original_decision is not None:
+        request = await session.get(OwnReleaseRequest, draft.id)
+        if (
+            request is not None
+            and request.approval_id is None
+            and request.original_review_id == review.original_decision.id
+            and request.signature
+            == await release_signature(session, draft, request.original_review_id)
+        ):
+            own_release = OwnReleaseView.model_validate(request)
+    ready_destinations = {
+        item.destination_id: str(item.route_id) for item in available_automatic_routes
+    }
+    own_immediate_available = own_ready and (
+        delivery_block is None
+        or (
+            needs_translations
+            and delivery_block == "automatic_route_unavailable"
+            and any(
+                target.destination_id in ready_destinations
+                and (
+                    str(target.destination_id) not in selected_routes
+                    or selected_routes[str(target.destination_id)]
+                    == ready_destinations[target.destination_id]
+                )
+                for target in targets
+            )
+        )
+    )
     return PublicationPreview(
         draft_id=draft.id,
         draft_version=draft.version,
@@ -624,6 +675,9 @@ async def _preview(
         available_automatic_routes=available_automatic_routes,
         selected_automatic_routes=selected_routes,
         external_plan=external_plan,
+        own_release=own_release,
+        own_release_ready=own_ready,
+        own_immediate_available=own_immediate_available,
     )
 
 
@@ -667,11 +721,23 @@ async def set_selection(
     draft = await get_draft_for_change(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     if draft.kind is MaterialKind.DEVELOPMENT:
         raise PublicationConflict("Новости разработки выходят на всех площадках автоматически")
-    selected_languages = release_languages(draft)
     selection = await session.get(PublicationSelection, draft_id, populate_existing=True)
     version = selection.version if selection is not None else 0
     if data.expected_version != version:
         raise PublicationConflict("Выбор площадок изменился. Перечитайте предпросмотр.")
+    if data.own_languages is not None:
+        if draft.kind is not MaterialKind.OWN:
+            raise PublicationConflict(
+                "Совместный выбор языков и площадок доступен для своего поста"
+            )
+        await set_release_languages(
+            session,
+            principal,
+            draft.id,
+            version=data.own_languages.version,
+            selected=data.own_languages.languages,
+        )
+    selected_languages = release_languages(draft)
     platforms = await platforms_by_name(session, data.platform_names)
     missing = data.platform_names - {platform.name for platform in platforms}
     if missing:
@@ -716,6 +782,17 @@ async def set_selection(
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     queued_approval: ApprovalView | None = None
     if requested != current or requested_route_ids != current_route_ids:
+        pending = (
+            await session.get(OwnReleaseRequest, draft_id)
+            if draft.kind is MaterialKind.OWN
+            else None
+        )
+        keep_release = (
+            pending is not None
+            and pending.approval_id is None
+            and pending.signature
+            == await release_signature(session, draft, pending.original_review_id)
+        )
         schedule = await session.get(PublicationSchedule, draft_id)
         if schedule is not None:
             previous = previous or await _preview(
@@ -752,6 +829,8 @@ async def set_selection(
             now=utc_now(),
         )
         await session.flush()
+        if keep_release and pending is not None:
+            pending.signature = await release_signature(session, draft, pending.original_review_id)
         plan = await session.get(
             ExternalPublicationPlan, draft_id, with_for_update=True, populate_existing=True
         )
@@ -787,7 +866,7 @@ async def approve(
     include_fact_citations: bool | None = None,
     automatic_adapter_keys: Set[str] = frozenset(),
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
-) -> ApprovalView:
+) -> ApprovalView | OwnReleaseView:
     authorize(principal, Action.APPROVE_PUBLICATION)
     source = await _publication_source_policy(session, draft_id)
     await get_draft_for_change(session, principal, draft_id, Action.APPROVE_PUBLICATION)
@@ -805,6 +884,32 @@ async def approve(
     preview = await preview_for(review)
     own = review.draft.author_approved
     matches = preview.preview_token == expected_preview_token
+    pending = (
+        await session.get(OwnReleaseRequest, draft_id)
+        if review.draft.kind is MaterialKind.OWN
+        else None
+    )
+    if (
+        pending is not None
+        and pending.preview_token == expected_preview_token
+        and review.original_decision is not None
+        and pending.original_review_id == review.original_decision.id
+        and pending.signature
+        == await release_signature(session, review.draft, pending.original_review_id)
+    ):
+        if (publish_now, scheduled_at) != (pending.publish_now, pending.scheduled_at) or (
+            include_fact_citations is not None
+            and pending.include_fact_citations != include_fact_citations
+        ):
+            raise PublicationConflict("Выпуск уже запрошен с другими параметрами")
+        if pending.approval_id is None and preview.own_release is not None:
+            return preview.own_release
+        if (
+            preview.approval
+            and preview.approval.current
+            and preview.approval.id == pending.approval_id
+        ):
+            return preview.approval
     if not matches and own and preview.approval is not None and preview.approval.current:
         # Повтор после сохранения решения проверяет тот же комплект и назначения.
         before = await preview_for(review.before_release_decision())
@@ -835,6 +940,27 @@ async def approve(
         raise PublicationConflict("Укажите язык внешнего материала перед согласованием")
     if preview.blocker == "duplicate_destinations":
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
+    if preview.own_release is not None or (
+        preview.own_release_ready and editorial_block == "review_pending"
+    ):
+        if publish_now and (scheduled_at is not None or not preview.own_immediate_available):
+            raise PublicationConflict(
+                "Для немедленного выпуска выберите готовое назначение без плановой даты"
+            )
+        if await session.get(PublicationSchedule, draft_id) is not None:
+            raise PublicationConflict("Пост уже поставлен на выпуск")
+        return await request_release(
+            session,
+            principal,
+            review,
+            preview,
+            publish_now=publish_now,
+            scheduled_at=scheduled_at,
+            include_fact_citations=review.include_fact_citations
+            if include_fact_citations is None
+            else include_fact_citations,
+            now=utc_now(),
+        )
     if editorial_block is not None:
         raise PublicationConflict("Согласуйте тексты и проверьте выбранные назначения")
     if publish_now:

@@ -45,6 +45,7 @@ from aelev_media_engine.publication.models import (
     ExternalPublicationPlan,
     ExternalRelease,
     ManualDeliveryAttempt,
+    OwnReleaseRequest,
     Platform,
     PublicationApproval,
     PublicationDaySlot,
@@ -80,6 +81,7 @@ type PlanBlock = (
         "expires_before_slot",
         "external_rank_pending",
         "external_selection_pending",
+        "preparing_texts",
     ]
 )
 type DeliveryState = Literal[
@@ -897,6 +899,43 @@ async def read_media_plan(
         automatic_adapters=automatic_adapters,
         include_titles=include_titles,
     )
+    preparing = await session.scalars(
+        select(OwnReleaseRequest)
+        .join(PublicationSelection, PublicationSelection.draft_id == OwnReleaseRequest.draft_id)
+        .where(
+            OwnReleaseRequest.approval_id.is_(None),
+            PublicationSelection.platform_ids.contains([platform.id]),
+            or_(OwnReleaseRequest.scheduled_at.is_(None), OwnReleaseRequest.scheduled_at < end),
+        )
+    )
+    for request in preparing:
+        preview = await get_preview(
+            session,
+            principal,
+            request.draft_id,
+            lock_source_policy=False,
+            lock_draft=False,
+            automatic_adapter_keys=automatic_adapter_keys,
+            automatic_adapters=automatic_adapters,
+        )
+        if preview.own_release is None:
+            continue
+        entry = PlanEntry(
+            draft_id=request.draft_id,
+            kind=MaterialKind.OWN,
+            approval_id=None,
+            scheduled_at=_instant(request.scheduled_at),
+            blocker="preparing_texts",
+            destinations=[
+                _destination(target, _Delivery("pending"), {})
+                for target in preview.targets
+                if target.platform_id == platform.id
+            ],
+        )
+        if entry.scheduled_at is None:
+            unscheduled.append(entry)
+        else:
+            entries.append((entry, None))
     existing = {entry.draft_id for entry, _ in entries}
     planned = (
         (

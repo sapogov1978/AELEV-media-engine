@@ -26,6 +26,7 @@ from aelev_media_engine.adapters.account_fields import (
 )
 from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
+from aelev_media_engine.editorial.material_policy import ReleaseLanguagesInput
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
 from aelev_media_engine.publication.models import CredentialMode, ManualDeliveryState
@@ -174,6 +175,9 @@ class AdapterRequestView(BaseModel):
 
 class SelectionInput(Input):
     expected_version: Annotated[int, Field(ge=0, description="Версия выбора из предпросмотра")]
+    own_languages: ReleaseLanguagesInput | None = Field(
+        default=None, description="Сохранить языки собственного поста вместе с площадками."
+    )
     platform_names: Annotated[
         frozenset[Label], Field(description="Названия площадок из available_platform_names")
     ]
@@ -275,6 +279,14 @@ class ExternalPlanView(BaseModel):
     started: bool = False
 
 
+class OwnReleaseView(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    draft_id: UUID
+    scheduled_at: datetime | None
+    publish_now: bool
+
+
 class PublicationPreview(BaseModel):
     draft_id: UUID
     draft_version: int
@@ -298,6 +310,9 @@ class PublicationPreview(BaseModel):
     available_automatic_routes: list[AutomaticRouteOption] = Field(default_factory=list)
     selected_automatic_routes: dict[str, str] = Field(default_factory=dict)
     external_plan: ExternalPlanView | None = None
+    own_release: OwnReleaseView | None = None
+    own_release_ready: bool = False
+    own_immediate_available: bool = False
 
 
 class DeliveryPause(Input):

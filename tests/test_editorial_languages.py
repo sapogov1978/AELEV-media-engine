@@ -5,7 +5,12 @@ import pytest
 from conftest import finish_daily_backup, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from test_editorial_translation import TranslationFixture, _approve_original, _process
+from test_editorial_translation import (
+    TranslationFixture,
+    _approve_original,
+    _process,
+    _request_own_release,
+)
 from test_inbound import TICK_SECRET
 from test_security_api import (
     _AUTHOR_PASSWORD,
@@ -145,6 +150,8 @@ async def test_operator_configures_languages_and_editor_translates_a_new_post(
     assert not configured_translator.requests
     path = f"{_CONTENT}/{draft['id']}"
     await _approve_original(client, path)
+    assert await _process(client) == 0
+    await _request_own_release(client, draft["id"])
     processed = 0
     while batch := await _process(client):
         processed += batch

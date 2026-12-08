@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
+from sqlalchemy import select
 from test_editorial_bot_ingress import (
     _EDITOR,
     _HOME_ACTIONS,
@@ -46,12 +47,14 @@ from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import record_fact_check
 from aelev_media_engine.editorial.review_models import CheckVerdict
 from aelev_media_engine.editorial.translation import TranslationRequest, TranslationResult
+from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.editorial_bot.forward_preparation import (
     ForwardCommentRequest,
     ForwardCommentResult,
 )
 from aelev_media_engine.editorial_bot.menu import COMMANDS, SECTIONS
 from aelev_media_engine.inbound import InboundSettings
+from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 
 pytestmark = pytest.mark.postgres
@@ -528,7 +531,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert "Оригинал утверждён" in accepted["text"]
     assert (await client.get(review_url)).json()["original_decision"]["decision"] == "accepted"
 
-    # Фоновая подготовка сохраняет переводы до команды выпуска.
+    # Редактор подготовил переводы вручную.
     for language, localized_text in (
         ("en", "We adjusted the release time."),
         ("sr-Latn", "Uskladili smo vreme objavljivanja."),
@@ -564,7 +567,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     scheduled_preview = await chat.type(local.strftime("%d.%m.%Y %H:%M"))
     assert f"{local:%d.%m.%Y в %H:%M}" in scheduled_preview["text"]
     assert "Уточнили срок выпуска." in scheduled_preview["text"]
-    publish = chat.button_event(scheduled_preview, "Согласовать выпуск")
+    publish = chat.button_event(scheduled_preview, "Опубликовать в очередь")
     approved = await chat.deliver(publish)
     assert "Пост в очереди" in approved["text"]
     assert await chat.deliver(publish) == {"status": "duplicate"}
@@ -577,6 +580,57 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert final_review["decision"]["decision"] == "accepted"
     schedule = (await client.get(f"/api/v1/distribution/{draft_id}/schedule")).json()
     assert datetime.fromisoformat(schedule["scheduled_at"]) == scheduled
+
+
+async def test_bot_requests_own_translation_only_after_queue_command(
+    editorial_bot_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    draft = await client.post(
+        "/api/v1/content",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "title": "Новый выпуск",
+            "text": "Работа редакции.",
+            "author_approved": True,
+        },
+    )
+    assert draft.status_code == 201
+    draft_id = draft.json()["id"]
+
+    async def requested_languages() -> list[str]:
+        async with database_sessions() as session:
+            return list(
+                await session.scalars(
+                    select(Job.payload["target_language"].as_string()).where(
+                        Job.kind == TRANSLATION_KIND,
+                        Job.payload["draft_id"].as_string() == draft_id,
+                    )
+                )
+            )
+
+    chat = EditorChat(client)
+    listing = await chat.type("/drafts")
+    card = await chat.press(
+        listing, next(label for label in _bot_buttons(listing) if label.startswith("Новый выпуск"))
+    )
+    assert "Языки выпуска" not in _bot_buttons(card)
+    original = await chat.press(card, "Тексты и факты")
+    approved = await chat.press(original, "Утвердить оригинал")
+    assert "Готовим переводы" not in approved["text"]
+    assert await requested_languages() == []
+    picker = await chat.press(approved, "Языки выпуска")
+    reduced = await chat.press(picker, "✓ Сербский латиницей")
+    prepared = await chat.press(await chat.press(reduced, "К черновику"), "Подготовить выпуск")
+    assert "Опубликовать сейчас" not in _bot_buttons(prepared)
+    assert await requested_languages() == []
+    queued = await chat.press(prepared, "Опубликовать в очередь")
+    assert "Пост в очереди" in queued["text"]
+    assert await requested_languages() == ["en"]
 
 
 async def test_draft_search_accepts_another_query_after_no_matches(

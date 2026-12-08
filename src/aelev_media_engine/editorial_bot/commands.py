@@ -140,6 +140,7 @@ from aelev_media_engine.publication.registry import (
 )
 from aelev_media_engine.publication.schedule import ScheduleNotFound, read_schedule, set_schedule
 from aelev_media_engine.publication.schemas import (
+    ApprovalView,
     AutomaticRouteOption,
     PublicationPreview,
     ScheduleInput,
@@ -435,7 +436,10 @@ class _Dialog:
         original = snapshot.languages[draft.language].revision
         title = original.title if original is not None else None
         kind = MATERIAL_LABELS[draft.kind]
-        if len(snapshot.languages) > LANGUAGE_PAGE_SIZE:
+        if draft.kind is MaterialKind.OWN and snapshot.stage is ReviewStage.ORIGINAL:
+            status = _STATES[snapshot.languages[draft.language].state.value]
+            statuses = f"{language_name(draft.language)} · {status}"
+        elif len(snapshot.languages) > LANGUAGE_PAGE_SIZE:
             status = _STATES[snapshot.languages[draft.language].state.value]
             statuses = (
                 f"{language_name(draft.language)} · {status}\nЯзыков: {len(snapshot.languages)}"
@@ -464,7 +468,8 @@ class _Dialog:
             )
             if draft.author_approved or draft.kind is MaterialKind.DEVELOPMENT:
                 rows.append([self.button("Проверить факты", "proof", draft_id)])
-            rows.append([self.button("Языки выпуска", "matlangs", draft_id)])
+            if draft.kind is not MaterialKind.OWN or snapshot.stage is ReviewStage.LOCALIZED:
+                rows.append([self.button("Языки выпуска", "matlangs", draft_id)])
         if editable and (handoff := await self.handoff_button(draft)) is not None:
             rows.append([handoff])
         rows.extend(report_controls(self, snapshot))
@@ -570,9 +575,9 @@ class _Dialog:
         actions = self.review_buttons(snapshot)
         tools = report_controls(self, snapshot)
         can_publish = permits(self.principal, Action.APPROVE_PUBLICATION)
-        if snapshot.draft.author_approved and not original:
+        if snapshot.draft.kind is MaterialKind.OWN and not original:
             tools.insert(0, [self.button("Обновить", "reviews", draft_id)])
-            if can_publish and snapshot.release_ready:
+            if can_publish:
                 actions.append(self.button("Подготовить выпуск", "release", draft_id))
         heading = "Исходный текст" if original else "Тексты публикации"
         if external:
@@ -750,6 +755,22 @@ class _Dialog:
                 sections.append("Фото входит в предпросмотр в Telegram.")
             else:
                 sections.append("Фото в чате.")
+        own = review.draft.kind is MaterialKind.OWN
+        if preview.own_release is not None:
+            scheduled = preview.own_release.scheduled_at
+            sections.append(
+                "Запрошена публикация сейчас."
+                if preview.own_release.publish_now
+                else "Пост в очереди."
+            )
+            missing = [
+                language_name(language)
+                for language, value in review.languages.items()
+                if language != review.draft.language
+                and value.state in {LanguageReviewState.MISSING, LanguageReviewState.STALE}
+            ]
+            if missing:
+                sections.append(f"Ожидаем перевод ({', '.join(missing)}).")
         if scheduled is not None:
             zone = await self.zone()
             sections.append(f"Выпуск · {scheduled.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})")
@@ -770,11 +791,11 @@ class _Dialog:
                 sections.append("Пост ждёт отбора на выпуск.")
         elif preview.approval is not None and preview.approval.current:
             sections.append("Пост уже в очереди. Время и результат доступны в статусе отправки.")
-        elif review.draft.kind == MaterialKind.OWN:
+        elif own and preview.own_release is None:
             sections.append("Выпуск · при первой возможности")
-        if preview.blocker is not None:
+        ready = preview.own_release_ready if own else preview.texts_ready
+        if preview.blocker is not None and not (ready and preview.blocker == "review_pending"):
             sections.append(_BLOCKERS[preview.blocker])
-        ready = preview.texts_ready
         if not ready and preview.blocker != "review_pending":
             sections.append("Сначала согласуйте тексты.")
         sections.extend(
@@ -792,7 +813,8 @@ class _Dialog:
             tools.append(self.button("Предпросмотр в Telegram", "render", draft_id))
         if preview.approval is not None and preview.approval.current:
             tools.append(self.button("Статус отправки", "status", draft_id))
-        elif review.draft.kind == MaterialKind.OWN:
+        elif own and ready and preview.own_release is None:
+            tools.append(self.button("Языки выпуска", "matlangs", draft_id))
             tools.append(self.button("Выбрать время", "time", draft_id))
         actions = []
         if (
@@ -810,12 +832,26 @@ class _Dialog:
             actions.append(self.button("Тексты и факты", "reviews", draft_id))
         elif (
             (preview.approval is None or not preview.approval.current)
+            and preview.own_release is None
             and image_visible
-            and (preview.blocker is None or preview.blocker in _WAITING_FOR_ROUTE)
+            and (
+                preview.blocker is None
+                or preview.blocker in _WAITING_FOR_ROUTE
+                or (own and preview.blocker == "review_pending")
+            )
         ):
+            if own and preview.own_immediate_available:
+                actions.append(
+                    self.button(
+                        "Опубликовать сейчас", "apnow", draft_id, version=preview.preview_token
+                    )
+                )
             actions.append(
                 self.button(
-                    "Согласовать выпуск", "aps" if state else "approve", draft_id, version=version
+                    "Опубликовать в очередь" if own else "Согласовать выпуск",
+                    "aps" if state else "approve",
+                    draft_id,
+                    version=version,
                 )
             )
         return self.pages(
@@ -1216,6 +1252,8 @@ class _Dialog:
             )
             if self.ranked_external and snapshot.draft.kind is MaterialKind.EXTERNAL:
                 notice += " Переводы начнутся после назначения времени."
+            elif snapshot.draft.kind is MaterialKind.OWN:
+                notice += " Выберите языки и способ публикации."
             elif any(language != snapshot.draft.language for language in snapshot.languages):
                 notice += " Готовим переводы для языков выпуска."
         elif finalized is not None:
@@ -1357,6 +1395,7 @@ class _Dialog:
             "preview",
             "pvts",
             "approve",
+            "apnow",
             "aps",
             "urgrel",
             "toggle",
@@ -1669,18 +1708,24 @@ class _Dialog:
             if finalized is not None and finalized[1]:
                 self.session.info[URGENT_APPROVAL] = finalized[0].id
             return answer
-        await approve(
+        immediate = name == "apnow"
+        result = await approve(
             self.session,
             self.principal,
             target,
             expected_preview_token=preview.preview_token,
             scheduled_at=scheduled,
+            publish_now=immediate,
             **self.adapters,
         )
+        if immediate and isinstance(result, ApprovalView):
+            self.session.info[URGENT_APPROVAL] = result.id
         await end_review_session(self.session, self.principal, target, self.principal.actor_id)
         await self.clear()
-        notice = _BLOCKERS.get(preview.blocker, "") if preview.blocker else ""
-        return await self.draft_card(target, "Пост в очереди." + (" " + notice if notice else ""))
+        notice = "Запрошена публикация сейчас." if immediate else "Пост в очереди."
+        if preview.blocker is not None and preview.blocker in _WAITING_FOR_ROUTE:
+            notice += " " + _BLOCKERS[preview.blocker]
+        return await self.draft_card(target, notice)
 
     async def input_callback(self, action: DialogAction, supplied: str) -> TelegramAnswer:
         state = await current_input(self.session, self.principal.actor_id, now=self.now)
