@@ -14,6 +14,9 @@ let step = 0;
 let version;
 let databaseChanged = false;
 let storageChanged = false;
+let workerChanged = false;
+let modelChanged = false;
+let mailWasEnabled = false;
 const changedComponents = new Set();
 const modelAddresses = {
   gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -112,6 +115,17 @@ function updateVisibility() {
     }
   }
   form.querySelector("[data-render-help]").hidden = !onRender;
+  if (!wizard) {
+    const mail = form.querySelector('[data-component-group="mail"]');
+    const enabled = mail.querySelector("[data-mail-enabled]").checked;
+    toggle(mail.querySelector(".fields"), enabled);
+    for (const name of ["AELEV_MEDIA_SMTP_HOST", "AELEV_MEDIA_EMAIL_FROM"]) {
+      field(name).required = enabled;
+    }
+    form.querySelector("[data-tick-url]").textContent = value("public_url")
+      ? value("public_url").replace(/\/$/, "") + "/internal/tick" : "/internal/tick";
+    updatePanelLink(field("worker_settings_url"), form.querySelector("[data-open-scheduler]"));
+  }
 }
 
 function database() {
@@ -175,14 +189,14 @@ function storageSelection() {
 }
 
 function workerMode() {
-  return value("worker") === "cloudflare" ? "external" : value("worker");
+  return ["cloudflare", "existing"].includes(value("worker")) ? "external" : value("worker");
 }
 
 function worker() {
   const mode = workerMode();
   return {
     mode, interval: Number(value("worker_interval")),
-    provider: mode === "external" ? (value("worker") === "cloudflare" ? "cloudflare" : "scheduler") : null,
+    provider: { cloudflare: "cloudflare", external: "scheduler" }[value("worker")] || null,
     tick_secret: !wizard && mode === "external" ? secret("tick_secret") : null,
     settings_url: value("worker") === "external" ? text("worker_settings_url") : null,
   };
@@ -207,7 +221,12 @@ function model() {
 
 function components({ includeBot = true } = {}) {
   const result = {};
+  const disableMail = !wizard && mailWasEnabled && !form.querySelector("[data-mail-enabled]").checked;
   for (const input of form.querySelectorAll("[data-component]")) {
+    if (!wizard && input.closest('[data-component-group="mail"]') && !form.querySelector("[data-mail-enabled]").checked) {
+      if (disableMail) result[input.name] = null;
+      continue;
+    }
     if (!wizard && !changedComponents.has(input.name)) continue;
     if (wizard && input.name === botToken && !includeBot) continue;
     if (input.dataset.component === "checkbox") result[input.name] = String(input.checked);
@@ -282,6 +301,8 @@ for (const name of ["model_key", "model_api_base"]) {
 form.addEventListener("change", (event) => {
   if (event.target.closest('[data-step="database"]')) databaseChanged = true;
   if (event.target.closest('[data-step="storage"]')) storageChanged = true;
+  if (event.target.closest('[data-step="worker"]')) workerChanged = true;
+  if (event.target.closest('[data-step="model"]')) modelChanged = true;
   if (event.target.dataset.component) changedComponents.add(event.target.name);
   if (event.target.name === "storage_provider") {
     for (const name of storageFields) {
@@ -344,6 +365,7 @@ if (wizard) {
 }
 form.querySelector("[data-generate-secret]")?.addEventListener("click", () => {
   const input = field("tick_secret");
+  workerChanged = true;
   input.type = "text";
   input.value = Array.from(crypto.getRandomValues(new Uint8Array(24)),
     (digit) => digit.toString(16).padStart(2, "0")).join("");
@@ -366,11 +388,9 @@ function showStep() {
 function fillSettings(settings) {
   modelLoad += 1;
   version = settings.version;
-  if (!settings.editable) {
-    status("Эта установка загружает параметры из окружения сервера.");
-    return;
-  }
   const db = settings.database;
+  form.querySelector('[data-page-help="database"]').textContent =
+    `Текущее подключение: ${db.host || "localhost"}:${db.port} / ${db.database}.`;
   field("database_kind").value = db.kind;
   field("database_host").value = db.host || "";
   field("database_port").value = db.port;
@@ -380,7 +400,10 @@ function fillSettings(settings) {
   field("database_password").placeholder = "Сохранён. Введите новый пароль для изменения.";
   field("deployment").value = settings.deployment.kind;
   field("public_url").value = settings.deployment.public_url || "";
-  field("worker").value = settings.worker.provider === "cloudflare" ? "cloudflare" : settings.worker.mode;
+  const unknownScheduler = settings.worker.mode === "external" && !settings.worker.provider;
+  form.querySelector("[data-existing-scheduler]").hidden = !unknownScheduler;
+  field("worker").value = unknownScheduler ? "existing"
+    : settings.worker.provider === "cloudflare" ? "cloudflare" : settings.worker.mode;
   field("worker_interval").value = settings.worker.interval;
   field("worker_settings_url").value = settings.worker.settings_url || "";
   field("tick_secret").placeholder = settings.worker.secret_saved ? "Сохранён" : "";
@@ -408,6 +431,9 @@ function fillSettings(settings) {
   }
   databaseChanged = false;
   storageChanged = false;
+  modelChanged = false;
+  workerChanged = false;
+  field("tick_secret").type = "password";
   for (const input of form.querySelectorAll("[data-component]")) {
     const entry = settings.components?.[input.name];
     if (input.dataset.component === "password") {
@@ -423,9 +449,16 @@ function fillSettings(settings) {
     input.checked = false;
     input.closest("[data-clear-label]").hidden = !settings.components?.[input.dataset.clearComponent]?.saved;
   }
+  mailWasEnabled = Boolean(settings.components?.AELEV_MEDIA_SMTP_HOST?.value);
+  form.querySelector("[data-mail-enabled]").checked = mailWasEnabled;
   changedComponents.clear();
   form.hidden = false;
   updateVisibility();
+  if (!settings.editable) {
+    for (const section of sections) section.disabled = true;
+    form.querySelector('[type="submit"]').hidden = true;
+    status("Чтобы сохранять изменения, задайте на сервере постоянный ключ AELEV_MEDIA_INSTALLATION_KEY и перезапустите приложение.");
+  }
 }
 
 let busy = false;
@@ -442,7 +475,8 @@ form.addEventListener("submit", async (event) => {
     if (!wizard) {
       const saved = await request("/api/v1/settings/installation", "PUT", {
         version, database: databaseChanged ? database() : null, deployment: deployment(),
-        worker: worker(), model: model(),
+        ...(workerChanged ? {worker: worker()} : {}),
+        ...(modelChanged ? {model: model()} : {}),
         ...(storageChanged ? storageSelection() : {}),
         components: components(),
       });

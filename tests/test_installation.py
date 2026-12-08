@@ -576,7 +576,30 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
         assert (await client.get(settings)).json()["storage"] == profile["storage"]
         models = await client.post(f"{settings}/models", json={"provider": "openai"}, headers=csrf)
         assert models.status_code == 200 and len(models.json()["models"]) == 3
+
+        async def reachable_new(public_origin: str) -> None:
+            assert public_origin == "https://news.example.org"
+
+        async def checked_bot(credentials: Any, public_origin: str, previous_origin: str) -> str:
+            assert credentials.get_secret_value() == token
+            assert previous_origin == origin and public_origin == "https://news.example.org"
+            return "FixtureEditorialBot"
+
+        registered = []
+
+        async def registered_bot(credentials: Any, secret: Any, public_origin: str) -> None:
+            assert credentials.get_secret_value() == token and secret.get_secret_value()
+            registered.append(public_origin)
+
+        async def smtp_connection(mailer: InvitationMailer) -> None:
+            assert mailer.host == "smtp.example.org"
+
+        monkeypatch.setattr(setup_web, "confirm_web_address", reachable_new)
+        monkeypatch.setattr(setup_web, "prepare_bot", checked_bot)
+        monkeypatch.setattr(setup_web, "register_editorial_bot", registered_bot)
+        monkeypatch.setattr(InvitationMailer, "check_connection", smtp_connection)
         saved = await client.put(settings, json=change, headers=csrf)
+        assert registered == ["https://news.example.org"]
         assert saved.status_code == 200, saved.text
         assert "x" * 48 not in saved.text
         assert runtime_limits.keys().isdisjoint(saved.json()["components"])
@@ -891,3 +914,78 @@ async def test_local_milestones_launch_stateless_render_and_activate_telegram(
                 "/api/v1/auth/login", json={"login": "cloud-owner", "password": _PASSWORD}
             )
             assert (await cloud.get(endpoint)).json()["version"] == version + 1
+
+
+@pytest.mark.postgres
+async def test_environment_installation_can_be_reconfigured_after_restart(
+    migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from sqlalchemy import select
+    from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
+
+    from aelev_media_engine.setup_db import InstallationBinding
+    from aelev_media_engine.setup_state import database_store_from_environment
+
+    monkeypatch.delenv(INSTALLATION_KEY, raising=False)
+    monkeypatch.setenv("AELEV_MEDIA_SETUP_DIR", str(tmp_path / "empty"))
+    monkeypatch.setenv("AELEV_MEDIA_DATABASE_URL", migrated_schema.database_url.get_secret_value())
+    monkeypatch.setenv("AELEV_MEDIA_BOOTSTRAP_TOKEN", _BOOTSTRAP_TOKEN)
+    monkeypatch.setenv("AELEV_MEDIA_BACKUP_KEY_B64", Fernet.generate_key().decode())
+    monkeypatch.setenv("AELEV_MEDIA_OPENAI_API_KEY", _MODEL_KEY)
+    monkeypatch.setenv("AELEV_MEDIA_OPENAI_FACT_CHECK_MODEL", "fixture-fact-model")
+    monkeypatch.setenv("AELEV_MEDIA_PUBLIC_URL", "https://news.example.org")
+    monkeypatch.setenv("AELEV_MEDIA_TICK_SECRET", "fixture-tick-" * 4)
+    endpoint = "/api/v1/settings/installation"
+    app = create_site()
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://news.example.org"
+        ) as client,
+    ):
+        assert (await client.get("/setup")).status_code == 404
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        before = (await client.get(endpoint)).json()
+        assert (
+            before["editable"] and before["model"]["key_saved"] and before["worker"]["secret_saved"]
+        )
+        patch = {
+            "version": before["version"],
+            "deployment": before["deployment"],
+            "worker": {"mode": "external", "interval": 55},
+        }
+        first = await client.put(endpoint, json=patch, headers=csrf(client))
+        assert first.status_code == 200, first.text
+        assert _MODEL_KEY not in first.text
+        assert "fixture-tick-" not in first.text
+        assert (await client.put(endpoint, json=patch, headers=csrf(client))).status_code == 409
+
+    store = database_store_from_environment()
+    assert store is not None
+    try:
+        record = await store.read()
+        assert setup_web.installation_ai_settings(record).fact_check_model == "fixture-fact-model"
+        async with store.engine.connect() as connection:
+            payload = await connection.scalar(select(InstallationBinding.configuration))
+        assert payload and _MODEL_KEY.encode() not in payload
+    finally:
+        await store.close()
+    monkeypatch.delenv("AELEV_MEDIA_OPENAI_API_KEY")
+    app = create_site()
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://news.example.org"
+        ) as client,
+    ):
+        await login(client, "owner", _OWNER_PASSWORD)
+        saved = (await client.get(endpoint)).json()
+        assert saved["version"] == before["version"] + 1
+        assert saved["worker"]["interval"] == 55 and saved["model"]["key_saved"]
+
+    monkeypatch.delenv("AELEV_MEDIA_BACKUP_KEY_B64")
+    app = create_site()
+    with pytest.raises(RuntimeError, match="восстановите постоянный ключ"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Сервис запустился с устаревшими параметрами окружения.")

@@ -48,7 +48,7 @@ class InvitationMailer:
         if not host or not sender or not origin:
             raise HTTPException(503, "Настройте SMTP, адрес отправителя и публичный URL сервиса")
         security = (
-            runtime_environment().get("AELEV_MEDIA_SMTP_SECURITY", "starttls").strip().lower()
+            (runtime_environment().get("AELEV_MEDIA_SMTP_SECURITY") or "starttls").strip().lower()
         )
         username = runtime_environment().get("AELEV_MEDIA_SMTP_USERNAME") or None
         password = runtime_environment().get("AELEV_MEDIA_SMTP_PASSWORD") or None

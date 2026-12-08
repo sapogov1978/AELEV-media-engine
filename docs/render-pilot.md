@@ -156,10 +156,11 @@ WHERE schemaname = 'aelev_media' AND tablename <> 'alembic_version'
 GRANT SELECT, INSERT, UPDATE ON aelev_media.publication_external_plan TO aelev_media_app;
 ```
 
-После применения `0056_installation_binding` дайте роли веб-сервиса доступ на чтение для проверки готовности.
+После миграции `0059_environment_installation` дайте роли веб-сервиса доступ на чтение таблицы настроек. Для сохранения настроек разрешите изменение двух полей.
 
 ```sql
 GRANT SELECT ON aelev_media.installation_bindings TO aelev_media_app;
+GRANT UPDATE (configuration, version) ON aelev_media.installation_bindings TO aelev_media_app;
 ```
 
 Проверьте строку подключения `aelev_media_app` до выкладки. Команда читает версию, схему, имя роли и проверяет чтение таблиц очереди. Ожидаются PostgreSQL 18, схема `aelev_media` и роль `aelev_media_app`. Права создания объектов схемы и чтения `alembic_version` должны быть недоступны роли приложения.
@@ -213,7 +214,7 @@ curl -fsS "$render_url/readyz"
 uv run --locked python -m aelev_media_engine.editorial_bot.menu
 ```
 
-Войдите в `/manage/users`. Создайте приглашение для редактора. Откройте приглашение в личном чате с ботом. Нажмите **Start**. Проверьте, что системная кнопка **Меню** открывает разделы редакции. [Команды редактора](editorial-drafts.md#работа-редактора-в-telegram)
+Откройте **Настройки → Пользователи** в веб-панели. Создайте приглашение для редактора. Откройте приглашение в личном чате с ботом. Нажмите **Start**. Проверьте, что системная кнопка **Меню** открывает разделы редакции. [Команды редактора](editorial-drafts.md#работа-редактора-в-telegram)
 
 ### Настроить приглашения по email
 

@@ -34,18 +34,17 @@ _MENU = (
         ("platforms", "Площадки", Action.MANAGE_DESTINATIONS),
         ("distribution", "Медиаплан", Action.MANAGE_PUBLICATIONS),
     ),
-    (
-        ("reports", "Отчеты", Action.VIEW_REPORTS),
-        ("adapter-requests", "Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
-        ("languages", "Языки редакции", Action.MANAGE_LANGUAGES),
-    ),
-    (
-        ("users", "Пользователи", Action.MANAGE_ACTORS),
-        ("settings", "Настройки", Action.MANAGE_SETTINGS),
-    ),
+    (("reports", "Отчеты", Action.VIEW_REPORTS), ("settings", "Настройки", None)),
     (("profile", "Личный кабинет", None),),
 )
+_SETTINGS_TABS = {
+    "installation": ("Параметры системы", Action.MANAGE_SETTINGS),
+    "users": ("Пользователи", Action.MANAGE_ACTORS),
+    "adapter-requests": ("Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
+    "languages": ("Языки редакции", Action.MANAGE_LANGUAGES),
+}
 _SECTION_PATHS = {name: f"/manage/{name}" for group in _MENU for name, _, _ in group}
+_SECTION_PATHS.update({name: f"/manage/settings/{name}" for name in _SETTINGS_TABS})
 _LOGIN_PATH = "/manage/login"
 _SECTION_LOGIN_PATHS = {name: f"{_LOGIN_PATH}?section={name}" for name in _SECTION_PATHS}
 _ROLES = {role.value: label for role, label in ROLE_LABELS.items()}
@@ -105,6 +104,12 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
             headers=_HEADERS,
         )
 
+    @router.get("/settings/{tab}")
+    async def settings_tab(request: Request, tab: str) -> Response:
+        if tab not in _SETTINGS_TABS:
+            raise HTTPException(404, "Вкладка настроек не найдена")
+        return await manage(request, tab)
+
     @router.get("")
     @router.get("/{section}")
     async def manage(request: Request, section: str | None = None) -> Response:
@@ -125,24 +130,37 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
             return RedirectResponse(_login_url(section), status_code=303, headers=_HEADERS)
 
         permissions = [action for action in Action if permits(principal, action)]
+        tabs = {
+            key: label for key, (label, action) in _SETTINGS_TABS.items() if action in permissions
+        }
         menu = [
             {
                 name: label
                 for name, label, action in group
-                if action is None or action in permissions
+                if (action is None or action in permissions) and (name != "settings" or tabs)
             }
             for group in _MENU
         ]
         sections = {name: label for group in menu for name, label in group.items()}
-        page = section or next(iter(sections), None)
-        allowed = page in sections
+        active_menu = "settings" if section in _SETTINGS_TABS else section or "overview"
+        tab = next(iter(tabs), None) if section == "settings" else section
+        allowed = active_menu in sections and (active_menu != "settings" or tab in tabs)
+        page = (
+            ("settings" if tab == "installation" else tab)
+            if active_menu == "settings"
+            else active_menu
+        )
         return templates.TemplateResponse(
             request,
             "manage.html",
             {
-                "title": sections[page] if page is not None and allowed else "Доступ к управлению",
+                "title": sections[active_menu] if allowed else "Доступ к управлению",
                 "page": page if allowed else "forbidden",
                 "menu": [group for group in menu if group],
+                "active_menu": active_menu,
+                "settings_tabs": tabs if active_menu == "settings" and allowed else {},
+                "active_tab": tab,
+                "section_paths": _SECTION_PATHS,
                 "permissions": permissions,
                 "login": principal.login,
                 "roles": _ROLES,

@@ -47,7 +47,11 @@ from aelev_media_engine.security.accounts import build_accounts_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.setup_config import SetupStore
 from aelev_media_engine.setup_db import InstallationError
-from aelev_media_engine.setup_state import SettingsStore, installation_proof
+from aelev_media_engine.setup_state import (
+    SettingsStore,
+    check_unencrypted_start,
+    installation_proof,
+)
 from aelev_media_engine.setup_web import build_settings_router, check_model, check_storage
 from aelev_media_engine.sources.api import build_source_router
 from aelev_media_engine.sources.schemas import SourceKind
@@ -137,6 +141,8 @@ def create_app(
         stop = asyncio.Event()
         worker = None
         try:
+            if settings is None and installation_store is None:
+                await check_unencrypted_start(engine)
             await publication.refresh()
             if worker_interval is not None:
                 worker = asyncio.create_task(local_worker(stop, worker_interval))

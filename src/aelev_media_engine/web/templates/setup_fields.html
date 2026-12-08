@@ -101,6 +101,9 @@
 </fieldset>
 <fieldset class="stack" data-step="worker">
   <legend>Обработка задач</legend>
+  {% if title != "Установка" %}
+  <label class="check" data-existing-scheduler hidden><input type="radio" name="worker" value="existing"> Внешний планировщик из прежней установки</label>
+  {% endif %}
   <label class="check"><input type="radio" name="worker" value="cloudflare" checked> Cloudflare Worker</label>
   <label class="check"><input type="radio" name="worker" value="local"> В приложении</label>
   <label class="check"><input type="radio" name="worker" value="process"> Отдельная команда worker</label>
@@ -120,9 +123,7 @@
     <label>Ссылка на настройки своего планировщика
       <input name="worker_settings_url" type="url" placeholder="https://…" {% if title == "Установка" %}required{% endif %}>
     </label>
-    {% if title == "Установка" %}
     <a data-open-scheduler target="_blank" rel="noopener noreferrer" hidden>Открыть настройки планировщика</a>
-    {% endif %}
   </div>
   {% if title != "Установка" %}
   <div class="stack" data-worker="external">
@@ -130,6 +131,8 @@
       <input name="tick_secret" type="password" autocomplete="new-password" minlength="32">
     </label>
     <button type="button" data-generate-secret>Создать ключ</button>
+    <p>При замене ключа укажите то же значение в настройках планировщика. Адрес для отправки сигналов: <code data-tick-url></code>.</p>
+    <a data-worker-provider="cloudflare" href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener noreferrer">Открыть Cloudflare Workers</a>
   </div>
   {% endif %}
 </fieldset>
@@ -229,11 +232,17 @@
   {% if title != "Установка" or group == "mail" %}
   <details class="stack" data-component-group="{{ group }}">
     <summary>{{ "Настроить SMTP" if title == "Установка" else label }}</summary>
+    {% if group == "bot" %}
+    <p>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather в Telegram</a>. Команда <code>/newbot</code> создаёт бота. В меню <code>/mybots</code> можно получить токен существующего бота.</p>
+    {% endif %}
     {% if group == "webhooks" %}
     <p>GitHub может сообщать об изменениях подключённых репозиториев. Telegram может присылать обновления каналов, к которым подключён бот. Секреты подтверждают подлинность запросов.</p>
     {% endif %}
+    {% if title != "Установка" and group == "mail" %}
+    <label class="check"><input data-mail-enabled type="checkbox"> Отправлять уведомления по почте</label>
+    {% endif %}
     <div class="fields">
-    {% for field in items %}
+    {% for field in items if group != "bot" or field.name not in ("AELEV_MEDIA_EDITORIAL_BOT_USERNAME", "AELEV_MEDIA_EDITORIAL_BOT_WEBHOOK_SECRET") %}
       {% if field.control == "topics" %}
       <label>{{ field.title }}<textarea name="{{ field.name }}" data-component="topics" rows="3"></textarea></label>
       {% elif field.control == "checkbox" %}
@@ -243,7 +252,7 @@
         <input name="{{ field.name }}" data-component="{{ field.control }}" type="{{ field.control }}"
           {% if field.hint %}placeholder="{{ field.hint }}"{% endif %} autocomplete="off">
       </label>
-      {% if field.control == "password" and title != "Установка" %}
+      {% if field.control == "password" and title != "Установка" and group != "bot" %}
       <label class="check" data-clear-label hidden>
         <input type="checkbox" data-clear-component="{{ field.name }}"> Очистить поле «{{ field.title }}»
       </label>

@@ -25,7 +25,7 @@ from aelev_media_engine.setup_state import (
     browser_setup_access,
     database_store_from_environment,
 )
-from aelev_media_engine.setup_web import build_installer, openai_settings
+from aelev_media_engine.setup_web import build_installer, installation_ai_settings
 
 
 @dataclass
@@ -89,7 +89,7 @@ class _Site:
                     app = create_app(
                         config.database_settings(),
                         inbound_settings=inbound,
-                        openai_settings=openai_settings(config.model),
+                        openai_settings=installation_ai_settings(config),
                         installation_store=self.store,
                         worker_interval=config.worker.interval
                         if config.worker.mode == "local"
@@ -129,7 +129,13 @@ class _Site:
         ):
             await self.installer(scope, receive, send)
             return
-        runtime = await self.acquire()
+        runtime: _Runtime | None
+        if scope["type"] == "http" and scope["path"] in {"/healthz", "/readyz"} and self.runtime:
+            # A liveness probe must not wake PostgreSQL to reload the configuration.
+            runtime = self.runtime
+            runtime.requests += 1
+        else:
+            runtime = await self.acquire()
         if runtime is None:
             assert self.installer is not None
             await self.installer(scope, receive, send)
