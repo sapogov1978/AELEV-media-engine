@@ -42,7 +42,7 @@ export function form(properties = {}) {
 export function bindForm(node, callback) {
   node.addEventListener("submit", (event) => {
     event.preventDefault();
-    void action(event.submitter, () => callback(node));
+    void action(event.submitter, () => callback(node, event.submitter));
   });
 }
 
@@ -147,7 +147,7 @@ export function languageOptions() {
   const tags = ["sr-Latn", "zh-Hans", "zh-Hant", "pt-BR", "en-US", "en-GB"];
   for (const first of letters) for (const second of letters) tags.push(first + second);
   const options = [];
-  for (const tag of tags) {
+  for (const tag of Intl.getCanonicalLocales(tags)) {
     const name = languageName(tag, null);
     if (name) options.push([tag, name]);
   }

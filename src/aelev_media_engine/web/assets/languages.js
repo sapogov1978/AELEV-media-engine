@@ -11,6 +11,10 @@ function languageCode(value) {
   }
 }
 
+function languageLabel(tag, name = languageName(tag)) {
+  return name === tag ? tag : `${name} (${tag})`;
+}
+
 export async function mountLanguages() {
   const area = document.querySelector("#language-settings");
   area.textContent = "Загружаем языки…";
@@ -22,10 +26,8 @@ export async function mountLanguages() {
     return;
   }
   const names = new Intl.Collator("ru");
-  const catalog = new Map([
-    ...profile.languages.map((tag) => [tag, languageName(tag)]),
-    ...languageOptions().sort(([, left], [, right]) => names.compare(left, right)),
-  ]);
+  const options = languageOptions().sort(([a, left], [b, right]) =>
+    names.compare(left, right) || a.localeCompare(b));
   const primary = element("select", undefined, { required: true });
   primary.setAttribute("aria-label", "Основной язык");
   const search = element("input", undefined, {
@@ -37,11 +39,19 @@ export async function mountLanguages() {
 
   const renderChoices = () => {
     const query = search.value.trim().toLocaleLowerCase("ru");
-    const matching = Array.from(catalog).filter(([tag, name]) =>
-      tag.toLowerCase().includes(query) || name.toLocaleLowerCase("ru").includes(query));
     const custom = query ? languageCode(query) : undefined;
-    if (custom && !catalog.has(custom)) matching.push([custom, languageName(custom)]);
     const selected = new Set(profile.languages);
+    const selectedCodes = new Set(profile.languages.map(languageCode));
+    const catalog = new Map(profile.languages.map((tag) => [tag, languageName(tag)]));
+    for (const [tag, name] of options) {
+      if (!selectedCodes.has(tag)) catalog.set(tag, name);
+    }
+    if (custom && !selectedCodes.has(custom) && !catalog.has(custom)) {
+      catalog.set(custom, languageName(custom));
+    }
+    const matching = Array.from(catalog).filter(([tag, name]) =>
+      tag.toLowerCase().includes(query) || name.toLocaleLowerCase("ru").includes(query)
+      || (custom && languageCode(tag) === custom));
     const rows = matching.map(([tag, name]) => {
       const isPrimary = tag === profile.primary_language;
       const checkbox = element("input", undefined, {
@@ -52,16 +62,14 @@ export async function mountLanguages() {
           : profile.languages.filter((item) => item !== tag);
         void action(null, () => save(next, profile.primary_language, checkbox));
       });
-      return label(isPrimary ? `${name} · основной` : name, checkbox);
+      const title = languageLabel(tag, name);
+      return label(isPrimary ? `${title} · основной` : title, checkbox);
     });
     list.replaceChildren(...(rows.length ? rows : [element("p", "Языки не найдены.")]));
   };
 
   const render = () => {
-    for (const tag of profile.languages) {
-      if (!catalog.has(tag)) catalog.set(tag, languageName(tag));
-    }
-    primary.replaceChildren(...profile.languages.map((tag) => new Option(languageName(tag), tag)));
+    primary.replaceChildren(...profile.languages.map((tag) => new Option(languageLabel(tag), tag)));
     primary.value = profile.primary_language;
     renderChoices();
   };

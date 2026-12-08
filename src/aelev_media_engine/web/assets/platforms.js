@@ -510,11 +510,11 @@ function showAdapters(catalog) {
     area.replaceChildren(element("p", "Готовых адаптеров пока нет."));
     return;
   }
-  area.replaceChildren(...catalog.map((adapter) => {
-    const card = element("article", undefined, { className: "adapter-request stack" });
-    card.append(element("h3", adapter.display_name ?? adapter.key), adapterAnalytics(adapter));
-    return card;
-  }));
+  const list = element("ul");
+  for (const adapter of catalog) {
+    list.append(element("li", adapter.display_name ?? adapter.key));
+  }
+  area.replaceChildren(list);
 }
 
 function refreshRequests() {
