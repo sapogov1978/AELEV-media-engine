@@ -124,6 +124,15 @@ async def _approve_original(client: AsyncClient, url: str) -> UUID:
     return UUID(view["original_decision"]["id"])
 
 
+async def _request_own_release(client: AsyncClient, draft_id: str) -> None:
+    endpoint = f"/api/v1/approvals/{draft_id}"
+    preview = (await client.get(endpoint)).json()
+    response = await client.post(
+        endpoint, headers=csrf(client), json={"expected_preview_token": preview["preview_token"]}
+    )
+    assert response.is_success, response.text
+
+
 async def _jobs_for(sessions: Sessions, draft_id: str) -> list[Job]:
     async with sessions() as session:
         return list(
@@ -135,7 +144,7 @@ async def _jobs_for(sessions: Sessions, draft_id: str) -> list[Job]:
         )
 
 
-async def test_signed_tick_writes_versioned_translations_only_after_approval(
+async def test_signed_tick_writes_selected_translations_only_after_publication_request(
     translation_client: AsyncClient, translator: TranslationFixture, database_sessions: Sessions
 ) -> None:
     client = translation_client
@@ -152,13 +161,15 @@ async def test_signed_tick_writes_versioned_translations_only_after_approval(
     assert await _jobs_for(database_sessions, draft["id"]) == []
 
     approval = await _accept_original(client, database_sessions, url)
+    assert await _jobs_for(database_sessions, draft["id"]) == []
+    await _request_own_release(client, draft["id"])
     async with database_sessions() as session:
         original_decision = await session.get(EditorialReview, approval)
         assert original_decision is not None and original_decision.draft_version is None
     jobs = await _jobs_for(database_sessions, draft["id"])
     assert len(jobs) == 2 and all(job.state == JobState.QUEUED for job in jobs)
     assert {job.payload["target_language"] for job in jobs} == {"en", "sr-Latn"}
-    assert {job.payload["schema_version"] for job in jobs} == {2}
+    assert {job.payload["schema_version"] for job in jobs} == {3}
     assert {job.payload["approval_id"] for job in jobs} == {str(approval)}
     assert (await client.get(url)).json()["version"] == 1
     assert await _process(client) == 2
@@ -202,6 +213,7 @@ async def test_signed_tick_writes_versioned_translations_only_after_approval(
     assert len(translator.requests) == 2
     next_approval = await _accept_original(client, database_sessions, url)
     assert approval != next_approval
+    await _request_own_release(client, draft["id"])
     next_jobs = await _jobs_for(database_sessions, draft["id"])
     assert len(next_jobs) == 4
     assert {job.payload["approval_id"] for job in next_jobs if job.state == JobState.QUEUED} == {
@@ -246,6 +258,7 @@ async def test_manual_translation_wins_during_provider_call(
     assert created.status_code == 201, created.text
     url = f"{_CONTENT}/{created.json()['id']}"
     await _accept_original(client, database_sessions, url)
+    await _request_own_release(client, created.json()["id"])
 
     async def manual_edit(request: TranslationRequest) -> None:
         if request.target_language == Language.EN:
@@ -283,6 +296,7 @@ async def test_stale_approvals_and_legacy_jobs_finish_without_model_access(
     draft_id = created.json()["id"]
     url = f"{_CONTENT}/{draft_id}"
     await _accept_original(client, database_sessions, url)
+    await _request_own_release(client, draft_id)
     edited = await client.patch(
         url,
         headers=csrf(client),
@@ -326,9 +340,24 @@ async def test_own_post_jobs_require_explicit_approval_after_migration_and_edit(
     url = f"{_CONTENT}/{draft_id}"
     assert await _jobs_for(database_sessions, draft_id) == []
     old_approval = await _approve_original(client, url)
-    assert len(await _jobs_for(database_sessions, draft_id)) == 2
-
-    # An older database has the same rows without the provenance of the approval.
+    # Older versions submitted jobs at original approval, without a publication request.
+    revision = created.json()["revisions"][0]["id"]
+    async with database_sessions.begin() as session:
+        for language in ("en", "sr-Latn"):
+            await enqueue(
+                session,
+                kind=TRANSLATION_KIND,
+                idempotency_key=f"v2:{old_approval}:{revision}:{language}",
+                payload={
+                    "draft_id": draft_id,
+                    "original_revision_id": revision,
+                    "approval_id": str(old_approval),
+                    "target_language": language,
+                    "expected_target_revision_id": None,
+                    "schema_version": 2,
+                },
+                now=utc_now(),
+            )
     run_cli(migrated_schema, "alembic", "downgrade", "0051_author_approved_own_posts")
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     snapshot = (await client.get(url + "/review")).json()
@@ -337,6 +366,7 @@ async def test_own_post_jobs_require_explicit_approval_after_migration_and_edit(
     assert translator.requests == []
 
     assert await _approve_original(client, url) != old_approval
+    await _request_own_release(client, draft_id)
     edited = await client.patch(
         url,
         headers=csrf(client),
@@ -347,6 +377,7 @@ async def test_own_post_jobs_require_explicit_approval_after_migration_and_edit(
     assert await _process(client) == 2
     assert translator.requests == []
     await _approve_original(client, url)
+    await _request_own_release(client, draft_id)
     assert await _process(client) == 2
     assert len(translator.requests) == 2
     assert {request.text for request in translator.requests} == {_REVISED_TEXT}
@@ -363,6 +394,7 @@ async def test_running_job_cannot_save_after_approved_report_changes(
     draft = created.json()
     url = f"{_CONTENT}/{draft['id']}"
     await _accept_original(client, database_sessions, url)
+    await _request_own_release(client, draft["id"])
 
     async def replace_report(_request: TranslationRequest) -> None:
         translator.on_translate = None

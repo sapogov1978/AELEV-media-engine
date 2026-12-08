@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from test_editorial_translation import _request_own_release
 from test_inbound import NOW, TICK_SECRET, _tick_headers
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -367,6 +368,10 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
         },
     )
     assert accepted.status_code == 200, accepted.text
+    waiting = await _tick(client)
+    assert waiting["claimed"] == 0
+    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v4"]
+    await _request_own_release(client, created.json()["id"])
     localized_tick = await _tick(client)
     assert localized_tick["succeeded"] == 4 and localized_tick["failed"] == 0
     draft = (await client.get(draft_url)).json()

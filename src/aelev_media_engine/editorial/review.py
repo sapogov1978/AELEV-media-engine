@@ -6,7 +6,7 @@ from enum import StrEnum
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND, fact_check_on_request
@@ -38,7 +38,11 @@ from aelev_media_engine.editorial.service import (
 from aelev_media_engine.editorial.translation_jobs import enqueue_translations
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import as_utc, utc_now
-from aelev_media_engine.publication.models import ExternalPublicationPlan, PublicationSchedule
+from aelev_media_engine.publication.models import (
+    ExternalPublicationPlan,
+    OwnReleaseRequest,
+    PublicationSchedule,
+)
 from aelev_media_engine.security.access import Action, Principal, authorize
 
 _MAX_FINDINGS = 100
@@ -553,7 +557,7 @@ async def decide_review(
             from aelev_media_engine.publication.external_planning import queue_external
 
             await queue_external(session, draft, stored, now)
-        else:
+        elif draft.kind is not MaterialKind.OWN:
             await enqueue_translations(
                 session, draft, original.revision, current, approval_id=stored.id, now=now
             )
@@ -584,14 +588,23 @@ async def set_release_languages(
     if ordered == previous:
         return draft
 
-    snapshot = await get_review(session, principal, draft_id)
+    snapshot = (
+        None if draft.kind is MaterialKind.OWN else await get_review(session, principal, draft_id)
+    )
     draft.release_languages = (
         None if ordered == allowed else [language.value for language in ordered]
     )
     draft.version += 1
+    await session.flush()
+    if snapshot is None:
+        await session.execute(
+            delete(OwnReleaseRequest).where(
+                OwnReleaseRequest.draft_id == draft_id, OwnReleaseRequest.approval_id.is_(None)
+            )
+        )
+        return draft
     original = snapshot.languages[draft.language].revision
     approval = snapshot.original_decision
-    await session.flush()
     if (
         original is not None
         and approval is not None

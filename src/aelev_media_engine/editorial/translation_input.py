@@ -13,7 +13,7 @@ from aelev_media_engine.editorial.forward_model_policy import (
     draft_forwarded_source_policy,
 )
 from aelev_media_engine.editorial.material_policy import release_languages
-from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review import current_translation_approval
 from aelev_media_engine.editorial.service import (
     _current_revision,
@@ -95,6 +95,14 @@ async def translation_input(
         or not await current_translation_approval(session, draft, approval_id)
     ):
         return None
+
+    if draft.kind is MaterialKind.OWN:
+        from aelev_media_engine.publication.own_release import own_translation_allowed
+
+        if job.own_release_token is None or not await own_translation_allowed(
+            session, draft, approval_id, job.own_release_token
+        ):
+            return None
 
     original = await _current_revision(session, draft.id, draft.language)
     if original is None or original.id != job.original_revision_id:

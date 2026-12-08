@@ -21,6 +21,7 @@ from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.material_policy import (
+    ReleaseLanguagesInput,
     available_release_languages,
     release_languages,
 )
@@ -147,11 +148,6 @@ class MaterialInput(BaseModel):
 
 class MaterialUpdate(MaterialInput):
     version: Annotated[int, Field(ge=1)]
-
-
-class ReleaseLanguagesInput(BaseModel):
-    version: Annotated[int, Field(ge=1)]
-    languages: Annotated[tuple[Language, ...], Field(min_length=1)]
 
 
 class SourceDetails(BaseModel):

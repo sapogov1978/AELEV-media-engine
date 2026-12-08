@@ -377,7 +377,7 @@ async def test_source_details_finds_article_under_read_link_without_changing_dra
 
 
 @pytest.mark.postgres
-async def test_language_selection_preserves_original_and_queues_added_translation(
+async def test_own_language_selection_preserves_original_without_requesting_translation(
     editorial_client: AsyncClient, database_sessions: Sessions
 ) -> None:
     client = editorial_client
@@ -411,9 +411,8 @@ async def test_language_selection_preserves_original_and_queues_added_translatio
     review = (await client.get(f"{path}/review")).json()
     assert review["original_decision"] == snapshot["original_decision"]
     async with database_sessions() as session:
-        [job] = await session.scalars(select(Job).where(Job.kind == TRANSLATION_KIND))
-        assert job.payload["target_language"] == "en"
-        assert job.payload["approval_id"] == review["original_decision"]["id"]
+        jobs = await session.scalars(select(Job).where(Job.kind == TRANSLATION_KIND))
+        assert list(jobs) == []
 
 
 @pytest.mark.postgres

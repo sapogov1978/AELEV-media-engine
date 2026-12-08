@@ -93,6 +93,7 @@ from aelev_media_engine.publication.schemas import (
     ExternalQuotaInput,
     ExternalQuotaView,
     Input,
+    OwnReleaseView,
     PlatformAdapterView,
     PlatformInput,
     PlatformUpdate,
@@ -546,6 +547,8 @@ def build_publication_router(
             "Новости разработки выходят на всех площадках. Для внешнего или собственного поста "
             "в `platform_names` укажите названия площадок из предпросмотра, "
             "в `expected_version` передайте его `selection_version`. "
+            "Для собственного поста можно сохранить языки тем же запросом. "
+            "Передайте версию черновика и список языков в `own_languages`. "
             "В automatic_routes можно выбрать точные назначения и маршруты "
             "из available_automatic_routes. Назначение ждёт выпуска до готовности маршрута."
         ),
@@ -611,13 +614,14 @@ def build_publication_router(
         description=(
             "Передайте `preview_token` из предпросмотра. "
             "Пост ждёт выбора площадок и готовых маршрутов. "
-            "Для собственного поста можно указать время выпуска."
+            "Обе команды запускают подготовку выбранных переводов собственного поста. "
+            "При плановом выпуске указанная дата определяет время отправки."
         ),
         openapi_extra=json_request_body(ApproveInput),
     )
     async def confirm(
         request: Request, bearer: BearerCredentials, draft_id: UUID, tasks: BackgroundTasks
-    ) -> ApprovalView:
+    ) -> ApprovalView | OwnReleaseView:
         async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
             session,
             principal,
@@ -637,7 +641,7 @@ def build_publication_router(
                 automatic_adapters=automatic_adapters,
             )
         handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
-        if data.publish_now and handler is not None:
+        if isinstance(approved, ApprovalView) and data.publish_now and handler is not None:
             tasks.add_task(
                 dispatch_publication_now,
                 sessions,

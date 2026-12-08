@@ -346,7 +346,9 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
     area.append(copy("Тексты согласованы."));
     if (queued) return area;
   }
-  if (!original && versions.some(([, item]) => ["missing", "stale"].includes(item.state))) {
+  if (draft.kind === "own" && !original && !approved) {
+    area.append(copy("Оригинал согласован."));
+  } else if (!original && versions.some(([, item]) => ["missing", "stale"].includes(item.state))) {
     area.append(copy(externalPlan && !externalPlan.slot_at
       ? "Переводы начнутся после назначения времени выпуска."
       : "Исходный текст согласован. Ожидаются переводы."),
@@ -374,7 +376,8 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
       approve_single_language: true,
     });
     await refresh();
-    showStatus(draft.kind === "external" ? "Решение редактора сохранено."
+    showStatus(draft.kind === "own" ? "Оригинал согласован. Выберите языки и способ публикации."
+      : draft.kind === "external" ? "Решение редактора сохранено."
       : result.decision?.decision === "accepted"
         ? "Тексты согласованы. Выберите способ публикации."
         : "Исходный текст согласован. Ожидаются переводы.");
@@ -478,7 +481,8 @@ function previewPanel(draft, review, preview, canDecide, refresh, requireSaved) 
   const area = card("Предпросмотр выпуска");
   const photo = image(preview || draft);
   const versions = review.languages;
-  const selected = draft.release_languages.length ? draft.release_languages : [draft.language];
+  const selected = draft.kind === "own" && review.stage === "original"
+    ? [draft.language] : draft.release_languages.length ? draft.release_languages : [draft.language];
   const view = select("preview_language", Object.fromEntries(selected.map((lang) => [lang, languageName(lang)])),
     selected.includes(draft.language) ? draft.language : selected[0]);
   const citationMode = select("fact_citations", {
@@ -515,7 +519,8 @@ function previewPanel(draft, review, preview, canDecide, refresh, requireSaved) 
       if (source) content.append(externalLink(source));
       const tags = preview?.tags || draft.tags;
       if (tags.length) content.append(copy(tags.join(" ")));
-    } else content.append(copy("Перевод для этого языка ещё не готов."));
+    } else content.append(copy(draft.kind === "own" && !preview?.own_release && !preview?.approval?.current
+      ? "Перевод для этого языка ещё не запрошен." : "Перевод для этого языка ещё не готов."));
   }
   view.addEventListener("change", () => { setDestinations(); render(); });
   destinations.addEventListener("change", render);
@@ -555,6 +560,15 @@ function checkboxGroup(caption, values, selected, name, allLabel) {
 function publicationPanel(draft, review, preview, { photo, citationMode }, refresh, afterApproval, timeZone,
     canChange, requireSaved, sourceDetails, profile) {
   const area = card("Публикация");
+  const own = draft.kind === "own";
+  const autoSave = own && canChange && review.stage === "localized"
+    && !preview.own_release && !preview.approval?.current;
+  let languageForm;
+  let readDestinations = () => ({
+    platform_names: preview.selected_platform_names, automatic_routes: preview.selected_automatic_routes,
+  });
+  const chosenLanguages = () => languageForm
+    ? new FormData(languageForm).getAll("language") : draft.release_languages;
   const selections = new Map();
   function addSelectionForm(node) {
     selections.set(node, new URLSearchParams(new FormData(node)).toString());
@@ -567,18 +581,23 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   const allowed = draft.available_release_languages || draft.release_languages;
   if (canChange && allowed.length > 1) {
     const node = form();
-    node.append(
-      checkboxGroup("Языки публикации", allowed.map((lang) => [lang, languageName(lang)]),
-        draft.release_languages, "language", "Все языки"),
-      actions(submitButton("Сохранить языки")),
-    );
-    bindForm(node, async (current) => {
-      requireSaved();
-      const chosen = new FormData(current).getAll("language");
-      if (!chosen.length) throw new Error("Выберите хотя бы один язык публикации.");
-      await api(`${draftPath}/release-languages`, "PUT", { version: draft.version, languages: chosen });
-      await refresh();
-    });
+    const languages = checkboxGroup("Языки публикации", allowed.map((lang) => [lang, languageName(lang)]),
+      draft.release_languages, "language", "Все языки");
+    languages.disabled = own && review.stage === "original";
+    languageForm = node;
+    node.append(languages);
+    if (!autoSave) {
+      const save = submitButton("Сохранить языки");
+      save.disabled = languages.disabled;
+      node.append(actions(save));
+      bindForm(node, async () => {
+        requireSaved();
+        const chosen = chosenLanguages();
+        if (!chosen.length) throw new Error("Выберите хотя бы один язык публикации.");
+        await api(`${draftPath}/release-languages`, "PUT", { version: draft.version, languages: chosen });
+        await refresh();
+      });
+    }
     addSelectionForm(node);
   } else if (allowed.length === 1) {
     area.append(copy(`Язык публикации · ${languageName(allowed[0])}`));
@@ -617,25 +636,36 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
         })));
     }
     if (byAccount.size) controls.push(scope);
-    addSelectionForm(choiceForm(null, controls, "Сохранить выбор", async (node) => {
-      requireSaved();
-      const names = new FormData(node).getAll("platform");
-      const selectedAccounts = new FormData(node).getAll("account");
+    const node = form();
+    node.append(...controls);
+    readDestinations = (languages) => {
+      const values = new FormData(node);
+      const names = values.getAll("platform");
+      const included = (target) => names.includes(target.platform_name) && (!languages || languages.includes(target.language));
       const preserved = Object.entries(preview.selected_automatic_routes).filter(([destination]) =>
         !byAccount.has(destination)
-        && preview.targets.some((target) => target.destination_id === destination && names.includes(target.platform_name))
+        && preview.targets.some((target) => target.destination_id === destination && included(target))
       );
-      await api(`${path}/destinations`, "PUT", {
-        expected_version: preview.selection_version, platform_names: names,
+      return {
+        platform_names: names,
         automatic_routes: Object.fromEntries([
           ...preserved,
-          ...selectedAccounts.map((id) => byAccount.get(id))
-            .filter((route) => names.includes(route.platform_name))
+          ...values.getAll("account").map((id) => byAccount.get(id)).filter(included)
             .map((route) => [route.destination_id, route.route_id]),
         ]),
+      };
+    };
+    if (!autoSave) {
+      node.append(actions(submitButton("Сохранить выбор")));
+      bindForm(node, async () => {
+        requireSaved();
+        await api(`${path}/destinations`, "PUT", {
+          expected_version: preview.selection_version, ...readDestinations(),
+        });
+        await refresh();
       });
-      await refresh();
-    }));
+    }
+    addSelectionForm(node);
   }
   if (preview.blocker && !["material_language_required", "review_pending"].includes(preview.blocker)) {
     area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
@@ -668,33 +698,83 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     }
     return area;
   }
-  const own = draft.author_approved;
-  const ready = preview.texts_ready && review.version === preview.draft_version;
-  const queueAllowed = !preview.blocker
+  const ready = (own ? preview.own_release_ready : preview.texts_ready) && review.version === preview.draft_version;
+  const queueAllowed = !preview.blocker || (own && preview.blocker === "review_pending")
     || ["choose_destinations", "unavailable_platforms", "automatic_route_unavailable"].includes(preview.blocker);
+  if (preview.own_release) {
+    const request = preview.own_release;
+    if (request.publish_now) area.append(copy("Запрошена публикация сейчас. Пост выйдет после подготовки выбранных версий."));
+    else if (request.scheduled_at) {
+      const slot = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short", timeZone }).format(new Date(request.scheduled_at));
+      area.append(copy(`Пост в очереди на ${slot} (${timeZone}).`));
+    } else area.append(copy("Пост в очереди."));
+    const pending = Object.entries(review.languages)
+      .filter(([language, item]) => language !== draft.language && ["missing", "stale"].includes(item.state))
+      .map(([language]) => languageName(language));
+    if (pending.length) area.append(copy(`Ожидаем перевод (${pending.join(", ")}).`));
+    area.append(actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
+    return area;
+  }
   if (canChange && !preview.approval?.current) {
-    const time = ready && draft.kind === "own" ? fieldInput("time", "", { type: "datetime-local" }) : null;
+    const time = ready && own ? fieldInput("time", "", { type: "datetime-local" }) : null;
     if (time) area.append(label(`Дата и время выпуска · ${timeZone}`, time));
     let publishing = false;
+    let saveTimer;
+    let saveError = "";
+    let reloadNeeded = false;
+    async function saveSelection() {
+      if (!area.isConnected || !selectionChanged() || !chosenLanguages().length) return;
+      const workspace = area.parentElement;
+      const focused = area.contains(document.activeElement) ? document.activeElement : null;
+      try {
+        requireSaved();
+        const languages = chosenLanguages();
+        workspace.inert = true;
+        await api(`${path}/destinations`, "PUT", {
+          expected_version: preview.selection_version, ...readDestinations(languages),
+          own_languages: { version: draft.version, languages },
+        });
+        await refresh(true);
+        if (focused?.name && workspace.isConnected) {
+          workspace.inert = false;
+          Array.from(workspace.querySelectorAll('input[type="checkbox"]'))
+            .find((input) => input.name === focused.name && input.value === focused.value)
+            ?.focus({ preventScroll: true });
+        }
+      } catch (error) {
+        reloadNeeded = error.status === 409;
+        saveError = error.message || "Не удалось сохранить выбор.";
+        update();
+      } finally {
+        workspace.inert = false;
+      }
+    }
+    const retry = button("Повторить сохранение", () => {
+      if (!reloadNeeded) return saveSelection();
+      requireSaved();
+      return refresh(true);
+    });
     const publish = async (now) => {
       requireSaved();
-      if (!own && citationMode.value !== String(preview.include_fact_citations)) {
+      if (!draft.author_approved && citationMode.value !== String(preview.include_fact_citations)) {
         throw new Error("Согласуйте выбранный вариант в предпросмотре.");
       }
       if (publishing) return;
       publishing = true;
+      area.inert = true;
       update();
       try {
         await api(path, "POST", {
           expected_preview_token: preview.preview_token,
           publish_now: now,
           scheduled_at: now ? null : editorialInstant(time?.value, timeZone),
-          ...(own ? { include_fact_citations: citationMode.value === "true" } : {}),
+          ...(draft.author_approved ? { include_fact_citations: citationMode.value === "true" } : {}),
         });
         await afterApproval();
         showStatus(now ? "Отправка запрошена. Результат появится в медиаплане." : "Пост в очереди.");
       } finally {
         publishing = false;
+        area.inert = false;
         update();
       }
     };
@@ -703,29 +783,43 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     const state = copy("");
     state.setAttribute("role", "status");
     const update = () => {
-      const changed = !own && citationMode.value !== String(preview.include_fact_citations);
+      const changed = !draft.author_approved && citationMode.value !== String(preview.include_fact_citations);
       const unsavedSelection = selectionChanged();
       const photoMissing = preview.image && (!photo?.complete || !photo.naturalWidth);
       queue.disabled = !ready || publishing || !queueAllowed || Boolean(changed || photoMissing || unsavedSelection);
-      immediate.disabled = queue.disabled || Boolean(preview.blocker);
-      state.hidden = ready && !(changed || photoMissing || unsavedSelection);
-      if (unsavedSelection) state.textContent = "Сохраните выбор площадок и языков перед выпуском.";
+      immediate.disabled = queue.disabled || (own ? !preview.own_immediate_available : Boolean(preview.blocker));
+      const missingRoute = own && ready && !preview.own_immediate_available;
+      retry.hidden = !autoSave || !saveError;
+      retry.textContent = reloadNeeded ? "Обновить карточку" : "Повторить сохранение";
+      state.hidden = ready && !(changed || photoMissing || unsavedSelection || missingRoute);
+      if (autoSave && unsavedSelection) state.textContent = !chosenLanguages().length
+        ? "Выберите хотя бы один язык публикации." : saveError || "Сохраняем выбор…";
+      else if (unsavedSelection) state.textContent = "Сохраните выбор площадок и языков перед выпуском.";
       else if (!ready) {
         state.textContent = review.stage === "original" && draft.kind === "own"
-          ? "Согласуйте исходный текст. После согласования начнутся переводы."
+          ? "Согласуйте исходный текст, затем выберите языки выпуска."
           : own ? "Дождитесь подготовки текстов и завершения начатой проверки фактов."
             : "Согласуйте тексты перед публикацией.";
       } else if (changed) state.textContent = "Согласуйте выбранный вариант в предпросмотре.";
       else if (photoMissing) state.textContent = !photo || photo.complete
         ? "Фото выпуска недоступно. Откройте предпросмотр снова."
         : "Загружаем фото выпуска.";
+      else if (missingRoute) state.textContent = "Для отправки сейчас выберите площадку с готовым каналом на выбранном языке.";
     };
-    for (const node of selections.keys()) node.addEventListener("change", update);
+    for (const node of selections.keys()) node.addEventListener("change", () => {
+      saveError = "";
+      reloadNeeded = false;
+      update();
+      if (autoSave) {
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(saveSelection, 180);
+      }
+    });
     citationMode.addEventListener("change", update);
     photo?.addEventListener("load", update);
     photo?.addEventListener("error", update);
     update();
-    area.append(state, actions(immediate, queue));
+    area.append(state, actions(immediate, queue), retry);
   }
   return area;
 }
@@ -867,7 +961,25 @@ export async function mountEditorial(initialPost) {
       if (source !== group) search = "";
       source = group;
     }
-    const refresh = () => current === generation ? open(id, true, onClose) : undefined;
+    const refresh = async (keepReleaseInputs = false) => {
+      if (current !== generation) return;
+      const inputs = keepReleaseInputs === true ? Array.from(area.querySelectorAll(
+        "select[name=preview_language], select[name=preview_destination], select[name=fact_citations], input[name=time], input[name=tag]",
+      ), (input) => ({ name: input.name, value: input.value, checked: input.checked })) : [];
+      await open(id, true, onClose);
+      if (generation !== current + 1) return;
+      for (const saved of inputs) {
+        const fields = area.querySelectorAll(`[name="${saved.name}"]`);
+        if (saved.name === "tag") {
+          const tag = Array.from(fields).find((item) => item.value === saved.value);
+          if (tag) tag.checked = saved.checked;
+        } else if (fields[0] && (saved.name === "time" ||
+            Array.from(fields[0].options).some((item) => item.value === saved.value))) {
+          fields[0].value = saved.value;
+          fields[0].dispatchEvent(new Event("change"));
+        }
+      }
+    };
     const info = element("section", undefined, { className: "card stack" });
     const badge = element("p", undefined, { className: "editorial-review-badge" });
     badge.setAttribute("aria-live", "polite");

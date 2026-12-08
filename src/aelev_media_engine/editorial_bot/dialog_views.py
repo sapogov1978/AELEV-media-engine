@@ -122,6 +122,7 @@ _PLAN_BLOCK_LABELS = {
     "paused": "Выпуск на паузе",
     "quota_unavailable": "Ждёт свободного места в плане",
     "review_pending": "Ждёт согласования текстов",
+    "preparing_texts": "Подготовка текстов к выпуску",
     "source_not_current": "Источник изменился",
     "source_unavailable": "Источник недоступен",
     "unavailable_platforms": "Выбранные площадки недоступны",

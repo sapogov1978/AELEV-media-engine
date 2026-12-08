@@ -179,6 +179,29 @@ class PublicationSchedule(Base):
     requeued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class OwnReleaseRequest(Base):
+    __tablename__ = "publication_own_requests"
+    __table_args__ = (
+        Index(
+            "ix_own_requests_pending",
+            "checked_at",
+            "draft_id",
+            postgresql_where=text("approval_id IS NULL"),
+        ),
+    )
+
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
+    editor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    original_review_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_reviews.id"))
+    signature: Mapped[str] = mapped_column(String(64))
+    preview_token: Mapped[str] = mapped_column(String(64))
+    include_fact_citations: Mapped[bool]
+    publish_now: Mapped[bool]
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    approval_id: Mapped[UUID | None] = mapped_column(ForeignKey("publication_approvals.id"))
+
+
 class ExternalRelease(Base):
     __tablename__ = "publication_external_releases"
 

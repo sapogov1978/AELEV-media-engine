@@ -62,7 +62,7 @@ async def test_platform_buttons_toggle_current_selection_and_allow_an_empty_queu
     release = await chat.press(card, "Подготовить выпуск")
     empty = await chat.press(release, "Выбрать площадки")
     assert "ещё не подключены" in empty["text"]
-    assert "Согласовать выпуск" in _bot_buttons(await chat.press(empty, "К предпросмотру"))
+    assert "Опубликовать в очередь" in _bot_buttons(await chat.press(empty, "К предпросмотру"))
 
     await _register(client, _platform("Исследования", "research"))
     await _register(client, _platform("Обновления", "updates"))
@@ -82,7 +82,7 @@ async def test_platform_buttons_toggle_current_selection_and_allow_an_empty_queu
     cleared = await chat.press(last, "✓ Обновления")
     assert {"Исследования", "Обновления"} <= _bot_buttons(cleared).keys()
     review = await chat.press(cleared, "К предпросмотру")
-    queued = await chat.press(review, "Согласовать выпуск")
+    queued = await chat.press(review, "Опубликовать в очередь")
     assert "Пост в очереди" in queued["text"]
     approval = (await client.get(preview_url)).json()
     assert approval["selection_version"] == initial_version + 4

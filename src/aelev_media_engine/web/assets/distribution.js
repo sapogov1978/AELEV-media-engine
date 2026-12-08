@@ -14,7 +14,8 @@ const blockers = {
   external_rank_pending: "Ждёт оценки", external_selection_pending: "Ждёт отбора на выпуск",
   material_language_required: "Укажите язык материала", missing_source_date: "Нужна дата оригинала",
   paused: "Выпуск на паузе", quota_unavailable: "Ждёт свободного места в плане",
-  review_pending: "Ждёт согласования текстов", source_not_current: "Источник изменился",
+  review_pending: "Ждёт согласования текстов", preparing_texts: "Подготовка текстов к выпуску",
+  source_not_current: "Источник изменился",
   source_unavailable: "Источник недоступен", unavailable_platforms: "Площадка недоступна",
 };
 const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость разработки" };

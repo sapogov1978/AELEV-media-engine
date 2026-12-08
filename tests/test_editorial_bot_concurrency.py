@@ -49,7 +49,7 @@ async def test_two_editors_can_approve_the_same_draft_concurrently(
         assert label.startswith(title)
         card = await chat.press(listing, label, user=user)
         preview = await chat.press(card, "Подготовить выпуск", user=user)
-        confirmations.append(chat.button_event(preview, "Согласовать выпуск", user=user))
+        confirmations.append(chat.button_event(preview, "Опубликовать в очередь", user=user))
         if index == 0:
             second = editors[1]
             busy_list = await chat.type("/drafts", user=second)

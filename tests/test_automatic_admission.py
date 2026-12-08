@@ -44,7 +44,7 @@ from aelev_media_engine.publication.models import (
     PublicationSelection,
 )
 from aelev_media_engine.publication.registry import PublicationConflict
-from aelev_media_engine.publication.schemas import SelectionInput
+from aelev_media_engine.publication.schemas import ApprovalView, SelectionInput
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.worker import DeferJob
 
@@ -179,6 +179,7 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
             expected_preview_token=chosen.preview_token,
             automatic_adapter_keys=_ADAPTER_KEYS,
         )
+        assert isinstance(approval, ApprovalView)
         assert {target.language: target.mode for target in approval.targets} == {
             "en": "automatic",
         }
@@ -314,6 +315,7 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
             expected_preview_token=chosen.preview_token,
             automatic_adapter_keys=_ADAPTER_KEYS,
         )
+        assert isinstance(external_approval, ApprovalView)
     scheduled = await client.put(
         f"/api/v1/distribution/{external_id}/schedule",
         headers=csrf(client),

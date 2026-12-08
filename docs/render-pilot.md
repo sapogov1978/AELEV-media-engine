@@ -188,6 +188,13 @@ GRANT SELECT, INSERT, UPDATE ON aelev_media.publication_variants TO aelev_media_
 GRANT SELECT ON aelev_media.publication_variants TO aelev_media_backup;
 ```
 
+После миграции `0064_own_release_requests` разрешите приложению хранить запросы выпуска собственных постов. Если копии создаёт роль `aelev_media_backup`, выполните также вторую команду.
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON aelev_media.publication_own_requests TO aelev_media_app;
+GRANT SELECT ON aelev_media.publication_own_requests TO aelev_media_backup;
+```
+
 Проверьте строку подключения `aelev_media_app` до выкладки. Команда читает версию, схему, имя роли и проверяет чтение таблиц очереди. Ожидаются PostgreSQL 18, схема `aelev_media` и роль `aelev_media_app`. Права создания объектов схемы и чтения `alembic_version` должны быть недоступны роли приложения.
 
 ```sh

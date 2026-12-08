@@ -9,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from test_editorial_translation import TranslationFixture
+from test_editorial_translation import TranslationFixture, _request_own_release
 from test_inbound import NOW, TICK_SECRET, _tick_headers
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -222,6 +222,8 @@ async def test_check_original_and_generated_localizations(
         },
     )
     assert approval.status_code == 200, approval.text
+    await _tick(client, succeeded=0)
+    await _request_own_release(client, created.json()["id"])
     await _tick(client, succeeded=4)
     ready = (await client.get(review_url)).json()
     assert set(ready["languages"]) == {"ru", "en", "sr-Latn"}
@@ -232,7 +234,7 @@ async def test_check_original_and_generated_localizations(
     assert len(checker.checks) == 3
 
 
-async def test_own_post_translates_after_approval_and_checks_original_only_on_request(
+async def test_own_post_checks_original_only_on_request(
     fact_client: AsyncClient, checker: Checker
 ) -> None:
     created = await fact_client.post(
@@ -260,8 +262,14 @@ async def test_own_post_translates_after_approval_and_checks_original_only_on_re
     )
     assert approved.status_code == 200, approved.text
     assert not (await fact_client.get(preview)).json()["texts_ready"]
-    await _tick(fact_client, succeeded=2)
+    await _tick(fact_client, succeeded=0)
     assert not checker.checks
+    chosen = await fact_client.put(
+        path + "/release-languages",
+        headers=csrf(fact_client),
+        json={"version": created.json()["version"], "languages": ["ru"]},
+    )
+    assert chosen.status_code == 200, chosen.text
     assert (await fact_client.get(preview)).json()["texts_ready"]
     review = (await fact_client.get(path + "/review")).json()
     assert review["original_decision"]["decision"] == "accepted"

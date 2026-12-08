@@ -5,7 +5,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import editorial_client as editorial_client
-from test_editorial_translation import _accept_original
+from test_editorial_translation import _accept_original, _request_own_release
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial.models import Language
@@ -56,6 +56,7 @@ async def _create_draft(client: AsyncClient, sessions: async_sessionmaker[AsyncS
     assert created.status_code == 201, created.text
     url = f"{_CONTENT}/{created.json()['id']}"
     await _accept_original(client, sessions, url)
+    await _request_own_release(client, created.json()["id"])
     return url
 
 

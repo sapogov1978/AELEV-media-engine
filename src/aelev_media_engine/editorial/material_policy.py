@@ -1,4 +1,13 @@
+from typing import Annotated
+
+from pydantic import BaseModel, Field
+
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind, MaterialLanguage
+
+
+class ReleaseLanguagesInput(BaseModel):
+    version: Annotated[int, Field(ge=1)]
+    languages: Annotated[tuple[Language, ...], Field(min_length=1)]
 
 
 def material_audiences(
