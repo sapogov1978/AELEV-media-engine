@@ -6,6 +6,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.navigation import MENU, SETTINGS_TABS
 from aelev_media_engine.security.access import Action, permits
 from aelev_media_engine.security.api import require_api_session
 from aelev_media_engine.security.models import ROLE_LABELS
@@ -24,27 +25,8 @@ _HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
-_MENU = (
-    (("overview", "Обзор", None),),
-    (
-        ("internal-sources", "Внутренние источники", None),
-        ("external-sources", "Внешние источники", None),
-        ("tags", "Теги", None),
-        ("posts", "Посты", None),
-        ("platforms", "Площадки", Action.MANAGE_DESTINATIONS),
-        ("distribution", "Медиаплан", Action.MANAGE_PUBLICATIONS),
-    ),
-    (("reports", "Отчеты", Action.VIEW_REPORTS), ("settings", "Настройки", None)),
-    (("profile", "Личный кабинет", None),),
-)
-_SETTINGS_TABS = {
-    "installation": ("Параметры системы", Action.MANAGE_SETTINGS),
-    "users": ("Пользователи", Action.MANAGE_ACTORS),
-    "adapter-requests": ("Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
-    "languages": ("Языки редакции", Action.MANAGE_LANGUAGES),
-}
-_SECTION_PATHS = {name: f"/manage/{name}" for group in _MENU for name, _, _ in group}
-_SECTION_PATHS.update({name: f"/manage/settings/{name}" for name in _SETTINGS_TABS})
+_SECTION_PATHS = {name: f"/manage/{name}" for group in MENU for name, _, _ in group}
+_SECTION_PATHS.update({name: f"/manage/settings/{name}" for name in SETTINGS_TABS})
 _LOGIN_PATH = "/manage/login"
 _SECTION_LOGIN_PATHS = {name: f"{_LOGIN_PATH}?section={name}" for name in _SECTION_PATHS}
 _ROLES = {role.value: label for role, label in ROLE_LABELS.items()}
@@ -65,6 +47,7 @@ _ASSETS = {
     "setup.js": (_ASSET_DIRECTORY / "setup.js", "text/javascript"),
     "setup_access.js": (_ASSET_DIRECTORY / "setup_access.js", "text/javascript"),
     "setup_links.js": (_ASSET_DIRECTORY / "setup_links.js", "text/javascript"),
+    "telegram-form.js": (_ASSET_DIRECTORY / "telegram-form.js", "text/javascript"),
     "ui.js": (_ASSET_DIRECTORY / "ui.js", "text/javascript"),
 }
 
@@ -106,7 +89,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
 
     @router.get("/settings/{tab}")
     async def settings_tab(request: Request, tab: str) -> Response:
-        if tab not in _SETTINGS_TABS:
+        if tab not in SETTINGS_TABS:
             raise HTTPException(404, "Вкладка настроек не найдена")
         return await manage(request, tab)
 
@@ -131,7 +114,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
 
         permissions = [action for action in Action if permits(principal, action)]
         tabs = {
-            key: label for key, (label, action) in _SETTINGS_TABS.items() if action in permissions
+            key: label for key, (label, action) in SETTINGS_TABS.items() if action in permissions
         }
         menu = [
             {
@@ -139,10 +122,10 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 for name, label, action in group
                 if (action is None or action in permissions) and (name != "settings" or tabs)
             }
-            for group in _MENU
+            for group in MENU
         ]
         sections = {name: label for group in menu for name, label in group.items()}
-        active_menu = "settings" if section in _SETTINGS_TABS else section or "overview"
+        active_menu = "settings" if section in SETTINGS_TABS else section or "overview"
         tab = next(iter(tabs), None) if section == "settings" else section
         allowed = active_menu in sections and (active_menu != "settings" or tab in tabs)
         page = (

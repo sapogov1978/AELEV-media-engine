@@ -1,0 +1,112 @@
+    <p id="status" class="status" role="status" hidden></p>
+    {% if page == "forbidden" %}
+    <p>У вашей учётной записи нет доступа к этому разделу.</p>
+    {% elif page == "overview" %}
+    <div class="overview">
+      <section class="card stack">
+        <h2>Очередь выпуска</h2>
+        <div id="overview-queue" aria-live="polite">Загружаем очередь…</div>
+      </section>
+      <section class="card stack">
+        <h2>Подписчики</h2>
+        <div id="overview-audience" aria-live="polite">Загружаем данные…</div>
+      </section>
+    </div>
+    {% elif page == "languages" %}
+    <div class="card stack" id="language-settings">Загружаем языки…</div>
+    {% elif page == "settings" %}
+    <form class="card stack setup-form" id="installation-form" hidden>
+      {% include "setup_fields.html" %}
+      <button class="primary" type="submit">Проверить и сохранить</button>
+    </form>
+    {% if not telegram_form %}<script type="module" src="/manage/assets/setup.js"></script>{% endif %}
+    {% elif page == "users" %}
+    <details class="card">
+      <summary>Добавить пользователя</summary>
+      <form class="stack" id="add-actor" method="post">
+        <div class="fields">
+          <label>Логин для веб-панели <input name="login" autocomplete="off" minlength="3"
+            maxlength="64" required></label>
+          <label>Пароль <input name="password" type="password" autocomplete="new-password"
+            minlength="12" maxlength="256" required></label>
+        </div>
+        <p id="invitation-contacts">Укажите хотя бы один контакт.</p>
+        <div class="fields">
+          <label>Email <input name="email" type="email" autocomplete="off" maxlength="254"
+            aria-describedby="invitation-contacts"></label>
+          <label>Имя пользователя Telegram <input name="telegram_username" placeholder="@username"
+            autocomplete="off" maxlength="33" pattern="@?[A-Za-z0-9_]{1,32}"
+            aria-describedby="invitation-contacts"></label>
+        </div>
+        <fieldset class="roles">
+          <legend>Роли</legend>
+          {% for key, label in roles.items() %}
+          <label><input type="checkbox" name="role" value="{{ key }}"> {{ label }}</label>
+          {% endfor %}
+        </fieldset>
+        <div><button type="submit" class="primary">Добавить и пригласить</button></div>
+      </form>
+    </details>
+    <div id="invitation" class="card stack" hidden></div>
+    {% elif page == "profile" %}
+    <form class="card stack" id="profile-form" method="post" hidden>
+      <p id="profile-roles"></p>
+      <div class="fields">
+        <label>Логин <input name="login" autocomplete="username" minlength="3" maxlength="64" required></label>
+        <label>Email <input name="email" type="email" autocomplete="email" maxlength="254"></label>
+        <label>Текущий пароль <input name="current_password" type="password" autocomplete="current-password" maxlength="256" required></label>
+        <label>Новый пароль <input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="256"></label>
+      </div>
+      <div><button type="submit" class="primary">Сохранить</button></div>
+    </form>
+    <section class="card stack" id="profile-telegram" hidden></section>
+    {% elif page in ("internal-sources", "external-sources") and "manage_sources" in permissions %}
+    {% set external = page == "external-sources" %}
+    <details class="card">
+      <summary>{{ "Добавить источник" if external else "Добавить репозиторий" }}</summary>
+      <form class="stack" id="add-source" method="post">
+        {% if external %}
+        <label>Имя канала в Telegram или ссылка
+          <input name="url" type="text" placeholder="@mql5ru или https://example.org" maxlength="2048" required>
+        </label>
+        <div id="source-preview" class="source-preview stack" role="status" hidden></div>
+        {% else %}
+        <label>Адрес репозитория
+          <input name="url" type="url" placeholder="https://github.com/" maxlength="2048" required>
+        </label>
+        {% endif %}
+        <div><button type="submit" class="primary">{{ "Проверить" if external else "Добавить" }}</button></div>
+      </form>
+    </details>
+    {% elif page == "platforms" %}
+    <details class="card" id="add-platform">
+      <summary>Добавить площадку</summary>
+    </details>
+    {% elif page == "adapter-requests" %}
+    <section class="card stack" aria-labelledby="requests-title">
+      <h2 id="requests-title">Заявки</h2>
+      <div id="adapter-requests" aria-live="polite">Загружаем заявки…</div>
+    </section>
+    <section class="card stack" aria-labelledby="catalog-title">
+      <h2 id="catalog-title">Готовые адаптеры</h2>
+      <div id="adapter-catalog" aria-live="polite">Загружаем адаптеры…</div>
+      {% if not telegram_form %}<div><a href="/manage/platforms">Настроить площадки</a></div>{% endif %}
+    </section>
+    {% elif page == "tags" and "manage_publications" in permissions %}
+    <form class="card stack" id="add-tag" method="post">
+      <label>Хештег
+        <input name="name" type="text" required maxlength="65" autocomplete="off"
+          spellcheck="false" placeholder="#MarketIntelligence">
+      </label>
+      <div><button type="submit" class="primary">Добавить тег</button></div>
+    </form>
+    <p id="tag-help">Правка сохраняется при выходе из поля или по Enter. Чтобы удалить хештег, очистите поле и нажмите Enter.</p>
+    {% elif page == "reports" %}
+    {% include "reports.html" %}
+    {% endif %}
+    {% if page != "forbidden" %}
+    {% if page not in ("overview", "reports", "adapter-requests", "languages", "settings") %}
+    <div id="records" class="records"></div>
+    {% endif %}
+    <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>
+    {% endif %}

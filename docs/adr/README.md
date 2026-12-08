@@ -54,3 +54,4 @@
 | [0049](20261208-0049-browser-installation.md) | Мастер из корневого файла | Принят. Заменяет способ запуска из [0048](20261207-0048-desktop-installer-launch.md) |
 | [0050](20261208-0050-automatic-backups.md) | Обязательная ежедневная резервная копия | Принят. Заменяет настройку копирования из [0044](20261207-0044-standalone-installation.md) |
 | [0051](20261208-0051-settings-workspace.md) | Настройки установленной редакции | Принят. Уточняет [0044](20261207-0044-standalone-installation.md) |
+| [0052](20261208-0052-telegram-editorial-forms.md) | Навигация и формы редакционного бота | Принят. Уточняет [0031](20261205-0031-independent-editorial-interfaces.md) и [0051](20261208-0051-settings-workspace.md) |

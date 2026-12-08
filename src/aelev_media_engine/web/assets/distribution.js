@@ -162,9 +162,18 @@ function planEntry(item, timeZone) {
     card.append(element("p", `${account.platform} · ${languageName(account.language)} · ${labels[account.state] || ""}`));
     if (account.publication_url) card.append(externalLink(account.publication_url));
   }
-  card.append(element("a", "Открыть пост", {
-    href: `/manage/posts?post=${encodeURIComponent(item.draft_id)}`,
-  }));
+  if (document.body.dataset.telegramForm) {
+    card.append(button("Открыть пост", async () => {
+      const { mountEditorial } = await import("./editorial.js");
+      document.body.dataset.page = "posts";
+      document.querySelector("h1").textContent = "Посты";
+      await mountEditorial(item.draft_id);
+    }));
+  } else {
+    card.append(element("a", "Открыть пост", {
+      href: `/manage/posts?post=${encodeURIComponent(item.draft_id)}`,
+    }));
+  }
   return card;
 }
 

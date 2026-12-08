@@ -91,6 +91,7 @@ async def test_bot_manages_each_source_registry(
     assert lookups == [address]
     listing = await chat.type(f"/{section}_sources")
     [entry] = [label for label in _bot_buttons(listing) if label.endswith("· Включён")]
+    assert entry.startswith(record["display_name"])
     disabled = await chat.press(await chat.press(listing, entry), "Выключить")
     await chat.press(disabled, "Изменить адрес")
     edited = await chat.type(address)

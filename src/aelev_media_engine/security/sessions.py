@@ -61,7 +61,11 @@ def token_digest(value: str | None) -> bytes | None:
 
 
 async def take_authentication_slots(
-    sessions: async_sessionmaker[AsyncSession], scopes: Sequence[tuple[str, int]], *, now: datetime
+    sessions: async_sessionmaker[AsyncSession],
+    scopes: Sequence[tuple[str, int]],
+    *,
+    now: datetime,
+    window: timedelta = ATTEMPT_WINDOW,
 ) -> bool:
     async with sessions.begin() as session:
         await session.execute(
@@ -69,7 +73,7 @@ async def take_authentication_slots(
         )
         for scope, limit in scopes:
             key = hashlib.sha256(scope.encode("utf-8")).digest()
-            expires_at = now + ATTEMPT_WINDOW
+            expires_at = now + window
             statement = insert(AuthenticationLimit).values(
                 key=key, attempts=1, expires_at=expires_at
             )
@@ -110,12 +114,22 @@ async def issue_session(
     return token, csrf
 
 
-async def issue_bearer_token(session: AsyncSession, actor_id: UUID, *, now: datetime) -> str:
-    return await _issue_session(session, actor_id, SessionKind.BEARER, csrf=None, now=now)
+async def issue_bearer_token(
+    session: AsyncSession, actor_id: UUID, *, now: datetime, telegram_user_id: int | None = None
+) -> str:
+    return await _issue_session(
+        session, actor_id, SessionKind.BEARER, csrf=None, now=now, telegram_user_id=telegram_user_id
+    )
 
 
 async def _issue_session(
-    session: AsyncSession, actor_id: UUID, kind: SessionKind, *, csrf: str | None, now: datetime
+    session: AsyncSession,
+    actor_id: UUID,
+    kind: SessionKind,
+    *,
+    csrf: str | None,
+    now: datetime,
+    telegram_user_id: int | None = None,
 ) -> str:
     token = secrets.token_urlsafe(32)
     lifetime = BEARER_LIFETIME if kind is SessionKind.BEARER else SESSION_LIFETIME
@@ -126,6 +140,7 @@ async def _issue_session(
             kind=kind.value,
             csrf_digest=token_digest(csrf),
             actor_id=actor_id,
+            telegram_user_id=telegram_user_id,
             created_at=now,
             expires_at=now + lifetime,
         )
@@ -155,6 +170,11 @@ async def resolve_session(
     if result is None:
         return None
     web_session, actor = result
+    if (
+        web_session.telegram_user_id is not None
+        and web_session.telegram_user_id != actor.telegram_user_id
+    ):
+        return None
     return web_session, await principal_for_actor(session, actor)
 
 
@@ -177,9 +197,12 @@ async def revoke_session(session: AsyncSession, token: bytes, *, now: datetime) 
     return revoked is not None
 
 
-async def revoke_actor_sessions(session: AsyncSession, actor_id: UUID, *, now: datetime) -> None:
-    await session.execute(
-        update(WebSession)
-        .where(WebSession.actor_id == actor_id, WebSession.revoked_at.is_(None))
-        .values(revoked_at=now)
+async def revoke_actor_sessions(
+    session: AsyncSession, actor_id: UUID, *, now: datetime, telegram_only: bool = False
+) -> None:
+    statement = update(WebSession).where(
+        WebSession.actor_id == actor_id, WebSession.revoked_at.is_(None)
     )
+    if telegram_only:
+        statement = statement.where(WebSession.telegram_user_id.is_not(None))
+    await session.execute(statement.values(revoked_at=now))

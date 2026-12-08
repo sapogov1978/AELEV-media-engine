@@ -34,6 +34,7 @@ from aelev_media_engine.security.api import (
     require_api_session,
 )
 from aelev_media_engine.security.models import ROLE_LABELS, Actor, ActorRole, Role
+from aelev_media_engine.security.sessions import revoke_actor_sessions
 from aelev_media_engine.worker import Clock
 
 _INVITATION_LIFETIME = timedelta(minutes=15)
@@ -374,6 +375,7 @@ def build_linking_router(
                 if invitation is not None:
                     await session.delete(invitation)
                 if actor.telegram_user_id is not None:
+                    await revoke_actor_sessions(session, actor.id, now=now, telegram_only=True)
                     actor.telegram_user_id = None
                     actor.telegram_username = None
                     record_audit(

@@ -354,6 +354,9 @@ export async function mountPlatforms() {
     const platforms = await api("/channels");
     records().replaceChildren(...platforms.map((platform) => {
       const card = element("details", undefined, { className: "card" });
+      if (document.body.dataset.telegramForm) {
+        card.open = new URLSearchParams(location.search).get("platform") === platform.id;
+      }
       const summary = element("summary");
       const adapter = catalog.find((item) => item.key === platform.adapter);
       summary.append(

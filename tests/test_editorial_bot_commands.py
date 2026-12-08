@@ -50,7 +50,7 @@ from aelev_media_engine.editorial_bot.forward_preparation import (
     ForwardCommentRequest,
     ForwardCommentResult,
 )
-from aelev_media_engine.editorial_bot.menu import SECTIONS
+from aelev_media_engine.editorial_bot.menu import COMMANDS, SECTIONS
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.jobs import utc_now
 
@@ -106,9 +106,11 @@ async def test_operator_hands_off_an_external_draft_through_bot(
     assert material.status_code == 201, material.text
     chat = EditorChat(client)
     home = await chat.type("/start")
-    assert {"Входящие", "Черновики"} <= _bot_buttons(home).keys()
+    assert {"Посты", "Обзор", "Личный кабинет"} <= _bot_buttons(home).keys()
     assert {"Медиаплан", "Новый пост"}.isdisjoint(_bot_buttons(home))
-    queue = await chat.press(home, "Черновики")
+    posts = await chat.press(home, "Посты")
+    external = await chat.press(posts, "Посты из внешних источников")
+    queue = await chat.press(external, "Черновики")
     label = next(label for label in _bot_buttons(queue) if label.startswith("Разбор ликвидности"))
     card = await chat.press(queue, label)
     assert "Передать редактору" in _bot_buttons(card)
@@ -336,18 +338,43 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
     )
     for command in sections:
         answer = await chat.type(f"/{command}", user=_TELEGRAM_USER)
-        heading = "Отчёт" if command == "reports" else SECTIONS[command].title
+        heading = "Отчёт" if command == "reports" else COMMANDS[command].title
         assert answer["text"].startswith(heading)
         assert any("callback_data" in control for control in _bot_buttons(answer).values())
         assert all(
             "/manage/" not in control.get("url", "") for control in _bot_buttons(answer).values()
         )
-    assert set(SECTIONS) == {*sections, "posts", "approvals", "distribution"}
+    assert list(SECTIONS) == [
+        "overview",
+        "internal_sources",
+        "external_sources",
+        "tags",
+        "posts",
+        "platforms",
+        "distribution",
+        "reports",
+        "settings",
+        "profile",
+    ]
+    settings = await chat.type("/settings", user=_TELEGRAM_USER)
+    assert {
+        "Параметры системы",
+        "Пользователи",
+        "Языки редакции",
+        "Адаптеры к площадкам",
+    } <= _bot_buttons(settings).keys()
+    assert "Пользователи" not in _bot_buttons(await chat.type("/settings"))
 
     assert "Недостаточно полномочий" in (await chat.type("/users"))["text"]
     assert "приглашения" in (await chat.type("/platforms", user=_EDITOR + 1))["text"]
     posts = await chat.type("/posts")
-    assert {"Новый пост", "Черновики", "Входящие"} <= _bot_buttons(posts).keys()
+    assert {
+        "Посты из внутренних источников",
+        "Посты из внешних источников",
+        "Лента",
+        "Скисшие посты",
+        "Написать свой пост",
+    } <= _bot_buttons(posts).keys()
     assert "Согласование выпуска" in (await chat.type("/approvals"))["text"]
     assert "Медиаплан" in _bot_buttons(await chat.type("/distribution"))
 
@@ -386,8 +413,7 @@ async def test_operator_adds_a_language_and_sets_primary_in_bot(
     )
     assert updated.status_code == 200, updated.text
     await login(client, "owner", _OWNER_PASSWORD)
-    home = await chat.type("/start", user=_TELEGRAM_USER)
-    await chat.press(home, "Новый пост", user=_TELEGRAM_USER)
+    await chat.type("/new", user=_TELEGRAM_USER)
     title = await chat.type("Обзор рынка", user=_TELEGRAM_USER)
     await chat.press(title, "Далее", user=_TELEGRAM_USER)
     body = await chat.type("Первая публикация с расширенным выбором языков.", user=_TELEGRAM_USER)
@@ -439,12 +465,14 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     home = await chat.type("/start")
     assert _HOME_ACTIONS <= _bot_buttons(home).keys()
     await chat.type("/help")
-    foreign = await chat.press(home, "Новый пост", user=_EDITOR + 1)
+    posts = await chat.press(home, "Посты")
+    own = await chat.press(posts, "Написать свой пост")
+    foreign = await chat.press(own, "Новый пост", user=_EDITOR + 1)
     assert "устарела" in foreign["text"]
-    denied = await chat.press(home, "Новый пост", user=_EDITOR + 2)
+    denied = await chat.press(own, "Новый пост", user=_EDITOR + 2)
     assert "устарела" in denied["text"]
 
-    title_step = await chat.press(home, "Новый пост")
+    title_step = await chat.press(own, "Новый пост")
     assert "заголовок" in title_step["text"].casefold()
     name = await chat.type("Порядок выпуска")
     stale_title = await chat.press(title_step, "Без заголовка")
@@ -567,8 +595,7 @@ async def test_draft_search_accepts_another_query_after_no_matches(
         assert saved.status_code == 201, saved.text
 
     chat = EditorChat(client)
-    home = await chat.type("/start")
-    listing = await chat.press(home, "Черновики")
+    listing = await chat.type("/drafts")
     search = await chat.press(listing, "Найти черновик")
     assert "часть заголовка" in search["text"]
 

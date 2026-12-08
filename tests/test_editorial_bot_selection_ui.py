@@ -17,7 +17,7 @@ async def _open_draft(client: AsyncClient) -> tuple[EditorChat, str, dict[str, A
     await _actor(client, "editor", "editor", _EDITOR)
     draft_id = await _new_draft(client, "Пост о проверке рыночных сигналов.")
     chat = EditorChat(client)
-    drafts = await chat.press(await chat.type("/start"), "Черновики")
+    drafts = await chat.type("/drafts")
     title = next(label for label in _bot_buttons(drafts) if label.startswith("Заголовок"))
     card = await chat.press(drafts, title)
     return chat, draft_id, card

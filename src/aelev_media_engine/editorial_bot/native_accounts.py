@@ -97,7 +97,9 @@ async def open_section(dialog: _Dialog, name: str, page: int = 0) -> TelegramAns
     accounts = await read_actor_accounts(
         dialog.session, dialog.principal, offset=page * _LIMIT, limit=_LIMIT + 1
     )
-    rows = [[dialog.button("Добавить пользователя", "muadd")]]
+    rows = dialog.form_rows("Добавить пользователя", "users?add=1") or [
+        [dialog.button("Добавить пользователя", "muadd")]
+    ]
     rows.extend(
         [dialog.button(account.login, "muactor", account.actor_id)] for account in accounts[:_LIMIT]
     )
