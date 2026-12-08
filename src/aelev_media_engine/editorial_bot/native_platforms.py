@@ -235,17 +235,7 @@ def _card(
             ]
         )
         if platform.credential_mode == "shared":
-            rows.append(
-                [
-                    dialog.button(
-                        "Задать общий доступ",
-                        "mpaccess",
-                        platform.id,
-                        _COMMON,
-                        version=_version(platform),
-                    )
-                ]
-            )
+            rows.append([_access_button(dialog, platform, _COMMON, "Задать общий доступ")])
     rows.append([dialog.button("К площадкам", "mplist")])
     text = "\n".join((platform.name, state, adapter))
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
@@ -288,12 +278,11 @@ def _destination_card(
         if platform.adapter and platform.credential_mode == "separate":
             rows.append(
                 [
-                    dialog.button(
-                        "Заменить доступ" if item.credentials_configured else "Задать доступ",
-                        "mpaccess",
-                        platform.id,
+                    _access_button(
+                        dialog,
+                        platform,
                         index,
-                        version=_version(platform),
+                        "Заменить доступ" if item.credentials_configured else "Задать доступ",
                     )
                 ]
             )
@@ -302,6 +291,24 @@ def _destination_card(
     rows.append([dialog.button("К площадке", "mpcard", platform.id)])
     text = f"{platform.name} · {language_name(language)}\n{state}\n{access}"
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
+
+
+def _access_button(
+    dialog: _Dialog, platform: PlatformView, index: int, fallback: str
+) -> dict[str, JsonValue]:
+    adapter = _access_fields(dialog, platform)
+    if adapter and adapter.browser_authorization:
+        label = f"Подключить через {adapter.display_name}"
+        if dialog.public_origin:
+            scope = (
+                "shared"
+                if index == _COMMON
+                else str(_destination(platform, _languages(platform)[index]).id)
+            )
+            page = f"{dialog.public_origin}/manage/settings/platforms"
+            return {"text": label, "url": f"{page}#platform-{platform.id}/access-{scope}"}
+        fallback = label
+    return dialog.button(fallback, "mpaccess", platform.id, index, version=_version(platform))
 
 
 def _adapter_choices(dialog: _Dialog) -> list[PlatformAdapterView]:
@@ -403,6 +410,17 @@ async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> Te
         return _card(dialog, platform, "Откройте текущий режим доступа.")
     if index != _COMMON and _destination(platform, _languages(platform)[index]).url is None:
         return _destination_card(dialog, platform, index, "Сначала задайте адрес аккаунта.")
+    if fields.browser_authorization:
+        if not dialog.public_origin:
+            return dialog.message(
+                "Задайте публичный адрес редакции в настройках.",
+                [dialog.button("К площадке", "mpcard", platform.id)],
+            )
+        return dialog.message(
+            platform.name,
+            [_access_button(dialog, platform, index, "Подключить аккаунт")],
+            [dialog.button("К площадке", "mpcard", platform.id)],
+        )
     if rows := dialog.form_rows("Ввести данные доступа", f"platforms?platform={platform.id}"):
         return dialog.message(
             platform.name, *rows, [dialog.button("К площадке", "mpcard", platform.id)]
@@ -456,6 +474,9 @@ async def _save_access(
     dialog: _Dialog, platform: PlatformView, state: EditorialBotInput, text: str
 ) -> TelegramAnswer:
     fields = _access_fields(dialog, platform)
+    if fields and fields.browser_authorization:
+        await dialog.clear()
+        return _card(dialog, platform, "Для подключения используйте кнопку авторизации площадки.")
     values = text.splitlines()
     if fields is None or not 1 <= len(values) <= len(fields.fields):
         return dialog.message("Проверьте число полей доступа и повторите ввод.")

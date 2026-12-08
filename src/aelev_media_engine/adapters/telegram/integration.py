@@ -15,6 +15,11 @@ from aelev_media_engine.adapters.publication import (
     read_accounts,
 )
 from aelev_media_engine.adapters.telegram.address import canonical_telegram_channel_url
+from aelev_media_engine.adapters.telegram.formatting import (
+    CAPTION_LIMIT,
+    TEXT_LIMIT,
+    preview_format,
+)
 from aelev_media_engine.adapters.telegram.metrics import TelegramPublicMetrics
 from aelev_media_engine.adapters.telegram.publisher import (
     TELEGRAM_ADAPTER_KEY,
@@ -52,6 +57,8 @@ async def _prepare_account(
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=TELEGRAM_ADAPTER_KEY,
     display_name="Telegram",
+    text_limits=(TEXT_LIMIT, CAPTION_LIMIT),
+    preview_format=preview_format,
     fields=(CredentialField("token", "Токен бота Telegram", placeholder="Вставьте API токен"),),
     prepare=_prepare_account,
     matches_destination=lambda url: canonical_telegram_channel_url(url) is not None,

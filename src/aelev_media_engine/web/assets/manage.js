@@ -1,4 +1,4 @@
-import { action, api, bindForm } from "./ui.js";
+import { action, api, bindForm, platformAccessAnchor } from "./ui.js";
 import { mountUsers } from "./users.js";
 import { mountProfile } from "./profile.js";
 import { mountSources } from "./sources.js";
@@ -22,7 +22,9 @@ if (login) {
       password: fields.get("password"),
     });
     node.reset();
-    window.location.assign(node.dataset.destination);
+    const platform = node.dataset.destination === "/manage/settings/platforms";
+    const target = platform ? platformAccessAnchor() : "";
+    window.location.assign(node.dataset.destination + target);
   });
 }
 

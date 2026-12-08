@@ -150,6 +150,10 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
                 job_id=lease.job_id,
                 provider=provider_id,
             )
+            if job.approval_id is not None:
+                from aelev_media_engine.publication.variants import prepare_review_variants
+
+                await prepare_review_variants(session, job.draft_id, job.approval_id)
 
         return apply
 

@@ -187,7 +187,7 @@ def build_control_delivery_handler(
                 raise LostLease
             await record_control_observation(session, approval_id, observation, now=utc_now())
         if lookup_supported and observation.state in {"accepted", "unknown"}:
-            raise RetryJob(utc_now() + _RECONCILE_DELAY)
+            raise RetryJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         return _noop
 
     return PreparedHandler(prepare)

@@ -131,6 +131,17 @@ class PublicationSelection(Base):
     )
 
 
+class PublicationVariant(Base):
+    __tablename__ = "publication_variants"
+
+    fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"))
+    destination_id: Mapped[UUID] = mapped_column(ForeignKey("publication_destinations.id"))
+    title: Mapped[str | None] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text)
+    approved_by: Mapped[UUID | None] = mapped_column(ForeignKey("actors.id"))
+
+
 class PublicationApproval(Base):
     __tablename__ = "publication_approvals"
     __table_args__ = (

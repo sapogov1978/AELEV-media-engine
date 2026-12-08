@@ -11,7 +11,11 @@ from pydantic import JsonValue, SecretStr, ValidationError
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.adapters.telegram.formatting import render_telegram_post
+from aelev_media_engine.adapters.telegram.formatting import (
+    CAPTION_LIMIT,
+    TEXT_LIMIT,
+    render_telegram_post,
+)
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
 from aelev_media_engine.analytics.audience import AudienceOverview
 from aelev_media_engine.editorial.api import MaterialInput
@@ -61,6 +65,7 @@ from aelev_media_engine.editorial_bot import (
     native_languages,
     native_platforms,
     native_sources,
+    native_variants,
     native_workspace,
 )
 from aelev_media_engine.editorial_bot.composition import Composition
@@ -214,6 +219,7 @@ _NATIVE_CALLBACKS = {
     "mu": native_accounts.callback,
     "md": native_distribution.callback,
     "ml": native_languages.callback,
+    "mv": native_variants.callback,
 }
 _NATIVE_INPUTS = {
     "ms_": native_sources.receive,
@@ -221,6 +227,7 @@ _NATIVE_INPUTS = {
     "mu_": native_accounts.receive,
     "md_": native_distribution.receive,
     "ml_": native_languages.receive,
+    "mv_": native_variants.receive,
 }
 
 
@@ -487,16 +494,22 @@ class _Dialog:
         version: str,
         actions: list[dict[str, JsonValue]],
         tools: ButtonRows | None = None,
+        page_target: UUID | None = None,
+        page_length: int = 3200,
     ) -> TelegramAnswer:
-        pages = _parts(text)
+        pages = _parts(text, page_length)
         if not 0 <= page < len(pages):
             return self.stale(draft_id)
         rows = []
         navigation = []
         if page:
-            navigation.append(self.button("Назад", operation, draft_id, page - 1, version=version))
+            navigation.append(
+                self.button("Назад", operation, page_target or draft_id, page - 1, version=version)
+            )
         if page + 1 < len(pages):
-            navigation.append(self.button("Далее", operation, draft_id, page + 1, version=version))
+            navigation.append(
+                self.button("Далее", operation, page_target or draft_id, page + 1, version=version)
+            )
         if navigation:
             rows.append(navigation)
         if tools:
@@ -769,6 +782,8 @@ class _Dialog:
             for language, item in preview.languages.items()
         )
         tools = []
+        if preview.destination_texts and preview.variants_allowed:
+            tools.append(self.button("Текст по площадкам", "mvlist", draft_id))
         if review.draft.kind is MaterialKind.DEVELOPMENT:
             sections.append("Каждая площадка выпускает новости разработки с первой новости.")
         else:
@@ -891,7 +906,7 @@ class _Dialog:
         if review.decision is not None and review.decision.decision is ReviewDecision.ACCEPTED:
             back.append(self.button("К выпуску", "release", draft_id))
         if post is None:
-            limit = "1024" if preview.image else "4096"
+            limit = (CAPTION_LIMIT if preview.image else TEXT_LIMIT).maximum
             return self.message(
                 f"Telegram не принимает этот текст. Проверьте формат и лимит в {limit} символов.",
                 [self.button("Изменить текст", "edit", draft_id)],

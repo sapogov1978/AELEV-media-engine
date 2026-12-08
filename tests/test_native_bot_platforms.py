@@ -163,3 +163,45 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
     )
     assert revoked.status_code == 204
     assert "Согласование отозвано" in (await chat.press(result, "Обновить"))["text"]
+
+
+async def test_bot_opens_the_selected_x_account_in_the_secure_panel(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    result = await client.post(
+        "/api/v1/channels",
+        headers=csrf(client),
+        json={
+            "name": "Редакция X",
+            "destinations": [
+                {"language": "ru", "url": "https://x.com/editor_ru", "enabled": True},
+                {"language": "en", "enabled": False},
+                {"language": "sr-Latn", "enabled": False},
+            ],
+        },
+    )
+    assert result.status_code == 201, result.text
+    platform = result.json()
+    destination = next(item for item in platform["destinations"] if item["language"] == "ru")
+    chat = EditorChat(client)
+    card = await chat.press(await chat.type("/platforms"), platform["name"])
+    common = _bot_buttons(card)["Подключить через X"]
+    base = f"https://editor.test/manage/settings/platforms#platform-{platform['id']}/access-"
+    assert common == {"text": "Подключить через X", "url": base + "shared"}
+    mode = await chat.press(card, "Режим доступа")
+    changed = await chat.press(mode, "Отдельный доступ для каждого языка")
+    ru = await chat.press(changed, "Русский · включён")
+    local = _bot_buttons(ru)["Подключить через X"]
+    assert local == {"text": "Подключить через X", "url": base + destination["id"]}
+    assert "access_token" not in ru["text"]
+    assert (await client.get(local["url"])).status_code == 200
+    client.cookies.clear()
+    locked = await client.get(local["url"])
+    assert (
+        locked.status_code == 303
+        and locked.headers["location"] == "/manage/login?section=platforms"
+    )

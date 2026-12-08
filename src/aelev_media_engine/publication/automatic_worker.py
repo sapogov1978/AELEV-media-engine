@@ -489,11 +489,13 @@ async def _verify_evidence(
     except ValidationError:
         raise InvalidJobPayload("Адаптер вернул недействительный результат сверки") from None
     if (
-        observation.state != "published"
-        or observation.provider_post_id is None
-        or observation.attempt_id != request.attempt_id
+        observation.attempt_id != request.attempt_id
         or observation.destination_url != request.destination_url
     ):
+        raise InvalidJobPayload("Ссылка не подтвердила эту автоматическую отправку")
+    if observation.state == "unknown" and observation.retry_at is not None:
+        raise RetryJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
+    if observation.state != "published" or observation.provider_post_id is None:
         raise InvalidJobPayload("Ссылка не подтвердила эту автоматическую отправку")
     async with sessions.begin() as session:
         if not await lock_current_lease(session, lease, now=utc_now()):
@@ -580,7 +582,7 @@ def build_automatic_delivery_handler(
                 raise LostLease
             await _observe(session, intent_id, expected, observation)
         if observation.state != "published":
-            raise RetryJob(utc_now() + _RECONCILE_DELAY)
+            raise RetryJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         return _noop
 
     return PreparedHandler(prepare)

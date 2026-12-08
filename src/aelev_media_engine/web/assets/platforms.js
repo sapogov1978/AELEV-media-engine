@@ -102,6 +102,70 @@ function destinationFields(language, destination, openRoute) {
   return { group, url, enabled, access, language, destination, fields: new Map(), saved: [] };
 }
 
+function browserAccess(adapter, platform, language, configured, canConnect, savedSettings) {
+  const settings = adapter.browser_authorization;
+  const panel = element("details", undefined, { className: "access" });
+  panel.append(element("summary", configured ? "Обновить доступ" : "Подключить аккаунт"));
+  if (!canConnect) {
+    panel.append(element("p", "Сохраните площадку с включённым адресом аккаунта. Затем подключите доступ в её настройках."));
+    return panel;
+  }
+  const callbackURL = new URL(settings.callback_path, location.origin);
+  if (callbackURL.origin !== location.origin) {
+    const panelLink = externalLink(new URL("/manage/settings/platforms", callbackURL.origin).href);
+    panelLink.textContent = "Открыть панель по адресу установки";
+    panel.append(element("p", "Для подключения используйте основной адрес вашей редакции."), panelLink);
+    return panel;
+  }
+  const consoleLink = externalLink(settings.developer_url);
+  consoleLink.textContent = "Открыть кабинет разработчика";
+  const callback = element("input", undefined, {
+    value: callbackURL.href, readOnly: true,
+  });
+  callback.addEventListener("focus", () => callback.select());
+  panel.append(element("p", settings.instructions), consoleLink, label("Адрес возврата (Callback URI)", callback));
+  const fields = new Map();
+  for (const key of settings.client_fields) {
+    const field = adapter.fields.find((item) => item.name === key);
+    const input = element("input", undefined, { type: field.secret ? "password" : "text", autocomplete: "off" });
+    fields.set(key, { field, input });
+    panel.append(label(field.label, input));
+  }
+  panel.append(button(`Подключить через ${adapter.display_name}`, async () => {
+    if (!savedSettings()) throw new Error("Сначала сохраните изменения площадки.");
+    const payload = { platform_id: platform.id, expected_version: platform.version, language };
+    for (const [name, { field, input }] of fields) {
+      if (!input.value && field.required) throw new Error(`Заполните поле «${field.label}».`);
+      if (input.value) payload[name] = input.value.trim();
+    }
+    const result = await api(settings.start_path, "POST", payload);
+    const destination = new URL(result.authorization_url);
+    const allowed = new URL(settings.authorize_url);
+    if (destination.protocol !== "https:" || destination.origin !== allowed.origin
+        || destination.pathname !== allowed.pathname || destination.username || destination.password) {
+      throw new Error("Сервер вернул неизвестный адрес авторизации.");
+    }
+    window.location.assign(destination.href);
+  }));
+  return panel;
+}
+
+function platformAccess(adapter, platform, language, ...settings) {
+  const target = language ? platform?.destinations.find((item) => item.language === language)?.id : "shared";
+  const section = platform && target ? `platform-${platform.id}/access-${target}` : "";
+  if (document.body.dataset.telegramForm && section) {
+    const link = externalLink(new URL(`/manage/settings/platforms#${section}`, location.origin).href);
+    link.textContent = `Подключить через ${adapter.display_name}`;
+    return link;
+  }
+  const panel = browserAccess(adapter, platform, language, ...settings);
+  if (section && location.hash === "#" + section) {
+    panel.open = true;
+    requestAnimationFrame(() => { if (panel.isConnected) panel.scrollIntoView({ block: "center" }); });
+  }
+  return panel;
+}
+
 function platformForm(platform, adapters, refresh, workingLanguages, openRoute) {
   const node = form();
   const common = element("div");
@@ -159,6 +223,23 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
     modeNote.hidden = selectedMode() === platform?.credential_mode
       || !(platform?.shared_credentials_configured
         || platform?.destinations.some((item) => item.credentials_configured));
+    if (selected.browser_authorization) {
+      const savedSettings = () => sameScope && name.value.trim() === platform.name
+        && enabled.checked === platform.enabled && accounts.every((account) =>
+          (account.url.value.trim() || null) === account.destination.url
+          && account.enabled.checked === account.destination.enabled);
+      if (selectedMode() === "shared") {
+        common.append(platformAccess(selected, platform, null, sameScope && platform.shared_credentials_configured,
+          sameScope && platform.destinations.some((item) => item.enabled), savedSettings));
+      } else {
+        for (const account of accounts) {
+          account.access.append(platformAccess(selected, platform, account.language,
+            sameScope && account.destination.credentials_configured, sameScope && account.destination.enabled,
+            savedSettings));
+        }
+      }
+      return;
+    }
     if (selectedMode() === "shared") {
       const shared = accessInputs("Общие данные доступа", schema);
       commonFields = shared.fields;
@@ -368,7 +449,7 @@ async function showPlatforms() {
     const platforms = await api("/channels");
     records().replaceChildren(...platforms.map((platform) => {
       const card = element("details", undefined, { id: `platform-${platform.id}`, className: "card" });
-      card.open = location.hash === `#${card.id}` || new URLSearchParams(location.search).get("platform") === platform.id;
+      card.open = location.hash.split("/")[0] === `#${card.id}` || new URLSearchParams(location.search).get("platform") === platform.id;
       const summary = element("summary");
       const adapter = catalog.find((item) => item.key === platform.adapter);
       summary.append(

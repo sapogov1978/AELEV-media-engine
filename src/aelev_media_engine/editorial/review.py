@@ -557,6 +557,10 @@ async def decide_review(
             await enqueue_translations(
                 session, draft, original.revision, current, approval_id=stored.id, now=now
             )
+    if decision is ReviewDecision.ACCEPTED:
+        from aelev_media_engine.publication.variants import prepare_review_variants
+
+        await prepare_review_variants(session, draft.id, stored.id)
     latest[stored.stage] = stored
     return _review_snapshot(draft, snapshot.languages, latest)
 

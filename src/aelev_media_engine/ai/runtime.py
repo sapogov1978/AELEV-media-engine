@@ -33,6 +33,8 @@ from aelev_media_engine.operations.backup_job import (
     BackupJobSettings,
     build_backup_handler,
 )
+from aelev_media_engine.publication.variant_jobs import ShorteningProvider, build_shortening_handler
+from aelev_media_engine.publication.variants import VARIANT_JOB
 from aelev_media_engine.worker import JobHandler
 
 
@@ -67,6 +69,7 @@ def build_configured_job_handlers(
     development_news_provider: DevelopmentNewsProvider | None = None,
     forward_comment_provider: ForwardCommentProvider | None = None,
     external_ranking_provider: ExternalRankingProvider | None = None,
+    shortening_provider: ShorteningProvider | None = None,
     image_storage: ImageStorage | None = None,
     openai_settings: OpenAISettings | None = None,
 ) -> Mapping[str, JobHandler]:
@@ -77,6 +80,7 @@ def build_configured_job_handlers(
         or development_news_provider is None
         or forward_comment_provider is None
         or external_ranking_provider is None
+        or shortening_provider is None
         else None
     )
     handlers = dict(
@@ -91,6 +95,9 @@ def build_configured_job_handlers(
             selection_provider=configured,
         )
     )
+    shortener = shortening_provider if shortening_provider is not None else configured
+    if shortener is not None:
+        handlers[VARIANT_JOB] = build_shortening_handler(shortener)
     ranker = external_ranking_provider if external_ranking_provider is not None else configured
     if ranker is not None:
         handlers[RANKING_KIND] = build_external_ranking_handler(ranker)

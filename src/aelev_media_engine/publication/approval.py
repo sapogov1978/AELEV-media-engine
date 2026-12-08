@@ -1,6 +1,6 @@
 import json
 from collections.abc import Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -25,6 +25,7 @@ from aelev_media_engine.editorial.service import (
     DraftConflict,
     _authorized_draft,
     check_external_freshness,
+    external_expires_at,
     get_draft_for_change,
 )
 from aelev_media_engine.jobs import as_utc, utc_now
@@ -58,11 +59,18 @@ from aelev_media_engine.publication.schemas import (
     ApprovalBlock,
     ApprovalView,
     AutomaticRouteOption,
+    DestinationText,
     ExternalPlanView,
     PublicationPreview,
     PublicationText,
     SelectionInput,
     Target,
+)
+from aelev_media_engine.publication.variants import (
+    Formatter,
+    destination_texts,
+    queue_overlong_texts,
+    variant_formatters,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 from aelev_media_engine.sources.editorial import get_editorial_source_for_publication
@@ -149,32 +157,58 @@ def _supports_automatic_route(
     review: ReviewSnapshot,
     image: DraftImageView | None,
     adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+    variant: DestinationText | None = None,
+    *,
+    allow_preparation: bool = False,
+    formatter: Formatter | None = None,
 ) -> bool:
     if route.language not in release_languages(review.draft):
+        return False
+    localized = review.languages[route.language]
+    revision = localized.revision if localized.state is not LanguageReviewState.STALE else None
+    pending = revision is None or bool(variant and variant.state in {"over_limit", "proposed"})
+    if (variant and variant.state == "invalid") or (pending and not allow_preparation):
         return False
     if adapters is None:
         return True
     adapter = adapters.get(route.adapter_key)
-    localized = review.languages[route.language]
-    revision = localized.revision
-    if adapter is None or revision is None or localized.state is LanguageReviewState.STALE:
+    if adapter is None:
         return False
-    request = automatic_delivery_request(
-        review.draft,
-        route,
-        attempt_id=_PREVIEW_ATTEMPT_ID,
-        title=revision.title,
-        text=publication_text_with_citations(
+    title, text = None, "."
+    if not pending and variant is not None:
+        title, text = variant.title, variant.text
+    elif not pending and revision is not None:
+        title = revision.title
+        text = publication_text_with_citations(
             revision.text,
             localized.report if review.include_fact_citations else None,
             origin_urls=tuple(
                 url for url in (review.draft.source_url, review.draft.article_url) if url
             ),
-        ),
+        )
+    request = automatic_delivery_request(
+        review.draft,
+        route,
+        attempt_id=_PREVIEW_ATTEMPT_ID,
+        title=title,
+        text=text,
         image=image,
         source=publication_source(review.draft),
     )
-    return adapter.permits_target(request) and adapter.supports_content(request)
+    if not adapter.permits_target(request):
+        return False
+    if adapter.supports_content(request):
+        return True
+    if not allow_preparation or pending or formatter is None or variant is not None:
+        return False
+    # До выбора площадки у неё ещё нет записи в destination_texts.
+    try:
+        full = formatter(request)
+    except ValueError:
+        return False
+    return full.used > full.maximum and adapter.supports_content(
+        replace(request, title=None, text=".")
+    )
 
 
 async def _automatic_route_options(
@@ -183,6 +217,7 @@ async def _automatic_route_options(
     review: ReviewSnapshot,
     image: DraftImageView | None,
     adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+    formatted: dict[UUID, DestinationText],
 ) -> list[AutomaticRouteOption]:
     if not adapter_keys:
         return []
@@ -211,6 +246,7 @@ async def _automatic_route_options(
         )
         .order_by(Platform.name, Destination.language, Destination.id)
     )
+    formatters = variant_formatters(set(adapter_keys))
     return [
         AutomaticRouteOption(
             destination_id=route.destination_id,
@@ -221,7 +257,15 @@ async def _automatic_route_options(
             route_version=route.version,
         )
         for platform_name, route in rows
-        if _supports_automatic_route(route, review, image, adapters)
+        if _supports_automatic_route(
+            route,
+            review,
+            image,
+            adapters,
+            formatted.get(route.destination_id),
+            allow_preparation=True,
+            formatter=formatters.get(route.adapter_key),
+        )
     ]
 
 
@@ -371,14 +415,48 @@ async def _preview(
     image = await get_draft_image(session, draft.id)
     attachment = image_view(image) if image is not None else None
     source_material = publication_source(draft)
+    languages = {}
+    cited_texts = {}
+    include_fact_citations = review.include_fact_citations
+    origin_urls = tuple(url for url in (draft.source_url, draft.article_url) if url)
+    for language, item in review.languages.items():
+        revision = item.revision if item.state is not LanguageReviewState.STALE else None
+        text = None
+        if revision is not None:
+            text = publication_text_with_citations(
+                revision.text,
+                item.report if include_fact_citations else None,
+                origin_urls=origin_urls,
+            )
+            if text != revision.text:
+                cited_texts[language] = text
+        languages[language] = PublicationText(
+            title=revision.title if revision is not None else None,
+            text=text,
+            review_state=item.state,
+            revision_id=revision.id if revision is not None else None,
+            report_id=item.report.id if item.report is not None else None,
+        )
+    formatted = await destination_texts(
+        session, draft, targets, current_routes, languages, attachment, source_material
+    )
+    by_destination = {item.destination_id: item for item in formatted}
     available_automatic_routes = await _automatic_route_options(
         session,
         automatic_adapter_keys,
         review,
         attachment,
-        None if plan is not None and not review.release_ready else automatic_adapters,
+        automatic_adapters,
+        by_destination,
     )
-    available_ids = {option.route_id for option in available_automatic_routes}
+    available_ids = {
+        route.id
+        for route in current_routes.values()
+        if route.adapter_key in automatic_adapter_keys
+        and _supports_automatic_route(
+            route, review, attachment, automatic_adapters, by_destination.get(route.destination_id)
+        )
+    }
     targets = [
         target
         if target.route_version is not None and target.route_id in available_ids
@@ -399,16 +477,16 @@ async def _preview(
         if draft.kind is MaterialKind.EXTERNAL
         else None
     )
-    editorial_block = _editorial_block(
-        review,
-        targets,
-        source,
+    requeued_at = (
         plan.requeued_at
         if plan and plan.requeued_at
         else schedule.requeued_at
         if schedule
-        else None,
+        else None
     )
+    editorial_block = _editorial_block(review, targets, source, requeued_at)
+    expires_at = external_expires_at(draft.kind, draft.published_at, requeued_at=requeued_at)
+    decision = review.decision or review.original_decision
     delivery_block = _delivery_block(
         targets,
         unavailable_names,
@@ -436,28 +514,6 @@ async def _preview(
     if draft.tags:
         evidence += (draft.tags,)
 
-    languages = {}
-    cited_texts = {}
-    include_fact_citations = review.include_fact_citations
-    origin_urls = tuple(url for url in (draft.source_url, draft.article_url) if url)
-    for language, item in review.languages.items():
-        revision = item.revision if item.state is not LanguageReviewState.STALE else None
-        text = None
-        if revision is not None:
-            text = publication_text_with_citations(
-                revision.text,
-                item.report if include_fact_citations else None,
-                origin_urls=origin_urls,
-            )
-            if text != revision.text:
-                cited_texts[language] = text
-        languages[language] = PublicationText(
-            title=revision.title if revision is not None else None,
-            text=text,
-            review_state=item.state,
-            revision_id=revision.id if revision is not None else None,
-            report_id=item.report.id if item.report is not None else None,
-        )
     if cited_texts:
         evidence += ({"cited_texts": cited_texts},)
 
@@ -538,6 +594,19 @@ async def _preview(
         selected_platform_names=sorted(platform.name for platform in platforms),
         unavailable_platform_names=unavailable_names,
         languages=languages,
+        destination_texts=formatted,
+        variants_allowed=(
+            source.available
+            and draft.archived_at is None
+            and (expires_at is None or utc_now() < expires_at)
+            and decision is not None
+            and decision.decision is ReviewDecision.ACCEPTED
+            and any(
+                d and d.confirmed_explicitly and d.decision is ReviewDecision.ACCEPTED
+                for d in (review.decision, review.original_decision)
+            )
+            and (plan is None or plan.slot_at is not None or plan.urgent)
+        ),
         release_languages=selected_languages,
         image=attachment,
         source=source_material,
@@ -616,24 +685,25 @@ async def set_selection(
     ):
         raise PublicationConflict("На площадке нет активного назначения на языках выпуска")
     review = await get_review(session, principal, draft_id)
+    previous = None
     if data.automatic_routes:
-        available = await _qualified_routes(session, platforms)
-        image = await get_draft_image(session, draft_id) if automatic_adapters is not None else None
-        attachment = image_view(image) if image is not None else None
+        previous = await _preview(
+            session,
+            review,
+            source,
+            automatic_adapter_keys=automatic_adapter_keys,
+            automatic_adapters=automatic_adapters,
+        )
+        available = {
+            option.destination_id: option.route_id for option in previous.available_automatic_routes
+        }
         selected_destinations = {
             destination.id for platform in platforms for destination in platform.destinations
         }
         for destination_id, route_id in data.automatic_routes.items():
-            if destination_id in selected_destinations and current_route_ids.get(
-                str(destination_id)
-            ) == str(route_id):
-                continue
-            route = available.get(destination_id)
-            if (
-                route is None
-                or route.id != route_id
-                or route.adapter_key not in automatic_adapter_keys
-                or not _supports_automatic_route(route, review, attachment, automatic_adapters)
+            if destination_id not in selected_destinations or (
+                current_route_ids.get(str(destination_id)) != str(route_id)
+                and available.get(destination_id) != route_id
             ):
                 raise PublicationConflict(
                     "Выберите проверенный автоматический маршрут из предпросмотра назначения"
@@ -648,7 +718,7 @@ async def set_selection(
     if requested != current or requested_route_ids != current_route_ids:
         schedule = await session.get(PublicationSchedule, draft_id)
         if schedule is not None:
-            previous = await _preview(
+            previous = previous or await _preview(
                 session,
                 review,
                 source,
@@ -697,6 +767,7 @@ async def set_selection(
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
     )
+    await queue_overlong_texts(session, preview)
     if queued_approval is None:
         return preview
     # Сам выбор сохраняет новые точные назначения для прежнего решения по текстам.
@@ -931,6 +1002,7 @@ async def _save_approval(
     scheduled_at: datetime | None,
 ) -> ApprovalView:
     assert review.decision is not None
+    await queue_overlong_texts(session, preview)
     draft = review.draft
     schedule = await session.get(PublicationSchedule, draft.id)
     requested_time = as_utc(scheduled_at) if scheduled_at is not None else None

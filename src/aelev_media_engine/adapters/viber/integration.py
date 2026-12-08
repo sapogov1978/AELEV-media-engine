@@ -22,6 +22,7 @@ from aelev_media_engine.adapters.viber.control import (
     viber_channel_url,
     viber_control_text,
 )
+from aelev_media_engine.adapters.viber.transport import TEXT_LIMIT
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 
@@ -69,6 +70,7 @@ async def _prepare_account(
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=VIBER_ADAPTER_KEY,
     display_name="Viber",
+    text_limits=(TEXT_LIMIT,),
     fields=(
         CredentialField("token", "Токен канала Viber", placeholder="Вставьте API токен"),
         CredentialField("channel_name", "Название канала Viber", secret=False),

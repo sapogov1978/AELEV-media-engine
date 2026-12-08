@@ -13,6 +13,7 @@ from aelev_media_engine.adapters.viber.channel import (
     viber_channel_scope,
 )
 from aelev_media_engine.adapters.viber.transport import (
+    TEXT_LIMIT,
     VIBER_CHANNEL_ORIGIN,
     request_viber_control_post,
 )
@@ -75,8 +76,10 @@ def viber_control_text(title: str | None, text: str) -> str:
         if "*" in title or "\n" in title or "\r" in title:
             raise ValueError("Укажите заголовок Viber в одной строке без звёздочек")
         text = f"*{title}*\n\n{text}"
-    if not text.strip() or len(text) > 7000:
-        raise ValueError("Контрольный пост Viber должен содержать от 1 до 7000 символов")
+    if not text.strip() or len(text) > TEXT_LIMIT.maximum:
+        raise ValueError(
+            f"Контрольный пост Viber должен содержать от 1 до {TEXT_LIMIT.maximum} символов"
+        )
     return text
 
 

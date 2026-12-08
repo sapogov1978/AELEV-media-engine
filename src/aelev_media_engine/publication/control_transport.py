@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Annotated, Literal, Protocol, Self
 from uuid import UUID
 
@@ -32,6 +33,10 @@ class ControlObservation(BaseModel):
     )
     provider_post_id: Annotated[str, StringConstraints(min_length=1, max_length=128)] | None = None
     published_at: AwareDatetime | None = None
+    retry_at: AwareDatetime | None = None
+
+    def next_check_at(self, earliest: datetime) -> datetime:
+        return max(earliest, self.retry_at) if self.retry_at is not None else earliest
 
     @model_validator(mode="after")
     def published_has_reference(self) -> Self:
