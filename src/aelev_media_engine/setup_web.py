@@ -6,16 +6,17 @@ import hmac
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import SecretStr, ValidationError
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.ai.compatible import SearchUnavailable, search_urls
@@ -71,9 +72,15 @@ from aelev_media_engine.setup_delivery import (
     confirm_web_address,
     installation_checks,
     prepare_bot,
+    register_editorial_bot,
 )
 from aelev_media_engine.setup_model_catalog import available_models, checked_endpoint
-from aelev_media_engine.setup_state import INSTALLATION_KEY, DatabaseSetupStore, SettingsStore
+from aelev_media_engine.setup_state import (
+    INSTALLATION_KEY,
+    DatabaseSetupStore,
+    SettingsStore,
+    configuration_from_environment,
+)
 from aelev_media_engine.web import _ASSET_DIRECTORY, _DIRECTORY, _HEADERS
 
 
@@ -115,6 +122,28 @@ def openai_settings(data: ModelInput) -> OpenAISettings:
         forward_comment_model=data.model,
         model_prices=prices,
     )
+
+
+def installation_ai_settings(config: InstalledConfiguration) -> OpenAISettings:
+    selected = openai_settings(config.model)
+    if not config.environment_installation:
+        return selected
+    previous = OpenAISettings.from_environment()
+    overrides = {
+        "selection_topics": previous.selection_topics,
+        "evidence_domains": previous.evidence_domains,
+        "task_limits_usd": previous.task_limits_usd,
+    }
+    if config.keep_task_models:
+        overrides.update(
+            {
+                name: getattr(previous, name)
+                for name in OpenAISettings.model_fields
+                if name.endswith("_model") and name != "translation_model"
+            }
+        )
+        overrides["model_prices"] = previous.model_prices
+    return selected.model_copy(update=overrides)
 
 
 async def check_model(data: ModelInput) -> ModelInput:
@@ -248,6 +277,13 @@ def _check_components(environment: Mapping[str, str]) -> InvitationMailer | None
             except HTTPException as error:
                 raise InstallationError(str(error.detail)) from None
         return mailer
+
+
+async def check_mail_connection(mailer: InvitationMailer) -> None:
+    try:
+        await mailer.check_connection()
+    except OSError:
+        raise InstallationError("SMTP не ответил или отклонил вход. Проверьте настройки.") from None
 
 
 def _wizard_origin(data: DeploymentInput) -> str:
@@ -499,12 +535,7 @@ def build_installer(
         mailer = _check_components(component_environment(data.components, origin))
         if mailer:
             await confirm_web_address(mailer.origin)
-            try:
-                await mailer.check_connection()
-            except OSError:
-                raise InstallationError(
-                    "SMTP не ответил или отклонил вход. Проверьте настройки."
-                ) from None
+            await check_mail_connection(mailer)
         return {"ok": True}
 
     @app.post("/setup/complete")
@@ -684,28 +715,28 @@ def build_installer(
 
 
 def _view(settings: Settings, config: InstalledConfiguration | None) -> dict[str, object]:
-    url = make_url(settings.database_url.get_secret_value())
+    editable = config is not None
+    config = config or configuration_from_environment(settings, UUID(int=0))
+    url = make_url(config.database_url.get_secret_value())
     return {
-        "editable": config is not None,
-        "version": config.version if config else None,
+        "editable": editable,
+        "version": config.version if editable else None,
         "database": {
-            "kind": config.database_kind if config else None,
+            "kind": config.database_kind,
             "host": url.host,
             "port": url.port or 5432,
             "database": url.database,
             "username": url.username,
             "tls": url.query.get("sslmode", "require"),
         },
-        "deployment": config.deployment.model_dump(mode="json") if config else None,
+        "deployment": config.deployment.model_dump(mode="json"),
         "worker": {
             "mode": config.worker.mode,
             "provider": config.worker.provider,
             "interval": config.worker.interval,
             "secret_saved": config.worker.tick_secret is not None,
             "settings_url": config.worker.settings_url,
-        }
-        if config
-        else None,
+        },
         "model": {
             "provider": config.model.provider,
             "model": config.model.model,
@@ -716,14 +747,12 @@ def _view(settings: Settings, config: InstalledConfiguration | None) -> dict[str
             "input_price": config.model.input_price,
             "output_price": config.model.output_price,
             "key_saved": config.model.api_key is not None,
-        }
-        if config
-        else None,
+        },
         "storage": config.storage.model_dump(exclude={"access_key", "secret_key"})
-        if config and config.storage
+        if config.storage
         else None,
-        "storage_provider": config.storage_provider if config else None,
-        "components": component_view(config.components) if config else {},
+        "storage_provider": config.storage_provider,
+        "components": component_view(config.components),
     }
 
 
@@ -788,10 +817,11 @@ def build_settings_router(
             current = await store.read()
             if current is None or current.version != data.version:
                 raise HTTPException(409, "Настройки изменились. Откройте страницу снова.")
-            worker = data.worker.model_copy(
-                update={"tick_secret": data.worker.tick_secret or current.worker.tick_secret}
+            worker = data.worker or current.worker
+            worker = worker.model_copy(
+                update={"tick_secret": worker.tick_secret or current.worker.tick_secret}
             )
-            model = with_saved_model_key(data.model, current.model)
+            model = with_saved_model_key(data.model or current.model, current.model)
             if (
                 model.provider == current.model.provider
                 and model.endpoint() == current.model.endpoint()
@@ -825,6 +855,10 @@ def build_settings_router(
                     "deployment": data.deployment,
                     "worker": worker,
                     "model": model,
+                    "keep_task_models": current.keep_task_models
+                    and model.model == current.model.model
+                    and model.provider == current.model.provider
+                    and model.endpoint() == current.model.endpoint(),
                     "storage": storage,
                     "storage_provider": data.storage_provider
                     if "storage_provider" in data.model_fields_set
@@ -832,11 +866,60 @@ def build_settings_router(
                     "components": {**current.components, **data.components},
                 }
             )
-            _check_components(changed.runtime_values())
-            if not await store.update(changed, data.version):
+            origin = changed.deployment.public_url
+            moved = origin != current.deployment.public_url
+            if moved and origin and origin.startswith("https://"):
+                await confirm_web_address(origin)
+            token = changed.components.get(BOT_TOKEN)
+            token_changed = token != current.components.get(BOT_TOKEN)
+            activate = None
+            if token_changed and not token:
+                raise InstallationError("Укажите токен бота редакции.")
+            if token and (
+                moved
+                or token_changed
+                or any(
+                    changed.components.get(k) != current.components.get(k)
+                    for k in (BOT_NAME, BOT_SECRET)
+                )
+            ):
+                origin = _wizard_origin(changed.deployment)
+                username = await prepare_bot(
+                    token, origin, None if token_changed else current.deployment.public_url
+                )
+                webhook_secret = changed.components.get(BOT_SECRET)
+                if not webhook_secret or (token_changed and BOT_SECRET not in data.components):
+                    webhook_secret = SecretStr(secrets.token_urlsafe(32))
+                changed.components.update(
+                    {BOT_NAME: SecretStr(username), BOT_SECRET: webhook_secret}
+                )
+                activate = partial(register_editorial_bot, token, webhook_secret, origin)
+            smtp_host = "AELEV_MEDIA_SMTP_HOST"
+            smtp_password = "AELEV_MEDIA_SMTP_PASSWORD"
+            if (
+                changed.components.get(smtp_host) != current.components.get(smtp_host)
+                and changed.components.get(smtp_password)
+                and smtp_password not in data.components
+            ):
+                raise InstallationError("Для нового сервера SMTP введите его пароль.")
+            mailer = _check_components(changed.runtime_values())
+            if mailer and any(
+                key.startswith("AELEV_MEDIA_SMTP_") or key == "AELEV_MEDIA_EMAIL_FROM"
+                for key in data.components
+            ):
+                await check_mail_connection(mailer)
+            if not await store.update(changed, data.version, activate=activate):
                 raise HTTPException(409, "Настройки изменились. Откройте страницу снова.")
         except InstallationError as error:
             raise HTTPException(422, str(error)) from None
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) == "42501":
+                raise HTTPException(
+                    503,
+                    "Разрешите роли PostgreSQL обновлять поля configuration и version "
+                    "таблицы installation_bindings.",
+                ) from None
+            raise HTTPException(503, "Не удалось сохранить настройки в PostgreSQL.") from None
         except BlockingIOError:
             raise HTTPException(409, "Сохранение настроек уже выполняется.") from None
         return _view(changed.database_settings(), changed)

@@ -113,26 +113,21 @@ async def identify_bot(token: SecretStr) -> str:
     raise InstallationError("Telegram не подтвердил токен. Скопируйте токен бота из BotFather.")
 
 
-async def prepare_bot(token: SecretStr, origin: str) -> str:
+async def prepare_bot(token: SecretStr, origin: str, previous_origin: str | None = None) -> str:
     username = await identify_bot(token)
     try:
         webhook = await _telegram(token, "getWebhookInfo")
     except EditorialBotTransportError:
         raise InstallationError("Telegram не вернул настройки бота. Повторите проверку.") from None
-    if not isinstance(webhook, dict) or webhook.get("url") not in ("", origin + BOT_WEBHOOK):
+    allowed = {"", origin + BOT_WEBHOOK}
+    if previous_origin:
+        allowed.add(previous_origin + BOT_WEBHOOK)
+    if not isinstance(webhook, dict) or webhook.get("url") not in allowed:
         raise InstallationError("Бот уже подключён к другому адресу. Выберите свободного бота.")
     return username
 
 
-async def attach_bot(config: InstalledConfiguration, session: AsyncSession) -> str | None:
-    token = config.components.get(BOT_TOKEN)
-    secret = config.components.get(BOT_SECRET)
-    origin = config.deployment.public_url
-    if token is None or secret is None or not origin or not origin.startswith("https://"):
-        raise InstallationError("Для бота нужны токен и публичный адрес HTTPS.")
-    actual_name = await prepare_bot(token, origin)
-    if actual_name.lower() != config.runtime_values().get(BOT_NAME, "").lstrip("@").lower():
-        raise InstallationError("Токен принадлежит другому боту.")
+async def register_editorial_bot(token: SecretStr, secret: SecretStr, origin: str) -> None:
     url = origin + BOT_WEBHOOK
     try:
         registered = await _telegram(
@@ -150,6 +145,18 @@ async def attach_bot(config: InstalledConfiguration, session: AsyncSession) -> s
         raise InstallationError(
             "Telegram не подтвердил вебхук или меню. Повторите проверку."
         ) from None
+
+
+async def attach_bot(config: InstalledConfiguration, session: AsyncSession) -> str | None:
+    token = config.components.get(BOT_TOKEN)
+    secret = config.components.get(BOT_SECRET)
+    origin = config.deployment.public_url
+    if token is None or secret is None or not origin or not origin.startswith("https://"):
+        raise InstallationError("Для бота нужны токен и публичный адрес HTTPS.")
+    actual_name = await prepare_bot(token, origin)
+    if actual_name.lower() != config.runtime_values().get(BOT_NAME, "").lstrip("@").lower():
+        raise InstallationError("Токен принадлежит другому боту.")
+    await register_editorial_bot(token, secret, origin)
 
     actor = await _owner(session, config)
     if actor.telegram_user_id is not None:

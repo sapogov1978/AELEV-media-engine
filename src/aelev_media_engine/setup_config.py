@@ -8,7 +8,7 @@ import json
 import os
 import secrets
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from decimal import Decimal
 from hmac import digest
@@ -28,6 +28,7 @@ from aelev_media_engine.operations.backup_key import archive_key_from_installati
 from aelev_media_engine.security.api import LoginName, Password
 from aelev_media_engine.setup_components import Values, stored_components, valid_components
 
+type SettingsCheck = Callable[[], Awaitable[None]]
 type HostName = Annotated[str, Field(pattern=r"^[A-Za-z0-9.:\[\]_-]{1,253}$")]
 type Token = Annotated[SecretStr, Field(min_length=32, max_length=512)]
 type DatabaseKind = Literal["postgresql", "neon"]
@@ -181,8 +182,8 @@ class SettingsUpdate(SetupInput):
     version: Annotated[int, Field(ge=1)]
     database: DatabaseInput | None = None
     deployment: DeploymentInput
-    worker: WorkerInput
-    model: ModelInput
+    worker: WorkerInput | None = None
+    model: ModelInput | None = None
     storage: ImageStorageSettings | SkipJsonSchema[None] = None
     storage_provider: StorageProvider = "neon"
     components: Values = Field(default_factory=dict)
@@ -201,6 +202,8 @@ class InstalledConfiguration(SetupInput):
     identity: UUID
     version: int = 1
     browser_setup_pending: bool = False
+    environment_installation: bool = False
+    keep_task_models: bool = False
     owner_login: LoginName | None = None
     database_kind: DatabaseKind
     database_url: SecretStr
@@ -214,6 +217,10 @@ class InstalledConfiguration(SetupInput):
     _validate_components = field_validator("components")(stored_components)
 
     def database_settings(self) -> Settings:
+        if self.environment_installation:
+            return Settings.from_environment().model_copy(
+                update={"database_url": self.database_url}
+            )
         return Settings(database_url=self.database_url)
 
     def runtime_values(self) -> dict[str, str]:
@@ -336,12 +343,20 @@ class SetupStore:
     async def read(self) -> InstalledConfiguration | None:
         return self.load()
 
-    async def update(self, configuration: InstalledConfiguration, version: int) -> bool:
+    async def update(
+        self,
+        configuration: InstalledConfiguration,
+        version: int,
+        *,
+        activate: SettingsCheck | None = None,
+    ) -> bool:
         try:
             with self.locked():
                 current = self.load()
                 if current is None or current.version != version:
                     return False
+                if activate is not None:
+                    await activate()
                 self.save(configuration, keep_code=True)
         except BlockingIOError:
             return False

@@ -1,6 +1,8 @@
 x-app: &app
   build: .
   environment: &database-env
+    AELEV_MEDIA_INSTALLATION_KEY: ${AELEV_MEDIA_INSTALLATION_KEY:-}
+    AELEV_MEDIA_BACKUP_KEY_B64: ${AELEV_MEDIA_BACKUP_KEY_B64:-}
     AELEV_MEDIA_DATABASE_URL: postgresql://media_engine:media_engine_local@db:5432/media_engine
 
 services:

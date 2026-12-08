@@ -12,7 +12,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.util.exc import CommandError
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Mapped, mapped_column
@@ -217,7 +217,18 @@ async def initialize_database(
                     created_by=None,
                     now=utc_now(),
                 )
-                session.add(InstallationBinding(id=1, identity=identity))
+                claimed = await session.scalar(
+                    update(InstallationBinding)
+                    .where(
+                        InstallationBinding.id == 1,
+                        InstallationBinding.configuration.is_(None),
+                        InstallationBinding.version == 1,
+                    )
+                    .values(identity=identity, version=0)
+                    .returning(InstallationBinding.id)
+                )
+                if claimed is None:
+                    raise InstallationError("База уже привязана к другой установке.")
     except (SQLAlchemyError, CommandError, TimeoutError):
         raise InstallationError(
             "Не удалось подготовить схему. Проверьте права пользователя PostgreSQL."

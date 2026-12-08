@@ -31,9 +31,10 @@ from aelev_media_engine.setup_db import _migrate
 from aelev_media_engine.setup_state import (
     DatabaseSetupStore,
     SettingsStore,
+    check_unencrypted_start,
     database_store_from_environment,
 )
-from aelev_media_engine.setup_web import openai_settings
+from aelev_media_engine.setup_web import installation_ai_settings
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_sync import (
     canonical_external_source_address,
@@ -67,7 +68,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
             build_configured_job_handlers(
                 sessions,
                 image_storage=storage,
-                openai_settings=openai_settings(installation.model) if installation else None,
+                openai_settings=installation_ai_settings(installation) if installation else None,
             ),
             image_storage=storage,
         )
@@ -163,6 +164,10 @@ async def _run(args: argparse.Namespace) -> None:
                 handoff.database_settings(), local_store.key.read_bytes()
             )
     try:
+        if args.command == "migrate" and cloud_store is not None:
+            active = await cloud_store.migration_database()
+            await asyncio.to_thread(_migrate, active.database_url, Path.cwd())
+            return
         await _run_configured(args, cloud_store or local_store)
     finally:
         if cloud_store is not None:
@@ -192,6 +197,8 @@ async def _run_configured(args: argparse.Namespace, store: SettingsStore | None)
             return
         engine = create_engine(active)
         try:
+            if config is None:
+                await check_unencrypted_start(engine)
             handler: CommandHandler = args.handler
             with runtime_overrides(environment):
                 await handler(args, create_sessions(engine))

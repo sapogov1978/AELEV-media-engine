@@ -8,7 +8,7 @@
       {% for group in menu %}
       {% if not loop.first %}<hr>{% endif %}
       {% for key, label in group.items() %}
-      <a href="/manage/{{ key }}"{% if page == key %} aria-current="page"{% endif %}>{{ label }}</a>
+      <a href="/manage/{{ key }}"{% if active_menu == key %} aria-current="page"{% endif %}>{{ label }}</a>
       {% endfor %}
       {% endfor %}
     </nav>
@@ -20,6 +20,13 @@
   </aside>
   <main class="workspace">
     <h1>{{ title }}</h1>
+    {% if settings_tabs %}
+    <nav class="settings-tabs" aria-label="Разделы настроек">
+      {% for key, label in settings_tabs.items() %}
+      <a href="{{ section_paths[key] }}"{% if active_tab == key %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
     <p id="status" class="status" role="status" hidden></p>
     {% if page == "forbidden" %}
     <p>У вашей учётной записи нет доступа к этому разделу.</p>
