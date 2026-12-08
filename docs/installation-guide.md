@@ -11,10 +11,10 @@
 - **Git.** Клонируйте репозиторий командой в терминале.
 
   ```sh
-  git clone https://github.com/sapogov1978/AELEV-media-engine.git
+  git clone --branch v1.0.0 https://github.com/sapogov1978/AELEV-media-engine.git
   ```
 
-- **ZIP.** На странице репозитория выберите **Code → Download ZIP**. Распакуйте скачанный архив целиком. [Репозиторий на GitHub](https://github.com/sapogov1978/AELEV-media-engine)
+- **ZIP.** На странице выпуска 1.0.0 выберите **Source code (zip)**. Распакуйте архив целиком. [Выпуск 1.0.0 на GitHub](https://github.com/sapogov1978/AELEV-media-engine/releases/tag/v1.0.0)
 
 1. Откройте корневую папку проекта. В ней рядом с файлом `install.html` находятся папки `installer` и `src`.
 2. Дважды щёлкните по `install.html`. В браузере появится экран **Развёртывание**. Оставьте эту вкладку открытой. Ссылки мастера открывают панели поставщиков в других вкладках.
