@@ -4,7 +4,7 @@
 
 ## Подготовка
 
-Получите локальную копию проекта через Git или скачайте и распакуйте ZIP-архив. [Команда клонирования и ссылка на архив](../README.md#установка)
+[Скачайте мастер 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.0.0/aelev-media-engine-installer-1.0.0.zip) и распакуйте архив целиком. [Получение исходников](../README.md#установка)
 
 Откройте [`install.html`](../install.html) из корня проекта в браузере. В этой вкладке доступны все шаги. На шагах с переключателями мастер показывает инструкцию и поля сразу под выбранным вариантом. Приложение выполняет проверки и настройку на выбранном хостинге.
 
@@ -39,7 +39,7 @@
 
 ## Развёртывание на Render Free
 
-1. В Render выберите **New → Web Service → Public Git Repository**. Скопируйте адрес репозитория, из которого скачали приложение. Вставьте его в форму Render, выберите Docker и тариф Free. [Репозиторий проекта](https://github.com/sapogov1978/AELEV-media-engine) · [Веб-сервис Render](https://render.com/docs/web-services#deploy-your-own-code)
+1. На первом экране мастера нажмите **Скопировать адрес образа**. В Render выберите **New → Web Service → Existing Image**. Вставьте `ghcr.io/sapogov1978/aelev-media-engine:1.0.0` в **Image URL**. Нажмите **Connect** и выберите тариф **Free**. [Создать веб-сервис](https://dashboard.render.com/web/new)
 2. На первом экране `install.html` скопируйте параметры запуска и вставьте их в **Environment → Import from .env**. Нажмите **Save and deploy**. Введите HTTPS-адрес сервиса в мастер и нажмите **Далее**. Настройте базу и создайте администратора.
 3. На экране **Завершение установки** нажмите **Скопировать подключение к базе**. Мастер копирует заполненную строку `AELEV_MEDIA_DATABASE_URL`.
 4. Откройте свой сервис в панели Render. Выберите **Environment**. В меню рядом с **Add variable** нажмите **Import from .env**. Вставьте строку в текстовое поле окна и нажмите **Add variables**. Нажмите **Save and deploy**. [Параметры Render](https://render.com/docs/configure-environment-variables)
@@ -48,7 +48,7 @@
 
 Render читает параметры установки из PostgreSQL при каждом запуске. После перезапуска мастер продолжает проверку в той же вкладке. После завершения мастер показывает ссылку на вход. Сохраните `AELEV_MEDIA_INSTALLATION_KEY` вместе с резервной копией конфигурации. [Профиль Render Free](render-pilot.md)
 
-Render собирает контейнер из `Dockerfile`. Для источника **Public Git Repository** обновления запускает пользователь. Для выбора конкретной версии используйте **Deploy a specific commit** в панели Render. [Управление развёртыванием](https://render.com/docs/deploys)
+Render загружает выбранную версию из GitHub Container Registry. Чтобы обновить приложение, укажите образ нового выпуска в настройках сервиса и запустите развёртывание. Образ также можно закрепить по контрольной сумме SHA-256. [Образы в Render](https://render.com/docs/deploying-an-image)
 
 Render Free блокирует исходящие подключения к портам SMTP 25, 465 и 587. Для почты укажите другой порт с TLS, если сервер SMTP его предоставляет. [Ограничения Render Free](https://render.com/docs/free#other-limitations)
 
@@ -116,10 +116,10 @@ python -m aelev_media_engine worker
 
 Чтобы сменить модель, загрузите список и выберите модель. Если ключ уже сохранён для этого подключения, мастер применит его автоматически.
 
-На собственном сервере храните файл параметров и ключ в закрытом каталоге. Сохраняйте их вместе при резервном копировании. Поднимите обновлённый образ с прежним томом и примените миграции командой ниже.
+На собственном сервере храните файл параметров и ключ в закрытом каталоге. Сохраняйте их вместе при резервном копировании. Укажите образ нового выпуска в `compose.install.yaml`. Выполните команды из прежнего каталога установки, чтобы сохранить том. Сначала загрузите образ, затем примените миграции и запустите сервис.
 
 ```sh
-docker compose -f compose.install.yaml build
+docker compose -f compose.install.yaml pull
 docker compose -f compose.install.yaml run --rm web python -m aelev_media_engine migrate
 docker compose -f compose.install.yaml up -d
 ```

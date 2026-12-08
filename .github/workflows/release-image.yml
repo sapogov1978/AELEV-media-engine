@@ -1,0 +1,103 @@
+name: Publish release image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег опубликованного стабильного выпуска (например, v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-image-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Проверить стабильный выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease |
+            jq -e --arg tag "$TAG" '.tagName == $tag and (.isDraft or .isPrerelease | not)'
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Проверить версию исходников
+        run: |
+          python3 -c 'import os, tomllib; assert tomllib.load(open("pyproject.toml", "rb"))["project"]["version"] == os.environ["VERSION"]'
+          echo "REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Войти в реестр
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Найти опубликованную версию
+        id: lookup
+        run: |
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>"$RUNNER_TEMP/lookup-error"; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          elif grep -Eiq 'manifest unknown|name unknown|no such manifest' "$RUNNER_TEMP/lookup-error"; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/lookup-error" >&2
+            exit 1
+          fi
+
+      - name: Собрать образ для AMD64 и ARM64
+        if: steps.lookup.outputs.exists == 'false'
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
+            --metadata-file "$RUNNER_TEMP/image.json" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+          echo "BUILT_IMAGE=$IMAGE@$digest" >> "$GITHUB_ENV"
+
+      - name: Проверить обе архитектуры и исходный коммит
+        run: |
+          ref=${BUILT_IMAGE:-$IMAGE:$VERSION}
+          for arch in amd64 arm64; do
+            container=$(docker create --pull=always --platform "linux/$arch" -e VERSION "$ref" python -c \
+              'from importlib.metadata import version; from os import environ; from aelev_media_engine.site import create_site; assert version("aelev-media-engine") == environ["VERSION"]; create_site()')
+            image_id=$(docker inspect --format '{{.Image}}' "$container")
+            docker image inspect "$image_id" | jq -e --arg arch "$arch" --arg sha "$REVISION" \
+              '.[0] | .Architecture == $arch and .Config.Labels["org.opencontainers.image.revision"] == $sha'
+            docker start --attach "$container"
+            test "$(docker wait "$container")" = 0
+            docker rm "$container"
+          done
+
+      - name: Опубликовать проверенную версию
+        if: steps.lookup.outputs.exists == 'false'
+        run: docker buildx imagetools create --tag "$IMAGE:$VERSION" "$BUILT_IMAGE"

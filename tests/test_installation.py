@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from decimal import Decimal
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -102,6 +103,12 @@ async def test_installer_checks_configuration_on_the_current_step(
     monkeypatch.setattr(setup_delivery, "request_external", deployment_health)
     app = create_site()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        image = f"ghcr.io/sapogov1978/aelev-media-engine:{version('aelev-media-engine')}"
+        root = Path(__file__).resolve().parents[1]
+        assert f'value="{image}" readonly' in (root / "install.html").read_text()
+        assert f"    image: {image}" in (root / "compose.install.yaml").read_text().splitlines()
+        page = await client.get("/setup")
+        assert page.status_code == 200 and f"<code>{image}</code>" in page.text
         deployment = {"kind": "render", "public_url": "https://app.example.org"}
         worker = {"mode": "external", "provider": "scheduler"}
         components: dict[str, object] = {

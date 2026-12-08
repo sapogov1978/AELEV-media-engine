@@ -80,11 +80,11 @@
     <div class="stack" data-render-help hidden>
       {% if title == "Установка" %}
       <ol>
-        <li>В <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панели Render</a> выберите New → Web Service → Public Git Repository.</li>
-        <li>Вставьте адрес <a href="https://github.com/sapogov1978/AELEV-media-engine" target="_blank" rel="noopener noreferrer">репозитория проекта</a>. Если вы скачали приложение из своего репозитория, укажите его адрес.</li>
-        <li>Выберите Docker и тариф Free. Создайте сервис и скопируйте его HTTPS-адрес в поле ниже.</li>
+        <li>Откройте <a href="https://dashboard.render.com/web/new" target="_blank" rel="noopener noreferrer">создание веб-сервиса в Render</a>. Выберите Existing Image.</li>
+        <li>Вставьте <code>ghcr.io/sapogov1978/aelev-media-engine:{{ version }}</code> в Image URL. Нажмите Connect и выберите тариф Free.</li>
+        <li>Создайте сервис и скопируйте его HTTPS-адрес в поле ниже.</li>
       </ol>
-      <p>Дождитесь первой сборки и нажмите «Далее». Мастер проверит, что приложение отвечает по указанному адресу.</p>
+      <p>Дождитесь статуса Live и нажмите «Далее». Мастер проверит, что приложение отвечает по указанному адресу.</p>
       {% else %}
       <p>Укажите HTTPS-адрес веб-сервиса из панели Render.</p>
       {% endif %}

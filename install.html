@@ -21,18 +21,22 @@
         <label class="check"><input type="radio" name="hosting" value="render" checked aria-controls="hosting-details"> Render</label>
         <div class="stack" id="hosting-details">
           <ol data-render>
-            <li>Откройте <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панель Render</a>. Выберите New → Web Service → Public Git Repository.</li>
-            <li>Вставьте адрес <a href="https://github.com/sapogov1978/AELEV-media-engine" target="_blank" rel="noopener noreferrer">репозитория проекта</a>. Если вы скачали приложение из своего репозитория, укажите его адрес. В поле Runtime выберите Docker, затем выберите тариф Free.</li>
+            <li>Откройте <a href="https://dashboard.render.com/web/new" target="_blank" rel="noopener noreferrer">создание веб-сервиса в Render</a>. Выберите Existing Image.</li>
+            <li>Скопируйте адрес образа ниже. Вставьте его в Image URL, нажмите Connect и выберите тариф Free.</li>
             <li>Скопируйте параметры запуска ниже. В разделе Environment выберите Import from .env и вставьте их. Нажмите Save and deploy.</li>
             <li>Введите публичный HTTPS-адрес сервиса и нажмите «Далее».</li>
           </ol>
           <div class="stack" data-own hidden>
-            <p>Откройте панель своего хостинга. Разместите приложение на сервере и добавьте параметры запуска в его окружение.</p>
+            <p>Скопируйте адрес образа ниже в панель своего хостинга. Укажите порт контейнера 8000 и подключите постоянный том к <code>/var/lib/media-engine</code>. Добавьте параметры запуска в окружение сервиса.</p>
             <label>Ссылка на панель своего хостинга
               <input name="portal" type="url" placeholder="https://hosting.example.org">
             </label>
             <a id="hosting-portal" target="_blank" rel="noopener noreferrer" hidden>Открыть панель своего хостинга</a>
           </div>
+          <label>Адрес образа
+            <input id="release-image" type="text" value="ghcr.io/sapogov1978/aelev-media-engine:1.0.0" readonly>
+          </label>
+          <button type="button" id="copy-image">Скопировать адрес образа</button>
           <button type="button" id="copy-startup">Скопировать параметры запуска</button>
           <textarea id="startup-parameters" aria-label="Параметры запуска" rows="2" readonly hidden></textarea>
           <label>Публичный HTTPS-адрес приложения
