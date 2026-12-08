@@ -264,7 +264,13 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
             f'<a href="{source}">{source}</a><br><br>{" ".join(tags)}',
             has_photo=with_photo,
         )
-        await _tick(client)
+        current = (await client.get(approval_path)).json()
+        urgent = await client.post(
+            approval_path + "/urgent",
+            headers=csrf(client),
+            json={"expected_preview_token": current["preview_token"]},
+        )
+        assert urgent.status_code == 200, urgent.text
         statuses = (await client.get(distribution + "/automatic")).json()
         assert len(statuses) == 1 and statuses[0]["attempt_state"] == "accepted"
         await make_job_due(AUTOMATIC_DELIVERY_KIND)
