@@ -38,6 +38,7 @@ class AutomaticDeliveryIntent(Base):
     route_id: Mapped[UUID] = mapped_column(ForeignKey("publication_control_routes.id"))
     destination_url: Mapped[str] = mapped_column(String(2048))
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    development_target: Mapped[dict[str, object] | None] = mapped_column(JSONB(none_as_null=True))
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

@@ -60,9 +60,13 @@ def _approved_target(
     approval: PublicationApproval,
     attempt: AutomaticDeliveryAttempt,
     request: AutomaticDeliveryRequest,
+    development_target: dict[str, object] | None = None,
 ) -> Target:
     try:
-        targets = [Target.model_validate(target) for target in approval.targets]
+        targets = [
+            Target.model_validate(target)
+            for target in ([development_target] if development_target else approval.targets)
+        ]
     except ValidationError:
         raise PublicationNotVerified("Не удалось прочитать согласованное назначение") from None
     matched = [item for item in targets if item.destination_id == attempt.destination_id]
@@ -120,7 +124,7 @@ async def materialize_publication(
         or request.destination_url != intent.destination_url
     ):
         raise PublicationNotVerified("Попытка относится к другому назначению")
-    target = _approved_target(approval, attempt, request)
+    target = _approved_target(approval, attempt, request, intent.development_target)
     confirmed_at = as_utc(confirmed_at)
     publication = await session.get(AnalyticsPublication, attempt_id)
     if publication is None:

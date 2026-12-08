@@ -3,18 +3,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import literal, select, tuple_
+from sqlalchemy import ColumnElement, func, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from aelev_media_engine.editorial.development_news import Decision, DevelopmentProposal
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
 from aelev_media_engine.job_models import Job, JobState
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.automatic_models import AutomaticDeliveryAttempt
 from aelev_media_engine.publication.external_quota import editorial_day_bounds
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
+    Destination,
+    DevelopmentPlatformRelease,
     DevelopmentRelease,
     PublicationDeliveryControl,
 )
@@ -49,7 +52,10 @@ async def lock_development_queue(session: AsyncSession, revision_id: UUID | None
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
     )
-    if source_id not in {source.id for source in sources}:
+    if (
+        source_id not in {source.id for source in sources}
+        and await session.get(DevelopmentRelease, revision_id) is None
+    ):
         raise PublicationConflict("Источник новости отсутствует в очереди разработки")
     return sources
 
@@ -115,7 +121,7 @@ async def pending_development_news(
     for draft_id, revision_id, url, published_at, preparation, job_state in rows:
         assert published_at is not None
         if draft_id is not None:
-            review = await get_review(session, principal, draft_id)
+            review = await get_review(session, principal, draft_id, lock=before is not None)
             decision = review.decision or review.original_decision
             if review.draft.archived_at is not None or (
                 decision is not None and decision.decision is ReviewDecision.REJECTED
@@ -148,49 +154,104 @@ async def _require_earliest(
         )
 
 
+def platform_archive_head(platform_id: UUID | InstrumentedAttribute[UUID]) -> ColumnElement[UUID]:
+    """Первая новость истории, которая ждёт отправки или сверки на площадке."""
+    started = (
+        select(DevelopmentPlatformRelease.draft_id)
+        .where(
+            DevelopmentPlatformRelease.platform_id == platform_id,
+            DevelopmentPlatformRelease.draft_id == DevelopmentRelease.draft_id,
+        )
+        .correlate_except(DevelopmentPlatformRelease)
+        .exists()
+    )
+    unresolved = (
+        select(AutomaticDeliveryAttempt.id)
+        .join(Destination, Destination.id == AutomaticDeliveryAttempt.destination_id)
+        .where(
+            Destination.platform_id == platform_id,
+            AutomaticDeliveryAttempt.draft_id == DevelopmentRelease.draft_id,
+            AutomaticDeliveryAttempt.state.in_(("reserved", "unknown", "absent")),
+        )
+        .correlate_except(AutomaticDeliveryAttempt, Destination)
+        .exists()
+    )
+    return (
+        select(DevelopmentRelease.source_revision_id)
+        .join(SourceRevision, SourceRevision.id == DevelopmentRelease.source_revision_id)
+        .where(or_(~started, unresolved))
+        .order_by(
+            SourceRevision.published_at,
+            SourceRevision.source_external_id,
+            SourceRevision.external_id,
+            SourceRevision.id,
+        )
+        .limit(1)
+        .correlate_except(DevelopmentRelease, SourceRevision)
+        .scalar_subquery()
+    )
+
+
 async def reserve_development_release(
-    session: AsyncSession, principal: Principal, draft: Draft, sources: list[Source]
+    session: AsyncSession,
+    principal: Principal,
+    draft: Draft,
+    sources: list[Source],
+    platform_id: UUID,
+    *,
+    now: datetime,
 ) -> datetime:
     """Зарезервировать начало выпуска с уже удерживаемыми блокировками очереди и черновика."""
     if draft.source_revision_id is None:
         raise PublicationConflict("Для новости требуется датированная запись ченджлога")
     existing = await session.get(DevelopmentRelease, draft.source_revision_id)
-    if existing is not None:
-        if existing.draft_id != draft.id:
-            raise PublicationConflict("Эта запись ченджлога уже вошла в другой выпуск")
-        return utc_now()
+    if existing is not None and existing.draft_id != draft.id:
+        raise PublicationConflict("Эта запись ченджлога уже вошла в другой выпуск")
+    if await session.get(DevelopmentPlatformRelease, (platform_id, draft.id)) is not None:
+        return now
     revision = await session.get(SourceRevision, draft.source_revision_id)
     if revision is None or revision.published_at is None:
         raise PublicationConflict("Для новости требуется датированная запись ченджлога")
-    source = next((source for source in sources if source.id == revision.source_id), None)
-    if source is None:
-        raise PublicationConflict("Источник новости отсутствует в очереди разработки")
-    if source.initial_completed_at is None:
-        raise PublicationDeferred(
-            "Дождитесь завершения первичного импорта репозитория этой новости"
-        )
-    now = utc_now()
+    if existing is None:
+        source = next((source for source in sources if source.id == revision.source_id), None)
+        if source is None:
+            raise PublicationConflict("Источник новости отсутствует в очереди разработки")
+        if source.initial_completed_at is None:
+            raise PublicationDeferred(
+                "Дождитесь завершения первичного импорта репозитория этой новости"
+            )
+    await _require_earliest(session, principal, sources, revision)
     if revision.published_at > now:
         raise PublicationDeferred("Время события ченджлога ещё не наступило")
-    await _require_earliest(session, principal, sources, revision)
-
-    timezone = (
-        await session.scalars(
-            select(PublicationDeliveryControl.editorial_timezone).where(
-                PublicationDeliveryControl.id == DELIVERY_CONTROL_ID
-            )
-        )
-    ).one()
-    now = utc_now()
-    start, end = editorial_day_bounds(timezone, now)
-    used = await session.scalar(
-        select(DevelopmentRelease.source_revision_id)
-        .where(DevelopmentRelease.started_at >= start, DevelopmentRelease.started_at < end)
-        .limit(1)
+    head_id = await session.scalar(select(platform_archive_head(platform_id)))
+    head = (
+        await session.get(SourceRevision, head_id) if head_id and head_id != revision.id else None
     )
-    if used is not None:
-        raise PublicationDeferred("Сегодня уже начат выпуск новости разработки")
+    if (
+        head is not None
+        and head.published_at is not None
+        and (head.published_at, head.source_external_id, head.external_id, head.id)
+        < (revision.published_at, revision.source_external_id, revision.external_id, revision.id)
+    ):
+        raise PublicationDeferred("На этой площадке сначала выйдет более ранняя новость разработки")
+    control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
+    start, end = editorial_day_bounds(control.editorial_timezone, now)
+    used = await session.scalar(
+        select(func.count())
+        .select_from(DevelopmentPlatformRelease)
+        .where(
+            DevelopmentPlatformRelease.platform_id == platform_id,
+            DevelopmentPlatformRelease.started_at >= start,
+            DevelopmentPlatformRelease.started_at < end,
+        )
+    )
+    if (used or 0) >= control.development_daily_limit:
+        raise PublicationDeferred("Суточный лимит новостей разработки на площадке исчерпан")
+    if existing is None:
+        session.add(
+            DevelopmentRelease(source_revision_id=revision.id, draft_id=draft.id, started_at=now)
+        )
     session.add(
-        DevelopmentRelease(source_revision_id=revision.id, draft_id=draft.id, started_at=now)
+        DevelopmentPlatformRelease(platform_id=platform_id, draft_id=draft.id, started_at=now)
     )
     return now

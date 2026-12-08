@@ -104,7 +104,7 @@ def build_form_router(
                 session, principal.actor_id, now=now, telegram_user_id=user_id
             )
             permissions = [action.value for action in Action if permits(principal, action)]
-        page = "settings" if section == "installation" else section
+        page = {"installation": "settings", "adapter-requests": "platforms"}.get(section, section)
         markup = templates.env.get_template("section_content.html").render(
             page=page,
             permissions=permissions,

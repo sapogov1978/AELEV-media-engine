@@ -164,7 +164,6 @@ async def test_panel_uses_browser_session_and_private_pages(
         "settings",
         "internal-sources",
         "external-sources",
-        "platforms",
         "tags",
         "posts",
         "distribution",
@@ -177,11 +176,11 @@ async def test_panel_uses_browser_session_and_private_pages(
     assert client.cookies[CSRF_COOKIE] not in page.text
     assert _OWNER_PASSWORD not in page.text
 
-    for moved in ("users", "adapter-requests", "languages"):
+    for moved in ("platforms", "users", "adapter-requests", "languages"):
         assert f'href="/manage/{moved}"' not in page.text
     settings = await client.get("/manage/settings")
     assert '<form class="card stack setup-form" id="installation-form"' in settings.text
-    for tab in ("installation", "users", "adapter-requests", "languages"):
+    for tab in ("installation", "users", "platforms", "languages"):
         assert f'href="/manage/settings/{tab}"' in settings.text
         assert (await client.get(f"/manage/settings/{tab}")).status_code == 200
     languages = await client.get("/manage/languages")
@@ -276,14 +275,25 @@ async def test_editor_panel_obeys_permissions_and_csrf_for_changes(client: Async
     assert (await client.get("/api/v1/sources/internal")).json() == []
     assert (await client.get("/api/v1/sources/external")).json() == []
 
-    page = await client.get("/manage/platforms")
-    assert page.status_code == 200 and "Добавить площадку" in page.text
-    adapters_page = await client.get("/manage/adapter-requests")
-    assert adapters_page.status_code == 200
-    assert 'href="/manage/settings/adapter-requests" aria-current="page"' in adapters_page.text
-    assert adapters_page.text.index(">Заявки</h2>") < adapters_page.text.index(
-        ">Готовые адаптеры</h2>"
-    )
+    for path in (
+        "/manage/settings/platforms",
+        "/manage/platforms",
+        "/manage/adapter-requests",
+        "/manage/settings/adapter-requests",
+    ):
+        page = await client.get(path)
+        assert page.status_code == 200
+        assert (
+            'href="/manage/settings/platforms" aria-current="page">Площадки и адаптеры' in page.text
+        )
+        assert 'href="/manage/settings" aria-current="page"' in page.text
+        assert page.text.count('id="records"') == 1
+        assert 'id="add-platform"' in page.text and 'id="adapter-catalog"' in page.text
+        assert (
+            page.text.index("Добавить площадку")
+            < page.text.index("Заявки на адаптеры")
+            < page.text.index("Готовые адаптеры")
+        )
     catalog = (await client.get("/api/v1/channels/adapters")).json()
     names = {item["key"]: item["display_name"] for item in catalog}
     assert names["telegram"] == "Telegram"
@@ -358,13 +368,13 @@ async def test_panel_menu_and_post_approval_follow_roles(
     scenarios = {
         "administrator": [
             ["overview"],
-            [*common, "platforms", "distribution"],
+            [*common, "distribution"],
             ["reports", "settings"],
             ["profile"],
         ],
         "editor": [
             ["overview"],
-            [*common, "platforms", "distribution"],
+            [*common, "distribution"],
             ["reports", "settings"],
             ["profile"],
         ],
@@ -380,7 +390,7 @@ async def test_panel_menu_and_post_approval_follow_roles(
         visible = {name for group in expected_menu for name in group}
         visible.add("languages")
         if role != "operator":
-            visible.add("adapter-requests")
+            visible.update({"platforms", "adapter-requests"})
         if role == "administrator":
             visible.add("users")
         for section in (
@@ -402,7 +412,7 @@ async def test_panel_menu_and_post_approval_follow_roles(
             assert installed.status_code == 200 and not installed.json()["editable"]
         else:
             assert installed.status_code == 403
-        for path in ("/channels", "/channels/adapter-requests", "/content/media-plan"):
+        for path in ("/channels", "/channels/adapter-requests", "/content/media-plan/platforms"):
             response = await client.get(f"/api/v1{path}")
             assert response.status_code == (403 if role == "operator" else 200)
 
@@ -509,7 +519,7 @@ async def test_operator_opens_languages_in_settings(client: AsyncClient) -> None
     response = await client.get("/manage/settings")
     assert response.status_code == 200
     assert 'href="/manage/settings/languages" aria-current="page"' in response.text
-    for tab in ("installation", "users", "adapter-requests"):
+    for tab in ("installation", "users", "platforms", "adapter-requests"):
         assert f'href="/manage/settings/{tab}"' not in response.text
         assert (await client.get(f"/manage/settings/{tab}")).status_code == 403
     assert (await client.get("/api/v1/settings/installation")).status_code == 403

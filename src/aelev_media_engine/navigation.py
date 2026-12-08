@@ -9,7 +9,6 @@ MENU = (
         ("external-sources", "Внешние источники", None),
         ("tags", "Теги", None),
         ("posts", "Посты", None),
-        ("platforms", "Площадки", Action.MANAGE_DESTINATIONS),
         ("distribution", "Медиаплан", Action.MANAGE_PUBLICATIONS),
     ),
     (("reports", "Отчеты", Action.VIEW_REPORTS), ("settings", "Настройки", None)),
@@ -18,6 +17,6 @@ MENU = (
 SETTINGS_TABS = {
     "installation": ("Параметры системы", Action.MANAGE_SETTINGS),
     "users": ("Пользователи", Action.MANAGE_ACTORS),
-    "adapter-requests": ("Адаптеры к площадкам", Action.MANAGE_DESTINATIONS),
+    "platforms": ("Площадки и адаптеры", Action.MANAGE_DESTINATIONS),
     "languages": ("Языки редакции", Action.MANAGE_LANGUAGES),
 }

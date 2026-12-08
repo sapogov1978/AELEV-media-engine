@@ -74,6 +74,10 @@ def _account_setups() -> dict[str, PublicationAccountSetup]:
         raise PlatformAccountUnavailable("Схема доступа адаптера недоступна") from None
 
 
+def publication_adapter_keys() -> set[str]:
+    return set(_account_setups())
+
+
 def _compatible_adapters(
     setups: dict[str, PublicationAccountSetup], urls: Collection[str]
 ) -> list[str]:
@@ -350,6 +354,10 @@ async def list_adapter_requests(
             setups, [item.url for item in platform.destinations if item.url is not None]
         )
     ]
+
+
+async def active_publication_platforms(session: AsyncSession) -> list[Platform]:
+    return await _locked_platforms(session, Platform.enabled.is_(True))
 
 
 async def selected_platforms(

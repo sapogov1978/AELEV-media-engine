@@ -123,7 +123,12 @@ def _scheduled_at(schedule: PublicationSchedule) -> datetime | None:
 
 
 async def _schedule_view(
-    session: AsyncSession, draft: Draft, schedule: PublicationSchedule, *, current: bool
+    session: AsyncSession,
+    draft: Draft,
+    schedule: PublicationSchedule,
+    preview: PublicationPreview,
+    *,
+    current: bool,
 ) -> ScheduleView:
     targets = await _approval_targets(session, schedule.draft_id, schedule.approval_id)
     attempts = await _attempts(session, schedule)
@@ -170,7 +175,13 @@ async def _schedule_view(
             )
             is not None
         ],
-        automatic_targets=[target for target in targets.values() if target.mode == "automatic"],
+        automatic_targets=[
+            target
+            for target in (
+                preview.targets if draft.kind is MaterialKind.DEVELOPMENT else targets.values()
+            )
+            if target.mode == "automatic"
+        ],
     )
 
 
@@ -192,7 +203,7 @@ async def read_schedule(
     )
     schedule = await _schedule(session, draft_id)
     return await _schedule_view(
-        session, draft, schedule, current=_matches(preview, schedule.approval_id)
+        session, draft, schedule, preview, current=_matches(preview, schedule.approval_id)
     )
 
 
@@ -230,7 +241,7 @@ async def set_schedule(
         and schedule.approval_id == data.approval_id
         and _scheduled_at(schedule) == at
     ):
-        return await _schedule_view(session, draft, schedule, current=True)
+        return await _schedule_view(session, draft, schedule, preview, current=True)
     if schedule is None:
         schedule = PublicationSchedule(
             draft_id=draft_id, approval_id=data.approval_id, scheduled_at=at
@@ -279,4 +290,4 @@ async def set_schedule(
         now=utc_now(),
     )
     await session.flush()
-    return await _schedule_view(session, draft, schedule, current=True)
+    return await _schedule_view(session, draft, schedule, preview, current=True)

@@ -99,11 +99,16 @@ async def test_private_forms_use_linked_identity_and_current_permissions(
             "installation",
             "users",
             "adapter-requests",
+            "platforms",
             "languages",
             "distribution",
         ):
             response = await client.post("/telegram/forms/" + section, json=_launch(_TELEGRAM_USER))
             assert response.status_code == 200, section
+            if section in {"platforms", "adapter-requests"}:
+                assert response.json()["page"] == "platforms"
+                assert 'id="add-platform"' in response.json()["content"]
+                assert 'id="adapter-catalog"' in response.json()["content"]
         assert (await client.delete("/api/v1/telegram/profile", headers=headers)).status_code == 204
         assert (await client.get("/api/v1/auth/profile", headers=headers)).status_code == 401
         await login(client, "owner", _OWNER_PASSWORD)

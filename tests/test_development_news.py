@@ -351,7 +351,10 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     assert response.status_code == 202
     provider.quote = quote if quote is not None else changelog
     provider.text = text
-    await _tick(client)
+    handler = build_job_handlers(None, development_news_provider=provider)[DEVELOPMENT_NEWS_KIND]
+    handlers = {DEVELOPMENT_NEWS_KIND: handler}
+    rejected = await run_batch(database_sessions, handlers, max_jobs=1)
+    assert rejected.failed == 1
     assert (await client.get("/api/v1/content")).json() == []
     async with database_sessions() as session:
         [job] = list(await session.scalars(select(Job).where(Job.kind == DEVELOPMENT_NEWS_KIND)))
@@ -361,7 +364,7 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     provider.text = _NEWS_TEXT
     recovered = await run_batch(
         database_sessions,
-        build_job_handlers(None, development_news_provider=provider),
+        handlers,
         clock=lambda: due_at,
     )
     assert recovered.succeeded == 1

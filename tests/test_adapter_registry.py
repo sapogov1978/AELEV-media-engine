@@ -529,6 +529,14 @@ async def test_added_platform_dispatches_through_installed_adapter(
             await _tick(client)
             assert (await client.get(result_path)).json()["attempt_state"] == "published"
             assert (await client.get(path)).json()["qualified_at"] is not None
+            if not started:
+                preview = (await client.get(f"/api/v1/approvals/{draft_id}")).json()
+                urgent = await client.post(
+                    f"/api/v1/approvals/{draft_id}/urgent",
+                    headers=csrf(client),
+                    json={"expected_preview_token": preview["preview_token"]},
+                )
+                assert urgent.status_code == 200, urgent.text
             await _tick(client)
             await _tick(client)
             started.add(destinations[language]["id"])

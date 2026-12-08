@@ -163,6 +163,19 @@ GRANT SELECT ON aelev_media.installation_bindings TO aelev_media_app;
 GRANT UPDATE (configuration, version) ON aelev_media.installation_bindings TO aelev_media_app;
 ```
 
+После миграций очереди разработки и дневного расписания выдайте роли приложения права на новые таблицы.
+
+```sql
+GRANT SELECT, INSERT ON aelev_media.publication_development_platform_releases TO aelev_media_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON aelev_media.publication_day_slots TO aelev_media_app;
+```
+
+Если резервные копии создаёт роль `aelev_media_backup`, дайте ей право читать обе таблицы.
+
+```sql
+GRANT SELECT ON aelev_media.publication_development_platform_releases, aelev_media.publication_day_slots TO aelev_media_backup;
+```
+
 Проверьте строку подключения `aelev_media_app` до выкладки. Команда читает версию, схему, имя роли и проверяет чтение таблиц очереди. Ожидаются PostgreSQL 18, схема `aelev_media` и роль `aelev_media_app`. Права создания объектов схемы и чтения `alembic_version` должны быть недоступны роли приложения.
 
 ```sh
@@ -530,7 +543,7 @@ PR №20–22 вошли в `main`. Перед выкладкой миграци
 Проверьте `/readyz` после выкладки. Войдите через `Authorize` в Swagger.
 
 1. Откройте `GET /api/v1/content/development` и `GET /api/v1/content/external`. Сверьте источники, порядок новостей и сроки внешних материалов.
-2. Откройте `GET /api/v1/content/media-plan`. Сверьте 14 календарных дней, расход квот и назначения из согласования.
+2. Получите список площадок через `GET /api/v1/content/media-plan/platforms`. Передайте `id` выбранной площадки в параметре `platform_id` запроса `GET /api/v1/content/media-plan`. Сверьте 14 календарных дней, расход квот и назначения этой площадки.
 3. Согласуйте контрольные посты, время их отправки и тестовые аккаунты. Сверьте даты, языки и адреса в плане перед выпуском.
 4. После выпуска сравните план с публичными постами и состояниями в `GET /api/v1/distribution/{draft_id}/schedule`. Сверьте, что внешний материал вышел одним сообщением с комментарием и ссылкой на оригинал. Запишите ссылки на посты и ревизию Render.
 

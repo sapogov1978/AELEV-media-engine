@@ -1,6 +1,6 @@
 # ADR-0043. Отбор внешних постов для выпуска
 
-Статус принят 7 декабря 2026 года. Дополняет [ADR-0017](20261203-0017-configurable-external-daily-limit.md) и заменяет порядок выпуска внешней очереди из [ADR-0008](20261201-0008-editorial-streams-and-scheduling.md). Для внешних постов уточняет запуск переводов из [ADR-0011](20261202-0011-translation-after-editorial-approval.md).
+Статус принят 7 декабря 2026 года. Дополняет [ADR-0017](20261203-0017-configurable-external-daily-limit.md) и заменяет порядок выпуска внешней очереди из [ADR-0008](20261201-0008-editorial-streams-and-scheduling.md). Для внешних постов уточняет запуск переводов из [ADR-0011](20261202-0011-translation-after-editorial-approval.md). Расписание обычных выпусков уточняет [ADR-0054](20261208-0054-publication-day-slots.md).
 
 ## Решение
 

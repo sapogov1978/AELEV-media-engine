@@ -1,4 +1,6 @@
+from datetime import datetime, time, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import run_cli
@@ -8,6 +10,7 @@ from test_development_release import _dispatch_due_publications
 from test_editorial_fact_check import _EVIDENCE_URL, Checker
 from test_editorial_translation import _accept_original
 from test_publication_targets import (
+    PUBLICATION_FIXTURE_KEY,
     PublicationFixturePublisher,
     Sessions,
     _accept_localized,
@@ -29,8 +32,11 @@ from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication import automatic_worker
 from aelev_media_engine.publication.automatic_models import AutomaticDeliveryAttempt
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
+from aelev_media_engine.publication.media_plan import book_day_slots
+from aelev_media_engine.publication.models import PublicationDaySlot
 from aelev_media_engine.worker import run_batch
 
 _CONTENT = "/api/v1/content"
@@ -224,7 +230,21 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     assert selected["approval"]["review_id"] == waiting["review_id"]
 
     publisher = PublicationFixturePublisher()
-    await _dispatch_due_publications(database_sessions, publisher, utc_now())
+    zone = ZoneInfo("Europe/Belgrade")
+    day = utc_now().astimezone(zone).date() + timedelta(days=1)
+    async with database_sessions.begin() as session:
+        await book_day_slots(
+            session,
+            datetime.combine(day, time(7), zone),
+            {PUBLICATION_FIXTURE_KEY},
+            {PUBLICATION_FIXTURE_KEY: publisher},
+        )
+        slot = await session.get_one(
+            PublicationDaySlot, (UUID(platform["id"]), day, UUID(draft_id))
+        )
+        scheduled_at = slot.slot_at
+    monkeypatch.setattr(automatic_worker, "utc_now", lambda: scheduled_at)
+    await _dispatch_due_publications(database_sessions, publisher, scheduled_at)
     [sent] = publisher.sent
     assert sent.language.value == "ru" and str(sent.destination_id) == destination_ids["ru"]
     assert sent.text == expected_text

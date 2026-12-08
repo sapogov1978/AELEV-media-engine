@@ -54,11 +54,18 @@ from aelev_media_engine.publication.expired import ExpiredPost, list_expired_pos
 from aelev_media_engine.publication.external_planning import reserve_urgent_external
 from aelev_media_engine.publication.external_quota import (
     UnknownEditorialTimezone,
+    development_quota,
     read_external_quota,
     set_external_quota,
 )
 from aelev_media_engine.publication.feed import PostFeed, read_post_feed
-from aelev_media_engine.publication.media_plan import InvalidPlanWindow, MediaPlan, read_media_plan
+from aelev_media_engine.publication.media_plan import (
+    InvalidPlanWindow,
+    MediaPlan,
+    PlanPlatform,
+    plan_platforms,
+    read_media_plan,
+)
 from aelev_media_engine.publication.registry import (
     InvalidPlatformAccount,
     PlatformAccountUnavailable,
@@ -79,6 +86,8 @@ from aelev_media_engine.publication.schemas import (
     ApprovalView,
     ApproveInput,
     DeliveryPause,
+    DevelopmentQuotaInput,
+    DevelopmentQuotaView,
     ExternalPlanView,
     ExternalQuotaInput,
     ExternalQuotaView,
@@ -232,10 +241,26 @@ def build_publication_router(
                 automatic_adapters=automatic_adapters,
             )
 
-    @router.get("/content/media-plan", tags=["content"], summary="Медиаплан на 14 дней")
+    @router.get(
+        "/content/media-plan/platforms",
+        tags=["content"],
+        summary="Площадки с адаптером для просмотра медиаплана",
+    )
+    async def available_plan_platforms(
+        request: Request, bearer: BearerCredentials
+    ) -> list[PlanPlatform]:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            return await plan_platforms(session, principal, automatic_adapter_keys)
+
+    @router.get(
+        "/content/media-plan", tags=["content"], summary="Медиаплан выбранной площадки на 14 дней"
+    )
     async def media_plan(
         request: Request,
         bearer: BearerCredentials,
+        platform_id: Annotated[
+            UUID, Query(description="Площадка из GET /api/v1/content/media-plan/platforms.")
+        ],
         start_date: Annotated[
             date | None,
             Query(
@@ -248,6 +273,7 @@ def build_publication_router(
                 return await read_media_plan(
                     session,
                     principal,
+                    platform_id=platform_id,
                     start_date=start_date,
                     automatic_adapter_keys=automatic_adapter_keys,
                     automatic_adapters=automatic_adapters,
@@ -506,9 +532,10 @@ def build_publication_router(
     @router.put(
         "/approvals/{draft_id:uuid}/destinations",
         tags=["approvals"],
-        summary="Выбрать площадки для публикации",
+        summary="Выбрать площадки для внешнего или собственного поста",
         description=(
-            "В `platform_names` укажите названия площадок из предпросмотра, "
+            "Новости разработки выходят на всех площадках. Для внешнего или собственного поста "
+            "в `platform_names` укажите названия площадок из предпросмотра, "
             "в `expected_version` передайте его `selection_version`. "
             "В automatic_routes можно выбрать точные назначения и маршруты "
             "из available_automatic_routes. Назначение ждёт выпуска до готовности маршрута."
@@ -663,6 +690,35 @@ def build_publication_router(
                 request, DeliveryPause, invalid_detail="Укажите paused со значением true или false"
             )
             return await set_pause(session, principal, data, expected_paused=expected_paused)
+
+    @router.get(
+        "/distribution/development-quota",
+        tags=["distribution"],
+        summary="Лимит новостей разработки",
+    )
+    async def get_development_quota(
+        request: Request, bearer: BearerCredentials
+    ) -> DevelopmentQuotaView:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            return await development_quota(session, principal)
+
+    @router.put(
+        "/distribution/development-quota",
+        tags=["distribution"],
+        summary="Изменить лимит новостей разработки",
+        openapi_extra=json_request_body(DevelopmentQuotaInput),
+    )
+    async def update_development_quota(
+        request: Request, bearer: BearerCredentials
+    ) -> DevelopmentQuotaView:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, DevelopmentQuotaInput, invalid_detail="Укажите целое число от нуля"
+            )
+            return await development_quota(session, principal, data)
 
     @router.get(
         "/distribution/external-quota",

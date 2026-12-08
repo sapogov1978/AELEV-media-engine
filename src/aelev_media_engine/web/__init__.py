@@ -27,6 +27,7 @@ _HEADERS = {
 }
 _SECTION_PATHS = {name: f"/manage/{name}" for group in MENU for name, _, _ in group}
 _SECTION_PATHS.update({name: f"/manage/settings/{name}" for name in SETTINGS_TABS})
+_SECTION_PATHS["adapter-requests"] = _SECTION_PATHS["platforms"]
 _LOGIN_PATH = "/manage/login"
 _SECTION_LOGIN_PATHS = {name: f"{_LOGIN_PATH}?section={name}" for name in _SECTION_PATHS}
 _ROLES = {role.value: label for role, label in ROLE_LABELS.items()}
@@ -89,6 +90,8 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
 
     @router.get("/settings/{tab}")
     async def settings_tab(request: Request, tab: str) -> Response:
+        if tab == "adapter-requests":
+            tab = "platforms"
         if tab not in SETTINGS_TABS:
             raise HTTPException(404, "Вкладка настроек не найдена")
         return await manage(request, tab)
@@ -100,6 +103,8 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
             query = request.url.query
             destination = f"/manage/posts?{query}" if query else "/manage/posts"
             return RedirectResponse(destination, status_code=303, headers=_HEADERS)
+        if section == "adapter-requests":
+            section = "platforms"
         if section is not None and section not in _SECTION_PATHS:
             raise HTTPException(404, "Раздел панели не найден")
         try:

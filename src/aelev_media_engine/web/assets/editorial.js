@@ -511,7 +511,9 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   }
   const selected = new Set(preview.selected_platform_names);
   const platforms = [...new Set([...preview.available_platform_names, ...selected])];
-  if (canChange && platforms.length) {
+  if (draft.kind === "development") {
+    area.append(copy("Новости разработки выходят на всех площадках. У каждой площадки своя очередь с первой новости."));
+  } else if (canChange && platforms.length) {
     const controls = [checkboxGroup("Площадки", platforms.map((name) => [name, name]),
       [...selected], "platform", "Все площадки")];
     const scope = element("fieldset", undefined, { className: "roles" });

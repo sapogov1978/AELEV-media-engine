@@ -28,7 +28,7 @@ from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial import review, service
 from aelev_media_engine.editorial.models import Draft
-from aelev_media_engine.job_models import Job, JobState
+from aelev_media_engine.job_models import Job
 from aelev_media_engine.publication import (
     approval,
     automatic_worker,
@@ -40,8 +40,10 @@ from aelev_media_engine.publication import (
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.models import (
+    ExternalRelease,
     ManualDeliveryAttempt,
     ManualDeliveryState,
     PublicationApproval,
@@ -53,6 +55,10 @@ from aelev_media_engine.worker import Clock, run_batch
 
 pytestmark = pytest.mark.postgres
 _PLAN = "/api/v1/content/media-plan"
+
+
+def _plan(platform: dict[str, Any]) -> str:
+    return f"{_PLAN}?platform_id={platform['id']}"
 
 
 def _set_clock(monkeypatch: pytest.MonkeyPatch, clock: Clock) -> None:
@@ -147,7 +153,7 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = publication_client
-    now = datetime(2026, 12, 7, 22, 49, 30, tzinfo=UTC)
+    now = datetime(2026, 12, 7, 20, 49, 30, tzinfo=UTC)
 
     def clock() -> datetime:
         return now
@@ -181,7 +187,7 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
         ) -> ControlObservation:
             observed = await super().lookup(request, provider_reference)
             if request.language == "en":
-                return observed.model_copy(update={"published_at": now - timedelta(seconds=45)})
+                return observed.model_copy(update={"published_at": now - timedelta(hours=15)})
             return observed
 
     publisher = TimedPublisher()
@@ -190,7 +196,7 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
         states = await session.scalars(
             select(Job.state).where(Job.kind == automatic_worker.AUTOMATIC_DELIVERY_KIND)
         )
-        assert list(states) == [JobState.DEAD_LETTER] * 3
+        assert list(states) == []
     assert not publisher.sent
     assert (await client.get(approved_posts)).json() == []
     [item] = (await client.get(archives)).json()
@@ -213,11 +219,12 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
     assert datetime.fromisoformat(saved["expires_at"]) == now + timedelta(days=14)
     async with database_sessions() as session:
         assert (await session.get_one(Draft, UUID(draft_id))).published_at == original
-    forecast = (await client.get(_PLAN)).json()
+    forecast = (await client.get(_plan(platform))).json()
     assert any(
         entry["draft_id"] == draft_id for day in forecast["days"] for entry in day["entries"]
     )
 
+    now = datetime(2026, 12, 8, 13, tzinfo=UTC)
     await _deliver(database_sessions, publisher, clock)
     assert len(publisher.sent) == 3
     assert (await client.get(feed)).json()["posts"] == []
@@ -305,30 +312,31 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = publication_client
-    now = datetime(2026, 3, 29, 20, 15, tzinfo=UTC)
+    now = datetime(2026, 3, 29, 12, 15, tzinfo=UTC)
 
     def clock() -> datetime:
         return now
 
     _set_clock(monkeypatch, clock)
     publisher = PublicationFixturePublisher()
-    assert (await client.get(_PLAN)).status_code == 401
+    assert (await client.get(_PLAN + "/platforms")).status_code == 401
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     author = await _editorial_token(client, "plan-author")
-    assert (await client.get(_PLAN, headers=author)).status_code == 403
-    for invalid_date in ("0001-01-01", "9999-12-18", "9999-12-31"):
-        invalid = await client.get(f"{_PLAN}?start_date={invalid_date}")
-        assert invalid.status_code == 422, invalid.text
-        assert invalid.json()["detail"] == "Укажите дату, для которой доступны все 14 дней плана"
-    last_window = await client.get(_PLAN + "?start_date=9999-12-17")
-    assert last_window.status_code == 200, last_window.text
-    assert last_window.json()["days"][-1]["date"] == "9999-12-30"
-
+    assert (await client.get(_PLAN + "/platforms", headers=author)).status_code == 403
     platform = await _register_platform(
         client, database_sessions, "Редакционная площадка", "editorial"
     )
     alternate = await _register_platform(client, database_sessions, "Вторая площадка", "alternate")
+    assert (await client.get(_PLAN)).status_code == 422
+    for invalid_date in ("0001-01-01", "9999-12-18", "9999-12-31"):
+        invalid = await client.get(f"{_plan(platform)}&start_date={invalid_date}")
+        assert invalid.status_code == 422, invalid.text
+        assert invalid.json()["detail"] == "Укажите дату, для которой доступны все 14 дней плана"
+    last_window = await client.get(_plan(platform) + "&start_date=9999-12-17")
+    assert last_window.status_code == 200, last_window.text
+    assert last_window.json()["days"][-1]["date"] == "9999-12-30"
+
     quota = await client.put(
         "/api/v1/distribution/external-quota",
         headers=csrf(client),
@@ -355,7 +363,7 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     await _approve_texts(client, database_sessions, own_other)
     await _schedule(client, own_other, alternate, at=now + timedelta(minutes=30))
 
-    response = await client.get(_PLAN)
+    response = await client.get(_plan(platform))
     assert response.status_code == 200, response.text
     plan = response.json()
     assert plan["timezone"] == "Europe/Belgrade"
@@ -364,10 +372,14 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
     assert first["date"] == "2026-03-29"
     assert first["external"] == {"limit": 1, "used": 1, "forecast": 0}
     assert second["date"] == "2026-03-30"
-    assert second["external"] == {"limit": 1, "used": 0, "forecast": 1}
-    actual, first_own, second_own = first["entries"]
+    assert second["external"] == {"limit": 1, "used": 0, "forecast": 0}
+    actual, first_own = first["entries"]
+    other_plan = (await client.get(_plan(alternate))).json()
+    [second_own] = other_plan["days"][0]["entries"]
+    assert other_plan["days"][0]["external"]["used"] == 0
+    assert other_plan["days"][1]["external"]["forecast"] == 1
     assert actual["draft_id"] == published
-    assert actual["timing"] == "started" and actual["started_at"] == "2026-03-29T20:15:00Z"
+    assert actual["timing"] == "started" and actual["started_at"] == "2026-03-29T12:15:00Z"
     assert [row["attempt_id"] for row in actual["destinations"] if row["state"] == "accepted"] == [
         str(sent.attempt_id)
     ]
@@ -379,14 +391,14 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
         "en": "Headline en",
         "sr-Latn": "Headline sr-Latn",
     }
-    [forecast] = second["entries"]
+    [forecast] = other_plan["days"][1]["entries"]
     assert forecast["draft_id"] == waiting and forecast["timing"] == "forecast"
-    assert forecast["scheduled_at"] is None and forecast["started_at"] is None
+    assert forecast["scheduled_at"] == "2026-03-30T12:00:00Z" and forecast["started_at"] is None
     [blocked] = plan["unscheduled"]
     assert blocked["draft_id"] == expiring and blocked["blocker"] == "expires_before_slot"
 
     async with _restart(migrated_schema, publisher, str(client.base_url)) as reopened:
-        assert (await reopened.get(_PLAN)).json() == plan
+        assert (await reopened.get(_plan(platform))).json() == plan
         draft_url = f"/api/v1/content/{own_other}"
         draft = (await reopened.get(draft_url)).json()
         changed = await reopened.patch(
@@ -400,16 +412,16 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
             },
         )
         assert changed.status_code == 200, changed.text
-        with_edit = (await reopened.get(_PLAN)).json()
+        with_edit = (await reopened.get(_plan(alternate))).json()
         stale_schedule = next(
             entry for entry in with_edit["days"][0]["entries"] if entry["draft_id"] == own_other
         )
         assert stale_schedule["blocker"] is not None
         assert stale_schedule["destinations"] == second_own["destinations"]
 
-        now += timedelta(hours=3)
+        now += timedelta(hours=12)
         await _deliver(database_sessions, publisher, clock)
-        response = await reopened.get(_PLAN + "?start_date=2026-03-29")
+        response = await reopened.get(_plan(platform) + "&start_date=2026-03-29")
         assert response.status_code == 200, response.text
         history = response.json()
         historical_first, current_day, *_ = history["days"]
@@ -418,13 +430,10 @@ async def test_media_plan_uses_recorded_releases_and_predicts_separate_daily_quo
             for row in historical_first["entries"][0]["destinations"]
         )
         assert current_day["date"] == second["date"]
-        assert current_day["external"] == {"limit": 1, "used": 1, "forecast": 0}
+        assert current_day["external"] == {"limit": 1, "used": 0, "forecast": 0}
         recorded = {entry["draft_id"]: entry for entry in current_day["entries"]}
-        assert set(recorded) == {published, waiting, own}
+        assert set(recorded) == {published, own}
         assert {entry["timing"] for entry in recorded.values()} == {"started"}
-        assert {target["platform"] for target in recorded[waiting]["destinations"]} == {
-            alternate["name"]
-        }
         assert any(
             entry["draft_id"] == expiring and entry["blocker"] == "expired"
             for entry in history["unscheduled"]
@@ -455,14 +464,14 @@ async def test_media_plan_forecasts_only_ready_approved_routes(
     approval_id = await _schedule(client, draft, platform)
     own = await _new_draft(client, "Собственный пост по расписанию.")
     await _approve_texts(client, database_sessions, own)
-    await _schedule(client, own, platform, at=now + timedelta(hours=1))
+    await _schedule(client, own, platform, at=now + timedelta(hours=10))
     async with database_sessions.begin() as session:
         route = await session.get_one(ControlRoute, routes[unavailable])
         route.qualified_at = None
 
     current_approval = (await client.get(f"/api/v1/approvals/{draft}")).json()["approval"]
     assert current_approval["id"] == str(approval_id) and current_approval["current"]
-    response = await client.get(_PLAN)
+    response = await client.get(_plan(platform))
     assert response.status_code == 200, response.text
     today = response.json()["days"][0]
     assert today["external"] == {"limit": 2, "used": 0, "forecast": 1}
@@ -471,6 +480,7 @@ async def test_media_plan_forecasts_only_ready_approved_routes(
     assert {target["language"] for target in forecast["destinations"]} == {"en", "sr-Latn"}
 
     publisher = PublicationFixturePublisher()
+    now = datetime.fromisoformat(forecast["scheduled_at"])
     await _deliver(database_sessions, publisher, clock)
     assert {request.destination_url for request in publisher.sent} == {
         "https://editorial.test/en",
@@ -480,7 +490,7 @@ async def test_media_plan_forecasts_only_ready_approved_routes(
         for route_id in routes.values():
             route = await session.get_one(ControlRoute, route_id)
             route.qualified_at = None
-    response = await client.get(_PLAN)
+    response = await client.get(_plan(platform))
     assert response.status_code == 200, response.text
     today = response.json()["days"][0]
     assert today["external"] == {"limit": 2, "used": 1, "forecast": 0}
@@ -490,6 +500,60 @@ async def test_media_plan_forecasts_only_ready_approved_routes(
     blocked = next(item for item in today["entries"] if item["draft_id"] == own)
     assert blocked["blocker"] == "automatic_route_unavailable"
     assert blocked["destinations"] == []
+
+
+async def test_external_post_waits_on_one_platform_while_another_releases_it(
+    publication_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 4, 9, tzinfo=UTC)
+
+    def clock() -> datetime:
+        return now
+
+    _set_clock(monkeypatch, clock)
+    client = publication_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    ready = await _register_platform(client, database_sessions, "Готовая площадка", "ready")
+    waiting = await _register(client, _platform("Вторая площадка", "waiting"))
+    routes = await _qualify_fixture_routes(database_sessions, waiting)
+    draft = await _external(client, database_sessions, "two-platforms", now - timedelta(hours=1))
+    selection = await _choose(client, draft, 0, [ready["name"], waiting["name"]])
+    await _confirm(client, draft, selection["preview_token"])
+    async with database_sessions.begin() as session:
+        for route_id in routes.values():
+            route = await session.get_one(ControlRoute, route_id)
+            route.qualified_at = None
+
+    first_day = (await client.get(_plan(ready))).json()["days"][0]
+    assert [entry["draft_id"] for entry in first_day["entries"]] == [draft]
+    plan = (await client.get(_plan(waiting))).json()
+    assert all(day["entries"] == [] for day in plan["days"])
+    [blocked] = plan["unscheduled"]
+    assert blocked["draft_id"] == draft and blocked["blocker"] == "automatic_route_unavailable"
+
+    now = datetime.fromisoformat(first_day["entries"][0]["scheduled_at"])
+    await _deliver(database_sessions, PublicationFixturePublisher(), clock)
+    first_day = (await client.get(_plan(ready))).json()["days"][0]
+    assert first_day["entries"][0]["timing"] == "started"
+    assert first_day["external"]["used"] == 1
+    async with database_sessions.begin() as session:
+        for route_id in routes.values():
+            route = await session.get_one(ControlRoute, route_id)
+            route.qualified_at = now
+    plan = (await client.get(_plan(waiting))).json()
+    [pending] = plan["days"][0]["entries"]
+    assert pending["draft_id"] == draft and pending["timing"] == "forecast"
+    assert {t["state"] for t in pending["destinations"]} == {"pending"}
+    assert plan["days"][0]["external"]["used"] == 0
+    now = datetime.fromisoformat(pending["scheduled_at"])
+    publisher = PublicationFixturePublisher()
+    await _deliver(database_sessions, publisher, clock)
+    assert {r.destination_url for r in publisher.sent} == {
+        t["url"] for t in pending["destinations"]
+    }
 
 
 async def test_media_plan_reads_approved_queue_before_destinations_and_routes_are_ready(
@@ -514,25 +578,31 @@ async def test_media_plan_reads_approved_queue_before_destinations_and_routes_ar
     assert without_targets["targets"] == []
 
     platform = await _register(client, _platform("Площадка редакции", "editorial"))
+    async with database_sessions.begin() as session:
+        await propose_control_route(
+            session,
+            UUID(platform["destinations"][0]["id"]),
+            adapter_key=PUBLICATION_FIXTURE_KEY,
+            credential_ref="fixture:unverified",
+            now=now,
+        )
     no_route = await _external(client, database_sessions, "waiting-route", now - timedelta(hours=1))
     selected = await _choose(client, no_route, 0, [platform["name"]])
     without_routes = await _confirm(client, no_route, selected["preview_token"])
     assert without_routes["targets"]
     assert all(not target.get("route_id") for target in without_routes["targets"])
 
-    before = await client.get(_PLAN)
+    before = await client.get(_plan(platform))
     assert before.status_code == 200, before.text
     waiting = {entry["draft_id"]: entry for entry in before.json()["unscheduled"]}
-    assert waiting[no_destination]["approval_id"] == without_targets["id"]
-    assert waiting[no_destination]["blocker"] == "choose_destinations"
-    assert waiting[no_destination]["destinations"] == []
+    assert no_destination not in waiting
     assert waiting[no_route]["approval_id"] == without_routes["id"]
     assert waiting[no_route]["blocker"] == "automatic_route_unavailable"
     assert waiting[no_route]["destinations"] == []
     assert before.json()["days"][0]["external"]["forecast"] == 0
 
     await _qualify_fixture_routes(database_sessions, platform)
-    qualified = await client.get(_PLAN)
+    qualified = await client.get(_plan(platform))
     assert qualified.status_code == 200, qualified.text
     today = qualified.json()["days"][0]
     assert today["external"]["forecast"] == 1
@@ -540,15 +610,16 @@ async def test_media_plan_reads_approved_queue_before_destinations_and_routes_ar
     assert forecast["draft_id"] == no_route and forecast["approval_id"] == without_routes["id"]
     assert forecast["timing"] == "forecast" and forecast["blocker"] is None
     assert {target["language"] for target in forecast["destinations"]} == {"ru", "en", "sr-Latn"}
-    assert qualified.json()["unscheduled"] == [waiting[no_destination]]
+    assert qualified.json()["unscheduled"] == []
 
     publisher = PublicationFixturePublisher()
+    now = datetime.fromisoformat(forecast["scheduled_at"])
     await _deliver(database_sessions, publisher, clock)
     assert len(publisher.sent) == 3
     assert {request.source_url for request in publisher.sent} == {
         "https://original.test/waiting-route"
     }
-    recorded = await client.get(_PLAN)
+    recorded = await client.get(_plan(platform))
     assert recorded.status_code == 200, recorded.text
     [started] = recorded.json()["days"][0]["entries"]
     assert started["approval_id"] == without_routes["id"] and started["timing"] == "started"
@@ -591,7 +662,7 @@ async def test_media_plan_keeps_legacy_attempts_but_skips_unstarted_manual_targe
         entries.extend(plan["unscheduled"])
         return entries
 
-    initial = await client.get(_PLAN)
+    initial = await client.get(_plan(original))
     assert initial.status_code == 200, initial.text
     [historic] = plan_entries(initial.json())
     assert historic["draft_id"] == draft_id
@@ -618,7 +689,7 @@ async def test_media_plan_keeps_legacy_attempts_but_skips_unstarted_manual_targe
     assert {item["language"]: item for item in reapproved["destinations"]} == previous_attempts
     assert {item["platform_name"] for item in reapproved["automatic_targets"]} == {alias["name"]}
 
-    later_window = await client.get(f"{_PLAN}?start_date=2026-12-05")
+    later_window = await client.get(f"{_plan(original)}&start_date=2026-12-05")
     assert later_window.status_code == 200, later_window.text
     [unresolved] = plan_entries(later_window.json())
     assert unresolved["draft_id"] == draft_id and unresolved["destinations"] == [stored["en"]]
@@ -633,7 +704,7 @@ async def test_media_plan_keeps_legacy_attempts_but_skips_unstarted_manual_targe
     await _deliver(database_sessions, publisher, lambda: now)
     [sent] = publisher.sent
     assert sent.destination_url == "https://same-account.test/sr-Latn"
-    result = await client.get(_PLAN)
+    result = await client.get(_plan(original))
     assert result.status_code == 200, result.text
     entries = plan_entries(result.json())
     assert {entry["draft_id"] for entry in entries} == {draft_id}
@@ -642,6 +713,10 @@ async def test_media_plan_keeps_legacy_attempts_but_skips_unstarted_manual_targe
     assert [targets[language] for language in ("ru", "en")] == [
         stored[language] for language in ("ru", "en")
     ]
+    assert set(targets) == {"ru", "en"}
+    [alias_entry] = plan_entries((await client.get(_plan(alias))).json())
+    targets = {t["language"]: t for t in alias_entry["destinations"]}
+    assert set(targets) == {"sr-Latn"}
     assert targets["sr-Latn"]["platform"] == alias["name"]
     assert targets["sr-Latn"]["mode"] == "automatic"
 
@@ -689,7 +764,8 @@ async def test_media_plan_places_new_destinations_on_the_new_schedule_after_rest
         assert not publisher.sent
 
     async with _restart(migrated_schema, publisher, str(client.base_url)) as reopened:
-        plan_url = f"{_PLAN}?start_date=2026-12-03"
+        plan_url = f"{_plan(original)}&start_date=2026-12-03"
+        alternate_url = f"{_plan(alternate)}&start_date=2026-12-03"
         response = await reopened.get(plan_url)
         assert response.status_code == 200, response.text
         days = {day["date"]: day["entries"] for day in response.json()["days"]}
@@ -700,7 +776,14 @@ async def test_media_plan_places_new_destinations_on_the_new_schedule_after_rest
             for target in historic["destinations"]
         ] == [(original["name"], "published", public_url, "Заголовок")]
         scheduled = {entry["draft_id"]: entry for entry in days[scheduled_time.date().isoformat()]}
-        assert set(scheduled) == {first_draft, second_draft}
+        assert set(scheduled) == {second_draft}
+        other_days = {
+            day["date"]: day["entries"]
+            for day in (await reopened.get(alternate_url)).json()["days"]
+        }
+        assert other_days["2026-12-04"] == []
+        [on_alternate] = other_days[scheduled_time.date().isoformat()]
+        scheduled[on_alternate["draft_id"]] = on_alternate
         for draft_id, platform in ((first_draft, alternate), (second_draft, original)):
             entry = scheduled[draft_id]
             assert entry["timing"] == "scheduled"
@@ -716,7 +799,13 @@ async def test_media_plan_places_new_destinations_on_the_new_schedule_after_rest
         }
         assert days["2026-12-04"] == [historic]
         released = {entry["draft_id"]: entry for entry in days["2026-12-05"]}
-        assert set(released) == {first_draft, second_draft}
+        assert set(released) == {second_draft}
+        other_days = {
+            day["date"]: day["entries"]
+            for day in (await reopened.get(alternate_url)).json()["days"]
+        }
+        [on_alternate] = other_days["2026-12-05"]
+        released[on_alternate["draft_id"]] = on_alternate
         assert {entry["timing"] for entry in released.values()} == {"started"}
         for draft_id, platform in ((first_draft, alternate), (second_draft, original)):
             assert {target["platform"] for target in released[draft_id]["destinations"]} == {
@@ -747,8 +836,17 @@ async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(
     assert quota.status_code == 200, quota.text
 
     recorded = await _external(client, database_sessions, "recorded", now - timedelta(days=1))
-    await _schedule(client, recorded, platform)
-    await _deliver(database_sessions, publisher, clock)
+    approval_id = await _schedule(client, recorded, platform)
+    # Историческая отправка была в первый из двух местных часов 00:00.
+    await _store_legacy_manual_delivery(
+        database_sessions,
+        approval_id,
+        now,
+        states={"ru": "published"},
+        public_url="https://archive.test/recorded",
+    )
+    async with database_sessions.begin() as session:
+        session.add(ExternalRelease(draft_id=UUID(recorded), started_at=now))
     expires = await _external(
         client, database_sessions, "expires", now - timedelta(days=14) + timedelta(minutes=20)
     )
@@ -756,30 +854,35 @@ async def test_media_plan_uses_postgresql_midnight_in_a_repeated_hour(
     fresh = await _external(client, database_sessions, "fresh", now - timedelta(hours=2))
     await _schedule(client, fresh, platform)
 
-    path = _PLAN + "?start_date=2026-10-24"
+    path = _plan(platform) + "&start_date=2026-10-24"
     response = await client.get(path)
     assert response.status_code == 200, response.text
     previous_day, current_day, next_day, *_ = response.json()["days"]
     assert previous_day["external"] == {"limit": 2, "used": 0, "forecast": 0}
     assert previous_day["entries"] == []
     assert current_day["external"] == {"limit": 2, "used": 1, "forecast": 1}
-    recorded_entry, expiring_entry = current_day["entries"]
+    recorded_entry, forecast = current_day["entries"]
     assert recorded_entry["draft_id"] == recorded
     assert recorded_entry["started_at"] == "2026-10-25T00:20:00Z"
-    assert expiring_entry["draft_id"] == expires and expiring_entry["timing"] == "forecast"
-    [later_forecast] = next_day["entries"]
-    assert later_forecast["draft_id"] == fresh and later_forecast["timing"] == "forecast"
-    assert response.json()["unscheduled"] == []
+    assert forecast["draft_id"] == fresh and forecast["timing"] == "forecast"
+    assert not next_day["entries"]
+    assert any(
+        row["draft_id"] == expires and row["blocker"] == "expires_before_slot"
+        for row in response.json()["unscheduled"]
+    )
     assert (await client.get(quota_path)).json()["used"] == current_day["external"]["used"]
 
     now = datetime(2026, 10, 25, 1, 0, tzinfo=UTC)
+    await _deliver(database_sessions, publisher, clock)
+    assert (await client.get(quota_path)).json()["used"] == 1
+    now = datetime.fromisoformat(forecast["scheduled_at"])
     await _deliver(database_sessions, publisher, clock)
     after_release = (await client.get(path)).json()
     _, current_day, *_ = after_release["days"]
     assert current_day["external"] == {"limit": 2, "used": 2, "forecast": 0}
     assert [item["started_at"] for item in current_day["entries"]] == [
         "2026-10-25T00:20:00Z",
-        "2026-10-25T01:00:00Z",
+        forecast["scheduled_at"],
     ]
     [expired] = after_release["unscheduled"]
     assert expired["draft_id"] == expires and expired["blocker"] == "expired"

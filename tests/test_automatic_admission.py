@@ -36,9 +36,11 @@ from aelev_media_engine.publication.control_routes import (
     reserve_control_attempt,
 )
 from aelev_media_engine.publication.control_transport import ControlObservation
+from aelev_media_engine.publication.media_plan import book_day_slots
 from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
     PublicationApproval,
+    PublicationDaySlot,
     PublicationSelection,
 )
 from aelev_media_engine.publication.registry import PublicationConflict
@@ -326,6 +328,21 @@ async def test_automatic_admission_keeps_manual_approval_and_binds_exact_current
         route_id=route.id,
         destination_url=english["url"],
     )
+    async with database_sessions.begin() as session:
+        morning = (now + timedelta(days=1)).replace(hour=5, minute=0, second=0, microsecond=0)
+        await book_day_slots(session, morning, _ADAPTER_KEYS, None)
+        slot = await session.get_one(
+            PublicationDaySlot, (UUID(platform["id"]), morning.date(), external_id)
+        )
+        with pytest.raises(DeferJob):
+            await admit_automatic_delivery(
+                session,
+                external_intent,
+                attempt_id=uuid4(),
+                now=morning,
+                automatic_adapter_keys=_ADAPTER_KEYS,
+            )
+        now = slot.slot_at
     async with database_sessions.begin() as session:
         allowed = await admit_automatic_delivery(
             session,
