@@ -1,6 +1,6 @@
 # ADR-0020. Выпуск внешнего материала в Telegram со ссылкой
 
-Статус принят 4 декабря 2026 года. Заменяет формат выпуска из [ADR-0003](20261201-0003-editorial-workflow.md), [ADR-0004](20261201-0004-publication-approval-and-delivery.md) и [ADR-0016](20261203-0016-telegram-forwarding-availability.md). Уточняет проверку сохранения поста по [ADR-0015](20261203-0015-published-posts-and-source-updates.md). Выбор ссылки на статью определяет [ADR-0028](20261205-0028-external-material-language.md).
+Статус принят 4 декабря 2026 года. Заменяет формат выпуска из [ADR-0003](20261201-0003-editorial-workflow.md), [ADR-0004](20261201-0004-publication-approval-and-delivery.md) и [ADR-0016](obsolete/20261203-0016-telegram-forwarding-availability.md). Уточняет проверку сохранения поста по [ADR-0015](20261203-0015-published-posts-and-source-updates.md). Выбор ссылки на статью определяет [ADR-0028](20261205-0028-external-material-language.md).
 
 ## Решение
 

@@ -47,11 +47,6 @@ def telegram_channel(payload: bytes) -> TelegramBotChannel | None:
     return TelegramBotChannel(chat_id, username)
 
 
-def telegram_channel_id(payload: bytes) -> int | None:
-    channel = telegram_channel(payload)
-    return channel.chat_id if channel is not None else None
-
-
 def normalize_telegram_update(
     payload: bytes, channel: TelegramBotChannel, *, include_content: bool = False
 ) -> SourceRecord | None:

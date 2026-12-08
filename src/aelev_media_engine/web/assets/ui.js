@@ -129,13 +129,13 @@ const legacyLanguageNames = {
 };
 const languageNames = new Intl.DisplayNames(["ru"], { type: "language", fallback: "none" });
 
-export function languageName(tag) {
+export function languageName(tag, fallback = tag) {
   if (legacyLanguageNames[tag]) return legacyLanguageNames[tag];
   try {
     const name = languageNames.of(tag);
-    return name ? name[0].toUpperCase() + name.slice(1) : tag;
+    return name ? name[0].toUpperCase() + name.slice(1) : fallback;
   } catch {
-    return tag;
+    return fallback;
   }
 }
 
@@ -143,5 +143,10 @@ export function languageOptions() {
   const letters = "abcdefghijklmnopqrstuvwxyz";
   const tags = ["sr-Latn", "zh-Hans", "zh-Hant", "pt-BR", "en-US", "en-GB"];
   for (const first of letters) for (const second of letters) tags.push(first + second);
-  return tags.filter((tag) => languageNames.of(tag)).map((tag) => [languageName(tag), tag]);
+  const options = [];
+  for (const tag of tags) {
+    const name = languageName(tag, null);
+    if (name) options.push([tag, name]);
+  }
+  return options;
 }

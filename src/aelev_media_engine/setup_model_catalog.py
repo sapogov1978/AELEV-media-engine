@@ -9,8 +9,9 @@ from urllib.parse import urlencode
 import httpcore
 from pydantic import TypeAdapter, ValidationError
 
+from aelev_media_engine.ai.anthropic import anthropic_headers
 from aelev_media_engine.ai.responses import ResponsesError, _json_object, _json_response, _read_body
-from aelev_media_engine.ai.settings import ModelName, ModelPrice, OpenAISettings
+from aelev_media_engine.ai.settings import HOSTED_ENDPOINTS, ModelName, ModelPrice, OpenAISettings
 from aelev_media_engine.setup_config import ModelConnection
 from aelev_media_engine.setup_db import InstallationError
 
@@ -36,7 +37,7 @@ def checked_endpoint(data: ModelConnection) -> str | None:
     endpoint = data.endpoint()
     if data.provider == "compatible" and endpoint is None:
         raise InstallationError("Укажите базовый адрес API модели.")
-    if data.provider in ("openai", "gemini") and data.api_key is None:
+    if data.provider not in ("compatible", "ollama", "disabled") and data.api_key is None:
         raise InstallationError("Введите ключ API.")
     if data.api_key is not None and endpoint and not endpoint.startswith("https://"):
         raise InstallationError("Для передачи ключа API требуется HTTPS.")
@@ -64,8 +65,14 @@ async def _model_rows(data: ModelConnection, endpoint: str | None) -> list[objec
     key = data.api_key.get_secret_value() if data.api_key else None
     headers = [("Accept", "application/json")]
     native_gemini = base == f"{_GEMINI}/openai" and data.provider == "gemini"
+    anthropic = base == HOSTED_ENDPOINTS["anthropic"]
+    grok = data.provider == "xai"
+    if grok:
+        url = f"{base}/language-models"
     if native_gemini and key:
         url, headers = f"{_GEMINI}/models", [*headers, ("x-goog-api-key", key)]
+    elif anthropic and key:
+        headers.extend(anthropic_headers(key).items())
     elif key:
         headers.append(("Authorization", f"Bearer {key}"))
     if base == _OPENROUTER and key:
@@ -73,12 +80,18 @@ async def _model_rows(data: ModelConnection, endpoint: str | None) -> list[objec
     rows: list[object] = []
     query = ""
     try:
-        for _ in range(10 if native_gemini else 1):
+        for _ in range(10):
             body = _json_object(await _get(url + query, headers))
-            page = body.get("models" if native_gemini else "data")
+            page = body.get("models" if native_gemini or grok else "data")
             if not isinstance(page, list):
                 raise ResponsesError("invalid_response")
             rows.extend(page)
+            if anthropic and body.get("has_more") is True:
+                cursor = body.get("last_id")
+                if not isinstance(cursor, str) or not cursor:
+                    raise ResponsesError("invalid_response")
+                query = "?" + urlencode({"after_id": cursor})
+                continue
             token = body.get("nextPageToken")
             if not native_gemini or not isinstance(token, str) or not token:
                 return rows
@@ -210,6 +223,20 @@ def _openrouter_price(row: dict[str, object]) -> ModelPrice | None:
         return None
 
 
+def _xai_price(row: dict[str, object]) -> ModelPrice | None:
+    rates = []
+    for name in ("prompt_text_token_price", "completion_text_token_price"):
+        standard = row.get(name)
+        long_context = row.get(name + "_long_context", 0)
+        if type(standard) is not int or type(long_context) is not int:
+            return None
+        if min(standard, long_context) < 0:
+            return None
+        # Каталог указывает центы США за 100 миллионов токенов.
+        rates.append(Decimal(max(standard, long_context)) / 10_000)
+    return _price(rates[0], rates[1])
+
+
 async def available_models(data: ModelConnection) -> dict[str, ModelPrice | None]:
     if data.provider == "disabled":
         return {}
@@ -225,6 +252,10 @@ async def available_models(data: ModelConnection) -> dict[str, ModelPrice | None
         model = row.get("name" if native_gemini else "id")
         if not isinstance(model, str):
             continue
+        if provider == "xai":
+            outputs = row.get("output_modalities")
+            if not isinstance(outputs, list) or "text" not in outputs:
+                continue
         if native_gemini:
             methods = row.get("supportedGenerationMethods")
             if not isinstance(methods, list) or "generateContent" not in methods:
@@ -241,6 +272,8 @@ async def available_models(data: ModelConnection) -> dict[str, ModelPrice | None
             price = defaults.price(model)
         elif provider == "ollama" and not model.endswith((":cloud", "-cloud")):
             price = _FREE
+        elif provider == "xai":
+            price = _xai_price(row)
         elif endpoint == _OPENROUTER:
             architecture = row.get("architecture")
             modalities = (

@@ -17,11 +17,7 @@ from aelev_media_engine.editorial.queues import (
     read_external_queue,
 )
 from aelev_media_engine.editorial.review_presence import list_review_presence
-from aelev_media_engine.editorial.service import (
-    current_original_titles,
-    external_expires_at,
-    list_drafts,
-)
+from aelev_media_engine.editorial.service import external_expires_at, list_drafts
 from aelev_media_engine.editorial_bot.intake import list_forwarded_posts
 from aelev_media_engine.editorial_bot.menu import SECTION_ACTIONS, SECTIONS, visible_sections
 from aelev_media_engine.editorial_bot.models import ForwardedPost
@@ -447,14 +443,6 @@ async def plan(
     entries.extend(("Без даты", entry) for entry in media_plan.unscheduled)
     start = page * _PAGE_SIZE
     batch = entries[start : start + _PAGE_SIZE]
-    titles = await current_original_titles(
-        session,
-        {
-            entry.draft_id
-            for _, entry in batch
-            if entry.blocker not in {"source_unavailable", "source_not_current"}
-        },
-    )
     zone = ZoneInfo(media_plan.timezone)
     first, last = media_plan.days[0].date, media_plan.days[-1].date
     heading = f"Медиаплан · {media_plan.platform.name}\n{first:%d.%m}–{last:%d.%m} · {zone.key}"
@@ -464,12 +452,12 @@ async def plan(
     lines = []
     for date, entry in batch:
         kind = MATERIAL_LABELS[entry.kind]
-        snapshot_title = None
+        title = kind
         if entry.blocker not in {"source_unavailable", "source_not_current"}:
-            snapshot_title = next(
-                (target.title for target in entry.destinations if target.title), None
+            title = _short(
+                next((target.title for target in entry.destinations if target.title), entry.title)
+                or kind
             )
-        title = _short(snapshot_title or titles.get(entry.draft_id) or kind)
         instant = entry.scheduled_at or entry.started_at
         time = f" {instant.astimezone(zone):%H:%M}" if instant is not None else ""
         lines.append(f"{date}{time} · {_plan_status(entry)}\n{title} · {kind}")

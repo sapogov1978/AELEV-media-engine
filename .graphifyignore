@@ -1,5 +1,7 @@
 graphify-out/
 .codex/
+.agents/
+skills-lock.json
 .rms-memory/
 .venv/
 backups/

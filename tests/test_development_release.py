@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import Any, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -748,13 +749,13 @@ async def test_shared_limit_and_mixed_slots_govern_delivery_on_each_platform(
         external.append(draft)
     plan_path = "/api/v1/content/media-plan"
 
-    async def today(platform):
-        response = await client.get(plan_path, params={"platform_id": platform["id"]})
+    async def today(platform_id: str) -> dict[str, Any]:
+        response = await client.get(plan_path, params={"platform_id": platform_id})
         assert response.status_code == 200
-        return response.json()["days"][0]
+        return cast(dict[str, Any], response.json()["days"][0])
 
     expected = [internal[0], external[0], internal[1], external[1]]
-    initial = await today(main)
+    initial = await today(main["id"])
     assert [row["draft_id"] for row in initial["entries"]] == expected
     instants = [datetime.fromisoformat(row["scheduled_at"]) for row in initial["entries"]]
     assert [t.astimezone(zone).strftime("%H:%M") for t in instants] == [
@@ -765,7 +766,7 @@ async def test_shared_limit_and_mixed_slots_govern_delivery_on_each_platform(
     ]
     assert [
         datetime.fromisoformat(row["scheduled_at"]).astimezone(zone).strftime("%H:%M")
-        for row in (await today(other))["entries"]
+        for row in (await today(other["id"]))["entries"]
     ] == ["11:00", "17:00"]
     await _dispatch_due_publications(database_sessions, publisher, now)
     assert not publisher.sent
@@ -784,9 +785,9 @@ async def test_shared_limit_and_mixed_slots_govern_delivery_on_each_platform(
             now,
             [(r.source_url, r.destination_url) for r in publisher.sent],
         )
-    assert (await today(main))["development"]["used"] == 2
-    assert (await today(other))["development"]["used"] == 2
+    assert (await today(main["id"]))["development"]["used"] == 2
+    assert (await today(other["id"]))["development"]["used"] == 2
     response = await client.put(quota, headers=csrf(client), json={"daily_limit": 0})
     assert response.status_code == 200
     now += timedelta(days=1)
-    assert (await today(other))["development"] == {"limit": 0, "used": 0, "forecast": 0}
+    assert (await today(other["id"]))["development"] == {"limit": 0, "used": 0, "forecast": 0}

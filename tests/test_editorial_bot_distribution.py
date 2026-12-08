@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -25,6 +26,8 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.models import Language, MaterialKind
+from aelev_media_engine.editorial_bot import dialog_views
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
@@ -33,6 +36,7 @@ from aelev_media_engine.publication.automatic_operator import ensure_automatic_i
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.automatic_worker import enqueue_automatic_delivery
 from aelev_media_engine.publication.control_transport import ControlObservation
+from aelev_media_engine.publication.media_plan import MediaPlan, PlanDestination, PlanEntry
 from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.publication.schemas import Target
 
@@ -106,6 +110,50 @@ async def test_plan_opens_with_installed_platforms_and_switches_in_chat(
     second = await chat.press(picker, other["name"])
     assert f"Медиаплан · {other['name']}" in second["text"]
     assert available["name"] not in second["text"]
+
+
+async def test_plan_shows_approved_title_and_hides_titles_when_source_is_unavailable(
+    operator: tuple[EditorChat, _Publisher], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat, _ = operator
+    platform = await _register(chat.client, dict(_platform("Канал", "plan"), adapter="telegram"))
+    response = await chat.client.get(
+        "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+    )
+    assert response.status_code == 200
+    plan = MediaPlan.model_validate(response.json())
+    target = PlanDestination(
+        destination_id=uuid4(),
+        platform=platform["name"],
+        language=Language.RU,
+        url="https://example.test/post",
+        mode="automatic",
+        title="Текст для канала",
+    )
+    entry = PlanEntry(
+        draft_id=uuid4(),
+        kind=MaterialKind.EXTERNAL,
+        approval_id=None,
+        destinations=[target],
+        title="Исходный заголовок",
+    )
+    hidden = entry.model_copy(
+        update={
+            "title": "Закрытый оригинал",
+            "destinations": [target.model_copy(update={"title": "Закрытый выпуск"})],
+        }
+    )
+    plan.unscheduled = [
+        entry,
+        entry.model_copy(update={"draft_id": uuid4(), "destinations": []}),
+        hidden.model_copy(update={"draft_id": uuid4(), "blocker": "source_unavailable"}),
+        hidden.model_copy(update={"draft_id": uuid4(), "blocker": "source_not_current"}),
+    ]
+    monkeypatch.setattr(dialog_views, "read_media_plan", AsyncMock(return_value=plan))
+    reply = await chat.press(await chat.type("/distribution"), platform["name"])
+    for output in (reply["text"], " ".join(_bot_buttons(reply))):
+        assert "Текст для канала" in output and "Исходный заголовок" in output
+        assert "Закрытый" not in output
 
 
 async def test_distribution_settings_are_shared_with_web(

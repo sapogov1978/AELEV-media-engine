@@ -71,6 +71,10 @@ function toggle(node, visible) {
 }
 
 function updateVisibility() {
+  for (const details of form.querySelectorAll("[data-choice-fields]")) {
+    const label = details.parentElement.querySelector('input[type="radio"]:checked').closest("label");
+    if (label.nextElementSibling !== details) label.after(details);
+  }
   const neon = value("database_kind") === "neon";
   for (const node of form.querySelectorAll("[data-database-provider]")) {
     toggle(node, node.dataset.databaseProvider === value("database_kind"));
@@ -84,14 +88,15 @@ function updateVisibility() {
   const mode = workerMode();
   const onRender = value("deployment") === "render";
   field("public_url").required = Boolean(wizard);
-  for (const hint of form.querySelectorAll("[data-address-provider]")) {
-    toggle(hint, hint.dataset.addressProvider === value("deployment"));
+  for (const node of form.querySelectorAll("[data-worker]")) {
+    toggle(node, node.dataset.worker === mode);
   }
   for (const node of form.querySelectorAll("[data-worker-provider]")) {
     toggle(node, node.dataset.workerProvider === value("worker"));
   }
-  for (const node of form.querySelectorAll("[data-worker]")) {
-    toggle(node, node.dataset.worker === mode);
+  for (const hint of form.querySelectorAll("[data-address-provider]")) {
+    const inActiveMode = !hint.closest("[data-worker][hidden]");
+    toggle(hint, inActiveMode && hint.dataset.addressProvider === value("deployment"));
   }
   toggle(form.querySelector("[data-worker-interval]"), mode !== "external");
   form.querySelector("[data-worker-local-render]").hidden = mode !== "local" || !onRender;
@@ -285,7 +290,7 @@ async function loadModels() {
 }
 
 function loadAvailableModels() {
-  if (!wizard || !access) return;
+  if (wizard && !access) return;
   const { provider, api_key, api_base } = modelConnection();
   if (provider === "ollama" || (provider === "compatible" ? api_base : api_key)) {
     void loadModels();

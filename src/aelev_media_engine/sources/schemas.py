@@ -183,12 +183,6 @@ class SourceImportBatch(InputModel):
         return self
 
 
-class ManualImport(InputModel):
-    source_name: Label
-    url: WebURL
-    published_at: AwareDatetime | None = None
-
-
 class SourceView(BaseModel):
     id: UUID
     url: str
@@ -233,11 +227,3 @@ class SourceRevisionView(BaseModel):
     deleted: bool
     title: str | None = None
     text: str | None = None
-
-
-class DevelopmentHistory(BaseModel):
-    available: bool
-    confirmed: int
-    completed: int
-    events: list[SourceRevisionView]
-    undated: list[SourceRevisionView]

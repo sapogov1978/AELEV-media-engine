@@ -18,28 +18,30 @@
       <h2>Развёртывание</h2>
       <fieldset class="stack">
         <legend>Где будет работать приложение</legend>
-        <label class="check"><input type="radio" name="hosting" value="render" checked> Render</label>
-        <label class="check"><input type="radio" name="hosting" value="self_hosted"> Свой сервер</label>
+        <label class="check"><input type="radio" name="hosting" value="render" checked aria-controls="hosting-details"> Render</label>
+        <div class="stack" id="hosting-details">
+          <ol data-render>
+            <li>Откройте <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панель Render</a>. Выберите New → Web Service → Public Git Repository.</li>
+            <li>Вставьте адрес <a href="https://github.com/sapogov1978/AELEV-media-engine" target="_blank" rel="noopener noreferrer">репозитория проекта</a>. Если вы скачали приложение из своего репозитория, укажите его адрес. В поле Runtime выберите Docker, затем выберите тариф Free.</li>
+            <li>Скопируйте параметры запуска ниже. В разделе Environment выберите Import from .env и вставьте их. Нажмите Save and deploy.</li>
+            <li>Введите публичный HTTPS-адрес сервиса и нажмите «Далее».</li>
+          </ol>
+          <div class="stack" data-own hidden>
+            <p>Откройте панель своего хостинга. Разместите приложение на сервере и добавьте параметры запуска в его окружение.</p>
+            <label>Ссылка на панель своего хостинга
+              <input name="portal" type="url" placeholder="https://hosting.example.org">
+            </label>
+            <a id="hosting-portal" target="_blank" rel="noopener noreferrer" hidden>Открыть панель своего хостинга</a>
+          </div>
+          <button type="button" id="copy-startup">Скопировать параметры запуска</button>
+          <textarea id="startup-parameters" aria-label="Параметры запуска" rows="2" readonly hidden></textarea>
+          <label>Публичный HTTPS-адрес приложения
+            <input type="url" name="origin" required placeholder="https://news.example.org">
+          </label>
+          <p class="status" id="hosting-status" role="status" hidden></p>
+        </div>
+        <label class="check"><input type="radio" name="hosting" value="self_hosted" aria-controls="hosting-details"> Свой сервер</label>
       </fieldset>
-      <ol data-render>
-        <li>Откройте <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панель Render</a>. Выберите New → Web Service → Public Git Repository.</li>
-        <li>Укажите исходный репозиторий. В поле Runtime выберите Docker, затем выберите тариф Free. Render сам соберёт и запустит приложение.</li>
-        <li>Скопируйте параметры запуска ниже. В разделе Environment выберите Import from .env и вставьте их. Нажмите Save and deploy.</li>
-        <li>Введите публичный HTTPS-адрес сервиса и нажмите «Далее».</li>
-      </ol>
-      <div class="stack" data-own hidden>
-        <p>Откройте панель своего хостинга. Разместите приложение на сервере и добавьте параметры запуска в его окружение.</p>
-        <label>Ссылка на панель своего хостинга
-          <input name="portal" type="url" placeholder="https://hosting.example.org">
-        </label>
-        <a id="hosting-portal" target="_blank" rel="noopener noreferrer" hidden>Открыть панель своего хостинга</a>
-      </div>
-      <button type="button" id="copy-startup">Скопировать параметры запуска</button>
-      <textarea id="startup-parameters" aria-label="Параметры запуска" rows="2" readonly hidden></textarea>
-      <label>Публичный HTTPS-адрес приложения
-        <input type="url" name="origin" required placeholder="https://news.example.org">
-      </label>
-      <p class="status" id="hosting-status" role="status" hidden></p>
       <button type="submit" class="primary">Далее</button>
     </form>
   </main>

@@ -158,14 +158,6 @@ async def reconcile_automatic_delivery(
     return await _entry(session, intent)
 
 
-async def cancel_bound_automatic_delivery(
-    session: AsyncSession, principal: Principal, draft_id: UUID, intent_id: UUID
-) -> AutomaticDeliveryEntry:
-    intent = await load_automatic_intent(session, principal, draft_id, intent_id)
-    await cancel_automatic_delivery(session, intent.id, actor_id=principal.actor_id)
-    return await _entry(session, intent)
-
-
 async def ensure_automatic_intent(
     session: AsyncSession,
     schedule: PublicationSchedule,

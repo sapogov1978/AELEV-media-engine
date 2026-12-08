@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from aelev_media_engine.ai.budget import AiBudget
 from aelev_media_engine.ai.compatible import search_urls
 from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesError, ResponsesResult
-from aelev_media_engine.ai.settings import DEFAULT_MODEL, AiTask, OpenAISettings
+from aelev_media_engine.ai.settings import DEFAULT_MODEL, AiTask, OpenAISettings, hosted_provider
 from aelev_media_engine.editorial.development_news import (
     DevelopmentNewsRequest,
     DevelopmentNewsResult,
@@ -286,7 +286,7 @@ class OpenAIEditorialProvider:
         self._responses = responses
         self._budget = budget
         if settings.api_base:
-            self.provider = "chat_completions"
+            self.provider = hosted_provider(settings.api_base) or "chat_completions"
 
     @property
     def selection_topics(self) -> tuple[SelectionTopic, ...]:

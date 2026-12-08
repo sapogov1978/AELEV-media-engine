@@ -1,15 +1,16 @@
+import asyncio
 import json
 import os
 import subprocess
 import sys
 from collections.abc import AsyncIterator
 from datetime import datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 from httpx import AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine as create_sync_engine
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -24,6 +25,7 @@ from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, enqueue_da
 from aelev_media_engine.security.access import Principal, principal_for_actor
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
+from aelev_media_engine.setup_db import _migrate
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
 from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
 
@@ -124,17 +126,19 @@ async def postgres_schema() -> AsyncIterator[Settings]:
 
 
 @pytest.fixture
-def migrated_schema(postgres_schema: Settings) -> Settings:
-    run_cli(postgres_schema, "alembic", "upgrade", "head")
+async def migrated_schema(postgres_schema: Settings) -> Settings:
+    await asyncio.to_thread(
+        _migrate, postgres_schema.database_url, Path(__file__).resolve().parents[1]
+    )
     # The release fixtures exercise a newsroom configured for the three legacy languages.
-    engine = create_sync_engine(postgres_schema.sqlalchemy_url())
+    engine = create_engine(postgres_schema)
     try:
-        with engine.begin() as connection:
-            connection.execute(
+        async with engine.begin() as connection:
+            await connection.execute(
                 text("UPDATE editorial_language_settings SET languages = '{ru,sr-Latn,en}'")
             )
     finally:
-        engine.dispose()
+        await engine.dispose()
     return postgres_schema
 
 

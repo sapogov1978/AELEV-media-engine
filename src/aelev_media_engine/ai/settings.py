@@ -25,6 +25,18 @@ type ModelName = Annotated[
     str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-/]+$")
 ]
 
+type HostedProvider = Literal["anthropic", "deepseek", "kimi", "xai"]
+HOSTED_ENDPOINTS: dict[HostedProvider, str] = {
+    "anthropic": "https://api.anthropic.com/v1",
+    "deepseek": "https://api.deepseek.com",
+    "kimi": "https://api.moonshot.ai/v1",
+    "xai": "https://api.x.ai/v1",
+}
+
+
+def hosted_provider(endpoint: str | None) -> HostedProvider | None:
+    return next((name for name, url in HOSTED_ENDPOINTS.items() if url == endpoint), None)
+
 
 def provider_url(value: str) -> str:
     if (
