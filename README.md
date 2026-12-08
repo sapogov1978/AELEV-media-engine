@@ -22,7 +22,15 @@ AELEV Media Engine помогает редакции вести нескольк
 
 ## Установка
 
-Распакуйте ZIP-архив проекта. Откройте в браузере файл `install.html` из корневой папки. **[Пройти установку по шагам со скриншотами](docs/installation-guide.md)**.
+Клонируйте репозиторий через Git. Выполните команду в терминале.
+
+```sh
+git clone https://github.com/sapogov1978/AELEV-media-engine.git
+```
+
+Или [скачайте ZIP-архив репозитория](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/heads/main.zip) и распакуйте его целиком.
+
+Откройте в браузере файл `install.html` из корневой папки проекта. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
 
 Мастер предлагает Render для приложения, Neon для PostgreSQL 18 и хранилища S3, Cloudflare Worker для фоновых задач. Можно подключить свой сервер, PostgreSQL, совместимое хранилище S3 и другой планировщик. Для работы с текстом выберите OpenAI, Gemini, Claude, DeepSeek, Kimi, Grok, Ollama или совместимый API.
 
