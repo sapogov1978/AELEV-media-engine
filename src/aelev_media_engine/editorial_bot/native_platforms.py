@@ -123,6 +123,10 @@ async def _requests(dialog: _Dialog, page: int) -> TelegramAnswer:
         rows.append(pager)
     rows.append([dialog.button("К площадкам", "mplist")])
     text = "Заявки на адаптеры" if requests else "Заявок на адаптеры нет."
+    catalog = _adapter_choices(dialog)
+    text += "\n\nГотовые адаптеры\n" + (
+        "\n".join(item.display_name for item in catalog[:30]) or "Пока нет адаптеров."
+    )
     return dialog.message(text, *rows)
 
 
@@ -397,6 +401,10 @@ async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> Te
         return _card(dialog, platform, "Откройте текущий режим доступа.")
     if index != _COMMON and _destination(platform, _languages(platform)[index]).url is None:
         return _destination_card(dialog, platform, index, "Сначала задайте адрес аккаунта.")
+    if rows := dialog.form_rows("Ввести данные доступа", f"platforms?platform={platform.id}"):
+        return dialog.message(
+            platform.name, *rows, [dialog.button("К площадке", "mpcard", platform.id)]
+        )
     await dialog.begin(
         "mp_access", platform=str(platform.id), version=_version(platform), index=index
     )

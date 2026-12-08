@@ -34,7 +34,7 @@ from aelev_media_engine.editorial_bot.linking import (
     invitation_token,
     request_telegram_access,
 )
-from aelev_media_engine.editorial_bot.menu import SECTIONS
+from aelev_media_engine.editorial_bot.menu import COMMANDS, PrivateMenus, visible_sections
 from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
@@ -236,6 +236,7 @@ async def _handle_private_update(
         linked = await _linked_operator(session, contact.user_id)
         if linked is None:
             return _reply(contact.user_id, status)
+        session.info["telegram_menu"] = tuple(visible_sections(linked))
         menu = home(linked, partial(dialog_button, secret, linked.actor_id))
         menu["text"] = (
             f"{status}\nЛогин веб-панели: {linked.login}.\n\n"
@@ -247,6 +248,7 @@ async def _handle_private_update(
         session, update, contact.user_id, text
     )
     principal = await _linked_operator(session, contact.user_id, lock=not account_update)
+    session.info["telegram_menu"] = tuple(visible_sections(principal)) if principal else ()
     if principal is None:
         callback = update.get("callback_query")
         if isinstance(callback, dict) and callback.get("data") == ACCESS_REQUEST_CALLBACK:
@@ -259,7 +261,7 @@ async def _handle_private_update(
                 )
         command = text.strip().partition(" ")[0].partition("@")[0] if isinstance(text, str) else ""
         opens_menu = command in ("/start", "/help", "/menu") or (
-            command.startswith("/") and command[1:] in SECTIONS
+            command.startswith("/") and command[1:] in COMMANDS
         )
         if forwarded is None and opens_menu:
             return dialog_reply(
@@ -306,6 +308,7 @@ def build_editorial_bot_router(
     clock: Clock = utc_now,
 ) -> APIRouter:
     router = APIRouter()
+    menus = PrivateMenus()
     router.include_router(
         build_linking_router(sessions, settings, clock=clock, bot_token=bot_token)
     )
@@ -338,10 +341,11 @@ def build_editorial_bot_router(
         answer: TelegramAnswer | None = None
         reply: JSONResponse | None = None
         post_id: UUID | None = None
+        menu_names: tuple[str, ...] | None = None
         urgent_approval: UUID | None = None
 
         async def apply(session: AsyncSession, _name: str, _body: bytes, now: datetime) -> None:
-            nonlocal answer, reply, post_id, urgent_approval
+            nonlocal answer, reply, post_id, urgent_approval, menu_names
             result = await _handle_private_update(
                 session, update_id, update, now=now, secret=secret, command_handler=command_handler
             )
@@ -349,6 +353,7 @@ def build_editorial_bot_router(
                 answer, post_id = result.answer, result.post_id
             else:
                 answer = result
+            menu_names = session.info.get("telegram_menu")
             urgent_approval = session.info.get(URGENT_APPROVAL)
             if answer is not None:
                 reply = JSONResponse(answer)
@@ -358,6 +363,8 @@ def build_editorial_bot_router(
         )
         callback = update.get("callback_query")
         contact = _private_contact(update)
+        if accepted and contact and bot_token and menu_names is not None:
+            background_tasks.add_task(menus.refresh, bot_token, contact.user_id, menu_names)
         urgent_handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
         if accepted and urgent_approval is not None and urgent_handler is not None:
             background_tasks.add_task(

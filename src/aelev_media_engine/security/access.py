@@ -74,12 +74,13 @@ async def principal_for_actor(session: AsyncSession, actor: Actor) -> Principal:
     return Principal(actor.id, actor.login, actor.telegram_user_id, frozenset(roles))
 
 
-async def resolve_telegram_actor(session: AsyncSession, telegram_user_id: int) -> Principal | None:
+async def resolve_telegram_actor(
+    session: AsyncSession, telegram_user_id: int, *, lock: bool = False
+) -> Principal | None:
     if type(telegram_user_id) is not int or not 0 < telegram_user_id <= MAX_TELEGRAM_USER_ID:
         return None
-    actor = await session.scalar(
-        select(Actor).where(Actor.telegram_user_id == telegram_user_id, Actor.enabled.is_(True))
-    )
+    query = select(Actor).where(Actor.telegram_user_id == telegram_user_id, Actor.enabled.is_(True))
+    actor = await session.scalar(query.with_for_update(read=True) if lock else query)
     return None if actor is None else await principal_for_actor(session, actor)
 
 

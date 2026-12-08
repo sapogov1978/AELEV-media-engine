@@ -1,4 +1,4 @@
-import { action, api, bindForm, button, can, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
+import { action, api, bindForm, button, can, element, externalLink, form, label, languageName, records, showStatus, submitButton, telegramHeaders } from "./ui.js";
 import { editorialInstant, timeText } from "./distribution.js";
 
 const kinds = { own: "Свой пост", external: "Внешний материал", development: "Новость разработки" };
@@ -152,7 +152,17 @@ function image(draft) {
   if (allowed.origin !== location.origin || !allowed.pathname.startsWith("/api/v1/content/")) {
     return null;
   }
-  return element("img", undefined, { src: allowed.href, alt: "Фото публикации", className: "editorial-media" });
+  const photo = element("img", undefined, { alt: "Фото публикации", className: "editorial-media" });
+  if (document.body.dataset.telegramForm) {
+    fetch(allowed.href, { headers: telegramHeaders(), credentials: "omit", redirect: "error" })
+      .then(async (reply) => {
+        if (!reply.ok) throw new Error();
+        const url = URL.createObjectURL(await reply.blob());
+        photo.addEventListener("load", () => URL.revokeObjectURL(url), { once: true });
+        photo.src = url;
+      }).catch(() => { photo.alt = "Не удалось загрузить фото"; });
+  } else photo.src = allowed.href;
+  return photo;
 }
 
 function addOrigin(parent, caption, address) {
@@ -633,7 +643,7 @@ function showReviewPresence(badge, presence, acquired = presence?.mine) {
   badge.closest(".card").classList.toggle("editorial-in-review", Boolean(presence));
 }
 
-export async function mountEditorial() {
+export async function mountEditorial(initialPost) {
   const profile = await api("/content/languages");
   const area = records();
   let generation = 0;
@@ -1099,9 +1109,14 @@ export async function mountEditorial() {
     await update();
   }
 
-  const target = new URLSearchParams(location.search).get("post");
+  const target = initialPost || new URLSearchParams(location.search).get("post");
   if (target) await open(target);
-  else await list();
+  else if (document.body.dataset.telegramForm) {
+    const tab = new URLSearchParams(location.search).get("tab");
+    if (tab === "feed") await feed();
+    else if (tab === "expired") await expired();
+    else await list();
+  } else await list();
 }
 
 function externalSourceIntake(openDraft, profile) {

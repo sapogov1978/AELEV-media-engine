@@ -208,7 +208,7 @@ curl -fsS "$render_url/readyz"
 
 Проверьте `getWebhookInfo` у бота редакции. Через `setWebhook` задайте URL приложения с путём `/webhooks/telegram-editorial`. Укажите секрет через `secret_token` и список событий `["message", "callback_query"]` через `allowed_updates`. Проверьте URL повторной командой `getWebhookInfo`. [Telegram Bot API](https://core.telegram.org/bots/api#setwebhook)
 
-Запустите команду регистрации меню в окружении бота. Она задаёт пункты для личных чатов и сверяет список в Telegram. Для защищённой ссылки установки пароля бот использует `AELEV_MEDIA_PUBLIC_URL` или `RENDER_EXTERNAL_URL`. Задайте `AELEV_MEDIA_PUBLIC_URL`, если для этой ссылки нужен другой HTTPS-адрес. [Регистрация команд](https://core.telegram.org/bots/api#setmycommands), [адрес Render](https://render.com/docs/environment-variables)
+Запустите команду регистрации меню в окружении бота. Она задаёт начальную команду для личных чатов. После входа бот регистрирует команды для роли пользователя. Для встроенных форм и защищённой ссылки установки пароля бот использует `AELEV_MEDIA_PUBLIC_URL` или `RENDER_EXTERNAL_URL`. Задайте `AELEV_MEDIA_PUBLIC_URL`, если для этой ссылки нужен другой HTTPS-адрес. [Регистрация команд](https://core.telegram.org/bots/api#setmycommands), [адрес Render](https://render.com/docs/environment-variables)
 
 ```sh
 uv run --locked python -m aelev_media_engine.editorial_bot.menu

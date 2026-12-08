@@ -22,6 +22,12 @@ export async function mountProfile() {
         button("Отвязать Telegram", async () => {
           if (!window.confirm("Отвязать Telegram от вашей учётной записи?")) return;
           await api("/telegram/profile", "DELETE");
+          if (document.body.dataset.telegramForm) {
+            form.hidden = true;
+            telegram.hidden = true;
+            showStatus("Telegram отвязан. Закройте форму.");
+            return;
+          }
           await refresh();
           showStatus("Telegram отвязан.");
         }),
@@ -56,7 +62,11 @@ export async function mountProfile() {
     });
     node.reset();
     if (newPassword) {
-      window.location.assign("/manage/login?section=profile");
+      if (document.body.dataset.telegramForm) {
+        form.hidden = true;
+        telegram.hidden = true;
+        showStatus("Пароль сохранён. Закройте форму.");
+      } else window.location.assign("/manage/login?section=profile");
       return;
     }
     await refresh();

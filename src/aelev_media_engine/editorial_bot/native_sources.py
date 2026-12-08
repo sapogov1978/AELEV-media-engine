@@ -92,8 +92,6 @@ async def open_section(
             view = source_view(source)
             status = "Включён" if view.enabled else "Выключен"
             label = source.display_name
-            if section.kind is SourceKind.EXTERNAL:
-                label = view.url.split("://", maxsplit=1)[-1]
             if len(label) > 49:
                 label = label[:48] + "…"
             entries.append((source.id, f"{label} · {status}"))

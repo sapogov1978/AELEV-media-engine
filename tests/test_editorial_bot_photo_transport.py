@@ -74,7 +74,7 @@ async def test_menu_publishes_and_verifies_sections_in_private_chats(
         {"command": name, "description": section.title} for name, section in SECTIONS.items()
     ]
     responses.extend([_response(True), _response(commands)])
-    await configure_private_menu(_TOKEN)
+    await configure_private_menu(_TOKEN, tuple(SECTIONS), chat_id=123)
 
     assert [str(request["url"]).rsplit("/", 1)[-1] for request in requests] == [
         "setMyCommands",
@@ -85,7 +85,7 @@ async def test_menu_publishes_and_verifies_sections_in_private_chats(
         body = request["content"]
         assert isinstance(body, bytes)
         bodies.append(json.loads(body))
-    scope = {"type": "all_private_chats"}
+    scope = {"type": "chat", "chat_id": 123}
     assert bodies == [{"scope": scope, "commands": commands}, {"scope": scope}]
 
 

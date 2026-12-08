@@ -57,7 +57,7 @@ _BOT = "AELEVFixtureEditorialBot"
 _EDITOR = _TELEGRAM_USER + 1
 _CHANNEL = -1000123456789
 _VISIBLE_UUID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.IGNORECASE)
-_HOME_ACTIONS = {"Новый пост", "Входящие", "Черновики", "Медиаплан"}
+_HOME_ACTIONS = {"Обзор", "Посты", "Медиаплан", "Личный кабинет", "Настройки"}
 
 
 @pytest.fixture
@@ -399,8 +399,10 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
         return answer
 
     await deliver(_message(31, forward_origin=_origin(utc_now() - timedelta(hours=1))))
-    home = await deliver(_message(32, user_id=colleague, text="/start"))
-    inbox = await deliver(_callback(33, _button_payload(home, "Входящие"), user=colleague))
+    posts = await deliver(_message(32, user_id=colleague, text="/posts"))
+    inbox = await deliver(
+        _callback(33, _button_payload(posts, "Посты из внешних источников"), user=colleague)
+    )
     forwards = await deliver(_callback(34, _button_payload(inbox, "Пересылки"), user=colleague))
     [shared] = [label for label in _bot_buttons(forwards) if label.startswith("Рынки ·")]
     callback = _button_payload(forwards, shared)
@@ -443,8 +445,7 @@ async def test_telegram_and_web_share_the_draft_review_session(
         f"{draft_path}/review-session", headers=csrf(client), json={"workspace_id": workspace}
     )
     assert claimed.json()["acquired"]
-    home = await deliver(_message(101, text="/start"))
-    listing = await deliver(_callback(102, _button_payload(home, "Черновики")))
+    listing = await deliver(_message(101, text="/drafts"))
     assert "🟠 В работе у owner" in listing["text"]
     [label] = [name for name in _bot_buttons(listing) if name.startswith("Обзор рынка")]
     draft_button = _button_payload(listing, label)

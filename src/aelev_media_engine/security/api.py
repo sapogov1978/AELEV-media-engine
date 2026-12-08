@@ -423,6 +423,11 @@ async def update_actor_account(
             delete(TelegramInvitation).where(TelegramInvitation.actor_id == subject.id)
         )
     if "telegram_user_id" in data.model_fields_set:
+        if (
+            subject.telegram_user_id is not None
+            and subject.telegram_user_id != data.telegram_user_id
+        ):
+            await revoke_actor_sessions(session, subject.id, now=now, telegram_only=True)
         subject.telegram_user_id = data.telegram_user_id
         subject.telegram_username = None
     if telegram_name_changed:

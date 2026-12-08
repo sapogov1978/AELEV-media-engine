@@ -244,19 +244,22 @@ function components({ includeBot = true } = {}) {
 
 async function request(path, method, body) {
   const headers = { Accept: "application/json" };
+  const telegram = Boolean(document.body.dataset.telegramForm);
+  if (telegram) Object.assign(headers, (await import("./ui.js")).telegramHeaders());
   if (wizard) headers["X-Setup-Code"] = access;
-  if (method !== "GET" && !wizard) {
+  if (method !== "GET" && !wizard && !telegram) {
     const key = document.body.dataset.csrfCookie + "=";
     const cookie = document.cookie.split("; ").find((entry) => entry.startsWith(key));
     headers[document.body.dataset.csrfHeader] = cookie?.slice(key.length) || "";
   }
   if (body) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
-    method, headers, credentials: "same-origin", cache: "no-store",
+    method, headers, credentials: telegram ? "omit" : "same-origin", cache: "no-store",
     body: body ? JSON.stringify(body) : undefined,
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (telegram && response.status === 401) throw new Error("Откройте форму заново из чата.");
     if (!wizard && response.status === 401) window.location.assign("/manage/login?section=settings");
     throw new Error(typeof result.detail === "string" ? result.detail : "Проверьте заполненные поля.");
   }

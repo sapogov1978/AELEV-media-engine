@@ -1,3 +1,10 @@
+let telegramToken;
+export function startTelegramSession(token) {
+  telegramToken = token;
+}
+export function telegramHeaders() {
+  return telegramToken ? { Authorization: `Bearer ${telegramToken}` } : {};
+}
 export function can(action) {
   return (document.body.dataset.permissions || "").split(" ").includes(action);
 }
@@ -43,11 +50,11 @@ function cookieValue(name) {
 }
 
 export async function api(path, method = "GET", body, extraHeaders = {}, { keepalive = false } = {}) {
-  const headers = { Accept: "application/json", ...extraHeaders };
+  const headers = { Accept: "application/json", ...extraHeaders, ...telegramHeaders() };
   if (method !== "GET" && document.body.dataset.csrfHeader) {
     headers[document.body.dataset.csrfHeader] = cookieValue(document.body.dataset.csrfCookie);
   }
-  const options = { method, headers, credentials: "same-origin", cache: "no-store", keepalive };
+  const options = { method, headers, credentials: telegramToken ? "omit" : "same-origin", cache: "no-store", keepalive };
   if (body instanceof FormData) {
     options.body = body;
   } else if (body !== undefined) {
@@ -64,6 +71,7 @@ export async function api(path, method = "GET", body, extraHeaders = {}, { keepa
   const result = await response.json().catch(() => undefined);
   if (!response.ok) {
     if (response.status === 401 && document.body.dataset.page !== "login") {
+      if (telegramToken) throw new Error("Сессия завершена. Откройте форму заново из чата.");
       window.location.assign(document.body.dataset.loginUrl || "/manage/login");
     }
     const explanation = result?.detail;

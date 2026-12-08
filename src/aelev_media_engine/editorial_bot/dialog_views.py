@@ -23,6 +23,7 @@ from aelev_media_engine.editorial.service import (
     list_drafts,
 )
 from aelev_media_engine.editorial_bot.intake import list_forwarded_posts
+from aelev_media_engine.editorial_bot.menu import SECTION_ACTIONS, SECTIONS, visible_sections
 from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.external_quota import read_external_quota
@@ -195,11 +196,10 @@ def forwarded_card(
 
 
 def home(principal: Principal, button: ButtonFactory) -> TelegramAnswer:
-    rows = [[button("Входящие", "incoming", None, 0), button("Черновики", "drafts", None, 0)]]
-    if permits(principal, Action.MANAGE_PUBLICATIONS):
-        rows.append([button("Медиаплан", "plan", None, 0), button("Новый пост", "new", None, 0)])
-    if permits(principal, Action.MANAGE_LANGUAGES):
-        rows.append([button("Языки редакции", "mllist", None, 0)])
+    rows = [
+        [button(SECTIONS[name].title, SECTION_ACTIONS[name], None, 0)]
+        for name in visible_sections(principal)
+    ]
     return reply(
         _chat_id(principal),
         "Редакция\n\nВыберите раздел или перешлите материал в этот чат.",
@@ -240,6 +240,10 @@ async def drafts(
     button: ButtonFactory,
     search: str | None = None,
     for_release: bool = False,
+    board: str | None = None,
+    source_group: Literal["internal", "external", "own"] | None = None,
+    approved: bool | None = None,
+    heading: str = "",
 ) -> TelegramAnswer:
     items = await list_drafts(
         session,
@@ -247,7 +251,13 @@ async def drafts(
         limit=_PAGE_SIZE + 1,
         offset=page * _PAGE_SIZE,
         search=search,
-        release_approved=None if permits(principal, Action.MANAGE_PUBLICATIONS) else False,
+        release_approved=approved
+        if board
+        else None
+        if permits(principal, Action.MANAGE_PUBLICATIONS)
+        else False,
+        source_group=source_group,
+        archived=board == "archive",
     )
     zone = ZoneInfo((await read_external_quota(session, principal)).timezone)
     rows: ButtonRows = []
@@ -267,8 +277,14 @@ async def drafts(
             lines[-1] += f"\n🟠 {status}"
         if draft.editor_requested_at is not None:
             lines[-1] += "\nПередано редактору"
-        rows.append([button(f"{label} · {_stamp(draft.created_at, zone)}", operation, draft.id, 0)])
-    if for_release:
+        if board != "archive":
+            rows.append(
+                [button(f"{label} · {_stamp(draft.created_at, zone)}", operation, draft.id, 0)]
+            )
+    if board:
+        title, navigation = heading, board
+        rows.append([button("К постам", "posts", None, 0)])
+    elif for_release:
         title, navigation = "Согласование выпуска", "approvals"
     else:
         title, navigation = (

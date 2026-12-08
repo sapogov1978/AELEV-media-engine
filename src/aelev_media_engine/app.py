@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from aelev_media_engine.ai.runtime import build_configured_job_handlers
 from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.analytics.api import build_analytics_router
+from aelev_media_engine.analytics.audience import AudienceOverview
 from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND
 from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
@@ -32,6 +33,7 @@ from aelev_media_engine.editorial.tags import build_tags_router
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.editorial_bot.commands import build_command_handler
 from aelev_media_engine.editorial_bot.digest import DigestSettings
+from aelev_media_engine.editorial_bot.forms import build_form_router
 from aelev_media_engine.editorial_bot.forward_preparation import ForwardCommentProvider
 from aelev_media_engine.editorial_bot.ingress import build_editorial_bot_router
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
@@ -187,8 +189,10 @@ def create_app(
         build_accounts_router(sessions, editorial_bot, bot_token=editorial_bot_token)
     )
     app.include_router(build_web_router(sessions))
+    app.include_router(build_form_router(sessions, editorial_bot_token))
     app.include_router(build_settings_router(sessions, configured, installation_store))
-    app.include_router(build_overview_router(sessions, publication.audience))
+    audience_overview = AudienceOverview(publication.audience)
+    app.include_router(build_overview_router(sessions, audience_overview))
     app.include_router(build_analytics_router(sessions, ai=openai_settings))
     app.include_router(build_monitoring_router(sessions, ai=openai_settings))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
@@ -234,6 +238,8 @@ def create_app(
                 automatic_adapters=publication.automatic_adapters,
                 image_storage=image_storage or configured_storage,
                 bot_token=editorial_bot_token,
+                public_origin=editorial_bot.public_origin,
+                audience=audience_overview,
                 ranked_external=ranked_external,
             ),
             image_storage=image_storage or configured_storage,

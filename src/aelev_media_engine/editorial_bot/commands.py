@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.adapters.telegram.formatting import render_telegram_post
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto
+from aelev_media_engine.analytics.audience import AudienceOverview
 from aelev_media_engine.editorial.api import MaterialInput
 from aelev_media_engine.editorial.fact_check import request_manual_fact_check
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
@@ -60,6 +61,7 @@ from aelev_media_engine.editorial_bot import (
     native_languages,
     native_platforms,
     native_sources,
+    native_workspace,
 )
 from aelev_media_engine.editorial_bot.composition import Composition
 from aelev_media_engine.editorial_bot.dialog_keys import DialogAction, dialog_button
@@ -102,7 +104,7 @@ from aelev_media_engine.editorial_bot.intake import (
     find_forwarded_draft,
     get_forwarded_post_for_comment,
 )
-from aelev_media_engine.editorial_bot.menu import SECTIONS
+from aelev_media_engine.editorial_bot.menu import ACTION_SECTIONS, COMMANDS
 from aelev_media_engine.editorial_bot.models import EditorialBotInput, ForwardedPost
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
@@ -201,6 +203,7 @@ _NATIVE_SECTIONS = {
     "tags": native_sources.open_section,
     "languages": native_languages.open_section,
     "platforms": native_platforms.open_section,
+    "adapter_requests": native_platforms.open_section,
     "reports": native_accounts.open_section,
     "users": native_accounts.open_section,
     "distribution": native_distribution.open_section,
@@ -277,6 +280,8 @@ class _Dialog:
         controls_without_lookup: Set[str] = frozenset(),
         refresh_adapters: Callable[[], Awaitable[None]] | None = None,
         incoming_message_id: int | None = None,
+        public_origin: str | None = None,
+        audience: AudienceOverview | None = None,
         ranked_external: bool = False,
     ) -> None:
         if principal.telegram_user_id is None:
@@ -293,6 +298,8 @@ class _Dialog:
         self.controls_without_lookup = controls_without_lookup
         self.refresh_adapters = refresh_adapters
         self.incoming_message_id = incoming_message_id
+        self.public_origin = public_origin
+        self.audience = audience if audience is not None else AudienceOverview({})
         self.ranked_external = ranked_external
         self.adapters: _Adapters = {
             "automatic_adapter_keys": automatic_adapter_keys,
@@ -342,20 +349,33 @@ class _Dialog:
     def stale(self, draft: UUID | None = None) -> TelegramAnswer:
         return self.message("Кнопка устарела. Откройте актуальную карточку.", draft=draft)
 
+    def form_rows(self, label: str, section: str) -> ButtonRows:
+        if self.public_origin is None or self.bot_token is None:
+            return []
+        return [
+            [{"text": label, "web_app": {"url": f"{self.public_origin}/telegram/forms/{section}"}}]
+        ]
+
     async def open_section(self, name: str, page: int = 0) -> TelegramAnswer:
-        section = SECTIONS[name]
+        section = COMMANDS[name]
         authorize(self.principal, section.permission)
         native_section = _NATIVE_SECTIONS.get(name)
         if native_section is not None:
-            return await native_section(self, name, page)
+            answer = await native_section(self, name, page)
+            markup = answer.get("reply_markup")
+            if isinstance(markup, dict) and isinstance(
+                keyboard := markup.get("inline_keyboard"), list
+            ):
+                for row in self.form_rows(
+                    "Открыть форму · " + section.title, name.replace("_", "-")
+                ):
+                    keyboard.insert(max(0, len(keyboard) - 1), list(row))
+            return answer
         if name == "approvals":
             return await drafts(
                 self.session, self.principal, page=page, button=self.button, for_release=True
             )
-        rows = [[self.button("Черновики", "drafts"), self.button("Входящие", "incoming")]]
-        if permits(self.principal, Action.CREATE_CONTENT):
-            rows.append([self.button("Новый пост", "new")])
-        return self.message("Посты", *rows)
+        return await native_workspace.open_section(self, name, page)
 
     async def begin(self, action: str, **data: JsonValue) -> UUID:
         return await begin_input(
@@ -1328,6 +1348,10 @@ class _Dialog:
         await self.clear()
         if name in {"home", "cancel"}:
             return home(self.principal, self.button)
+        if name in ACTION_SECTIONS:
+            return await self.open_section(ACTION_SECTIONS[name], page)
+        if name in native_workspace.POST_TABS or name in native_workspace.BOARDS:
+            return await native_workspace.post_tab(self, name, page)
         if name == "new":
             return await self.composition.start("own")
         if name == "drafts":
@@ -1751,7 +1775,7 @@ class _Dialog:
     async def receive(self, text: str | None, photo_id: str | None) -> TelegramAnswer:
         text = text.strip() if text else None
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text and photo_id is None else ""
-        if command.startswith("/") and command[1:] in SECTIONS:
+        if command.startswith("/") and command[1:] in COMMANDS:
             await self.clear()
             return await self.open_section(command[1:])
         if command in {
@@ -1891,6 +1915,8 @@ def build_command_handler(
     controls_without_lookup: Set[str] = frozenset(),
     refresh_adapters: Callable[[], Awaitable[None]] | None = None,
     ranked_external: bool = False,
+    public_origin: str | None = None,
+    audience: AudienceOverview | None = None,
 ) -> CommandHandler | None:
     if webhook_secret is None:
         return None
@@ -1922,6 +1948,8 @@ def build_command_handler(
             refresh_adapters=refresh_adapters,
             incoming_message_id=message_id if type(message_id) is int and message_id > 0 else None,
             ranked_external=ranked_external,
+            public_origin=public_origin,
+            audience=audience,
         )
         await lock_editorial_input(session, principal.actor_id)
         try:

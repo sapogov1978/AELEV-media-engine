@@ -90,6 +90,7 @@ class WebSession(Base):
 
     token_digest: Mapped[bytes] = mapped_column(LargeBinary, primary_key=True)
     actor_id: Mapped[UUID] = mapped_column(ForeignKey("actors.id"))
+    telegram_user_id: Mapped[int | None] = mapped_column(BigInteger)
     kind: Mapped[str] = mapped_column(String(7), server_default=SessionKind.BROWSER.value)
     csrf_digest: Mapped[bytes | None] = mapped_column(LargeBinary)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
