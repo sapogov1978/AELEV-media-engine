@@ -79,18 +79,20 @@
       </form>
     </details>
     {% elif page == "platforms" %}
-    <details class="card" id="add-platform">
-      <summary>Добавить площадку</summary>
-    </details>
-    {% elif page == "adapter-requests" %}
+    <section class="stack" aria-labelledby="platforms-title">
+      <h2 id="platforms-title">Подключённые площадки</h2>
+      <details class="card" id="add-platform">
+        <summary>Добавить площадку</summary>
+      </details>
+      <div id="records" class="records"></div>
+    </section>
     <section class="card stack" aria-labelledby="requests-title">
-      <h2 id="requests-title">Заявки</h2>
+      <h2 id="requests-title">Заявки на адаптеры</h2>
       <div id="adapter-requests" aria-live="polite">Загружаем заявки…</div>
     </section>
     <section class="card stack" aria-labelledby="catalog-title">
       <h2 id="catalog-title">Готовые адаптеры</h2>
       <div id="adapter-catalog" aria-live="polite">Загружаем адаптеры…</div>
-      {% if not telegram_form %}<div><a href="/manage/platforms">Настроить площадки</a></div>{% endif %}
     </section>
     {% elif page == "tags" and "manage_publications" in permissions %}
     <form class="card stack" id="add-tag" method="post">
@@ -105,7 +107,7 @@
     {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
-    {% if page not in ("overview", "reports", "adapter-requests", "languages", "settings") %}
+    {% if page not in ("overview", "reports", "platforms", "languages", "settings") %}
     <div id="records" class="records"></div>
     {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>

@@ -27,7 +27,7 @@ from aelev_media_engine.editorial_bot.menu import SECTION_ACTIONS, SECTIONS, vis
 from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.external_quota import read_external_quota
-from aelev_media_engine.publication.media_plan import PlanEntry, read_media_plan
+from aelev_media_engine.publication.media_plan import PlanEntry, plan_platforms, read_media_plan
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -222,12 +222,14 @@ def _stamp(value: datetime | None, zone: ZoneInfo) -> str:
     return value.astimezone(zone).strftime("%d.%m %H:%M") if value else "Без даты"
 
 
-def _navigation(button: ButtonFactory, operation: str, page: int, more: bool) -> ButtonRows:
+def _navigation(
+    button: ButtonFactory, operation: str, page: int, more: bool, target: UUID | None = None
+) -> ButtonRows:
     steps = []
     if page > 0:
-        steps.append(button("Предыдущая", operation, None, page - 1))
+        steps.append(button("Предыдущая", operation, target, page - 1))
     if more:
-        steps.append(button("Следующая", operation, None, page + 1))
+        steps.append(button("Следующая", operation, target, page + 1))
     main = [button("В меню", "home", None, 0)]
     return [steps, main] if steps else [main]
 
@@ -412,13 +414,30 @@ async def plan(
     principal: Principal,
     *,
     page: int,
+    platform_id: UUID | None = None,
     button: ButtonFactory,
     automatic_adapter_keys: Set[str],
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter],
 ) -> TelegramAnswer:
+    if platform_id is None:
+        platforms = await plan_platforms(session, principal, automatic_adapter_keys)
+        offset = page * _PAGE_SIZE
+        rows = [
+            [button(item.name, "plan", item.id, 0)]
+            for item in platforms[offset : offset + _PAGE_SIZE]
+        ]
+        rows.append([button("Общие настройки выпуска", "mdmenu", None, 0)])
+        return reply(
+            _chat_id(principal),
+            "Медиаплан · выберите площадку"
+            if platforms
+            else "Пока нет подключённых площадок с адаптером публикации.",
+            rows + _navigation(button, "plan", page, len(platforms) > offset + _PAGE_SIZE),
+        )
     media_plan = await read_media_plan(
         session,
         principal,
+        platform_id=platform_id,
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
     )
@@ -438,7 +457,7 @@ async def plan(
     )
     zone = ZoneInfo(media_plan.timezone)
     first, last = media_plan.days[0].date, media_plan.days[-1].date
-    heading = f"Медиаплан · 14 дней\n{first:%d.%m}–{last:%d.%m} · {zone.key}"
+    heading = f"Медиаплан · {media_plan.platform.name}\n{first:%d.%m}–{last:%d.%m} · {zone.key}"
     if media_plan.paused:
         heading += "\nВыпуск на паузе."
     rows = []
@@ -455,9 +474,9 @@ async def plan(
         time = f" {instant.astimezone(zone):%H:%M}" if instant is not None else ""
         lines.append(f"{date}{time} · {_plan_status(entry)}\n{title} · {kind}")
         rows.append([button(f"{date}{time} · {title}", "draft", entry.draft_id, 0)])
-    rows.append([button("Новости разработки", "dev", None, 0), button("Внешние", "ext", None, 0)])
+    rows.append([button("Сменить площадку", "plan", None, 0)])
     return reply(
         _chat_id(principal),
         heading + "\n\n" + ("\n\n".join(lines) or "На этой странице нет выпусков."),
-        rows + _navigation(button, "plan", page, len(entries) > start + _PAGE_SIZE),
+        rows + _navigation(button, "plan", page, len(entries) > start + _PAGE_SIZE, platform_id),
     )

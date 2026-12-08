@@ -14,7 +14,6 @@ from test_publication_targets import (
     Sessions,
     _approve_texts,
     _choose,
-    _confirm,
     _platform,
     _qualify_fixture_routes,
     _register,
@@ -85,10 +84,14 @@ async def confirmed_attempt(publication_client: AsyncClient, database_sessions: 
     assert tagged.status_code == 200, tagged.text
     await _approve_texts(client, database_sessions, draft["id"])
     selection = await _choose(client, draft["id"], 0, [platform["name"]])
-    await _confirm(client, draft["id"], selection["preview_token"])
+    released = await client.post(
+        f"/api/v1/approvals/{draft['id']}",
+        headers=csrf(client),
+        json={"expected_preview_token": selection["preview_token"], "publish_now": True},
+    )
+    assert released.status_code == 200, released.text
     publisher = PublicationFixturePublisher()
     now = utc_now()
-    await _dispatch_due_publications(database_sessions, publisher, now + timedelta(seconds=1))
     async with database_sessions() as session:
         [attempt] = (await session.scalars(select(AutomaticDeliveryAttempt))).all()
         assert attempt.state == "accepted"

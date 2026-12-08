@@ -107,7 +107,9 @@ async def open_section(dialog: _Dialog, name: str, page: int = 0) -> TelegramAns
         rows.append(pager)
     rows.append([dialog.button("Добавить площадку", "mpnew")])
     rows.append([dialog.button("Заявки на адаптеры", "mprequests")])
-    return dialog.message("Площадки" if records else "Площадки\n\nПока нет площадок.", *rows)
+    return dialog.message(
+        "Площадки и адаптеры" if records else "Площадки и адаптеры\n\nПока нет площадок.", *rows
+    )
 
 
 async def _requests(dialog: _Dialog, page: int) -> TelegramAnswer:

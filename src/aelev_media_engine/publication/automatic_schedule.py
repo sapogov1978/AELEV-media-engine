@@ -1,17 +1,19 @@
 import asyncio
 import logging
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import String, Uuid, case, cast, column, func, or_, select, true
+from sqlalchemy import String, Uuid, any_, case, cast, column, func, literal, or_, select, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.selectable import LateralFromClause
 
-from aelev_media_engine.editorial.models import Draft, MaterialKind
+from aelev_media_engine.editorial.models import Draft, DraftRevision, MaterialKind
+from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.job_models import Job, JobAttempt, JobState
 from aelev_media_engine.jobs import Failure, utc_now
 from aelev_media_engine.publication.automatic_models import (
@@ -20,16 +22,23 @@ from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.automatic_operator import ensure_automatic_intent
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.automatic_worker import (
     AUTOMATIC_DELIVERY_KIND,
     enqueue_automatic_delivery,
 )
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.daily_slots import platform_slot_due
+from aelev_media_engine.publication.development_queue import platform_archive_head
 from aelev_media_engine.publication.freshness import publication_deadline
+from aelev_media_engine.publication.media_plan import book_day_slots
 from aelev_media_engine.publication.models import (
     Destination,
+    DevelopmentPlatformRelease,
+    DevelopmentRelease,
     ExternalPublicationPlan,
     ExternalRelease,
+    ManualDeliveryAttempt,
     Platform,
     PublicationApproval,
     PublicationSchedule,
@@ -118,22 +127,81 @@ async def _rebind_job_action(
     return "reuse" if queued is not None else "wait"
 
 
+def _scheduled_targets() -> LateralFromClause:
+    saved = func.jsonb_array_elements(PublicationApproval.targets).table_valued(
+        column("value", JSONB)
+    )
+    platform, destination = aliased(Platform), aliased(Destination)
+    # У новости один утверждённый комплект текстов для всей серии. Выводим назначения
+    # из проверенных языковых версий, в том числе для площадок, добавленных позднее.
+    development = (
+        select(
+            cast(
+                func.jsonb_build_object(
+                    "platform_id",
+                    platform.id,
+                    "platform_name",
+                    platform.name,
+                    "platform_version",
+                    platform.version,
+                    "destination_id",
+                    destination.id,
+                    "language",
+                    destination.language,
+                    "url",
+                    destination.url,
+                    "revision_id",
+                    DraftRevision.id,
+                    "report_id",
+                    cast(literal(None), String),
+                    "mode",
+                    "automatic",
+                ),
+                JSONB,
+            ).label("value")
+        )
+        .select_from(EditorialReview)
+        .join(
+            DraftRevision,
+            (DraftRevision.draft_id == EditorialReview.draft_id)
+            & EditorialReview.revision_ids.has_key(cast(DraftRevision.id, String)),
+        )
+        .join(destination, destination.language == DraftRevision.language)
+        .join(platform, platform.id == destination.platform_id)
+        .where(
+            Draft.kind == MaterialKind.DEVELOPMENT,
+            EditorialReview.id == PublicationApproval.review_id,
+            EditorialReview.draft_id == Draft.id,
+            destination.enabled,
+            platform.enabled,
+            destination.language
+            == any_(func.coalesce(Draft.release_languages, Draft.working_languages)),
+        )
+        .correlate(Draft, PublicationApproval)
+    )
+    return (
+        select(saved.c.value)
+        .where(Draft.kind != MaterialKind.DEVELOPMENT)
+        .correlate(Draft, PublicationApproval)
+        .union_all(development)
+        .lateral("scheduled_targets")
+    )
+
+
 async def enqueue_due_automatic_deliveries(
     session: AsyncSession,
     now: datetime,
     limit: int,
     *,
     adapter_keys: Set[str],
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
     only_approval: UUID | None = None,
     ranked_external: bool = False,
 ) -> None:
     if only_approval is None:
         await _wake_due_deferred_deliveries(session, now, limit)
-    targets = (
-        func.jsonb_array_elements(PublicationApproval.targets)
-        .table_valued(column("value", JSONB))
-        .lateral("scheduled_targets")
-    )
+        await book_day_slots(session, now, adapter_keys, automatic_adapters)
+    targets = _scheduled_targets()
     target = targets.c.value
     destination_key = target["destination_id"].as_string()
     destination_id = cast(destination_key, Uuid)
@@ -172,6 +240,7 @@ async def enqueue_due_automatic_deliveries(
             PublicationSchedule.draft_id,
             PublicationApproval.id,
             target,
+            Draft.kind,
             ControlRoute.id,
             ControlRoute.version,
             AutomaticDeliveryIntent.id,
@@ -205,6 +274,36 @@ async def enqueue_due_automatic_deliveries(
             Platform.id == cast(target["platform_id"].as_string(), Uuid),
             Platform.enabled,
             Destination.enabled,
+            or_(
+                Draft.kind != MaterialKind.DEVELOPMENT,
+                ~select(ManualDeliveryAttempt.id)
+                .where(
+                    ManualDeliveryAttempt.draft_id == Draft.id,
+                    ManualDeliveryAttempt.destination_url == Destination.url,
+                    ManualDeliveryAttempt.state.in_(("started", "published")),
+                )
+                .exists()
+                & ~select(AutomaticDeliveryAttempt.id)
+                .where(
+                    AutomaticDeliveryAttempt.draft_id == Draft.id,
+                    AutomaticDeliveryAttempt.destination_url == Destination.url,
+                    AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+                )
+                .exists(),
+            ),
+            or_(
+                Draft.kind != MaterialKind.DEVELOPMENT,
+                ~select(DevelopmentRelease.draft_id)
+                .where(DevelopmentRelease.draft_id == Draft.id)
+                .exists(),
+                select(DevelopmentPlatformRelease.draft_id)
+                .where(
+                    DevelopmentPlatformRelease.draft_id == Draft.id,
+                    DevelopmentPlatformRelease.platform_id == Platform.id,
+                )
+                .exists(),
+                Draft.source_revision_id == platform_archive_head(Platform.id),
+            ),
             ControlRoute.qualified_at.is_not(None),
             ControlRoute.adapter_key.in_(adapter_keys),
             ~has_newer_route,
@@ -213,7 +312,11 @@ async def enqueue_due_automatic_deliveries(
                 target["route_id"].as_string().is_(None),
                 cast(Platform.version, String) == target["platform_version"].as_string(),
             ),
-            or_(selected_route.is_(None), selected_route == cast(ControlRoute.id, String)),
+            or_(
+                Draft.kind == MaterialKind.DEVELOPMENT,
+                selected_route.is_(None),
+                selected_route == cast(ControlRoute.id, String),
+            ),
             ControlRoute.destination_url == Destination.url,
             ControlRoute.destination_url == target["url"].as_string(),
             ControlRoute.language == Destination.language,
@@ -223,6 +326,17 @@ async def enqueue_due_automatic_deliveries(
                 PublicationSchedule.scheduled_at.is_(None),
             ),
             or_(Draft.kind == MaterialKind.OWN, Draft.published_at.is_not(None)),
+            or_(
+                Draft.kind == MaterialKind.OWN,
+                ExternalPublicationPlan.urgent,
+                platform_slot_due(Draft.id, Platform.id, now),
+                select(DevelopmentPlatformRelease.draft_id)
+                .where(
+                    DevelopmentPlatformRelease.draft_id == Draft.id,
+                    DevelopmentPlatformRelease.platform_id == Platform.id,
+                )
+                .exists(),
+            ),
             or_(Draft.kind != MaterialKind.EXTERNAL, Draft.material_language.is_not(None)),
             or_(Draft.kind != MaterialKind.EXTERNAL, publication_deadline(ranked=True) > now),
             or_(
@@ -257,7 +371,16 @@ async def enqueue_due_automatic_deliveries(
     if only_approval is not None:
         statement = statement.where(PublicationSchedule.approval_id == only_approval)
     rows = await session.execute(statement)
-    for draft_id, approval_id, values, route_id, route_version, prior_intent_id, requeue in rows:
+    for (
+        draft_id,
+        approval_id,
+        values,
+        kind,
+        route_id,
+        route_version,
+        prior_intent_id,
+        requeue,
+    ) in rows:
         current = await session.get(PublicationSchedule, draft_id, populate_existing=True)
         if current is None or current.approval_id != approval_id:
             continue
@@ -273,7 +396,9 @@ async def enqueue_due_automatic_deliveries(
         resolved = Target.model_validate(
             {**values, "route_id": route_id, "route_version": route_version}
         )
-        intent = await ensure_automatic_intent(session, current, resolved)
+        intent = await ensure_automatic_intent(
+            session, current, resolved, development=kind is MaterialKind.DEVELOPMENT
+        )
         if job_action == "enqueue" and intent.cancelled_at is None and intent.route_id == route_id:
             await enqueue_automatic_delivery(
                 session,

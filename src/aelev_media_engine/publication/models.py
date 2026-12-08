@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -33,12 +33,16 @@ class PublicationDeliveryControl(Base):
         CheckConstraint(
             f"id = '{DELIVERY_CONTROL_ID}'", name="ck_publication_delivery_control_singleton"
         ),
+        CheckConstraint(
+            "development_daily_limit >= 0", name="ck_publication_development_daily_limit"
+        ),
         CheckConstraint("external_daily_limit >= 0", name="ck_publication_external_daily_limit"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     paused: Mapped[bool]
     external_daily_limit: Mapped[int]
+    development_daily_limit: Mapped[int] = mapped_column(server_default="1")
     editorial_timezone: Mapped[str] = mapped_column(String(128))
 
 
@@ -200,6 +204,19 @@ class ExternalPublicationPlan(Base):
     requeued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class PublicationDaySlot(Base):
+    __tablename__ = "publication_day_slots"
+
+    platform_id: Mapped[UUID] = mapped_column(
+        ForeignKey("publication_platforms.id"), primary_key=True
+    )
+    day: Mapped[date] = mapped_column(primary_key=True)
+    draft_id: Mapped[UUID] = mapped_column(ForeignKey("editorial_drafts.id"), primary_key=True)
+    slot_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    slot_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class DevelopmentRelease(Base):
     __tablename__ = "publication_development_releases"
     __table_args__ = (UniqueConstraint("draft_id", name="uq_development_release_draft"),)
@@ -209,6 +226,19 @@ class DevelopmentRelease(Base):
     )
     draft_id: Mapped[UUID] = mapped_column(ForeignKey("publication_schedules.draft_id"))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DevelopmentPlatformRelease(Base):
+    __tablename__ = "publication_development_platform_releases"
+    __table_args__ = (Index("ix_development_platform_day", "platform_id", "started_at"),)
+
+    platform_id: Mapped[UUID] = mapped_column(
+        ForeignKey("publication_platforms.id"), primary_key=True
+    )
+    draft_id: Mapped[UUID] = mapped_column(
+        ForeignKey("publication_schedules.draft_id"), primary_key=True
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 type ManualDeliveryState = Literal["started", "published", "cancelled", "absent"]

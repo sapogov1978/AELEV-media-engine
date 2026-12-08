@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Set
+from collections.abc import Set
 from datetime import datetime, timedelta
-from math import ceil
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -22,10 +21,8 @@ from aelev_media_engine.editorial.service import (
 from aelev_media_engine.editorial.translation_jobs import enqueue_translations
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.daily_slots import PUBLICATION_PLAN_LOCK, day_window
 from aelev_media_engine.publication.external_quota import (
-    _EXTERNAL_QUOTA_LOCK,
-    EXTERNAL_WINDOW_END,
-    EXTERNAL_WINDOW_START,
     _control,
     _quota,
     editorial_day_bounds,
@@ -39,23 +36,6 @@ from aelev_media_engine.publication.models import (
     PublicationSelection,
 )
 from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
-
-_SLOT_GRACE = timedelta(minutes=30)
-
-
-def external_slots(
-    now: datetime, timezone: str, daily_limit: int
-) -> Iterator[tuple[datetime, datetime]]:
-    zone = ZoneInfo(timezone)
-    day = now.astimezone(zone).date()
-    start = datetime.combine(day, EXTERNAL_WINDOW_START, zone)
-    end = datetime.combine(day, EXTERNAL_WINDOW_END, zone)
-    window = end - start
-    elapsed = (now.astimezone(zone) - start) / window
-    first = max(0, ceil(elapsed * daily_limit - 0.5))
-    for index in range(first, daily_limit):
-        slot = start + window * ((index + 0.5) / daily_limit)
-        yield as_utc(slot), as_utc(min(slot + _SLOT_GRACE, end))
 
 
 def clear_slot(plan: ExternalPublicationPlan) -> None:
@@ -195,37 +175,28 @@ async def assign_external_slots(
     control = await _control(session)
     if control.paused or not control.external_daily_limit or not adapter_keys:
         return
-    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_QUOTA_LOCK)))
+    await session.execute(select(func.pg_advisory_xact_lock(PUBLICATION_PLAN_LOCK)))
     start, end = (
         await session.execute(select(*editorial_day_bounds(control.editorial_timezone, now)))
     ).one()
     quota = await _quota(session, control, now)
-    booked = list(
-        await session.scalars(
-            select(ExternalPublicationPlan)
-            .join(Draft, Draft.id == ExternalPublicationPlan.draft_id)
-            .outerjoin(
-                ExternalRelease, ExternalRelease.draft_id == ExternalPublicationPlan.draft_id
-            )
-            .where(
-                ExternalPublicationPlan.slot_at >= start,
-                ExternalPublicationPlan.slot_at < end,
-                ExternalRelease.draft_id.is_(None),
-                Draft.archived_at.is_(None),
-            )
+    booked = await session.scalar(
+        select(func.count())
+        .select_from(ExternalPublicationPlan)
+        .join(Draft, Draft.id == ExternalPublicationPlan.draft_id)
+        .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
+        .where(
+            ExternalPublicationPlan.slot_at >= start,
+            ExternalPublicationPlan.slot_at < end,
+            ExternalRelease.draft_id.is_(None),
+            Draft.archived_at.is_(None),
         )
     )
-    capacity = quota.daily_limit - quota.used - len(booked)
-    if capacity <= 0:
-        return
-    taken = {plan.slot_at for plan in booked}
-    slots = (
-        (slot, until)
-        for slot, until in external_slots(now, control.editorial_timezone, quota.daily_limit)
-        if slot not in taken and slot >= now
-    )
-    possible = next(slots, None)
-    if possible is None:
+    capacity = quota.daily_limit - quota.used - (booked or 0)
+    zone = ZoneInfo(control.editorial_timezone)
+    window_start, window_end = day_window(now.astimezone(zone).date(), zone)
+    earliest = max(now, window_start)
+    if capacity <= 0 or earliest >= window_end:
         return
     deadline = func.coalesce(
         ExternalPublicationPlan.requeued_at, Draft.published_at
@@ -240,7 +211,7 @@ async def assign_external_slots(
             ExternalPublicationPlan.queued_at < start,
             ExternalPublicationPlan.score.is_not(None),
             Draft.published_at <= now,
-            deadline > possible[0],
+            deadline > earliest,
             or_(
                 ExternalPublicationPlan.slot_until.is_(None),
                 ExternalPublicationPlan.slot_until <= start,
@@ -250,19 +221,18 @@ async def assign_external_slots(
         .with_for_update(of=ExternalPublicationPlan, skip_locked=True)
     )
     for plan, draft in rows:
-        if possible is None or capacity <= 0:
+        if capacity <= 0:
             break
-        slot, until = possible
         expires = external_expires_at(draft.kind, draft.published_at, requeued_at=plan.requeued_at)
-        if expires is None or expires <= slot:
+        if expires is None or expires <= earliest:
             continue
         if not await current_translation_approval(session, draft, plan.original_review_id):
             continue
         if not await _ready_route(session, draft, adapter_keys):
             continue
-        plan.slot_at, plan.slot_until, plan.urgent = slot, min(until, expires), False
+        # Отбор занимает место в сутках. Точное время на каждой площадке задаёт общий календарь.
+        plan.slot_at, plan.slot_until, plan.urgent = earliest, min(window_end, expires), False
         await _prepare_translations(session, plan, draft, now)
-        possible = next(slots, None)
         capacity -= 1
 
 
@@ -274,14 +244,27 @@ async def reserve_urgent_external(
     control = await _control(session)
     if control.paused:
         raise PublicationConflict("Выпуск приостановлен")
-    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_QUOTA_LOCK)))
+    await session.execute(select(func.pg_advisory_xact_lock(PUBLICATION_PLAN_LOCK)))
     now = utc_now()
     plan = await session.get(
         ExternalPublicationPlan, draft.id, with_for_update=True, populate_existing=True
     )
-    if plan is None or not await current_translation_approval(
-        session, draft, plan.original_review_id
-    ):
+    if plan is None:
+        original_id = await session.scalar(
+            select(EditorialReview.id)
+            .where(
+                EditorialReview.draft_id == draft.id, EditorialReview.stage == ReviewStage.ORIGINAL
+            )
+            .order_by(EditorialReview.created_at.desc(), EditorialReview.id.desc())
+            .limit(1)
+        )
+        if original_id is None:
+            raise PublicationConflict("Согласуйте оригинал внешнего поста")
+        plan = ExternalPublicationPlan(
+            draft_id=draft.id, original_review_id=original_id, queued_at=now
+        )
+        session.add(plan)
+    if not await current_translation_approval(session, draft, plan.original_review_id):
         raise PublicationConflict("Согласуйте оригинал внешнего поста")
     if await session.get(ExternalRelease, draft.id) is not None:
         raise PublicationConflict("Отправка этого поста уже началась")

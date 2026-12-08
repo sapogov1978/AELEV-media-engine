@@ -6,9 +6,10 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import DraftNotFound, _authorized_draft
 from aelev_media_engine.job_models import JobState
+from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
@@ -19,6 +20,7 @@ from aelev_media_engine.publication.automatic_worker import (
     enqueue_automatic_reconciliation,
     get_automatic_delivery_status,
 )
+from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
 from aelev_media_engine.publication.registry import PublicationConflict
 from aelev_media_engine.publication.schedule import ScheduleNotFound
@@ -165,7 +167,11 @@ async def cancel_bound_automatic_delivery(
 
 
 async def ensure_automatic_intent(
-    session: AsyncSession, schedule: PublicationSchedule, target: Target
+    session: AsyncSession,
+    schedule: PublicationSchedule,
+    target: Target,
+    *,
+    development: bool = False,
 ) -> AutomaticDeliveryIntent:
     """Зарегистрировать назначение по согласованию, удерживая блокировку черновика."""
     if target.mode != "automatic" or target.route_id is None or target.route_version is None:
@@ -180,6 +186,7 @@ async def ensure_automatic_intent(
             route_id=target.route_id,
             destination_url=target.url,
             scheduled_at=schedule.scheduled_at,
+            development_target=target.model_dump(mode="json") if development else None,
         )
         .on_conflict_do_nothing(constraint="uq_automatic_intent_target")
     )
@@ -204,6 +211,8 @@ async def ensure_automatic_intent(
         )
         if attempt is None:
             intent.route_id = target.route_id
+            if development:
+                intent.development_target = target.model_dump(mode="json")
     return intent
 
 
@@ -216,7 +225,7 @@ async def cancel_scheduled_automatic_destination(
     expected_approval_id: UUID | None = None,
 ) -> AutomaticDeliveryEntry:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
-    await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    draft = await _authorized_draft(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     schedule = await session.get(PublicationSchedule, draft_id, populate_existing=True)
     if schedule is None:
         raise ScheduleNotFound("Для поста ещё не задано время выпуска")
@@ -225,10 +234,6 @@ async def cancel_scheduled_automatic_destination(
     approval = await session.get(PublicationApproval, schedule.approval_id)
     if approval is None or approval.draft_id != draft_id:
         raise PublicationConflict("Согласование этого поста недоступно")
-    targets = [Target.model_validate(item) for item in approval.targets]
-    target = next((item for item in targets if item.destination_id == destination_id), None)
-    if target is None:
-        raise PublicationConflict("Этот аккаунт отсутствует в согласованном выпуске")
     intent = await session.scalar(
         select(AutomaticDeliveryIntent).where(
             AutomaticDeliveryIntent.approval_id == schedule.approval_id,
@@ -236,6 +241,24 @@ async def cancel_scheduled_automatic_destination(
         )
     )
     if intent is None:
-        intent = await ensure_automatic_intent(session, schedule, target)
+        if draft.kind is MaterialKind.DEVELOPMENT:
+            key = await session.scalar(
+                select(ControlRoute.adapter_key)
+                .where(ControlRoute.destination_id == destination_id)
+                .order_by(ControlRoute.version.desc())
+                .limit(1)
+            )
+            preview = await get_preview(
+                session, principal, draft_id, automatic_adapter_keys={key} if key else set()
+            )
+            targets = preview.targets
+        else:
+            targets = [Target.model_validate(item) for item in approval.targets]
+        target = next((item for item in targets if item.destination_id == destination_id), None)
+        if target is None:
+            raise PublicationConflict("Этот аккаунт отсутствует в согласованном выпуске")
+        intent = await ensure_automatic_intent(
+            session, schedule, target, development=draft.kind is MaterialKind.DEVELOPMENT
+        )
     await cancel_automatic_delivery(session, intent.id, actor_id=principal.actor_id)
     return await _entry(session, intent)

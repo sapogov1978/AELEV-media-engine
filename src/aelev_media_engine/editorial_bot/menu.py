@@ -33,6 +33,7 @@ SUBSECTIONS = {
     for name, (title, permission) in SETTINGS_TABS.items()
 }
 # Сохранённые кнопки и прежние команды продолжают открывать разделы.
+SUBSECTIONS["adapter_requests"] = SUBSECTIONS["platforms"]
 SUBSECTIONS["approvals"] = MenuSection("Согласование выпуска", Action.APPROVE_PUBLICATION)
 COMMANDS = SECTIONS | SUBSECTIONS
 SECTION_ACTIONS = {

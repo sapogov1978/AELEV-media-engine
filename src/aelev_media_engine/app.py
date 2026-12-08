@@ -118,6 +118,7 @@ def create_app(
         schedule = schedule_for(
             publication.handlers,
             automatic_adapter_keys=publication.automatic_adapter_keys,
+            automatic_adapters=publication.automatic_adapters,
             metrics_providers=publication.metrics_providers,
         )
         while not stop.is_set():
@@ -255,6 +256,7 @@ def create_app(
             inbound,
             job_handlers=publication.handlers,
             automatic_adapter_keys=publication.automatic_adapter_keys,
+            automatic_adapters=publication.automatic_adapters,
             metrics_providers=publication.metrics_providers,
             refresh_adapters=publication.refresh,
         )

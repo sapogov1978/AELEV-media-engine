@@ -6,6 +6,11 @@ from sqlalchemy import ColumnElement, DateTime, Interval, case, cast, func, lite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.publication.daily_slots import (
+    PUBLICATION_PLAN_LOCK,
+    WINDOW_END,
+    WINDOW_START,
+)
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
     ExternalPublicationPlan,
@@ -13,12 +18,13 @@ from aelev_media_engine.publication.models import (
     PublicationDeliveryControl,
 )
 from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
-from aelev_media_engine.publication.schemas import ExternalQuotaInput, ExternalQuotaView
+from aelev_media_engine.publication.schemas import (
+    DevelopmentQuotaInput,
+    DevelopmentQuotaView,
+    ExternalQuotaInput,
+    ExternalQuotaView,
+)
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
-
-_EXTERNAL_QUOTA_LOCK = 205_112_155_807
-EXTERNAL_WINDOW_START = time(8)
-EXTERNAL_WINDOW_END = time(20)
 
 
 class UnknownEditorialTimezone(ValueError):
@@ -59,6 +65,31 @@ def _editorial_boundary(zone: str, local_time: ColumnElement[datetime]) -> Colum
 
 def editorial_midnight(zone: str, day: date) -> ColumnElement[datetime]:
     return _editorial_boundary(zone, literal(datetime.combine(day, time.min), DateTime()))
+
+
+async def development_quota(
+    session: AsyncSession,
+    principal: Principal,
+    update: DevelopmentQuotaInput | None = None,
+) -> DevelopmentQuotaView:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    control = await _control(session, write=update is not None)
+    if update is not None:
+        if (
+            update.expected_limit is not None
+            and update.expected_limit != control.development_daily_limit
+        ):
+            raise PublicationConflict("Лимит изменился. Откройте настройки снова.")
+        if control.development_daily_limit != update.daily_limit:
+            control.development_daily_limit = update.daily_limit
+            record_audit(
+                session,
+                actor_id=principal.actor_id,
+                subject_id=control.id,
+                action="publication.development_quota_updated",
+                now=utc_now(),
+            )
+    return DevelopmentQuotaView(daily_limit=control.development_daily_limit)
 
 
 async def _quota(
@@ -130,11 +161,11 @@ async def reserve_external_release(
     *,
     published_at: datetime,
     expires_at: datetime,
+    now: datetime,
     ranked_external: bool = False,
 ) -> datetime:
     """Вызывать с удерживаемой блокировкой строки паузы и черновика."""
-    await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_QUOTA_LOCK)))
-    now = utc_now()
+    await session.execute(select(func.pg_advisory_xact_lock(PUBLICATION_PLAN_LOCK)))
     if as_utc(published_at) > now:
         raise PublicationDeferred("Время исходной публикации ещё не наступило")
     if as_utc(expires_at) <= now:
@@ -150,11 +181,7 @@ async def reserve_external_release(
             raise PublicationDeferred("Внешний пост ждёт назначенного времени")
         control = await _control(session)
         local_time = now.astimezone(ZoneInfo(control.editorial_timezone)).time()
-        if (
-            plan is not None
-            and not plan.urgent
-            and not EXTERNAL_WINDOW_START <= local_time < EXTERNAL_WINDOW_END
-        ):
+        if plan is not None and not plan.urgent and not WINDOW_START <= local_time < WINDOW_END:
             raise PublicationDeferred("Внешний пост ждёт дневного окна выпуска")
         quota = await _quota(session, control, now)
         reserved = 0

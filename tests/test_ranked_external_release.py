@@ -156,7 +156,9 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
 
         now += timedelta(hours=2, minutes=20)
         await tick()
-        result = (await client.get(f"{_CONTENT}/media-plan")).json()
+        result = (
+            await client.get(f"{_CONTENT}/media-plan", params={"platform_id": platform["id"]})
+        ).json()
         [today, *_] = result["days"]
         assert today["date"] == "2026-12-08"
         assert [(entry["draft_id"], entry["scheduled_at"]) for entry in today["entries"]] == [
@@ -214,7 +216,7 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
         assert (await client.get("/api/v1/distribution/external-quota")).json()["used"] == 1
         now += timedelta(seconds=31)
         await tick()
-        now = datetime(2026, 12, 8, 9, tzinfo=UTC)
+        now = datetime(2026, 12, 8, 10, tzinfo=UTC)
         await tick(retrying=3)
         assert len(publisher.sent) == 6
         assert all(
@@ -228,7 +230,9 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
 
         now = datetime(2026, 12, 8, 23, 20, tzinfo=UTC)
         await tick()
-        next_day = (await client.get(f"{_CONTENT}/media-plan")).json()["days"][0]
+        next_day = (
+            await client.get(f"{_CONTENT}/media-plan", params={"platform_id": platform["id"]})
+        ).json()["days"][0]
         assert next_day["date"] == "2026-12-09"
         assert [entry["draft_id"] for entry in next_day["entries"]] == [ids[6], ids[4]]
         assert len(translator.requests) == 7
@@ -245,6 +249,8 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
         assert restored.status_code == 204, restored.text
         now += timedelta(days=1)
         await tick()
-        next_day = (await client.get(f"{_CONTENT}/media-plan")).json()["days"][0]
+        next_day = (
+            await client.get(f"{_CONTENT}/media-plan", params={"platform_id": platform["id"]})
+        ).json()["days"][0]
         assert [entry["draft_id"] for entry in next_day["entries"]] == [ids[6]]
         assert len(translator.requests) == 7

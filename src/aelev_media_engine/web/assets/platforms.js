@@ -345,18 +345,30 @@ async function openControlRoute(host, routeId) {
 }
 
 export async function mountPlatforms() {
-  const add = document.querySelector("#add-platform");
-  const [catalog, profile] = await Promise.all([api("/channels/adapters"), api("/content/languages")]);
-  add.append(platformForm(null, catalog, refresh, profile.languages));
-  await refresh();
+  await Promise.all([showPlatforms(), refreshRequests()]);
+}
 
-  async function refresh() {
+async function showPlatforms() {
+  const add = document.querySelector("#add-platform");
+  const [catalog, profile] = await Promise.all([
+    api("/channels/adapters").then((adapters) => {
+      showAdapters(adapters);
+      return adapters;
+    }).catch((error) => {
+      document.querySelector("#adapter-catalog").textContent = error.message;
+      throw error;
+    }),
+    api("/content/languages"),
+  ]);
+  const refresh = () => Promise.all([listPlatforms(), refreshRequests()]);
+  add.append(platformForm(null, catalog, refresh, profile.languages));
+  await listPlatforms();
+
+  async function listPlatforms() {
     const platforms = await api("/channels");
     records().replaceChildren(...platforms.map((platform) => {
-      const card = element("details", undefined, { className: "card" });
-      if (document.body.dataset.telegramForm) {
-        card.open = new URLSearchParams(location.search).get("platform") === platform.id;
-      }
+      const card = element("details", undefined, { id: `platform-${platform.id}`, className: "card" });
+      card.open = location.hash === `#${card.id}` || new URLSearchParams(location.search).get("platform") === platform.id;
       const summary = element("summary");
       const adapter = catalog.find((item) => item.key === platform.adapter);
       summary.append(
@@ -391,7 +403,17 @@ async function showRequests() {
       address.append(externalLink(destination.url));
       destinations.append(element("dt", languageName(destination.language)), address);
     }
-    card.append(element("h3", request.name));
+    const heading = element("h3");
+    const link = element("a", request.name, { href: `#platform-${request.platform_id}` });
+    link.addEventListener("click", () => {
+      const platform = document.getElementById(`platform-${request.platform_id}`);
+      if (platform) {
+        platform.open = true;
+        platform.querySelector("summary").focus();
+      }
+    });
+    heading.append(link);
+    card.append(heading);
     if (request.destinations.length) card.append(destinations);
     else card.append(element("p", "Назначения выключены."));
     return card;
@@ -401,9 +423,8 @@ async function showRequests() {
   }
 }
 
-async function showAdapters() {
+function showAdapters(catalog) {
   const area = document.querySelector("#adapter-catalog");
-  const catalog = await api("/channels/adapters");
   if (!catalog.length) {
     area.replaceChildren(element("p", "Готовых адаптеров пока нет."));
     return;
@@ -415,9 +436,8 @@ async function showAdapters() {
   }));
 }
 
-export async function mountAdapterCatalog() {
-  await Promise.all([
-    showRequests().catch((error) => { document.querySelector("#adapter-requests").textContent = error.message; }),
-    showAdapters().catch((error) => { document.querySelector("#adapter-catalog").textContent = error.message; }),
-  ]);
+function refreshRequests() {
+  return showRequests().catch((error) => {
+    document.querySelector("#adapter-requests").textContent = error.message;
+  });
 }

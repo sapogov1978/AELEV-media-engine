@@ -76,12 +76,45 @@ async def operator(
         yield EditorChat(client), publisher
 
 
+async def test_plan_opens_with_installed_platforms_and_switches_in_chat(
+    operator: tuple[EditorChat, _Publisher],
+) -> None:
+    chat, _ = operator
+    client = chat.client
+    plan = "/api/v1/content/media-plan"
+    assert "Пока нет" in (await chat.type("/distribution"))["text"]
+    available = await _register(client, dict(_platform("Первый канал", "one"), adapter="telegram"))
+    other = await _register(client, dict(_platform("Второй канал", "two"), adapter="telegram"))
+    waiting = await _register(client, _platform("Ожидает адаптер", "pending"))
+    disabled = await _register(
+        client, dict(_platform("Выключен", "disabled"), adapter="telegram", enabled=False)
+    )
+    assert {item["id"] for item in (await client.get(f"{plan}/platforms")).json()} == {
+        available["id"],
+        other["id"],
+    }
+    for platform in (waiting, disabled):
+        assert (await client.get(plan, params={"platform_id": platform["id"]})).status_code == 404
+    picker = await chat.type("/plan")
+    assert "выберите площадку" in picker["text"]
+    buttons = _bot_buttons(picker)
+    assert available["name"] in buttons and other["name"] in buttons
+    assert waiting["name"] not in buttons and disabled["name"] not in buttons
+    first = await chat.press(picker, available["name"])
+    assert f"Медиаплан · {available['name']}" in first["text"]
+    picker = await chat.press(first, "Сменить площадку")
+    second = await chat.press(picker, other["name"])
+    assert f"Медиаплан · {other['name']}" in second["text"]
+    assert available["name"] not in second["text"]
+
+
 async def test_distribution_settings_are_shared_with_web(
     operator: tuple[EditorChat, _Publisher],
 ) -> None:
     chat, _ = operator
     api = "/api/v1/distribution"
     menu = await chat.type("/distribution")
+    menu = await chat.press(menu, "Общие настройки выпуска")
     assert "Медиаплан" in _bot_buttons(menu)
     assert not any("url" in button for button in _bot_buttons(menu).values())
     paused = await chat.press(menu, "Приостановить выпуск")
@@ -91,7 +124,12 @@ async def test_distribution_settings_are_shared_with_web(
     active = await chat.press(paused, "Возобновить выпуск")
     assert (await chat.client.get(f"{api}/pause")).json() == {"paused": False}
 
-    await chat.press(active, "Изменить суточный лимит")
+    await chat.press(active, "Лимит новостей разработки")
+    assert "Введите целое число" in (await chat.type("-1"))["text"]
+    active = await chat.type("4")
+    assert "Лимит новостей разработки сохранён" in active["text"]
+    assert (await chat.client.get(f"{api}/development-quota")).json() == {"daily_limit": 4}
+    await chat.press(active, "Лимит внешних постов")
     assert "Введите целое число" in (await chat.type("-1"))["text"]
     limit = await chat.type("5")
     assert "Суточный лимит сохранён" in limit["text"]
@@ -103,7 +141,7 @@ async def test_distribution_settings_are_shared_with_web(
     assert limits["timezone"] == "Europe/Belgrade"
     assert limits["daily_limit"] == 5
 
-    await chat.press(changed, "Изменить суточный лимит")
+    await chat.press(changed, "Лимит внешних постов")
     response = await chat.client.put(
         f"{api}/external-quota",
         json={"daily_limit": 6, "timezone": "UTC"},

@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
@@ -14,20 +14,26 @@ from aelev_media_engine.publication.automatic_content import automatic_delivery_
 from aelev_media_engine.publication.automatic_models import AutomaticDeliveryIntent
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdmission
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.daily_slots import PUBLICATION_PLAN_LOCK
 from aelev_media_engine.publication.delivery import require_delivery_active
 from aelev_media_engine.publication.development_queue import (
     lock_development_queue,
     reserve_development_release,
 )
-from aelev_media_engine.publication.external_quota import reserve_external_release
+from aelev_media_engine.publication.external_quota import (
+    reserve_external_release,
+)
 from aelev_media_engine.publication.models import (
+    DevelopmentPlatformRelease,
     ExternalPublicationPlan,
     ManualDeliveryAttempt,
     PublicationApproval,
+    PublicationDaySlot,
     PublicationSchedule,
     PublicationSelection,
 )
 from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
+from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -107,13 +113,17 @@ async def admit_automatic_delivery(
     if due is not None and due > now:
         raise DeferJob(due)
 
-    target = next(
-        (
-            target
-            for target in preview.approval.targets
-            if target.destination_id == intent.destination_id
-        ),
-        None,
+    target = (
+        Target.model_validate(intent.development_target)
+        if origin.kind is MaterialKind.DEVELOPMENT and intent.development_target is not None
+        else next(
+            (
+                item
+                for item in preview.approval.targets
+                if item.destination_id == intent.destination_id
+            ),
+            None,
+        )
     )
     current_target = next(
         (target for target in preview.targets if target.destination_id == intent.destination_id),
@@ -122,12 +132,17 @@ async def admit_automatic_delivery(
     selection = await session.get(PublicationSelection, intent.draft_id)
     explicit_route = (
         selection.automatic_routes.get(str(intent.destination_id))
-        if selection is not None
+        if selection is not None and origin.kind is not MaterialKind.DEVELOPMENT
         else None
     )
     if (
         target is None
         or current_target is None
+        or current_target.platform_id != target.platform_id
+        or current_target.destination_id != target.destination_id
+        or current_target.language != target.language
+        or current_target.url != target.url
+        or current_target.revision_id != target.revision_id
         or target.mode != "automatic"
         or (explicit_route is not None and explicit_route != str(intent.route_id))
         or target.url != intent.destination_url
@@ -170,9 +185,44 @@ async def admit_automatic_delivery(
         raise PublicationConflict("Согласованный текст для этого аккаунта недоступен")
     draft = await session.get_one(Draft, intent.draft_id)
 
+    if draft.kind is MaterialKind.EXTERNAL:
+        await session.execute(select(func.pg_advisory_xact_lock(PUBLICATION_PLAN_LOCK)))
+    plan = (
+        await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
+        if draft.kind is MaterialKind.EXTERNAL
+        else None
+    )
+    slot = None
+    if draft.kind is not MaterialKind.OWN and not (plan and plan.urgent):
+        slot = await session.scalar(
+            select(PublicationDaySlot)
+            .where(
+                PublicationDaySlot.platform_id == target.platform_id,
+                PublicationDaySlot.draft_id == draft.id,
+                PublicationDaySlot.started_at.is_not(None)
+                | ((PublicationDaySlot.slot_at <= now) & (PublicationDaySlot.slot_until > now)),
+            )
+            .order_by(PublicationDaySlot.day.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        if slot is None:
+            if draft.kind is MaterialKind.EXTERNAL:
+                expiry = external_expires_at(
+                    draft.kind,
+                    draft.published_at,
+                    requeued_at=plan.requeued_at if plan is not None else schedule.requeued_at,
+                )
+                if expiry and expiry <= now:
+                    raise PublicationConflict("Срок актуальности внешнего материала истёк")
+            if (
+                draft.kind is not MaterialKind.DEVELOPMENT
+                or await session.get(DevelopmentPlatformRelease, (target.platform_id, draft.id))
+                is None
+            ):
+                raise DeferJob(now + _ADMISSION_DELAY)
     try:
         if origin.kind is MaterialKind.EXTERNAL:
-            plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
             expires_at = external_expires_at(
                 draft.kind,
                 draft.published_at,
@@ -184,14 +234,19 @@ async def admit_automatic_delivery(
                 session,
                 draft.id,
                 published_at=draft.published_at,
+                now=now,
                 expires_at=expires_at,
                 ranked_external=ranked_external,
             )
         elif origin.kind is MaterialKind.DEVELOPMENT:
-            await reserve_development_release(session, principal, draft, development_sources)
+            await reserve_development_release(
+                session, principal, draft, development_sources, target.platform_id, now=now
+            )
     except PublicationDeferred:
         raise DeferJob(now + _ADMISSION_DELAY) from None
 
+    if slot is not None and slot.started_at is None:
+        slot.started_at = now
     return AutomaticDeliveryAdmission(
         adapter_key=route.adapter_key,
         request=automatic_delivery_request(

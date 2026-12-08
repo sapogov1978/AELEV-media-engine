@@ -75,6 +75,7 @@ async def _worker(args: argparse.Namespace, sessions: async_sessionmaker[AsyncSe
         schedule_due = schedule_for(
             publication.handlers,
             automatic_adapter_keys=publication.automatic_adapter_keys,
+            automatic_adapters=publication.automatic_adapters,
             metrics_providers=publication.metrics_providers,
         )
         while True:

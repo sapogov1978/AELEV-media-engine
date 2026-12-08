@@ -1,10 +1,12 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import run_cli
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from test_development_release import _dispatch_due_publications
 from test_editorial_api import _editorial_token
 from test_publication_targets import (
@@ -25,10 +27,17 @@ from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial import queues, review, service
-from aelev_media_engine.publication import approval, automatic_worker, external_quota, schedule
+from aelev_media_engine.publication import (
+    approval,
+    automatic_worker,
+    external_quota,
+    media_plan,
+    schedule,
+)
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import ControlObservation
+from aelev_media_engine.publication.models import PublicationDaySlot
 
 pytestmark = pytest.mark.postgres
 _QUOTA = "/api/v1/distribution/external-quota"
@@ -72,12 +81,29 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     client = publication_client
     publisher = _QuotaPublisher()
     midnight = datetime.fromisoformat(reset_at)
-    now = midnight - timedelta(minutes=5)
+    zone = ZoneInfo(timezone)
+    day = (midnight - timedelta(minutes=5)).astimezone(zone).date()
+
+    def hour(value: int, *, tomorrow: bool = False) -> datetime:
+        return datetime.combine(day + timedelta(days=int(tomorrow)), time(value), zone).astimezone(
+            UTC
+        )
+
+    now = hour(7)
 
     def current_time() -> datetime:
         return now
 
-    for module in (service, review, queues, approval, automatic_worker, external_quota, schedule):
+    for module in (
+        service,
+        review,
+        queues,
+        approval,
+        automatic_worker,
+        external_quota,
+        schedule,
+        media_plan,
+    ):
         monkeypatch.setattr(module, "utc_now", current_time)
     assert (await client.get(_QUOTA)).status_code == 401
     queue_url = "/api/v1/content/external"
@@ -159,8 +185,8 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         response = await reader.get(path)
         assert response.status_code == 200, response.text
         statuses = response.json()
-        assert isinstance(statuses, list) and len(statuses) == 3
-        return {item["attempt_state"] for item in statuses}
+        assert isinstance(statuses, list) and len(statuses) in {0, 3}
+        return {item["attempt_state"] for item in statuses} or {None}
 
     await prepare("undated", None)
     origin = now - timedelta(days=1)
@@ -170,16 +196,22 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         await enqueue_due_automatic_deliveries(
             session, now, 9, adapter_keys=frozenset({PUBLICATION_FIXTURE_KEY})
         )
-    await asyncio.gather(tick(), tick())
+    for instant in (hour(11), hour(17)):
+        now = instant
+        await asyncio.gather(tick(), tick())
     states = [await attempt_states(path) for path in candidates]
-    assert states.count({"accepted"}) == 2 and states.count({None}) == 1
+    assert (
+        states.count({"accepted"}) == 1
+        and states.count({"published"}) == 1
+        and states.count({None}) == 1
+    )
     rejected = candidates[states.index({None})]
     assert (await client.get(_QUOTA)).json()["used"] == 2
     assert len(publisher.sent) == 6
     assert len({request.source_url for request in publisher.sent}) == 2
     assert {request.language.value for request in publisher.sent} == {"en", "ru", "sr-Latn"}
     assert {request.source_attribution for request in publisher.sent} == {"link"}
-    absence = publisher.sent[0].attempt_id
+    absence = publisher.sent[-1].attempt_id
     publisher.absent_attempt = absence
     await tick()
     assert len(publisher.sent) == 6
@@ -210,10 +242,33 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 4}
     )
     assert increased.status_code == 200 and increased.json()["used"] == 2
-    now += timedelta(minutes=1)
+    # Планировщик распределяет две добавленные публикации по остатку дневного окна.
     await tick()
-    assert await attempt_states(rejected) == {"accepted"}
-    assert await attempt_states(fourth) == {"accepted"}
+    async with database_sessions() as session:
+        remaining = list(
+            await session.scalars(
+                select(PublicationDaySlot.slot_at)
+                .where(
+                    PublicationDaySlot.started_at.is_(None),
+                    PublicationDaySlot.day == day,
+                )
+                .order_by(PublicationDaySlot.slot_at)
+            )
+        )
+    view = (
+        await client.get("/api/v1/content/media-plan", params={"platform_id": platform["id"]})
+    ).json()
+    assert len(remaining) == 2 and now < remaining[0] < remaining[1] < hour(20), (
+        now,
+        remaining,
+        view["days"][0],
+        view["unscheduled"],
+    )
+    for instant in remaining:
+        now = instant
+        await tick()
+    assert await attempt_states(rejected) in ({"accepted"}, {"published"})
+    assert await attempt_states(fourth) in ({"accepted"}, {"published"})
     assert (await client.get(_QUOTA)).json()["used"] == 4
     reduced = await client.put(
         _QUOTA, headers=csrf(client), json={**initial_quota, "daily_limit": 1}
@@ -231,7 +286,7 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
     carry_over = next(
         request.attempt_id
         for request in publisher.sent
-        if request.source_url == "https://original.test/fourth"
+        if request.source_url == publisher.sent[-1].source_url
     )
     publisher.absent_attempt = carry_over
     now = expiring_at
@@ -240,7 +295,7 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         request.source_url == "https://original.test/expiring" for request in publisher.sent
     )
     expiry = (await client.get(expiring)).json()
-    assert {item["job_state"] for item in expiry} == {"dead_letter"}
+    assert expiry == []
     queue = (await client.get(queue_url)).json()
     assert queue["quota"] == (await client.get(_QUOTA)).json()
     assert queue["candidates"] == []
@@ -273,11 +328,14 @@ async def test_external_quota_is_atomic_per_material_and_keeps_the_original_dead
         }
         await tick()
         assert sum(request.attempt_id == carry_over for request in publisher.sent) == 2
+        assert (await restarted.get(_QUOTA)).json()["used"] == 0
+        now = hour(14, tomorrow=True)
+        await tick()
         states = [await attempt_states(path, restarted) for path in pending]
         assert states.count({"accepted"}) == 1 and states.count({None}) == 1
         assert [await attempt_states(path, restarted) for path in own_after_restart] == [
-            {"accepted"},
-            {"accepted"},
+            {"published"},
+            {"published"},
         ]
         assert not any(
             request.source_url == "https://original.test/expiring" for request in publisher.sent

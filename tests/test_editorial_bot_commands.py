@@ -350,7 +350,6 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
         "external_sources",
         "tags",
         "posts",
-        "platforms",
         "distribution",
         "reports",
         "settings",
@@ -361,8 +360,10 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
         "Параметры системы",
         "Пользователи",
         "Языки редакции",
-        "Адаптеры к площадкам",
+        "Площадки и адаптеры",
     } <= _bot_buttons(settings).keys()
+    platforms = await chat.press(settings, "Площадки и адаптеры", user=_TELEGRAM_USER)
+    assert {"Добавить площадку", "Заявки на адаптеры"} <= _bot_buttons(platforms).keys()
     assert "Пользователи" not in _bot_buttons(await chat.type("/settings"))
 
     assert "Недостаточно полномочий" in (await chat.type("/users"))["text"]
@@ -376,7 +377,7 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
         "Написать свой пост",
     } <= _bot_buttons(posts).keys()
     assert "Согласование выпуска" in (await chat.type("/approvals"))["text"]
-    assert "Медиаплан" in _bot_buttons(await chat.type("/distribution"))
+    assert "Общие настройки выпуска" in _bot_buttons(await chat.type("/distribution"))
 
 
 async def test_operator_adds_a_language_and_sets_primary_in_bot(

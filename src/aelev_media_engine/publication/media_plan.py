@@ -8,7 +8,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -21,6 +21,15 @@ from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.daily_slots import (
+    PUBLICATION_PLAN_LOCK,
+    SLOT_GRACE,
+    day_window,
+    interleave,
+    saved_slots,
+    spread,
+)
 from aelev_media_engine.publication.development_queue import (
     PendingDevelopmentNews,
     pending_development_news,
@@ -29,21 +38,28 @@ from aelev_media_engine.publication.external_quota import editorial_midnight
 from aelev_media_engine.publication.freshness import publication_deadline
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
+    Destination,
+    DevelopmentPlatformRelease,
     DevelopmentRelease,
     ExternalPublicationPlan,
     ExternalRelease,
     ManualDeliveryAttempt,
+    Platform,
     PublicationApproval,
+    PublicationDaySlot,
     PublicationDeliveryControl,
     PublicationSchedule,
+    PublicationSelection,
 )
+from aelev_media_engine.publication.registry import PlatformNotFound, publication_adapter_keys
 from aelev_media_engine.publication.schemas import (
     ApprovalBlock,
     ExternalPlanView,
     PublicationPreview,
     Target,
 )
-from aelev_media_engine.security.access import Action, Principal, authorize
+from aelev_media_engine.security.access import Action, Principal, authorize, principal_for_actor
+from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.service import active_development_sources, development_history_ready
 
@@ -116,7 +132,58 @@ class PlanDay(BaseModel):
     entries: list[PlanEntry] = Field(default_factory=list)
 
 
+class PlanPlatform(BaseModel):
+    id: UUID
+    name: str
+
+
+async def plan_platforms(
+    session: AsyncSession,
+    principal: Principal,
+    automatic_adapter_keys: Set[str],
+) -> list[PlanPlatform]:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    installed = publication_adapter_keys() | set(automatic_adapter_keys)
+    # Старые подключения могут хранить ключ адаптера только в маршруте аккаунта.
+    latest_adapter = (
+        select(
+            case(
+                (
+                    (ControlRoute.platform_version == Platform.version)
+                    & (ControlRoute.destination_url == Destination.url)
+                    & (ControlRoute.language == Destination.language),
+                    ControlRoute.adapter_key,
+                )
+            )
+        )
+        .where(ControlRoute.destination_id == Destination.id)
+        .order_by(ControlRoute.version.desc())
+        .limit(1)
+        .correlate(Destination, Platform)
+        .scalar_subquery()
+    )
+    legacy_route = (
+        select(Destination.id)
+        .where(
+            Destination.platform_id == Platform.id,
+            Destination.enabled,
+            latest_adapter.in_(installed),
+        )
+        .exists()
+    )
+    rows = await session.execute(
+        select(Platform.id, Platform.name)
+        .where(
+            Platform.enabled,
+            or_(Platform.adapter_key.in_(installed), Platform.adapter_key.is_(None) & legacy_route),
+        )
+        .order_by(Platform.name, Platform.id)
+    )
+    return [PlanPlatform(id=row.id, name=row.name) for row in rows]
+
+
 class MediaPlan(BaseModel):
+    platform: PlanPlatform
     timezone: str
     as_of: datetime
     paused: bool
@@ -131,6 +198,7 @@ class _Delivery:
     started_at: datetime | None = None
     publication_url: str | None = None
     provider_post_id: str | None = None
+    target: Target | None = None
 
 
 type _Deliveries = dict[tuple[UUID, UUID, str], _Delivery]
@@ -145,17 +213,16 @@ class _Calendar:
         index = bisect_right(self.boundaries, instant) - 1
         return self.dates[index] if 0 <= index < len(self.dates) else None
 
-    def intervals(self) -> Iterator[tuple[date, datetime, datetime]]:
-        return zip(self.dates, self.boundaries[:-1], self.boundaries[1:], strict=True)
-
 
 def _instant(value: datetime | None) -> datetime | None:
     return None if value is None else as_utc(value)
 
 
-async def _read_calendar(session: AsyncSession, zone: ZoneInfo, first: date) -> _Calendar:
+async def _read_calendar(
+    session: AsyncSession, zone: ZoneInfo, first: date, length: int
+) -> _Calendar:
     try:
-        dates = tuple(first + timedelta(days=offset) for offset in range(_DAYS + 1))
+        dates = tuple(first + timedelta(days=offset) for offset in range(length + 1))
         for day in (dates[0], dates[-1]):
             datetime.combine(day, time.min, zone).replace(fold=1).astimezone(UTC)
     except OverflowError:
@@ -205,6 +272,9 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
             attempt_id,
             _instant(reserved_at),
             provider_post_id=provider_post_id,
+            target=Target.model_validate(intent.development_target)
+            if intent.development_target
+            else None,
         )
     return results
 
@@ -295,26 +365,94 @@ def _ready_destinations(
     }
 
 
+def _development_entries(
+    draft: Draft,
+    approval: PublicationApproval,
+    deliveries: _Deliveries,
+    approvals: dict[UUID, PublicationApproval],
+    titles: dict[UUID, str | None],
+    preview: PublicationPreview,
+    start: datetime,
+    paused: bool,
+    platform: PlanPlatform,
+) -> Iterator[tuple[PlanEntry, datetime | None]]:
+    active = {
+        target.destination_id: target
+        for target in preview.targets
+        if target.platform_id == platform.id
+    }
+    destinations: list[PlanDestination] = []
+    occupied = set()
+    for (approval_id, dest_id, url), result in deliveries.items():
+        if result.started_at is None and approval_id != approval.id:
+            continue
+        historical = result.target or next(
+            (
+                Target.model_validate(item)
+                for item in approvals[approval_id].targets
+                if item["destination_id"] == str(dest_id) and item["url"] == url
+            ),
+            None,
+        )
+        if historical is not None and historical.platform_id == platform.id:
+            destinations.append(
+                _destination(
+                    historical.model_copy(update={"platform_name": platform.name}),
+                    result,
+                    titles,
+                )
+            )
+            occupied.add((dest_id, url))
+    ready_ids = {
+        target.destination_id for target in active.values() if target.route_version is not None
+    }
+    for target in active.values():
+        if (target.destination_id, target.url) not in occupied:
+            destinations.append(_destination(target, _Delivery("pending"), titles))
+    started = min((t.started_at for t in destinations if t.started_at), default=None)
+    if started and started < start and all(t.state == "published" for t in destinations):
+        return
+    development_blocker: PlanBlock | None = None
+    if not started:
+        if not preview.approval or not preview.approval.current:
+            development_blocker = "approval_stale"
+        elif not any(t.destination_id in ready_ids for t in destinations):
+            development_blocker = "automatic_route_unavailable"
+        elif paused:
+            development_blocker = "paused"
+    entry = PlanEntry(
+        draft_id=draft.id,
+        kind=draft.kind,
+        approval_id=approval.id,
+        source_revision_id=draft.source_revision_id,
+        source_published_at=_instant(draft.published_at),
+        started_at=started,
+        blocker=development_blocker,
+        destinations=destinations,
+    )
+    yield entry, started
+
+
 async def _entries(
     session: AsyncSession,
     principal: Principal,
     *,
+    platform: PlanPlatform,
+    destination_ids: set[UUID],
     start: datetime,
     end: datetime,
     paused: bool,
     automatic_adapter_keys: Set[str],
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
-) -> list[tuple[PlanEntry, datetime | None]]:
+) -> tuple[list[tuple[PlanEntry, datetime | None]], list[PlanEntry]]:
     rows = (
         await session.execute(
             select(
                 Draft,
                 PublicationSchedule,
-                DevelopmentRelease.started_at,
                 ExternalRelease.started_at,
             )
             .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
-            .outerjoin(DevelopmentRelease, DevelopmentRelease.draft_id == Draft.id)
             .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
             .where(
                 or_(
@@ -342,11 +480,11 @@ async def _entries(
             .order_by(Draft.created_at, Draft.id)
         )
     ).all()
-    draft_ids = {draft.id for draft, _, _, _ in rows}
+    draft_ids = {draft.id for draft, _, _ in rows}
     if not draft_ids:
-        return []
+        return [], []
     results = await _delivery_results(session, draft_ids)
-    approval_ids = {schedule.approval_id for _, schedule, _, _ in rows}
+    approval_ids = {schedule.approval_id for _, schedule, _ in rows}
     approval_ids.update(key[0] for deliveries in results.values() for key in deliveries)
     approvals = {
         approval.id: approval
@@ -365,13 +503,32 @@ async def _entries(
     )
     titles = {revision_id: title for revision_id, title in revisions}
     entries: list[tuple[PlanEntry, datetime | None]] = []
-    for draft, schedule, development_start, external_start in rows:
+    waiting_for_routes: list[PlanEntry] = []
+    for draft, schedule, external_start in rows:
         deliveries = results[draft.id]
         approval = approvals[schedule.approval_id]
+        if draft.kind is MaterialKind.DEVELOPMENT:
+            preview = await get_preview(
+                session,
+                principal,
+                draft.id,
+                lock_source_policy=False,
+                lock_draft=False,
+                automatic_adapter_keys=automatic_adapter_keys,
+                automatic_adapters=automatic_adapters,
+            )
+            entries.extend(
+                _development_entries(
+                    draft, approval, deliveries, approvals, titles, preview, start, paused, platform
+                )
+            )
+            continue
         targets = _destinations(approval, deliveries, approvals, titles)
+        if draft.kind is MaterialKind.OWN:
+            targets = [target for target in targets if target.destination_id in destination_ids]
         if not targets and approval.targets:
             continue
-        started_at = _instant(development_start or external_start)
+        started_at = _instant(external_start)
         if started_at is None:
             started_at = min(
                 (target.started_at for target in targets if target.started_at is not None),
@@ -392,18 +549,30 @@ async def _entries(
         ):
             continue
         blocker: PlanBlock | None = None if approval.targets else "choose_destinations"
+        waiting_for_platform_route = False
         if pending:
             preview = await get_preview(
                 session,
                 principal,
                 draft.id,
                 lock_source_policy=False,
+                lock_draft=False,
                 automatic_adapter_keys=automatic_adapter_keys,
                 automatic_adapters=automatic_adapters,
             )
             blocker = preview.blocker
             ready = _ready_destinations(approval, preview)
+            if draft.kind is MaterialKind.OWN:
+                ready = {key for key in ready if key[0] in destination_ids}
             if blocker in (None, "automatic_route_unavailable"):
+                waiting_for_platform_route = (
+                    bool(ready)
+                    and not any(key[0] in destination_ids for key in ready)
+                    and any(
+                        t.state == "pending" and t.destination_id in destination_ids
+                        for t in targets
+                    )
+                )
                 targets = [
                     target
                     for target in targets
@@ -422,8 +591,10 @@ async def _entries(
         scheduled_start = min(
             (
                 delivery.started_at
-                for (approval_id, _, _), delivery in deliveries.items()
-                if approval_id == schedule.approval_id and delivery.started_at is not None
+                for (approval_id, dest_id, _), delivery in deliveries.items()
+                if approval_id == schedule.approval_id
+                and delivery.started_at is not None
+                and (draft.kind is not MaterialKind.OWN or dest_id in destination_ids)
             ),
             default=None,
         )
@@ -441,6 +612,16 @@ async def _entries(
             blocker=blocker,
             destinations=targets,
         )
+        if waiting_for_platform_route:
+            waiting_for_routes.append(
+                entry.model_copy(
+                    update={
+                        "started_at": None,
+                        "destinations": [],
+                        "blocker": "automatic_route_unavailable",
+                    }
+                )
+            )
         if started_at is not None and (
             blocker == "choose_destinations"
             or (pending and blocker == "automatic_route_unavailable")
@@ -452,7 +633,64 @@ async def _entries(
                 continue
             entry.blocker = None
         entries.append((entry, scheduled_start))
-    return entries
+    return entries, waiting_for_routes
+
+
+def _space_day(
+    day: date,
+    entries: list[PlanEntry],
+    saved: dict[tuple[date, UUID], PublicationDaySlot],
+    zone: ZoneInfo,
+    now: datetime,
+) -> None:
+    start, end = day_window(day, zone)
+    if now >= end:
+        return
+    flexible: dict[UUID, PlanEntry] = {}
+    anchors: set[datetime] = set()
+    for item in entries:
+        if (
+            item.kind is MaterialKind.OWN
+            or item.started_at
+            or (item.external_plan and item.external_plan.urgent)
+        ):
+            if fixed := item.started_at or item.scheduled_at:
+                anchors.add(fixed)
+        elif item.timing in {"scheduled", "forecast"}:
+            flexible[item.draft_id] = item
+    reservations = {
+        key: slot
+        for (reserved_day, key), slot in saved.items()
+        if reserved_day == day and slot.started_at is None
+    }
+    if flexible.keys() == reservations.keys() and all(
+        slot.slot_at not in anchors
+        and (slot.slot_until > now or flexible[key].kind is not MaterialKind.DEVELOPMENT)
+        for key, slot in reservations.items()
+    ):
+        for key, slot in reservations.items():
+            flexible[key].scheduled_at = slot.slot_at
+        return
+    internal = [key for key, item in flexible.items() if item.kind is MaterialKind.DEVELOPMENT]
+    external = [key for key, item in flexible.items() if item.kind is MaterialKind.EXTERNAL]
+    external.sort(
+        key=lambda key: (
+            -(plan.score or 0) if (plan := flexible[key].external_plan) else 0,
+            flexible[key].expires_at or datetime.max.replace(tzinfo=UTC),
+            key,
+        )
+    )
+    ordered = interleave(internal, external)
+    times = spread(start, end, len(ordered), anchors)
+    if times and start < now < end and times[0] + SLOT_GRACE <= now:
+        times = spread(now, end, len(ordered), anchors)
+    # Материал должен оставаться актуальным при отправке. Сохраняем порядок обеих очередей.
+    for index in reversed(range(len(ordered))):
+        expiry = flexible[ordered[index]].expires_at
+        if expiry and times[index] >= expiry > max(now, start):
+            times[: index + 1] = spread(max(now, start), expiry, index + 1, anchors)
+    for draft_id, instant in zip(ordered, times, strict=True):
+        flexible[draft_id].scheduled_at = instant
 
 
 def _estimate(
@@ -464,15 +702,16 @@ def _estimate(
     available_at: datetime,
 ) -> bool:
     available_date = available_at.astimezone(zone).date()
-    for local_date, start, end in calendar.intervals():
-        earliest = max(available_at, start)
+    for local_date in calendar.dates:
+        first_slot, end = day_window(local_date, zone)
+        earliest = max(available_at, first_slot)
         if local_date < available_date or earliest >= end:
             continue
         if entry.expires_at is not None and earliest >= entry.expires_at:
             entry.blocker = "expires_before_slot"
             return False
         day = days[local_date]
-        quota = day.development if entry.kind == MaterialKind.DEVELOPMENT else day.external
+        quota = day.external
         if quota.used + quota.forecast < quota.limit:
             quota.forecast += 1
             entry.timing = "forecast"
@@ -534,7 +773,9 @@ def _place_started(
         started_at = (
             entry.started_at
             if date_key == first_day
-            else min(target.started_at for target in targets if target.started_at is not None)
+            else min(
+                (t.started_at for t in targets if t.started_at is not None), default=pending_start
+            )
         )
         days[date_key].entries.append(
             entry.model_copy(
@@ -552,53 +793,96 @@ def _place_started(
         )
 
 
-async def _counts(
-    session: AsyncSession, calendar: _Calendar
-) -> tuple[Counter[date], Counter[date]]:
+async def _external_counts(session: AsyncSession, calendar: _Calendar) -> Counter[date]:
     start, end = calendar.boundaries[0], calendar.boundaries[-1]
-    development = await session.scalars(
-        select(DevelopmentRelease.started_at).where(
-            DevelopmentRelease.started_at >= start, DevelopmentRelease.started_at < end
-        )
-    )
     external = await session.scalars(
         select(ExternalRelease.started_at).where(
             ExternalRelease.started_at >= start, ExternalRelease.started_at < end
         )
     )
-    return (
-        Counter(day for instant in development if (day := calendar.day_of(instant)) is not None),
-        Counter(day for instant in external if (day := calendar.day_of(instant)) is not None),
+    return Counter(day for instant in external if (day := calendar.day_of(instant)) is not None)
+
+
+async def _platform_external_starts(
+    session: AsyncSession, platform_id: UUID, calendar: _Calendar
+) -> Counter[date]:
+    attempts = (
+        select(
+            AutomaticDeliveryAttempt.draft_id,
+            AutomaticDeliveryAttempt.destination_id,
+            AutomaticDeliveryAttempt.reserved_at.label("started_at"),
+        )
+        .union_all(
+            select(
+                ManualDeliveryAttempt.draft_id,
+                ManualDeliveryAttempt.destination_id,
+                ManualDeliveryAttempt.started_at,
+            ).where(ManualDeliveryAttempt.started_at.is_not(None))
+        )
+        .subquery()
     )
+    first = func.min(attempts.c.started_at)
+    times = await session.scalars(
+        select(first)
+        .select_from(attempts)
+        .join(Destination, Destination.id == attempts.c.destination_id)
+        .join(ExternalRelease, ExternalRelease.draft_id == attempts.c.draft_id)
+        .where(Destination.platform_id == platform_id)
+        .group_by(attempts.c.draft_id)
+        .having(first >= calendar.boundaries[0], first < calendar.boundaries[-1])
+    )
+    return Counter(day for instant in times if (day := calendar.day_of(instant)) is not None)
 
 
 async def read_media_plan(
     session: AsyncSession,
     principal: Principal,
     *,
+    platform_id: UUID,
     start_date: date | None = None,
     automatic_adapter_keys: Set[str],
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+    as_of: datetime | None = None,
+    days_to_read: int = _DAYS,
 ) -> MediaPlan:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
+    eligible = await plan_platforms(session, principal, automatic_adapter_keys)
+    platform = next((item for item in eligible if item.id == platform_id), None)
+    if platform is None:
+        raise PlatformNotFound("Выберите подключённую площадку с адаптером публикации")
     control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
     zone = ZoneInfo(control.editorial_timezone)
-    now = utc_now()
+    internal_limit = control.development_daily_limit
+    now = as_of or utc_now()
     first = start_date or now.astimezone(zone).date()
-    calendar = await _read_calendar(session, zone, first)
+    calendar = await _read_calendar(session, zone, first, days_to_read)
     start, end = calendar.boundaries[0], calendar.boundaries[-1]
-    development_counts, external_counts = await _counts(session, calendar)
+    external_counts = await _external_counts(session, calendar)
+    platform_external_counts = await _platform_external_starts(session, platform.id, calendar)
+    starts = await session.scalars(
+        select(DevelopmentPlatformRelease.started_at).where(
+            DevelopmentPlatformRelease.platform_id == platform.id,
+            DevelopmentPlatformRelease.started_at >= start,
+            DevelopmentPlatformRelease.started_at < end,
+        )
+    )
+    counts = Counter(calendar.day_of(instant) for instant in starts)
     days = {}
     for day_date in calendar.dates:
         days[day_date] = PlanDay(
             date=day_date,
-            development=PlanQuota(limit=1, used=development_counts[day_date]),
+            development=PlanQuota(limit=internal_limit, used=counts[day_date]),
             external=PlanQuota(limit=control.external_daily_limit, used=external_counts[day_date]),
         )
     sources = await active_development_sources(session)
-    entries = await _entries(
+    destination_ids = set(
+        await session.scalars(select(Destination.id).where(Destination.platform_id == platform.id))
+    )
+    entries, unscheduled = await _entries(
         session,
         principal,
+        platform=platform,
+        destination_ids=destination_ids,
         start=start,
         end=end,
         paused=control.paused,
@@ -653,10 +937,18 @@ async def read_media_plan(
                 None,
             )
         )
-    unscheduled: list[PlanEntry] = []
+    for waiting in unscheduled:
+        if reservation := ranked.get(waiting.draft_id):
+            waiting.external_plan = ExternalPlanView.model_validate(reservation)
     development: dict[UUID, PlanEntry] = {}
     external = []
+    unresolved_at: datetime | None = None
     for entry, scheduled_start in entries:
+        if entry.kind is MaterialKind.DEVELOPMENT and entry.source_published_at is not None:
+            if any(t.state in {"reserved", "unknown", "absent"} for t in entry.destinations):
+                unresolved_at = min(
+                    unresolved_at or entry.source_published_at, entry.source_published_at
+                )
         reservation = ranked.get(entry.draft_id)
         if reservation is not None:
             entry.external_plan = ExternalPlanView.model_validate(reservation).model_copy(
@@ -697,54 +989,83 @@ async def read_media_plan(
         elif entry.kind == MaterialKind.EXTERNAL:
             external.append(entry)
 
-    history_ready = development_history_ready(sources)
-    current_development_ids: set[UUID] = set()
-    if history_ready:
-        candidates: dict[UUID, list[PendingDevelopmentNews]] = defaultdict(list)
+    candidates: dict[UUID, list[PendingDevelopmentNews]] = defaultdict(list)
+    if development and development_history_ready(sources):
         async for news in pending_development_news(session, principal, sources):
             candidates[news.revision_id].append(news)
-            if news.draft_id is not None:
-                current_development_ids.add(news.draft_id)
-        head_blocked = False
-        for revisions in candidates.values():
-            for news in revisions:
-                candidate = development.get(news.draft_id) if news.draft_id is not None else None
-                if candidate is not None and candidate.blocker is None:
-                    break
-            else:
-                head_blocked = True
-                continue
-            assert candidate is not None
-            entry = candidate
-            development.pop(entry.draft_id)
-            if entry.blocker is None and head_blocked:
-                entry.blocker = "development_head_pending"
-            if entry.blocker is not None or not _estimate(
-                days, calendar, zone, entry, available_at=max(now, as_utc(news.published_at))
-            ):
-                head_blocked = True
-                unscheduled.append(entry)
-    importing_sources = {source.id for source in sources if source.initial_completed_at is None}
-    importing_revisions: set[UUID] = set()
-    if development and importing_sources:
-        importing_revisions.update(
+    released = (
+        set(await session.scalars(select(DevelopmentRelease.draft_id))) if development else set()
+    )
+    revisions_in_plan = {entry.source_revision_id for entry in development.values()}
+    importing_sources = [source.id for source in sources if source.initial_completed_at is None]
+    importing_revisions = (
+        set(
             await session.scalars(
                 select(SourceRevision.id).where(
-                    SourceRevision.id.in_(
-                        [entry.source_revision_id for entry in development.values()]
-                    ),
                     SourceRevision.source_id.in_(importing_sources),
+                    SourceRevision.id.in_(revisions_in_plan),
                 )
             )
         )
-    for entry in development.values():
-        if entry.blocker is None:
-            if entry.source_revision_id in importing_revisions:
-                entry.blocker = "development_import_pending"
-            elif entry.draft_id in current_development_ids:
-                entry.blocker = "development_head_pending"
+        if importing_sources
+        else set()
+    )
+    revision_keys = {
+        row.id: (row.source_external_id, row.external_id, row.id)
+        for row in await session.execute(
+            select(
+                SourceRevision.id, SourceRevision.source_external_id, SourceRevision.external_id
+            ).where(SourceRevision.id.in_(set(candidates) | revisions_in_plan))
+        )
+    }
+    # Готовую историю сохраняем при изменении ченджлога и при отключении источника.
+    archive = [entry for entry in development.values() if entry.draft_id in released]
+    sequence: list[tuple[datetime, UUID, PlanEntry | None]] = [
+        (entry.source_published_at, entry.source_revision_id, entry)
+        for entry in archive
+        if entry.source_published_at and entry.source_revision_id
+    ]
+    pending_ids = set()
+    for group in candidates.values():
+        news = group[0]
+        candidate = next(
+            (development[n.draft_id] for n in group if n.draft_id in development), None
+        )
+        sequence.append((news.published_at, news.revision_id, candidate))
+        if candidate:
+            pending_ids.add(candidate.draft_id)
+    head_blocked = False
+    for when, _, candidate in sorted(sequence, key=lambda row: (row[0], revision_keys[row[1]])):
+        if candidate is None:
+            head_blocked = True
+            continue
+        if candidate.blocker is None and unresolved_at is not None and unresolved_at < when:
+            candidate.blocker = "development_head_pending"
+        if head_blocked and candidate.blocker is None:
+            candidate.blocker = "development_head_pending"
+        if candidate.blocker is None:
+            for day_date in calendar.dates:
+                _, boundary = day_window(day_date, zone)
+                quota = days[day_date].development
+                if boundary <= max(now, when) or quota.forecast + quota.used >= quota.limit:
+                    continue
+                quota.forecast += 1
+                candidate.timing = "forecast"
+                days[day_date].entries.append(candidate)
+                break
             else:
-                entry.blocker = "source_not_current"
+                candidate.blocker = "quota_unavailable"
+        if candidate.blocker:
+            head_blocked = True
+            unscheduled.append(candidate)
+    for entry in development.values():
+        if entry.draft_id in released or entry.draft_id in pending_ids:
+            continue
+        entry.blocker = entry.blocker or (
+            "development_import_pending"
+            if entry.source_revision_id in importing_revisions
+            else "source_not_current"
+        )
         unscheduled.append(entry)
 
     for entry in sorted(
@@ -760,12 +1081,87 @@ async def read_media_plan(
             days, calendar, zone, entry, available_at=max(now, entry.source_published_at or now)
         ):
             unscheduled.append(entry)
-    for day in days.values():
-        day.entries.sort(
-            key=lambda item: (
-                item.started_at or item.scheduled_at or datetime.max.replace(tzinfo=UTC)
+    # Сначала распределяем общие места внешней очереди. Иначе одна и та же квота
+    # дала бы свободное место каждой площадке при отдельном открытии календаря.
+    selected = set(
+        await session.scalars(
+            select(PublicationSelection.draft_id).where(
+                PublicationSelection.platform_ids.contains([platform.id])
             )
         )
+    )
+
+    def for_platform(items: list[PlanEntry]) -> Iterator[PlanEntry]:
+        for item in items:
+            targets = [
+                target for target in item.destinations if target.destination_id in destination_ids
+            ]
+            if (
+                item.kind is not MaterialKind.DEVELOPMENT
+                and not targets
+                and (item.destinations or item.draft_id not in selected)
+            ):
+                continue
+            fields: dict[str, object] = {"destinations": targets}
+            if item.timing == "started" and targets:
+                fields["started_at"] = min(
+                    (target.started_at for target in targets if target.started_at), default=None
+                )
+                if fields["started_at"] is None:
+                    fields["timing"] = None
+                    if item.external_plan is not None:
+                        fields["external_plan"] = item.external_plan.model_copy(
+                            update={"started": False}
+                        )
+            yield item.model_copy(update=fields)
+
+    elsewhere = {
+        entry.draft_id
+        for entry, _ in entries
+        if entry.kind is MaterialKind.EXTERNAL and entry.started_at is not None
+    }
+    waiting_entries = list(for_platform(unscheduled))
+    unscheduled = []
+    saved = await saved_slots(session, platform.id, first, calendar.dates[-1])
+    for day in days.values():
+        scoped = list(for_platform(day.entries))
+        day.entries = [entry for entry in scoped if entry.timing is not None]
+        waiting_entries.extend(entry for entry in scoped if entry.timing is None)
+    for entry in waiting_entries:
+        if (
+            entry.draft_id in elsewhere
+            and entry.blocker is None
+            and entry.started_at is None
+            and any(t.state == "pending" for t in entry.destinations)
+        ):
+            # На другой площадке пост уже занял место в общей квоте.
+            for day in days.values():
+                begin, end_of_day = day_window(day.date, zone)
+                if max(now, begin) < min(end_of_day, entry.expires_at or end_of_day):
+                    entry.timing = "forecast"
+                    day.entries.append(entry)
+                    break
+            else:
+                unscheduled.append(entry)
+        else:
+            unscheduled.append(entry)
+    for day in days.values():
+        dated = day.entries
+        _space_day(day.date, dated, saved, zone, now)
+        day.entries = sorted(
+            dated,
+            key=lambda entry: (
+                entry.started_at or entry.scheduled_at or datetime.max.replace(tzinfo=UTC)
+            ),
+        )
+        day.external.forecast = len(
+            {
+                item.draft_id
+                for item in day.entries
+                if item.kind is MaterialKind.EXTERNAL and item.timing in {"forecast", "scheduled"}
+            }
+        )
+        day.external.used = platform_external_counts[day.date]
     visible = [
         entry
         for entry in [*unscheduled, *(item for day in days.values() for item in day.entries)]
@@ -775,9 +1171,116 @@ async def read_media_plan(
     for entry in visible:
         entry.title = titles.get(entry.draft_id)
     return MediaPlan(
+        platform=platform,
         timezone=control.editorial_timezone,
         as_of=now,
         paused=control.paused,
         days=list(days.values()),
         unscheduled=unscheduled,
     )
+
+
+async def book_day_slots(
+    session: AsyncSession,
+    now: datetime,
+    adapter_keys: Set[str],
+    adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+) -> None:
+    """Закрепить время из календаря площадки перед постановкой задач отправки."""
+    control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
+    zone = ZoneInfo(control.editorial_timezone)
+    day = now.astimezone(zone).date()
+    _, end = day_window(day, zone)
+    if control.paused or now >= end or not adapter_keys:
+        return
+    scheduled = (
+        select(PublicationSchedule.draft_id)
+        .join(Draft)
+        .where(Draft.kind != MaterialKind.OWN, Draft.archived_at.is_(None))
+        .exists()
+    )
+    ranked = (
+        select(ExternalPublicationPlan.draft_id)
+        .where(ExternalPublicationPlan.slot_until > now, ~ExternalPublicationPlan.urgent)
+        .exists()
+    )
+    if not await session.scalar(select(scheduled | ranked)):
+        return
+    editor = await session.scalar(
+        select(Actor)
+        .join(ActorRole)
+        .where(Actor.enabled, ActorRole.role.in_(EDITOR_ROLES))
+        .order_by(Actor.id)
+        .limit(1)
+    )
+    if editor is None:
+        return
+    principal = await principal_for_actor(session, editor)
+    # Параллельные тики не должны менять одно и то же расписание.
+    await session.execute(select(func.pg_advisory_xact_lock(PUBLICATION_PLAN_LOCK)))
+    windows: dict[UUID, list[tuple[datetime, datetime]]] = defaultdict(list)
+    for platform in await plan_platforms(session, principal, adapter_keys):
+        plan = await read_media_plan(
+            session,
+            principal,
+            platform_id=platform.id,
+            as_of=now,
+            days_to_read=1,
+            automatic_adapter_keys=adapter_keys,
+            automatic_adapters=adapters,
+        )
+        saved = await saved_slots(session, platform.id, day, day, lock=True)
+        regular = [
+            e
+            for e in plan.days[0].entries
+            if e.kind != MaterialKind.OWN
+            and e.timing in {"forecast", "scheduled"}
+            and e.scheduled_at
+            and not (e.external_plan and e.external_plan.urgent)
+        ]
+        departures = sorted(
+            {item.scheduled_at for item in plan.days[0].entries if item.scheduled_at} | {end}
+        )
+        for entry in regular:
+            assert entry.scheduled_at is not None
+            instant = entry.scheduled_at
+            next_time = departures[bisect_right(departures, instant)] if instant < end else end
+            until = min(instant + SLOT_GRACE, next_time, entry.expires_at or end)
+            if until <= instant:
+                continue
+            key = (day, entry.draft_id)
+            slot = saved.pop(key, None)
+            if slot is None:
+                slot = PublicationDaySlot(
+                    platform_id=platform.id,
+                    day=day,
+                    draft_id=entry.draft_id,
+                    slot_at=instant,
+                    slot_until=until,
+                )
+                session.add(slot)
+            elif slot.started_at is None:
+                slot.slot_at, slot.slot_until = instant, until
+            if entry.external_plan:
+                windows[entry.draft_id].append((slot.slot_at, slot.slot_until))
+        for slot in saved.values():
+            if slot.started_at is None:
+                await session.delete(slot)
+    if windows:
+        reservations = await session.scalars(
+            select(ExternalPublicationPlan)
+            .outerjoin(
+                ExternalRelease, ExternalRelease.draft_id == ExternalPublicationPlan.draft_id
+            )
+            .where(
+                ExternalPublicationPlan.draft_id.in_(windows.keys()),
+                ExternalRelease.draft_id.is_(None),
+                ExternalPublicationPlan.slot_at.is_not(None),
+                ~ExternalPublicationPlan.urgent,
+            )
+        )
+        for reservation in reservations:
+            intervals = windows[reservation.draft_id]
+            reservation.slot_at = min(start for start, _ in intervals)
+            reservation.slot_until = max(end for _, end in intervals)
+    await session.flush()

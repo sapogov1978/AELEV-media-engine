@@ -707,7 +707,11 @@ class _Dialog:
         page = action.position if action else 0
         if action and not self.verifies(action, supplied, version):
             return self.stale(draft_id)
-        selected = ", ".join(preview.selected_platform_names) or "площадки ещё не выбраны"
+        selected = ", ".join(preview.selected_platform_names) or (
+            "подключите площадку"
+            if review.draft.kind is MaterialKind.DEVELOPMENT
+            else "площадки ещё не выбраны"
+        )
         sections = [f"Площадки · {selected}"]
         sections.extend(
             f"{target.platform_name} · {language_name(target.language)}\n{target.url}"
@@ -764,7 +768,11 @@ class _Dialog:
             f"{language_name(language)}\n{item.title or ''}\n{item.text or ''}"
             for language, item in preview.languages.items()
         )
-        tools = [self.button("Выбрать площадки", "targets", draft_id)]
+        tools = []
+        if review.draft.kind is MaterialKind.DEVELOPMENT:
+            sections.append("Каждая площадка выпускает новости разработки с первой новости.")
+        else:
+            tools.append(self.button("Выбрать площадки", "targets", draft_id))
         if review.draft.kind is MaterialKind.EXTERNAL:
             tools.append(self.button("Предпросмотр в Telegram", "render", draft_id))
         if preview.approval is not None and preview.approval.current:
@@ -921,6 +929,8 @@ class _Dialog:
         self, draft_id: UUID, page: int, *, action: DialogAction | None = None, supplied: str = ""
     ) -> TelegramAnswer:
         preview = await self.preview(draft_id)
+        if (await self.session.get_one(Draft, draft_id)).kind is MaterialKind.DEVELOPMENT:
+            return await self.publication_card(draft_id)
         version = _platform_version(preview)
         if action and not self.verifies(action, supplied, version):
             return self.stale(draft_id)
@@ -1365,7 +1375,12 @@ class _Dialog:
             )
         if name == "plan":
             return await plan(
-                self.session, self.principal, page=page, button=self.button, **self.adapters
+                self.session,
+                self.principal,
+                platform_id=action.target,
+                page=page,
+                button=self.button,
+                **self.adapters,
             )
         if name in {"incoming", "forwards", "manual"}:
             return await incoming(

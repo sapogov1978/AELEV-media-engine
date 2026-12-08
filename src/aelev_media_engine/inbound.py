@@ -26,6 +26,7 @@ from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, Inb
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
@@ -124,6 +125,7 @@ def build_inbound_router(
     webhook_callbacks: Mapping[InboundProvider, WebhookCallback] | None = None,
     job_handlers: Mapping[str, JobHandler] = JOB_HANDLERS,
     automatic_adapter_keys: Set[str] = frozenset(),
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
     metrics_providers: Mapping[str, MetricsProvider] | None = None,
     refresh_adapters: Callable[[], Awaitable[None] | None] | None = None,
 ) -> APIRouter:
@@ -132,6 +134,7 @@ def build_inbound_router(
     schedule_due = schedule_for(
         job_handlers,
         automatic_adapter_keys=automatic_adapter_keys,
+        automatic_adapters=automatic_adapters,
         metrics_providers=metrics_providers,
     )
 

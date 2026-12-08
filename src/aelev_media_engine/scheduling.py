@@ -18,6 +18,7 @@ from aelev_media_engine.editorial_bot.digest import (
 )
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, enqueue_daily_backup
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.publication.external_planning import assign_external_slots
 from aelev_media_engine.source_polling import enqueue_due_polls
@@ -28,6 +29,7 @@ def schedule_for(
     handlers: Mapping[str, JobHandler],
     *,
     automatic_adapter_keys: Set[str] = frozenset(),
+    automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
     metrics_providers: Mapping[str, MetricsProvider] | None = None,
 ) -> ScheduleDue:
     news_configured = DEVELOPMENT_NEWS_KIND in handlers
@@ -53,6 +55,7 @@ def schedule_for(
                 limit,
                 adapter_keys=automatic_adapter_keys,
                 ranked_external=RANKING_KIND in handlers,
+                automatic_adapters=automatic_adapters,
             )
         if BACKUP_JOB_KIND in handlers:
             await enqueue_daily_backup(session, now)

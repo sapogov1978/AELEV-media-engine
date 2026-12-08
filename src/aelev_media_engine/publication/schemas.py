@@ -308,6 +308,22 @@ class ScheduleView(BaseModel):
     automatic_targets: list[Target] = Field(default_factory=list)
 
 
+type DailyLimit = Annotated[StrictInt, Field(ge=0, le=2_147_483_647)]
+
+
+class DevelopmentQuotaView(BaseModel):
+    daily_limit: DailyLimit = Field(
+        description="Сколько новостей разработки может выйти на каждой площадке за сутки"
+    )
+
+
+class DevelopmentQuotaInput(Input):
+    daily_limit: DailyLimit
+    expected_limit: DailyLimit | None = Field(
+        default=None, description="Предыдущее значение при редактировании настройки"
+    )
+
+
 class ExternalQuotaInput(Input):
     daily_limit: Annotated[
         StrictInt,

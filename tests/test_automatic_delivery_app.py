@@ -197,7 +197,9 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         waiting_id, waiting_approval = await prepare("waiting", timedelta(hours=1))
 
         async def plan_blocker(reader: AsyncClient) -> str | None:
-            response = await reader.get("/api/v1/content/media-plan")
+            response = await reader.get(
+                "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+            )
             assert response.status_code == 200, response.text
             [planned] = [
                 entry
@@ -221,7 +223,11 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
             offline_preview = await observer.get(f"/api/v1/approvals/{waiting_id}")
             assert offline_preview.status_code == 200
             assert offline_preview.json()["blocker"] == "automatic_route_unavailable"
-            assert await plan_blocker(observer) == "automatic_route_unavailable"
+            assert (await observer.get("/api/v1/content/media-plan/platforms")).json() == []
+            offline_plan = await observer.get(
+                "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+            )
+            assert offline_plan.status_code == 404
         assert await plan_blocker(client) is None
         assert publisher.sent == []
 
@@ -247,7 +253,11 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         sent_id = started[0]["attempt_id"]
 
         async def recorded_automatic_state() -> str:
-            plan = (await client.get("/api/v1/content/media-plan")).json()
+            plan = (
+                await client.get(
+                    "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+                )
+            ).json()
             return str(
                 next(
                     target["state"]

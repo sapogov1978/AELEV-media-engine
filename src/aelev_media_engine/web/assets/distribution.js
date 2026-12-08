@@ -1,4 +1,4 @@
-import { api, bindForm, button, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
+import { action, api, bindForm, button, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
 
 const labels = {
   pending: "Ждёт отправки", queued: "В очереди", running: "Отправляем", reserved: "Готовится",
@@ -177,15 +177,26 @@ function planEntry(item, timeZone) {
   return card;
 }
 
-export async function mountDistribution() {
-  const [plan, quota] = await Promise.all([api("/content/media-plan"), api("/distribution/external-quota")]);
-  const settings = card("Настройки выпуска");
+export async function mountDistribution(selectedId = "") {
+  const [platforms, pauseState, quota, developmentQuota] = await Promise.all([
+    api("/content/media-plan/platforms"), api("/distribution/pause"), api("/distribution/external-quota"), api("/distribution/development-quota"),
+  ]);
+  const picker = element("section", undefined, { className: "card stack" });
+  const select = element("select", undefined, { name: "platform", disabled: !platforms.length });
+  select.append(element("option", "Выберите площадку", { value: "" }));
+  for (const platform of platforms) select.append(element("option", platform.name, { value: platform.id }));
+  select.value = platforms.some((p) => p.id === selectedId) ? selectedId : "";
+  picker.append(label("Площадка публикации", select));
+  if (!platforms.length) picker.append(element("p", "Пока нет подключённых площадок с адаптером публикации."));
+  const calendar = element("div", undefined, { className: "stack" });
+  const refresh = () => mountDistribution(select.value);
+  const settings = card("Общие настройки выпуска редакции");
   const pause = element("details");
-  pause.append(element("summary", plan.paused ? "Возобновить выпуск" : "Приостановить выпуск"),
+  pause.append(element("summary", pauseState.paused ? "Возобновить выпуск" : "Приостановить выпуск"),
     button("Подтвердить", async () => {
-      const snapshot = new URLSearchParams({ expected_paused: plan.paused });
-      await api(`/distribution/pause?${snapshot}`, "PUT", { paused: !plan.paused });
-      await mountDistribution();
+      const snapshot = new URLSearchParams({ expected_paused: pauseState.paused });
+      await api(`/distribution/pause?${snapshot}`, "PUT", { paused: !pauseState.paused });
+      await refresh();
     }));
   const quotaForm = form();
   quotaForm.append(
@@ -201,13 +212,50 @@ export async function mountDistribution() {
     await api(`/distribution/external-quota?${snapshot}`, "PUT", {
       daily_limit: Number(data.get("limit")), timezone: String(data.get("timezone")).trim(),
     });
-    await mountDistribution();
+    await refresh();
     showStatus("Настройки сохранены.");
   });
-  settings.append(element("p", plan.paused ? "Выпуск приостановлен." : "Выпуск активен."),
-    pause, element("p", `Сегодня вышло ${quota.used} из ${quota.daily_limit} внешних постов.`), quotaForm);
-  const sections = [settings, button("Обновить медиаплан", mountDistribution)];
-  const dates = card("Медиаплан на 14 дней");
+  const developmentForm = form();
+  developmentForm.append(
+    label("Новостей разработки в сутки на каждой площадке", checkedInput("limit", developmentQuota.daily_limit,
+      { type: "number", min: 0, max: 2147483647, required: true })),
+    submitButton("Сохранить лимит новостей разработки"),
+  );
+  bindForm(developmentForm, async (current) => {
+    await api("/distribution/development-quota", "PUT", {
+      daily_limit: Number(new FormData(current).get("limit")), expected_limit: developmentQuota.daily_limit,
+    });
+    await refresh();
+    showStatus("Лимит новостей разработки сохранён.");
+  });
+  settings.append(element("p", pauseState.paused ? "Выпуск приостановлен." : "Выпуск активен."),
+    pause, developmentForm, element("p", `Сегодня вышло ${quota.used} из ${quota.daily_limit} внешних постов.`), quotaForm);
+  let latestRequest = 0;
+  async function openPlan() {
+    const requestNumber = ++latestRequest;
+    const id = select.value;
+    calendar.replaceChildren();
+    if (!id) return;
+    try {
+      const plan = await api(`/content/media-plan?${new URLSearchParams({ platform_id: id })}`);
+      if (requestNumber === latestRequest && calendar.isConnected) {
+        calendar.replaceChildren(...planSections(plan), button("Обновить медиаплан", openPlan));
+      }
+    } catch (error) {
+      if (requestNumber === latestRequest && calendar.isConnected) {
+        calendar.replaceChildren(button("Загрузить медиаплан повторно", openPlan));
+        throw error;
+      }
+    }
+  }
+  select.addEventListener("change", () => action(null, openPlan));
+  records().replaceChildren(picker, calendar, settings);
+  await openPlan();
+}
+
+function planSections(plan) {
+  const sections = [];
+  const dates = card(`Медиаплан · ${plan.platform.name}`);
   dates.append(element("p", `Часовой пояс редакции · ${plan.timezone}`));
   for (const day of plan.days) {
     const date = new Date(day.date + "T00:00:00Z");
@@ -223,5 +271,5 @@ export async function mountDistribution() {
     for (const item of plan.unscheduled) waiting.append(planEntry(item, plan.timezone));
     sections.push(waiting);
   }
-  records().replaceChildren(...sections);
+  return sections;
 }

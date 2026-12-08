@@ -38,6 +38,7 @@ from aelev_media_engine.publication.external_planning import clear_slot, reserve
 from aelev_media_engine.publication.freshness import expired_unpublished
 from aelev_media_engine.publication.models import (
     Destination,
+    DevelopmentRelease,
     ExternalPublicationPlan,
     ExternalRelease,
     Platform,
@@ -47,6 +48,7 @@ from aelev_media_engine.publication.models import (
 )
 from aelev_media_engine.publication.registry import (
     PublicationConflict,
+    active_publication_platforms,
     available_platform_names,
     has_active_destination,
     platforms_by_name,
@@ -83,9 +85,17 @@ async def _publication_source_policy(
     session: AsyncSession, draft_id: UUID, *, lock: bool = True
 ) -> _SourcePolicy:
     # Команды блокируют источник перед черновиком в том же порядке, что и проверка текста.
-    revision_id = await session.scalar(select(Draft.source_revision_id).where(Draft.id == draft_id))
-    if revision_id is None:
+    origin = (
+        await session.execute(
+            select(Draft.source_revision_id, DevelopmentRelease.draft_id)
+            .outerjoin(DevelopmentRelease, DevelopmentRelease.draft_id == Draft.id)
+            .where(Draft.id == draft_id)
+        )
+    ).one_or_none()
+    # После выпуска основанием служит согласованная новость, даже если ченджлог изменился.
+    if origin is None or origin.source_revision_id is None or origin.draft_id is not None:
         return _SourcePolicy(available=True)
+    revision_id = origin.source_revision_id
     try:
         access = await get_editorial_source_for_publication(session, revision_id, lock=lock)
     except (SourceConflict, SourceNotFound, SourcePermissionDenied):
@@ -346,7 +356,12 @@ async def _preview(
     platform_ids = selection.platform_ids if selection is not None else []
     selected_routes = selection.automatic_routes if selection is not None else {}
     selection_version = selection.version if selection is not None else 0
-    platforms = await selected_platforms(session, platform_ids)
+    if draft.kind is MaterialKind.DEVELOPMENT:
+        platforms = await active_publication_platforms(session)
+        platform_ids = [platform.id for platform in platforms]
+        selected_routes = {}
+    else:
+        platforms = await selected_platforms(session, platform_ids)
     current_routes = await _qualified_routes(session, platforms)
     targets = [
         target
@@ -378,7 +393,7 @@ async def _preview(
         for platform in platforms
         if not has_active_destination(platform, selected_languages)
     )
-    unavailable_names = sorted(unavailable)
+    unavailable_names = sorted(unavailable) if draft.kind != MaterialKind.DEVELOPMENT else []
     schedule = (
         await session.get(PublicationSchedule, draft.id)
         if draft.kind is MaterialKind.EXTERNAL
@@ -401,6 +416,8 @@ async def _preview(
             platforms, selected_languages, selected_routes.keys()
         ),
     )
+    if draft.kind is MaterialKind.DEVELOPMENT and delivery_block == "choose_destinations":
+        delivery_block = "automatic_route_unavailable"
     identity: tuple[object, ...] = (
         str(draft.id),
         draft.version,
@@ -445,6 +462,23 @@ async def _preview(
         evidence += ({"cited_texts": cited_texts},)
 
     def token_for(snapshot_targets: list[Target]) -> str:
+        if draft.kind is MaterialKind.DEVELOPMENT:
+            # Согласование закрепляет редакционные версии для всех нынешних и будущих площадок.
+            return sha256(
+                json.dumps(
+                    [
+                        str(draft.id),
+                        draft.version,
+                        review.review_token,
+                        str(attachment.id) if attachment else None,
+                        draft.tags,
+                        cited_texts,
+                        source_material.model_dump(mode="json") if source_material else None,
+                    ],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
         snapshot = (
             *identity,
             [item.model_dump(mode="json") for item in snapshot_targets],
@@ -476,7 +510,16 @@ async def _preview(
         approval = _approval_view(
             latest,
             current=editorial_block is None
-            and latest.preview_token == token_for(approved_snapshot),
+            and (
+                latest.preview_token == token_for(approved_snapshot)
+                or (
+                    draft.kind is MaterialKind.DEVELOPMENT
+                    and review.decision is not None
+                    and latest.review_id == review.decision.id
+                    and latest.draft_version == draft.version
+                    and latest.image_id == (attachment.id if attachment else None)
+                )
+            ),
         )
     external_plan = None
     if plan is not None:
@@ -553,6 +596,8 @@ async def set_selection(
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     source = await _publication_source_policy(session, draft_id)
     draft = await get_draft_for_change(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    if draft.kind is MaterialKind.DEVELOPMENT:
+        raise PublicationConflict("Новости разработки выходят на всех площадках автоматически")
     selected_languages = release_languages(draft)
     selection = await session.get(PublicationSelection, draft_id, populate_existing=True)
     version = selection.version if selection is not None else 0
@@ -726,8 +771,11 @@ async def approve(
             raise PublicationConflict("Выберите немедленный выпуск или время публикации")
         if preview.blocker is not None:
             raise PublicationConflict("Выберите площадку с готовым автоматическим маршрутом")
-        if plan is not None and (
-            not plan.urgent or plan.slot_until is None or plan.slot_until <= utc_now()
+        if review.draft.kind is MaterialKind.EXTERNAL and (
+            plan is None
+            or not plan.urgent
+            or plan.slot_until is None
+            or plan.slot_until <= utc_now()
         ):
             await reserve_urgent_external(
                 session, review.draft, adapter_keys=automatic_adapter_keys

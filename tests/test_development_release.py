@@ -1,11 +1,12 @@
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
-from conftest import editor_principal
+from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -15,7 +16,6 @@ from test_publication_targets import (
     PublicationFixturePublisher,
     Sessions,
     _approve_texts,
-    _choose,
     _confirm,
     _platform,
     _qualify_fixture_routes,
@@ -23,6 +23,7 @@ from test_publication_targets import (
 )
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.analytics.history import materialize_publication
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.development_news import (
@@ -32,7 +33,7 @@ from aelev_media_engine.editorial.development_news import (
 )
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication import automatic_worker, development_queue, media_plan
+from aelev_media_engine.publication import automatic_worker, media_plan
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
 from aelev_media_engine.publication.automatic_worker import (
@@ -111,7 +112,8 @@ async def _schedule_news(
 ) -> str:
     draft_id = await _draft_news(client, revision_id)
     await _approve_texts(client, sessions, draft_id)
-    selected = await _choose(client, draft_id, 0, [platform_name])
+    selected = (await client.get(f"/api/v1/approvals/{draft_id}")).json()
+    assert platform_name in selected["selected_platform_names"]
     approved = await _confirm(client, draft_id, selected["preview_token"])
     base = f"/api/v1/distribution/{draft_id}"
     scheduled = await client.put(
@@ -226,7 +228,9 @@ async def test_news_releases_from_one_repository_before_an_older_source_finishes
     older_routes = await _schedule_news(
         client, database_sessions, older.records[0].revision_id, platform["name"]
     )
-    response = await client.get("/api/v1/content/media-plan")
+    response = await client.get(
+        "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+    )
     assert response.status_code == 200, response.text
     plan = response.json()
     assert [
@@ -237,9 +241,14 @@ async def test_news_releases_from_one_repository_before_an_older_source_finishes
     assert [(item["source_revision_id"], item["blocker"]) for item in plan["unscheduled"]] == [
         (str(older.records[0].revision_id), "development_import_pending")
     ]
-    started_at = utc_now().replace(hour=12, minute=0, second=0, microsecond=0)
+    started_at = (
+        utc_now()
+        .astimezone(ZoneInfo("Europe/Belgrade"))
+        .replace(hour=14, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
     now = started_at
-    for module in (automatic_worker, development_queue, media_plan):
+    for module in (automatic_worker, media_plan):
         monkeypatch.setattr(module, "utc_now", lambda: now)
     await _dispatch_due_publications(database_sessions, publisher, now)
     assert len(publisher.sent) == 3
@@ -247,8 +256,7 @@ async def test_news_releases_from_one_repository_before_an_older_source_finishes
         item["attempt_state"] == "accepted" for item in (await client.get(first_routes)).json()
     )
     waiting = (await client.get(older_routes)).json()
-    assert len(waiting) == 3
-    assert all(item["job_state"] == "queued" and item["attempt_id"] is None for item in waiting)
+    assert waiting == []
 
     async with database_sessions.begin() as session:
         await import_source_batch(
@@ -282,7 +290,9 @@ async def test_news_releases_from_one_repository_before_an_older_source_finishes
             item["attempt_id"] is None for item in (await restarted.get(older_routes)).json()
         )
 
-        restored = await restarted.get("/api/v1/content/media-plan")
+        restored = await restarted.get(
+            "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+        )
         assert restored.status_code == 200, restored.text
         first_day, next_day, *_ = restored.json()["days"]
         assert first_day["development"] == {"limit": 1, "used": 1, "forecast": 0}
@@ -298,7 +308,8 @@ async def test_news_releases_from_one_repository_before_an_older_source_finishes
             for item in (await restarted.get(older_routes)).json()
         )
         restored = await restarted.get(
-            "/api/v1/content/media-plan", params={"start_date": first_day["date"]}
+            "/api/v1/content/media-plan",
+            params={"platform_id": platform["id"], "start_date": first_day["date"]},
         )
         assert restored.status_code == 200, restored.text
         assert [
@@ -361,8 +372,13 @@ async def test_news_release_uses_each_ready_source_and_reserves_one_material_per
         )
     first = await _schedule_news(client, database_sessions, revisions[2], platform["name"])
     second = await _schedule_news(client, database_sessions, revisions[3], platform["name"])
-    now = utc_now().replace(hour=12, minute=0, second=0, microsecond=0)
-    for module in (automatic_worker, development_queue, media_plan):
+    now = (
+        utc_now()
+        .astimezone(ZoneInfo("Europe/Belgrade"))
+        .replace(hour=14, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
+    for module in (automatic_worker, media_plan):
         monkeypatch.setattr(module, "utc_now", lambda: now)
     await _dispatch_due_publications(database_sessions, publisher, now)
     assert not publisher.sent
@@ -370,7 +386,7 @@ async def test_news_release_uses_each_ready_source_and_reserves_one_material_per
     incomplete_queue = (await client.get(queue_url)).json()
     assert incomplete_queue["history_ready"]
     assert incomplete_queue["blocked_by"]["source_revision_id"] == str(revisions[0])
-    plan_url = "/api/v1/content/media-plan"
+    plan_url = f"/api/v1/content/media-plan?platform_id={platform['id']}"
     async with database_sessions.begin() as reader:
         await active_development_sources(reader)
         async with asyncio.timeout(5):
@@ -491,3 +507,286 @@ async def test_news_release_uses_each_ready_source_and_reserves_one_material_per
     async with database_sessions() as session:
         recorded = await session.scalars(select(DevelopmentRelease.source_revision_id))
         assert set(recorded) == {revisions[2], revisions[3]}
+
+
+async def test_new_platform_starts_history_and_existing_platform_continues(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, publisher = development_publication
+    editor = await editor_principal(client, database_sessions)
+    originals = []
+    for slug in ("first", "second", "third"):
+        platform = await _register(client, _platform(f"Площадка {slug}", slug))
+        await _qualify_fixture_routes(database_sessions, platform)
+        originals.append(platform["name"])
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 0)
+        records = []
+        for day in range(3):
+            event = _event(source, _EFFECT, days_ago=100 - day, name=f"news-{day}")
+            url = event.url.split("#")[0] + f"#L{10 + day}"
+            records.append(event.model_copy(update={"url": url}))
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=tuple(records),
+                advance_cursor=True,
+                next_cursor="complete",
+                initial_complete=True,
+            ),
+        )
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    drafts = []
+    for record in batch.records:
+        route = await _schedule_news(client, database_sessions, record.revision_id, originals[0])
+        drafts.append(route.split("/")[-2])
+
+    now = (
+        utc_now()
+        .astimezone(ZoneInfo("Europe/Belgrade"))
+        .replace(hour=14, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
+    for module in (automatic_worker, media_plan):
+        monkeypatch.setattr(module, "utc_now", lambda: now)
+    for day in range(2):
+        await _dispatch_due_publications(database_sessions, publisher, now)
+        assert len(publisher.sent) == (day + 1) * 9
+        now += timedelta(days=1)
+
+    # Состояние до миграции: записи выпуска и прежние попытки реальных адресатов.
+    run_cli(migrated_schema, "alembic", "downgrade", "0060_telegram_form_sessions")
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    new = await _register(client, _platform("Новая площадка", "new"))
+    await _qualify_fixture_routes(database_sessions, new)
+    preview_path = f"/api/v1/approvals/{drafts[0]}"
+    preview = (await client.get(preview_path)).json()
+    assert preview["approval"]["current"]
+    assert set(preview["selected_platform_names"]) == set(originals) | {new["name"]}
+    denied = await client.put(
+        preview_path + "/destinations",
+        headers=csrf(client),
+        json={"expected_version": 0, "platform_names": [new["name"]]},
+    )
+    assert denied.status_code == 409, denied.text
+
+    choices = (await client.get("/api/v1/content/media-plan/platforms")).json()
+    assert {choice["name"] for choice in choices} == set(originals) | {new["name"]}
+    for choice in choices:
+        response = await client.get(
+            "/api/v1/content/media-plan", params={"platform_id": choice["id"]}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["platform"] == choice
+        plan = response.json()["days"]
+        [first_entry] = plan[0]["entries"]
+        assert first_entry["draft_id"] == (drafts[0] if choice["id"] == new["id"] else drafts[2])
+        assert {target["platform"] for target in first_entry["destinations"]} == {choice["name"]}
+        assert plan[0]["development"] == {"limit": 1, "used": 0, "forecast": 1}
+        if choice["id"] == new["id"]:
+            assert [entry["draft_id"] for entry in plan[1]["entries"]] == [drafts[1]]
+    await asyncio.gather(
+        *(_dispatch_due_publications(database_sessions, publisher, now) for _ in range(2))
+    )
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert len(publisher.sent) == 30
+    destinations = (await client.get(f"/api/v1/distribution/{drafts[0]}/schedule")).json()
+    assert {target["platform_name"] for target in destinations["automatic_targets"]} == set(
+        originals
+    ) | {new["name"]}
+    latest = (await client.get(f"/api/v1/content/{drafts[2]}")).json()["source_url"]
+    first = (await client.get(f"/api/v1/content/{drafts[0]}")).json()["source_url"]
+    assert first != latest
+    assert {(req.destination_url.split("/")[2], req.source_url) for req in publisher.sent[18:]} == {
+        ("first.test", latest),
+        ("second.test", latest),
+        ("third.test", latest),
+        ("new.test", first),
+    }
+    disabled = await client.put(
+        f"/api/v1/sources/internal/{source.id}/enabled",
+        headers=csrf(client),
+        json={"enabled": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+    now += timedelta(days=1)
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert len(publisher.sent) == 33
+    assert all(req.destination_url.startswith("https://new.test/") for req in publisher.sent[-3:])
+    assert all(req.source_url == publisher.sent[9].source_url for req in publisher.sent[-3:])
+    async with database_sessions.begin() as session:
+        request = next(
+            item
+            for item in publisher.sent[18:30]
+            if item.destination_url.startswith("https://new.test/")
+        )
+        publication, _ = await materialize_publication(session, request.attempt_id)
+        assert str(publication.platform_id) == new["id"]
+
+
+async def test_news_approved_before_first_platform_gets_a_route(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = (
+        utc_now()
+        .astimezone(ZoneInfo("Europe/Belgrade"))
+        .replace(hour=14, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
+    for module in (automatic_worker, media_plan):
+        monkeypatch.setattr(module, "utc_now", lambda: now)
+    client, publisher = development_publication
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 0)
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=120, name="early"),),
+                advance_cursor=True,
+                next_cursor="complete",
+                initial_complete=True,
+            ),
+        )
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    draft_id = await _draft_news(client, batch.records[0].revision_id)
+    await _approve_texts(client, database_sessions, draft_id)
+    path = f"/api/v1/approvals/{draft_id}"
+    preview = (await client.get(path)).json()
+    assert preview["targets"] == []
+    approval = await _confirm(client, draft_id, preview["preview_token"])
+    unconfigured = await _register(
+        client,
+        {
+            "name": "Аккаунт ещё не настроен",
+            "adapter": "telegram",
+            "destinations": [
+                {"language": lang, "enabled": False} for lang in ("en", "ru", "sr-Latn")
+            ],
+        },
+    )
+    response = await client.get(
+        "/api/v1/content/media-plan", params={"platform_id": unconfigured["id"]}
+    )
+    assert response.status_code == 200, response.text
+    [waiting] = response.json()["unscheduled"]
+    assert waiting["draft_id"] == draft_id and waiting["blocker"] == "automatic_route_unavailable"
+    assert not any(day["entries"] for day in response.json()["days"])
+    platform = await _register(client, _platform("Поздняя площадка", "later"))
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert publisher.sent == []
+    await _qualify_fixture_routes(database_sessions, platform)
+    state = (await client.get(path)).json()["approval"]
+    assert state["current"] and state["id"] == approval["id"]
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert {req.language.value for req in publisher.sent} == {"ru", "en", "sr-Latn"}
+
+
+async def test_shared_limit_and_mixed_slots_govern_delivery_on_each_platform(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_publication_media_plan import _external, _schedule, _set_clock
+
+    client, publisher = development_publication
+    zone = ZoneInfo("Europe/Belgrade")
+    now = utc_now().astimezone(zone).replace(hour=6, minute=0, second=0, microsecond=0)
+    _set_clock(monkeypatch, lambda: now)
+    editor = await editor_principal(client, database_sessions)
+    main = await _register(client, _platform("Основная", "main"))
+    other = await _register(client, _platform("Вторая", "other"))
+    for platform in (main, other):
+        await _qualify_fixture_routes(database_sessions, platform)
+    quota = "/api/v1/distribution/development-quota"
+    assert (await client.get(quota)).json() == {"daily_limit": 1}
+    for value in (-1, True, 1.5):
+        assert (
+            await client.put(quota, headers=csrf(client), json={"daily_limit": value})
+        ).status_code == 422
+    response = await client.put(
+        quota, headers=csrf(client), json={"daily_limit": 2, "expected_limit": 1}
+    )
+    assert response.status_code == 200 and response.json() == {"daily_limit": 2}
+    assert (
+        await client.put(quota, headers=csrf(client), json={"daily_limit": 0, "expected_limit": 1})
+    ).status_code == 409
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 0)
+        records = []
+        for i in range(3):
+            raw = _event(source, _EFFECT, days_ago=10 - i, name=f"mixed-{i}")
+            records.append(raw.model_copy(update={"url": raw.url.split("#")[0] + f"#L{10 + i}"}))
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=tuple(records),
+                next_cursor="complete",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    internal = []
+    for record in batch.records:
+        path = await _schedule_news(client, database_sessions, record.revision_id, main["name"])
+        internal.append(path.split("/")[-2])
+    external = []
+    for i in range(2):
+        draft = await _external(
+            client, database_sessions, f"mixed-{i}", now - timedelta(days=2 - i)
+        )
+        await _schedule(client, draft, main)
+        external.append(draft)
+    plan_path = "/api/v1/content/media-plan"
+
+    async def today(platform):
+        response = await client.get(plan_path, params={"platform_id": platform["id"]})
+        assert response.status_code == 200
+        return response.json()["days"][0]
+
+    expected = [internal[0], external[0], internal[1], external[1]]
+    initial = await today(main)
+    assert [row["draft_id"] for row in initial["entries"]] == expected
+    instants = [datetime.fromisoformat(row["scheduled_at"]) for row in initial["entries"]]
+    assert [t.astimezone(zone).strftime("%H:%M") for t in instants] == [
+        "09:30",
+        "12:30",
+        "15:30",
+        "18:30",
+    ]
+    assert [
+        datetime.fromisoformat(row["scheduled_at"]).astimezone(zone).strftime("%H:%M")
+        for row in (await today(other))["entries"]
+    ] == ["11:00", "17:00"]
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert not publisher.sent
+    for hour, minute, count in [
+        (9, 29, 0),
+        (9, 30, 3),
+        (11, 0, 6),
+        (12, 30, 9),
+        (15, 30, 12),
+        (17, 0, 15),
+        (18, 30, 18),
+    ]:
+        now = now.replace(hour=hour, minute=minute)
+        await _dispatch_due_publications(database_sessions, publisher, now)
+        assert len(publisher.sent) == count, (
+            now,
+            [(r.source_url, r.destination_url) for r in publisher.sent],
+        )
+    assert (await today(main))["development"]["used"] == 2
+    assert (await today(other))["development"]["used"] == 2
+    response = await client.put(quota, headers=csrf(client), json={"daily_limit": 0})
+    assert response.status_code == 200
+    now += timedelta(days=1)
+    assert (await today(other))["development"] == {"limit": 0, "used": 0, "forecast": 0}
