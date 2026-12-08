@@ -36,7 +36,9 @@ git config --local --get core.hooksPath
 
 Перед выпуском сверьте версию в `pyproject.toml`, `uv.lock`, `install.html`, `compose.install.yaml` и руководстве. Создайте тег `vX.Y.Z` на проверенном коммите. Опубликуйте стабильный GitHub Release с этим тегом. GitHub Actions соберёт обе архитектуры из тега, проверит версию приложения и опубликует `ghcr.io/sapogov1978/aelev-media-engine:X.Y.Z`. Повторный запуск проверяет существующий образ и сохраняет его прежнюю контрольную сумму.
 
-Для ранее выпущенной версии откройте **Actions → Publish release image → Run workflow**. Выберите ветку `main` и укажите тег выпуска. Для первого образа откройте **Package settings → Change visibility** и выберите **Public**. Проверьте загрузку с пустой конфигурацией Docker. [Настройки доступа GitHub Packages](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+Для проверки каждой архитектуры задание читает её SHA-256 из индекса образа. Затем оно скачивает и запускает контейнер по этой контрольной сумме.
+
+Для ранее выпущенной версии откройте **Actions → Publish release image → Run workflow**. Выберите ветку `main` и укажите тег выпуска. Проверьте загрузку без входа в GitHub. Если пакет закрыт, откройте **Package settings → Change visibility** и выберите **Public**. [Настройки доступа GitHub Packages](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
 
 ## Работа с ветками
 
