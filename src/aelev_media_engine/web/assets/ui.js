@@ -42,7 +42,7 @@ export function form(properties = {}) {
 export function bindForm(node, callback) {
   node.addEventListener("submit", (event) => {
     event.preventDefault();
-    void action(event.submitter, () => callback(node));
+    void action(event.submitter, () => callback(node, event.submitter));
   });
 }
 
