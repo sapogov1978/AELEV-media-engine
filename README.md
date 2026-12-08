@@ -22,15 +22,17 @@ AELEV Media Engine помогает редакции вести нескольк
 
 ## Установка
 
-Для установки версии 1.0.0 клонируйте репозиторий через Git. Выполните команду в терминале.
+Чтобы запустить редакцию, [скачайте мастер 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.0.0/aelev-media-engine-installer-1.0.0.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
+
+Если вам также нужны исходники версии 1.0.0, клонируйте репозиторий через Git.
 
 ```sh
 git clone --branch v1.0.0 https://github.com/sapogov1978/AELEV-media-engine.git
 ```
 
-Или [скачайте ZIP-архив версии 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.0.0.zip) и распакуйте его целиком.
+Или [скачайте ZIP-архив исходников 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.0.0.zip) и распакуйте его.
 
-Откройте в браузере файл `install.html` из корневой папки проекта. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
+Откройте в браузере файл `install.html` в распакованной папке мастера. Для 1.0.0 обновлённый первый экран поставляется в архиве мастера. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
 
 Мастер предлагает Render для приложения, Neon для PostgreSQL 18 и хранилища S3, Cloudflare Worker для фоновых задач. Можно подключить свой сервер, PostgreSQL, совместимое хранилище S3 и другой планировщик. Для работы с текстом выберите OpenAI, Gemini, Claude, DeepSeek, Kimi, Grok, Ollama или совместимый API.
 

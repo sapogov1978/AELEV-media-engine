@@ -7,6 +7,7 @@ import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from decimal import Decimal
 from functools import partial
+from importlib.metadata import version
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -446,7 +447,11 @@ def build_installer(
         return templates.TemplateResponse(
             request,
             "setup.html",
-            {"title": "Установка", "component_groups": GROUPS},
+            {
+                "title": "Установка",
+                "component_groups": GROUPS,
+                "version": version("aelev-media-engine"),
+            },
             headers=frame_headers,
         )
 

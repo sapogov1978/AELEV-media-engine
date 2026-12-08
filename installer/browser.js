@@ -88,6 +88,17 @@ for (const option of form.elements.hosting) option.addEventListener("change", up
 updateHosting();
 if (state.access) copy.textContent = "Скопировать новые параметры запуска";
 
+document.querySelector("#copy-image").addEventListener("click", async () => {
+  const image = document.querySelector("#release-image");
+  try {
+    await navigator.clipboard.writeText(image.value);
+    message("Адрес образа скопирован.");
+  } catch {
+    image.select();
+    message("Скопируйте выделенный адрес образа.");
+  }
+});
+
 copy.addEventListener("click", async () => {
   const lines = "AELEV_MEDIA_INSTALLATION_KEY=" + installationKey();
   try {
