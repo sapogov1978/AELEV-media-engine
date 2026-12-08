@@ -137,3 +137,12 @@ export default {
     console.log(JSON.stringify({ event: "aelev_tick", ...result }));
   },
 };
+
+if (import.meta.main && typeof process !== "undefined") {
+  runTick(Date.now(), process.env)
+    .then((result) => console.log(JSON.stringify({ event: "aelev_tick", ...result })))
+    .catch((error) => {
+      console.error(error.message);
+      process.exitCode = 1;
+    });
+}

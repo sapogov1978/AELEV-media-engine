@@ -1,6 +1,6 @@
 # ADR-0032. Независимая проверка фактов
 
-Статус принят 6 декабря 2026 года. Уточняет проверку и согласование в [ADR-0003](20261201-0003-editorial-workflow.md), [ADR-0008](20261201-0008-editorial-streams-and-scheduling.md) и [ADR-0030](20261205-0030-primary-report-in-forwarded-material.md).
+Статус принят 6 декабря 2026 года. Уточняет проверку и согласование в [ADR-0003](20261201-0003-editorial-workflow.md), [ADR-0008](20261201-0008-editorial-streams-and-scheduling.md) и [ADR-0030](20261205-0030-primary-report-in-forwarded-material.md). Применение бюджета уточняет [ADR-0047](20261207-0047-ai-budget-reporting.md).
 
 ## Решение
 

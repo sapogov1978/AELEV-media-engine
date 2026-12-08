@@ -48,7 +48,7 @@ from aelev_media_engine.sources.service import (
 )
 from aelev_media_engine.worker import run_batch
 
-pytestmark = pytest.mark.postgres
+pytestmark = [pytest.mark.postgres, pytest.mark.usefixtures("daily_backup_done")]
 _CONTENT = "/api/v1/content"
 _COMMENT = "При подготовке отчёта изучили публичную отчётность."
 _SOURCE_BODY = "Полный исходный материал источника."

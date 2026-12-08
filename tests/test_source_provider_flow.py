@@ -338,6 +338,7 @@ async def test_repository_api_returns_retry_after(
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     migrated_schema: Settings,
     source_client: AsyncClient,
@@ -657,6 +658,7 @@ async def test_telegram_webhook_revokes_lost_public_access_and_requires_scoped_p
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_confirm_existing_repository_and_poll_public_changelog_by_immutable_sha(
     source_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

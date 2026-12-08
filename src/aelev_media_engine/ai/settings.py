@@ -3,8 +3,17 @@ import os
 import re
 from decimal import ROUND_CEILING, Decimal
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from aelev_media_engine.editorial.selection import SelectionTopic
 
@@ -13,8 +22,30 @@ type AiTask = Literal[
 ]
 type USD = Annotated[Decimal, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
 type ModelName = Annotated[
-    str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-]+$")
+    str, StringConstraints(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_:.\-/]+$")
 ]
+
+
+def provider_url(value: str) -> str:
+    if (
+        len(value) > 1024
+        or any(char.isspace() or ord(char) < 32 for char in value)
+        or "\\" in value
+    ):
+        raise ValueError("Проверьте адрес сервиса")
+    url = urlsplit(value)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or url.port == 0
+    ):
+        raise ValueError("Укажите адрес сервиса без учётных данных и параметров")
+    return value.rstrip("/")
+
 
 DEFAULT_MODEL = "gpt-6-luna"
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
@@ -98,6 +129,9 @@ class OpenAISettings(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     api_key: SecretStr | None = None
+    api_base: str | None = None
+    chat_format: Literal["json_object", "json_schema"] = "json_object"
+    search_url: str | None = None
     translation_model: ModelName = DEFAULT_MODEL
     fact_check_model: ModelName = DEFAULT_MODEL
     evidence_model: ModelName = DEFAULT_MODEL
@@ -107,10 +141,21 @@ class OpenAISettings(BaseModel):
     selection_topics: Annotated[tuple[SelectionTopic, ...], Field(min_length=1, max_length=25)] = (
         _DEFAULT_SELECTION_TOPICS
     )
-    monthly_budget_usd: USD = Decimal("1.00")
+    monthly_budget_usd: USD = Decimal(0)
     task_limits_usd: dict[AiTask, USD] = Field(default_factory=dict)
     model_prices: dict[ModelName, ModelPrice] = Field(default_factory=dict)
     evidence_domains: tuple[str, ...] = _DEFAULT_EVIDENCE_DOMAINS
+
+    @field_validator("api_base", "search_url")
+    @classmethod
+    def validate_provider_url(cls, value: str | None) -> str | None:
+        return provider_url(value) if value else None
+
+    @model_validator(mode="after")
+    def protect_key(self) -> Self:
+        if self.api_key and self.api_base and not self.api_base.startswith("https://"):
+            raise ValueError("Для передачи ключа API требуется HTTPS")
+        return self
 
     @field_validator("task_limits_usd", "model_prices", "selection_topics", mode="before")
     @classmethod
@@ -141,8 +186,7 @@ class OpenAISettings(BaseModel):
             }
         )
 
-    def price(self, model: str) -> ModelPrice:
-        price = self.model_prices.get(model) or _DEFAULT_PRICES.get(model)
-        if price is None:
-            raise ValueError("Для выбранной модели OpenAI требуется указать тариф")
-        return price
+    def price(self, model: str) -> ModelPrice | None:
+        return self.model_prices.get(model) or (
+            None if self.api_base else _DEFAULT_PRICES.get(model)
+        )

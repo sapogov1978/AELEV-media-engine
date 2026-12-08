@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -34,6 +33,7 @@ from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, lock_current_lease, utc_now
 from aelev_media_engine.publication.models import DELIVERY_CONTROL_ID, PublicationDeliveryControl
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.access import Principal, principal_for_actor, record_audit
 from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
@@ -87,9 +87,9 @@ class DigestSettings(BaseModel):
 
     @classmethod
     def from_environment(cls) -> Self:
-        token = os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_TOKEN")
-        configured = os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_DIGEST_AT") or "09:00"
-        topics = os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_URGENT_TOPICS") or "[]"
+        token = runtime_environment().get("AELEV_MEDIA_EDITORIAL_BOT_TOKEN")
+        configured = runtime_environment().get("AELEV_MEDIA_EDITORIAL_BOT_DIGEST_AT") or "09:00"
+        topics = runtime_environment().get("AELEV_MEDIA_EDITORIAL_BOT_URGENT_TOPICS") or "[]"
         try:
             urgent_topics = TypeAdapter(list[str]).validate_json(topics)
         except ValidationError:
@@ -306,7 +306,7 @@ async def _notification_text(
     )
     rows = ["Подборка редакции"]
     if waiting or review:
-        rows.append(f"Ждут проверки. Новости AELEV — {waiting}. Внешние черновики — {review}.")
+        rows.append(f"Ждут проверки. Новости разработки — {waiting}. Внешние черновики — {review}.")
     for candidate in ordered[:_CARD_LIMIT]:
         label = _source_label(candidate)
         if candidate.id in urgent:

@@ -93,7 +93,6 @@ async def test_metrics_aggregates_queue_and_budget_for_roles_with_reports_access
             database_sessions,
             clock=lambda: now,
             ai=OpenAISettings(api_key=SecretStr(sensitive), monthly_budget_usd=Decimal("1.25")),
-            backup_enabled=True,
         )
     )
     async with AsyncClient(

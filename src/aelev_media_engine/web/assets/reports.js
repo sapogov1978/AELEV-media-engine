@@ -197,6 +197,24 @@ function publicationCard(publication) {
   return card;
 }
 
+async function loadAiSpending() {
+  const report = await api("/analytics/ai-spending");
+  const budget = Number(report.monthly_budget_usd);
+  const spent = Number(report.estimated_spending_usd);
+  if (!report.enabled && !budget && !spent && !report.unpriced_calls) return;
+  const usd = new Intl.NumberFormat("ru", {
+    style: "currency", currency: "USD", maximumFractionDigits: 6,
+  });
+  const parts = [spent || !report.unpriced_calls
+    ? `Оценка расходов — ${usd.format(spent)}.`
+    : "Оценка расходов недоступна."];
+  if (budget > 0) parts.push(`Бюджет — ${usd.format(budget)}.`);
+  if (budget > 0 && spent > budget) parts.push("Бюджет превышен.");
+  if (report.unpriced_calls) parts.push(`Запросов без оценки стоимости — ${report.unpriced_calls}.`);
+  document.querySelector("#ai-spending-value").textContent = parts.join(" ");
+  document.querySelector("#ai-spending").hidden = false;
+}
+
 export async function mountReports() {
   const filters = document.querySelector("#report-filters");
   const groups = document.querySelector("#report-groups");
@@ -226,6 +244,7 @@ export async function mountReports() {
   bindForm(filters, loadReport);
   submit.disabled = true;
   await Promise.all([
+    loadAiSpending(),
     loadReport().finally(() => { submit.disabled = false; }),
     pages(
       document.querySelector("#publication-history"),

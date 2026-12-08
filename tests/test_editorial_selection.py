@@ -122,6 +122,7 @@ def _result(*, model: str, topic: str | None) -> ResponsesResult:
     )
 
 
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     selection_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
@@ -143,7 +144,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     ) -> ResponsesResult:
         assert schema_name == "aelev_editorial_selection_v1" and not web_search
         assert schema["required"] == ["topic", "reason"]
-        assert "A connection to AELEV development is optional." in instructions
+        assert "Do not infer that the newsroom uses those ideas." in instructions
         assert "what readers can learn from the material" in instructions
         assert "one complete sentence of at most 160 characters" in instructions
         payload = json.loads(input_text)
@@ -293,6 +294,7 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
 
 
 @pytest.mark.parametrize("phase", ["before_request", "after_request"])
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_selection_discards_old_policy_and_only_bills_sent_request(
     selection_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],

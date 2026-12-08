@@ -1,0 +1,257 @@
+{% macro provider_panel(name, title) %}
+<div class="stack" data-provider-panel>
+  <label>{{ title }}
+    <input name="{{ name }}" type="url" maxlength="1024" placeholder="https://…">
+  </label>
+  <a target="_blank" rel="noopener noreferrer" hidden>Открыть панель</a>
+</div>
+{% endmacro %}
+
+{% macro setup_public_address(name) %}
+<label>Публичный HTTPS-адрес приложения
+  <input name="{{ name }}" data-public-url type="url" maxlength="1024" placeholder="https://news.example.org" required>
+</label>
+<p data-address-provider="render" hidden>Откройте свой Web Service в <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панели Render</a>. Скопируйте адрес сервиса в поле выше.</p>
+<div data-address-provider="self_hosted" hidden>
+  <p>Укажите HTTPS-адрес, по которому приложение доступно из интернета.</p>
+  {{ provider_panel(name ~ "_panel", "Ссылка на панель своего хостинга (если есть)") }}
+</div>
+{% endmacro %}
+
+<fieldset class="stack" data-step="database">
+  <legend>База данных</legend>
+  <label class="check"><input type="radio" name="database_kind" value="neon" checked> Neon</label>
+  <div class="stack" data-database-provider="neon">
+    {% if title == "Установка" %}
+    <p>Если базы ещё нет, создайте проект с PostgreSQL 18 в Neon. В проекте откройте Connect и скопируйте строку подключения. <a href="https://console.neon.tech/" target="_blank" rel="noopener noreferrer">Открыть Neon</a></p>
+    {% endif %}
+    <label>Способ подключения к Neon
+      <select name="neon_method">
+        <option value="url">Строка подключения из Neon Connect</option>
+        <option value="api">Ключ Neon API</option>
+      </select>
+    </label>
+    <label data-neon-method="url">Строка подключения Neon
+      <input name="neon_url" type="password" autocomplete="new-password" placeholder="postgresql://…">
+    </label>
+    <div class="fields" data-neon-method="api">
+      <label>Ключ Neon API <input name="neon_key" type="password" autocomplete="new-password"></label>
+      <label>ID проекта <input name="neon_project" autocomplete="off"></label>
+      <label>ID ветки <input name="neon_branch" autocomplete="off" placeholder="Ветка по умолчанию"></label>
+      <label>Имя базы <input name="neon_database" autocomplete="off" placeholder="База по умолчанию"></label>
+      <label>Роль PostgreSQL <input name="neon_role" autocomplete="off" placeholder="Роль по умолчанию"></label>
+    </div>
+  </div>
+  <label class="check"><input type="radio" name="database_kind" value="postgresql"> Свой PostgreSQL</label>
+  <div class="stack" data-database-provider="postgresql">
+    {% if title == "Установка" %}
+    {{ provider_panel("database_panel", "Ссылка на панель своей базы (если есть)") }}
+    {% endif %}
+    <label>Способ подключения к своей базе
+      <select name="database_method">
+        <option value="fields">Сервер, база и пароль</option>
+        <option value="url">Строка подключения</option>
+      </select>
+    </label>
+    <div class="fields" data-database="fields">
+      <label>Имя сервера или IP <input name="database_host" autocomplete="off" placeholder="Имя контейнера или сервера"></label>
+      <label>Порт <input name="database_port" type="number" min="1" max="65535" value="5432"></label>
+      <label>Имя базы <input name="database_name" autocomplete="off"></label>
+      <label>Пользователь базы <input name="database_username" autocomplete="off"></label>
+      <label>Пароль <input name="database_password" type="password" autocomplete="new-password"></label>
+      <label>Шифрование подключения
+        <select name="database_tls">
+          <option value="require">Требовать TLS</option>
+          <option value="verify-full">TLS с проверкой сертификата и имени</option>
+          <option value="disable">Без TLS</option>
+        </select>
+      </label>
+    </div>
+    <label data-database="url">Строка подключения PostgreSQL
+      <input name="database_url" type="password" autocomplete="new-password" placeholder="postgresql://…">
+    </label>
+  </div>
+  <p data-page-help="database"></p>
+</fieldset>
+<fieldset class="stack" data-step="deployment">
+  <legend>Развёртывание</legend>
+  <label class="check"><input type="radio" name="deployment" value="render" checked> Render</label>
+  <label class="check"><input type="radio" name="deployment" value="self_hosted"> Свой сервер</label>
+  <label>Публичный HTTPS-адрес приложения <input name="public_url" data-public-url type="url" maxlength="1024" placeholder="https://news.example.org"></label>
+  {% if title == "Установка" %}
+  <p>По этому адресу Telegram будет передавать сообщения боту редакции.</p>
+  {% endif %}
+  <div class="stack" data-render-help hidden>
+    {% if title == "Установка" %}
+    <ol>
+      <li>В <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панели Render</a> выберите New → Web Service → Public Git Repository.</li>
+      <li>Вставьте ссылку на публичный репозиторий, откуда скачали приложение.</li>
+      <li>Выберите Docker и тариф Free. Создайте сервис и скопируйте его HTTPS-адрес в поле выше.</li>
+    </ol>
+    <p>Дождитесь первой сборки и нажмите «Далее». Мастер проверит, что приложение отвечает по указанному адресу.</p>
+    {% else %}
+    <p>Укажите HTTPS-адрес веб-сервиса из панели Render.</p>
+    {% endif %}
+  </div>
+  {% if title == "Установка" %}
+  <div data-address-provider="self_hosted" hidden>
+    {{ provider_panel("deployment_panel", "Ссылка на панель своего хостинга (если есть)") }}
+  </div>
+  {% endif %}
+</fieldset>
+<fieldset class="stack" data-step="worker">
+  <legend>Обработка задач</legend>
+  <label class="check"><input type="radio" name="worker" value="cloudflare" checked> Cloudflare Worker</label>
+  <label class="check"><input type="radio" name="worker" value="local"> В приложении</label>
+  <label class="check"><input type="radio" name="worker" value="process"> Отдельная команда worker</label>
+  <label class="check"><input type="radio" name="worker" value="external"> Другой внешний планировщик</label>
+  <label data-worker-interval>Интервал проверки очереди, с
+    <input name="worker_interval" type="number" min="10" max="900" value="30">
+  </label>
+  <p data-worker="local">Приложение само проверяет очередь, пока веб-сервис запущен.</p>
+  <p data-worker-local-render hidden>На Render Free проверка очереди приостанавливается вместе с веб-сервисом.</p>
+  {% if title == "Установка" %}
+  <div class="stack" data-worker="external" hidden>
+    {{ setup_public_address("worker_public_url") }}
+    <p>Мастер создаст ключ доступа и проверит выполнение задачи после запуска приложения.</p>
+  </div>
+  {% endif %}
+  <div class="stack" data-worker-provider="external">
+    <label>Ссылка на настройки своего планировщика
+      <input name="worker_settings_url" type="url" placeholder="https://…" {% if title == "Установка" %}required{% endif %}>
+    </label>
+    {% if title == "Установка" %}
+    <a data-open-scheduler target="_blank" rel="noopener noreferrer" hidden>Открыть настройки планировщика</a>
+    {% endif %}
+  </div>
+  {% if title != "Установка" %}
+  <div class="stack" data-worker="external">
+    <label>Ключ доступа для планировщика
+      <input name="tick_secret" type="password" autocomplete="new-password" minlength="32">
+    </label>
+    <button type="button" data-generate-secret>Создать ключ</button>
+  </div>
+  {% endif %}
+</fieldset>
+<fieldset class="stack" data-step="model">
+  <legend>Языковая модель</legend>
+  <label>Поставщик
+    <select name="model_provider">
+      <option value="openai">OpenAI</option>
+      <option value="gemini">Google Gemini</option>
+      <option value="ollama">Ollama</option>
+      <option value="compatible">Другой Chat Completions API</option>
+      <option value="disabled">Без автоматической обработки</option>
+    </select>
+  </label>
+  <p data-model-provider="openai">Откройте <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">ключи OpenAI</a>. Создайте ключ, скопируйте его и вставьте в поле «Ключ API».</p>
+  <p data-model-provider="gemini">Создайте ключ в <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> и вставьте его в поле «Ключ API».</p>
+  <p data-model-provider="ollama">Откройте <a href="https://docs.ollama.com/quickstart" target="_blank" rel="noopener noreferrer">настройку Ollama</a>. Запустите Ollama и вставьте адрес сервера. Для локального сервера оставьте поле ключа пустым.</p>
+  <div class="stack" data-model-provider="compatible">
+    <p>Вставьте адрес и ключ API своего поставщика.</p>
+    {% if title == "Установка" %}
+    {{ provider_panel("model_panel", "Ссылка на панель поставщика модели (если есть)") }}
+    {% endif %}
+  </div>
+  <div class="fields" data-openai>
+    <label data-model-endpoint>Базовый адрес API <input name="model_api_base" type="url" placeholder="https://provider.example/v1"></label>
+    <label data-model-format>Формат ответа
+      <select name="model_chat_format">
+        <option value="">По умолчанию у поставщика</option>
+        <option value="json_object">JSON</option>
+        <option value="json_schema">JSON по схеме</option>
+      </select>
+    </label>
+    <label>Ключ API <input name="model_key" type="password" autocomplete="new-password"></label>
+    <div class="actions"><button type="button" data-load-models>Обновить список моделей</button></div>
+    <label>Модель
+      <select name="model_name" aria-describedby="model-list-status">
+        <option value="">Выберите модель</option>
+      </select>
+    </label>
+    <p id="model-list-status" class="status" role="status">Введите данные для подключения к поставщику.</p>
+    <label>Месячный бюджет для отчёта, USD
+      <input name="model_budget" type="number" min="0" step="any" placeholder="Необязательно">
+    </label>
+    <label>Адрес поиска SearXNG <input name="model_search_url" type="url" placeholder="Необязательно"></label>
+  </div>
+</fieldset>
+<fieldset class="stack" data-step="storage">
+  <legend>Хранилище S3</legend>
+  <p>Подключите приватный бакет. Приложение хранит здесь изображения и ежедневно сохраняет резервную копию в отдельную папку.</p>
+  <label><input name="storage_provider" type="radio" value="neon" checked> Neon Object Storage</label>
+  <label><input name="storage_provider" type="radio" value="s3"> Свой поставщик S3</label>
+  <div class="stack" data-storage-provider="neon">
+    <p>Откройте Object Storage в нужной ветке проекта Neon. Создайте приватный бакет и ключ с доступом к чтению, записи и удалению объектов. <a href="https://console.neon.tech/" target="_blank" rel="noopener noreferrer">Открыть Neon</a> · <a href="https://neon.com/docs/storage/authentication#mapping-to-your-s3-sdk" target="_blank" rel="noopener noreferrer">Где взять ключи</a></p>
+  </div>
+  <div class="stack" data-storage-provider="s3" hidden>
+    <p>Укажите адрес S3, регион, имя приватного бакета и ключи доступа.</p>
+    {% if title == "Установка" %}
+    {{ provider_panel("storage_panel", "Ссылка на панель поставщика S3 (если есть)") }}
+    {% endif %}
+  </div>
+  <div class="fields">
+    <label>Адрес S3 (Endpoint) <input name="storage_endpoint" type="url" placeholder="https://s3.example.org" {% if title == "Установка" %}required{% endif %}></label>
+    <label>Регион <input name="storage_region" autocomplete="off" {% if title == "Установка" %}required{% endif %}></label>
+    <label>Имя бакета <input name="storage_bucket" autocomplete="off" {% if title == "Установка" %}required{% endif %}></label>
+    <label>Ключ доступа (Access Key ID) <input name="storage_access_key" type="password" autocomplete="new-password" {% if title == "Установка" %}required{% endif %}></label>
+    <label>Секретный ключ (Secret Access Key) <input name="storage_secret_key" type="password" autocomplete="new-password" {% if title == "Установка" %}required{% endif %}></label>
+  </div>
+</fieldset>
+
+{% if title == "Установка" %}
+<fieldset class="stack" data-step="telegram">
+  <legend>Бот Telegram</legend>
+  <p>Подключите бота для работы редакции в Telegram.</p>
+  <label><input name="bot_setup" type="radio" value="create" checked> Создать бота</label>
+  <label><input name="bot_setup" type="radio" value="existing"> Подключить своего бота</label>
+  <div data-bot-setup="create">
+    <ol>
+      <li>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather в Telegram</a>. Отправьте <code>/newbot</code>.</li>
+      <li>Отправьте название бота. Затем укажите имя на латинице с окончанием <code>bot</code>.</li>
+      <li>Скопируйте токен из ответа BotFather и вставьте его ниже.</li>
+    </ol>
+  </div>
+  <p data-bot-setup="existing" hidden>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> и отправьте <code>/mybots</code>. Выберите бота и откройте <strong>API Token</strong>. Скопируйте токен в поле ниже.</p>
+  <div class="stack">
+    <label>Токен бота <input name="AELEV_MEDIA_EDITORIAL_BOT_TOKEN" data-component="password" type="password" autocomplete="new-password" required></label>
+    {{ setup_public_address("telegram_public_url") }}
+  </div>
+</fieldset>
+{% endif %}
+
+<fieldset class="stack" data-step="components">
+  <legend>{{ "Почта" if title == "Установка" else "Дополнительные интеграции" }}</legend>
+  {% if title == "Установка" %}
+  <p>Подключите почту, если хотите уведомлять новых пользователей. Письмо содержит логин, назначенные роли и ссылку для входа.</p>
+  {% endif %}
+  {% for group, label, items in component_groups %}
+  {% if title != "Установка" or group == "mail" %}
+  <details class="stack" data-component-group="{{ group }}">
+    <summary>{{ "Настроить SMTP" if title == "Установка" else label }}</summary>
+    {% if group == "webhooks" %}
+    <p>GitHub может сообщать об изменениях подключённых репозиториев. Telegram может присылать обновления каналов, к которым подключён бот. Секреты подтверждают подлинность запросов.</p>
+    {% endif %}
+    <div class="fields">
+    {% for field in items %}
+      {% if field.control == "topics" %}
+      <label>{{ field.title }}<textarea name="{{ field.name }}" data-component="topics" rows="3"></textarea></label>
+      {% elif field.control == "checkbox" %}
+      <label class="check"><input name="{{ field.name }}" data-component="checkbox" type="checkbox"> {{ field.title }}</label>
+      {% else %}
+      <label>{{ field.title }}
+        <input name="{{ field.name }}" data-component="{{ field.control }}" type="{{ field.control }}"
+          {% if field.hint %}placeholder="{{ field.hint }}"{% endif %} autocomplete="off">
+      </label>
+      {% if field.control == "password" and title != "Установка" %}
+      <label class="check" data-clear-label hidden>
+        <input type="checkbox" data-clear-component="{{ field.name }}"> Очистить поле «{{ field.title }}»
+      </label>
+      {% endif %}
+      {% endif %}
+    {% endfor %}
+    </div>
+  </details>
+  {% endif %}
+  {% endfor %}
+</fieldset>

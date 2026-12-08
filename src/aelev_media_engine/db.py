@@ -1,4 +1,6 @@
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
@@ -11,6 +13,14 @@ from aelev_media_engine.config import Settings
 
 class Base(DeclarativeBase):
     pass
+
+
+async def check_schema(connection: AsyncConnection) -> None:
+    probes = (
+        select(func.count()).select_from(select(table).limit(0).subquery()).scalar_subquery()
+        for table in Base.metadata.sorted_tables
+    )
+    await connection.execute(select(*probes))
 
 
 def create_engine(settings: Settings) -> AsyncEngine:

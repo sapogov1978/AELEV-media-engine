@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
+from conftest import finish_daily_backup
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from test_editorial_translation import TranslationFixture, _accept_original, _record_passed
@@ -86,6 +87,7 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
     schedule = schedule_for(runtime.handlers, automatic_adapter_keys=runtime.automatic_adapter_keys)
 
     async def tick(*, retrying: int = 0) -> None:
+        await finish_daily_backup(migrated_schema, now)
         summary = await worker.run_batch(
             database_sessions,
             runtime.handlers,

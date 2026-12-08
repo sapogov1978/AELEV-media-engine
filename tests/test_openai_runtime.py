@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Literal
 from uuid import uuid4
 
@@ -60,7 +60,8 @@ def test_openai_reads_models_limits_and_domains_from_environment(
     assert microusd(settings.monthly_budget_usd) == 1_250_000
     assert microusd(settings.task_limits_usd["fact_check"]) == 200_000
     assert settings.evidence_domains == ("w3.org", "docs.python.org")
-    assert settings.price(settings.translation_model).cost_microusd(100, 10) == 56
+    price = settings.price(settings.translation_model)
+    assert price is not None and price.cost_microusd(100, 10) == 56
     assert "controlled-test-key" not in repr(settings)
 
 
@@ -84,7 +85,7 @@ async def test_fact_search_excludes_origin_and_checks_claim_against_independent_
     provider = editorial.OpenAIEditorialProvider(
         OpenAISettings(evidence_domains=("research.example", "nasa.gov")),
         OpenAIResponses(SecretStr("test-key")),
-        AiBudget(async_sessionmaker(), monthly_limit_microusd=1_000_000),
+        AiBudget(async_sessionmaker()),
     )
     fetches: list[str] = []
 
@@ -203,7 +204,7 @@ async def test_fact_search_skips_provider_without_independent_domains(
     provider = editorial.OpenAIEditorialProvider(
         OpenAISettings(evidence_domains=("research.example",)),
         OpenAIResponses(SecretStr("test-key")),
-        AiBudget(async_sessionmaker(), monthly_limit_microusd=1_000_000),
+        AiBudget(async_sessionmaker()),
     )
 
     async def search(**_parameters: object) -> ResponsesResult:
@@ -335,6 +336,7 @@ async def _tick(client: AsyncClient) -> dict[str, object]:
 
 
 @pytest.mark.postgres
+@pytest.mark.usefixtures("daily_backup_done")
 async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations(
     runtime_client: AsyncClient,
     openai_calls: list[str],
@@ -437,14 +439,17 @@ async def test_runtime_uses_openai_for_evidence_checks_and_approved_translations
 
 
 @pytest.mark.postgres
-async def test_zero_budget_postpones_the_queue_without_an_openai_request(
+@pytest.mark.parametrize("budget", ["0", "0.000001"])
+@pytest.mark.usefixtures("daily_backup_done")
+async def test_report_budget_keeps_queue_running(
     runtime_client: AsyncClient,
     openai_calls: list[str],
     database_sessions: async_sessionmaker[AsyncSession],
     migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
+    budget: str,
 ) -> None:
-    monkeypatch.setenv("AELEV_MEDIA_OPENAI_MONTHLY_BUDGET_USD", "0")
+    monkeypatch.setenv("AELEV_MEDIA_OPENAI_MONTHLY_BUDGET_USD", budget)
     app = create_app(
         migrated_schema, inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET))
     )
@@ -453,15 +458,20 @@ async def test_zero_budget_postpones_the_queue_without_an_openai_request(
         AsyncClient(transport=ASGITransport(app=app), base_url="https://editor.test") as client,
     ):
         created = await runtime_client.post(
-            "/api/v1/content", headers=csrf(runtime_client), json={"language": "en", "text": _POST}
+            "/api/v1/content",
+            headers=csrf(runtime_client),
+            json={"language": "en", "title": _TITLES["en"], "text": _POST},
         )
         assert created.status_code == 201, created.text
         result = await _tick(client)
-        assert result["claimed"] == result["failed"] == 1
-    assert openai_calls == []
+        assert result["claimed"] == result["succeeded"] == 1
+        client.cookies.update(runtime_client.cookies)
+        report = await client.get("/api/v1/analytics/ai-spending")
+        assert report.status_code == 200
+    assert openai_calls == ["aelev_evidence_v2", "aelev_fact_check_v4"]
+    assert Decimal(report.json()["monthly_budget_usd"]) == Decimal(budget)
+    assert Decimal(report.json()["estimated_spending_usd"]) > Decimal(budget)
     async with database_sessions() as session:
-        assert list(await session.scalars(select(AiUsage))) == []
+        assert len(list(await session.scalars(select(AiUsage)))) == 2
         job = await session.scalar(select(Job))
-        assert job is not None and job.state == JobState.QUEUED
-        next_month = (utc_now().replace(day=1) + timedelta(days=32)).replace(day=1)
-        assert job.available_at == datetime(next_month.year, next_month.month, 1, tzinfo=UTC)
+        assert job is not None and job.state == JobState.SUCCEEDED

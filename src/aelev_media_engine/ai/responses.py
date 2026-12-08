@@ -71,13 +71,25 @@ class ResponsesResult:
 
 class OpenAIResponses:
     def __init__(
-        self, api_key: SecretStr, *, transport: httpcore.AsyncConnectionPool | None = None
+        self,
+        api_key: SecretStr | None,
+        *,
+        transport: httpcore.AsyncConnectionPool | None = None,
+        endpoint: str = _ENDPOINT,
     ) -> None:
-        token = api_key.get_secret_value()
-        if not token or len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token):
+        token = api_key.get_secret_value() if api_key else None
+        if (
+            token is None
+            and endpoint == _ENDPOINT
+            or token is not None
+            and (
+                not token or len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token)
+            )
+        ):
             raise ResponsesError("invalid_request", may_be_billed=False)
         self._key = api_key
         self._transport = transport
+        self._endpoint = endpoint
 
     async def request_structured(
         self,
@@ -140,11 +152,12 @@ class OpenAIResponses:
 
     async def _post(self, content: bytes) -> bytes:
         headers = {
-            "Authorization": f"Bearer {self._key.get_secret_value()}",
             "Accept": "application/json",
             "Content-Type": "application/json",
             "Accept-Encoding": "identity",
         }
+        if self._key is not None:
+            headers["Authorization"] = f"Bearer {self._key.get_secret_value()}"
         transport = self._transport
         connection = (
             nullcontext(transport)
@@ -163,7 +176,7 @@ class OpenAIResponses:
                 connection as client,
                 client.stream(
                     "POST",
-                    _ENDPOINT,
+                    self._endpoint,
                     headers=list(headers.items()),
                     content=content,
                     extensions={"timeout": {"connect": 4.0}},

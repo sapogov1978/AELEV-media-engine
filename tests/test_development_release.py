@@ -471,7 +471,7 @@ async def test_news_release_uses_each_ready_source_and_reserves_one_material_per
         _dispatch_due_publications(database_sessions, publisher, now),
     )
     assert {request.language.value for request in publisher.sent} == {"en", "ru", "sr-Latn"}
-    assert all(request.editorial_tag == "AELEV-development" for request in publisher.sent)
+    assert all(request.editorial_tag == "Development" for request in publisher.sent)
     assert len(publisher.sent) == 3
     assert all(item["attempt_state"] == "accepted" for item in (await client.get(first)).json())
     assert all(item["attempt_id"] is None for item in (await client.get(second)).json())

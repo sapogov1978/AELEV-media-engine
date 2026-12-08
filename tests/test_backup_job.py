@@ -33,22 +33,11 @@ from aelev_media_engine.worker import InvalidJobPayload, LostLease
 type Sessions = async_sessionmaker[AsyncSession]
 
 
-def test_backup_job_requires_explicit_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("AELEV_MEDIA_BACKUP_ENABLED", raising=False)
+def test_backup_job_uses_automatic_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AELEV_MEDIA_BACKUP_TIMEOUT_SECONDS", raising=False)
-    assert not BackupJobSettings.from_environment().enabled
-    with pytest.raises(ValueError):
-        build_backup_handler(BackupJobSettings())
-    monkeypatch.setenv("AELEV_MEDIA_BACKUP_ENABLED", "true")
-    for name in backup_job._REQUIRED_ENV:
-        monkeypatch.delenv(name, raising=False)
-    with pytest.raises(ValueError, match="AELEV_MEDIA_BACKUP_DATABASE_URL"):
-        BackupJobSettings.from_environment()
-    for name in backup_job._REQUIRED_ENV:
-        monkeypatch.setenv(name, "fixture")
+    assert BackupJobSettings.from_environment().timeout_seconds == 20
     monkeypatch.setenv("AELEV_MEDIA_BACKUP_TIMEOUT_SECONDS", "12")
-    settings = BackupJobSettings.from_environment()
-    assert settings.enabled and settings.timeout_seconds == 12
+    assert BackupJobSettings.from_environment().timeout_seconds == 12
 
 
 @pytest.mark.postgres
@@ -90,7 +79,7 @@ async def test_backup_checks_utc_day_and_lease_before_launch(
             session, kinds=[BACKUP_JOB_KIND], now=now, lease_for=timedelta(seconds=5)
         )
         assert isinstance(active, Lease)
-    prepare = build_backup_handler(BackupJobSettings(enabled=True)).prepare
+    prepare = build_backup_handler(BackupJobSettings()).prepare
     with pytest.raises(InvalidJobPayload):
         await prepare(database_sessions, replace(active, payload={"day": "2026-04-23"}))
     with pytest.raises(LostLease):
@@ -102,7 +91,7 @@ async def test_backup_checks_utc_day_and_lease_before_launch(
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("enabled", [False, True])
-async def test_signed_tick_runs_backup_once_when_enabled(
+async def test_signed_tick_runs_daily_backup_regardless_of_legacy_switch(
     database_sessions: Sessions,
     migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
@@ -110,8 +99,6 @@ async def test_signed_tick_runs_backup_once_when_enabled(
 ) -> None:
     secret = "fixture-tick"
     monkeypatch.setenv("AELEV_MEDIA_BACKUP_ENABLED", str(enabled))
-    for name in backup_job._REQUIRED_ENV:
-        monkeypatch.setenv(name, "fixture")
     days: list[date] = []
 
     async def record(day: date, _timeout: float) -> None:
@@ -148,11 +135,10 @@ async def test_signed_tick_runs_backup_once_when_enabled(
 
     async with database_sessions() as session:
         jobs = (await session.scalars(select(Job).where(Job.kind == BACKUP_JOB_KIND))).all()
-    assert len(days) == len(jobs) == int(enabled)
-    if enabled:
-        [job] = jobs
-        assert job.state is JobState.SUCCEEDED and job.attempts == 1
-        assert job.idempotency_key == days[0].isoformat()
+    assert len(days) == len(jobs) == 1
+    [job] = jobs
+    assert job.state is JobState.SUCCEEDED and job.attempts == 1
+    assert job.idempotency_key == days[0].isoformat()
 
 
 async def test_cancelled_backup_ends_process_and_removes_temporary_files(

@@ -175,7 +175,7 @@ def _prompt(dialog: _Dialog, section: _Section, notice: str | None = None) -> Te
     if section.kind is None:
         text = "Введите хештег. Например, #MarketIntelligence."
     elif section.kind is SourceKind.DEVELOPMENT:
-        text = "Пришлите адрес публичного репозитория AELEV."
+        text = "Пришлите адрес публичного репозитория."
     else:
         text = "Пришлите публичный адрес страницы, ленты или канала."
     return dialog.message(

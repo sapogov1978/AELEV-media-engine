@@ -487,13 +487,13 @@ async def _set_password_from_code(
         account = await probe.scalar(query)
         stored = account.password_hash if account is not None else None
     if not _valid_setup_code(stored, data.setup_code, now):
-        raise HTTPException(401, "Недействительный или просроченный код установки")
+        raise HTTPException(401, "Код для смены пароля недействителен или просрочен")
     password = await hash_password(data.password)
     async with sessions.begin() as session:
         account = await session.scalar(query.with_for_update())
         now = utc_now()
         if account is None or not _valid_setup_code(account.password_hash, data.setup_code, now):
-            raise HTTPException(401, "Недействительный или просроченный код установки")
+            raise HTTPException(401, "Код для смены пароля недействителен или просрочен")
         account.password_hash = password
         await revoke_actor_sessions(session, account.id, now=now)
         record_audit(

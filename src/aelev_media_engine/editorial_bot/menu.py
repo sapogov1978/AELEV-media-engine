@@ -1,11 +1,11 @@
 import asyncio
 import json
-import os
 from dataclasses import dataclass
 
 from pydantic import SecretStr
 
 from aelev_media_engine.editorial_bot.photo_transport import _exchange, _json_result
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.security.access import Action
 
 
@@ -55,7 +55,7 @@ async def configure_private_menu(token: SecretStr) -> None:
 
 
 if __name__ == "__main__":
-    bot_token = os.environ.get("AELEV_MEDIA_EDITORIAL_BOT_TOKEN")
+    bot_token = runtime_environment().get("AELEV_MEDIA_EDITORIAL_BOT_TOKEN")
     if not bot_token:
         raise SystemExit("Задайте AELEV_MEDIA_EDITORIAL_BOT_TOKEN.")
     asyncio.run(configure_private_menu(SecretStr(bot_token)))

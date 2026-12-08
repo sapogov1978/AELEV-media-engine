@@ -223,10 +223,10 @@ async def request_manual_fact_check(
         raise DraftNotFound("Черновик не найден")
     source_revision_id = draft.source_revision_id
     if not fact_check_on_request(draft):
-        raise DraftConflict("Ручной запуск доступен для новостей AELEV и собственных постов")
+        raise DraftConflict("Ручной запуск доступен для новостей разработки и собственных постов")
     if draft.kind is MaterialKind.DEVELOPMENT:
         if source_revision_id is None:
-            raise DraftConflict("У новости AELEV нет записи ченджлога")
+            raise DraftConflict("У новости разработки нет записи ченджлога")
         try:
             await get_editorial_source_for_model(session, source_revision_id)
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):

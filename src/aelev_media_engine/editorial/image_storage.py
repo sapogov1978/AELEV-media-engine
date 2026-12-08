@@ -79,6 +79,12 @@ class S3ImageStorage:
             ),
         )
 
+    async def check_bucket(self) -> None:
+        try:
+            await asyncio.to_thread(self._client.head_bucket, Bucket=self._bucket)
+        except (BotoCoreError, ClientError, OSError):
+            raise ImageStorageUnavailable("Не удалось открыть бакет S3") from None
+
     async def put(self, key: str, content: bytes, media_type: str) -> None:
         try:
             await asyncio.to_thread(
@@ -110,6 +116,12 @@ class S3ImageStorage:
             return await asyncio.to_thread(self._read, key, size)
         except (BotoCoreError, ClientError, OSError):
             raise ImageStorageUnavailable("Не удалось прочитать изображение") from None
+
+    async def delete(self, key: str) -> None:
+        try:
+            await asyncio.to_thread(self._client.delete_object, Bucket=self._bucket, Key=key)
+        except (BotoCoreError, ClientError, OSError):
+            raise ImageStorageUnavailable("Не удалось удалить проверочный файл") from None
 
     def close(self) -> None:
         self._client.close()

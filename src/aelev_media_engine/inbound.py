@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import hmac
 import logging
-import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import asdict, dataclass
@@ -27,6 +26,7 @@ from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, Inb
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
@@ -74,7 +74,11 @@ class InboundSettings(BaseModel):
         for module in inbound_adapter_modules():
             names.update(getattr(module, "INBOUND_ENVIRONMENT", {}))
         return cls.model_validate(
-            {name: value for name, key in names.items() if (value := os.environ.get(key))}
+            {
+                name: value
+                for name, key in names.items()
+                if (value := runtime_environment().get(key))
+            }
         )
 
 

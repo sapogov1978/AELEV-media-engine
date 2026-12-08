@@ -7,11 +7,11 @@ from sqlalchemy import case, func, literal, select, union_all
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.ai.budget import AiUsage, AiUsageState, _month_bounds
+from aelev_media_engine.ai.budget import monthly_ai_usage
 from aelev_media_engine.ai.settings import OpenAISettings, microusd
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import as_utc, utc_now
-from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, BackupJobSettings
+from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.publication.automatic_models import AutomaticDeliveryAttempt
 from aelev_media_engine.publication.control_route_models import ControlAttempt
 from aelev_media_engine.security.access import Action, AuthorizationError, authorize
@@ -127,37 +127,29 @@ async def _delivery_metrics(session: AsyncSession) -> list[str]:
 
 
 async def _budget_metrics(session: AsyncSession, now: datetime, ai: OpenAISettings) -> list[str]:
-    start, end = _month_bounds(now)
-    spent, reserved = (
-        await session.execute(
-            select(
-                func.coalesce(func.sum(AiUsage.actual_microusd), 0),
-                func.coalesce(
-                    func.sum(AiUsage.maximum_microusd).filter(
-                        AiUsage.status == AiUsageState.RESERVED
-                    ),
-                    0,
-                ),
-            ).where(AiUsage.reserved_at >= start, AiUsage.reserved_at < end)
-        )
-    ).one()
+    usage = await monthly_ai_usage(session, now)
     metrics = [
         *_gauge(
             "aelev_media_ai_monthly_spent_microusd",
-            "Подтверждённые расходы на ИИ за месяц UTC в микродолларах США.",
-            [("", int(spent))],
+            "Оценка расходов на ИИ за месяц UTC в микродолларах США.",
+            [("", usage.spent_microusd)],
         ),
         *_gauge(
             "aelev_media_ai_monthly_reserved_microusd",
             "Незакрытый резерв на ИИ за месяц UTC в микродолларах США.",
-            [("", int(reserved))],
+            [("", usage.reserved_microusd)],
+        ),
+        *_gauge(
+            "aelev_media_ai_monthly_unpriced_calls",
+            "Число вызовов ИИ без оценки стоимости за месяц UTC.",
+            [("", usage.unpriced_calls)],
         ),
     ]
-    if ai.api_key is not None:
+    if ai.api_key or ai.api_base:
         metrics.extend(
             _gauge(
                 "aelev_media_ai_monthly_limit_microusd",
-                "Лимит расходов на ИИ за месяц UTC в микродолларах США.",
+                "Бюджет для отчёта за месяц UTC в микродолларах США.",
                 [("", microusd(ai.monthly_budget_usd))],
             )
         )
@@ -188,13 +180,9 @@ def build_monitoring_router(
     *,
     clock: Callable[[], datetime] = utc_now,
     ai: OpenAISettings | None = None,
-    backup_enabled: bool | None = None,
 ) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     budget = ai if ai is not None else OpenAISettings.from_environment()
-    backup = (
-        BackupJobSettings.from_environment().enabled if backup_enabled is None else backup_enabled
-    )
 
     @router.get("/metrics")
     async def metrics(request: Request, bearer: BearerCredentials) -> PlainTextResponse:
@@ -208,7 +196,7 @@ def build_monitoring_router(
                 queue = await _queue_metrics(session, now)
                 deliveries = await _delivery_metrics(session)
                 costs = await _budget_metrics(session, now, budget)
-                copies = await _backup_metrics(session, now) if backup else []
+                copies = await _backup_metrics(session, now)
         except AuthorizationError as error:
             raise HTTPException(403, str(error)) from None
         except SQLAlchemyError:

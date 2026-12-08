@@ -12,9 +12,11 @@ FROM python:3.12-slim-bookworm AS runtime-with-postgres
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    AELEV_MEDIA_SETUP_DIR=/var/lib/media-engine
 WORKDIR /app
-RUN useradd --uid 10001 --create-home media-engine
+RUN useradd --uid 10001 --create-home media-engine \
+    && install -d -m 0700 -o media-engine -g media-engine /var/lib/media-engine
 COPY --from=postgres-client \
     /usr/lib/postgresql/18/bin/pg_dump \
     /usr/lib/postgresql/18/bin/pg_restore \
@@ -41,7 +43,8 @@ COPY --from=builder /app/.venv ./.venv
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY tools/backup.py tools/backup_common.py tools/restore.py ./tools/
+COPY deploy/cloudflare/worker.mjs ./deploy/cloudflare/worker.mjs
 
 USER media-engine
 EXPOSE 8000
-CMD ["uvicorn", "aelev_media_engine.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec uvicorn aelev_media_engine.site:create_site --factory --host 0.0.0.0 --port \"${PORT:-8000}\""]

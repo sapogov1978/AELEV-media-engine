@@ -391,7 +391,7 @@ async def test_primary_report_loader_requires_allowlisted_host_or_exact_registra
     provider = OpenAIEditorialProvider(
         OpenAISettings(evidence_domains=("research.example.test",)),
         OpenAIResponses(SecretStr("controlled-test-key")),
-        AiBudget(database_sessions, monthly_limit_microusd=1_000_000),
+        AiBudget(database_sessions),
     )
     another_report = "https://external.example.test/report"
     reads: list[str] = []

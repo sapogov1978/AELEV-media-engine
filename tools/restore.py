@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import closing
 from datetime import UTC, date
-from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 from shutil import copyfileobj
@@ -25,11 +25,15 @@ from psycopg.conninfo import make_conninfo
 from tools.backup_common import (
     BackupError,
     Manifest,
+    archive_path,
     backup_key,
     backup_object,
+    copy_attachment,
     database_fingerprint,
     database_parameters,
     postgres_command,
+    read_attachment,
+    shared_backup_storage,
     storage_client,
     storage_settings,
     unseal,
@@ -100,13 +104,25 @@ def verify_attachments(manifest: Manifest) -> None:
     settings = storage_settings("AELEV_MEDIA_RESTORE_IMAGE_S3")
     with closing(storage_client(settings)) as client:
         for attachment in manifest.attachments:
-            response = client.get_object(Bucket=settings.bucket, Key=attachment.key)
-            with closing(response["Body"]) as body:
-                if response["ContentLength"] != attachment.size:
-                    raise BackupError("Размер вложения отличается от манифеста")
-                content = body.read(attachment.size + 1)
-            if len(content) != attachment.size or sha256(content).hexdigest() != attachment.sha256:
-                raise BackupError("Контрольная сумма вложения отличается от манифеста")
+            read_attachment(client, settings.bucket, attachment, key=attachment.key)
+
+
+def restore_shared_attachments(manifest: Manifest) -> None:
+    if not manifest.attachments:
+        return
+    source = storage_settings("AELEV_MEDIA_BACKUP_S3")
+    target = storage_settings("AELEV_MEDIA_RESTORE_IMAGE_S3")
+    with closing(storage_client(source)) as archive, closing(storage_client(target)) as images:
+        for attachment in manifest.attachments:
+            copy_attachment(
+                attachment,
+                archive,
+                source.bucket,
+                archive_path(attachment.key),
+                images,
+                target.bucket,
+                attachment.key,
+            )
 
 
 def restore_database(dump: Path, manifest: Manifest, parameters: dict[str, str]) -> None:
@@ -117,7 +133,12 @@ def restore_database(dump: Path, manifest: Manifest, parameters: dict[str, str])
     with psycopg.connect(conninfo) as connection:
         if connection.info.server_version // 10_000 != 18:
             raise BackupError("Для восстановления нужна PostgreSQL 18")
-    verify_attachments(manifest)
+        if shared_backup_storage():
+            connection.execute(_EMPTY_DATABASE)
+    if shared_backup_storage():
+        restore_shared_attachments(manifest)
+    else:
+        verify_attachments(manifest)
     commands_path = dump.with_name("restore.sql")
     pause = sql.SQL(_PAUSE).format(
         schema=sql.Identifier(manifest.database_schema),
@@ -125,10 +146,25 @@ def restore_database(dump: Path, manifest: Manifest, parameters: dict[str, str])
     )
     with commands_path.open("w+b") as commands, dump.open("rb") as archive:
         commands.write(_EMPTY_DATABASE.encode())
+        restore_options = ["--no-owner", "--no-privileges", "--no-tablespaces", "--file=-"]
+        if manifest.database_schema == "public":
+            toc = dump.with_name("restore.list")
+            with toc.open("wb") as output:
+                postgres_command("pg_restore", ("--list",), stdin=archive, stdout=output)
+            toc.write_bytes(
+                b"".join(
+                    line
+                    for line in toc.read_bytes().splitlines(keepends=True)
+                    if not re.match(rb"^\d+; \d+ \d+ SCHEMA - public ", line)
+                )
+            )
+            archive.seek(0)
+            restore_options.append(f"--use-list={toc}")
+            commands.write(b"\nCREATE SCHEMA IF NOT EXISTS public;\n")
         commands.flush()
         postgres_command(
             "pg_restore",
-            ("--no-owner", "--no-privileges", "--no-tablespaces", "--file=-"),
+            restore_options,
             stdin=archive,
             stdout=commands,
         )
@@ -174,6 +210,11 @@ def main() -> int:
             snapshot_at = manifest.snapshot_at.astimezone(UTC)
             if snapshot_at.date() != arguments.day:
                 raise BackupError("Дата снимка отличается от даты копии")
+            if shared_backup_storage():
+                for attachment in manifest.attachments:
+                    read_attachment(
+                        client, settings.bucket, attachment, key=archive_path(attachment.key)
+                    )
             if target is None:
                 with dump.open("rb") as archive:
                     postgres_command("pg_restore", ("--list",), stdin=archive)

@@ -58,7 +58,7 @@ from aelev_media_engine.sources.service import (
 type PageSize = Annotated[int, Query(ge=1, le=100)]
 type PageOffset = Annotated[int, Query(ge=0, le=2_147_483_647)]
 _INVALID_REQUEST = "Некорректный запрос к источнику"
-_REPOSITORY_EXAMPLE = "https://github.com/sapogov1978/AELEV-translation-provider"
+_REPOSITORY_EXAMPLE = "https://github.com/example-org/example-project"
 
 
 def source_view(source: Source) -> SourceView:
@@ -235,7 +235,7 @@ def build_source_router(
             return source_view(source)
 
     examples: dict[str, JsonValue] = (
-        {"repository": {"summary": "Репозиторий AELEV", "value": {"url": _REPOSITORY_EXAMPLE}}}
+        {"repository": {"summary": "Репозиторий разработки", "value": {"url": _REPOSITORY_EXAMPLE}}}
         if internal
         else {
             "telegram": {"summary": "Публичный канал Telegram", "value": {"url": "@mql5ru"}},

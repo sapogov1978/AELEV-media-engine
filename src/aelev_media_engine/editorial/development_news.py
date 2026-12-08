@@ -178,7 +178,7 @@ class _ModelInput:
 async def _model_input(session: AsyncSession, revision_id: UUID) -> _ModelInput:
     access = await get_editorial_source_for_model(session, revision_id)
     if access.source.kind != SourceKind.DEVELOPMENT or access.source.published_at is None:
-        raise SourceConflict("Для новости нужна датированная ревизия публичного ченджлога AELEV")
+        raise SourceConflict("Для новости нужна датированная ревизия публичного ченджлога")
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
     )

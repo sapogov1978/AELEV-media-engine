@@ -1,0 +1,10 @@
+#wizard {
+  display: block;
+  width: 100%;
+  height: calc(100dvh - 5rem);
+  border: 0;
+}
+
+[hidden] {
+  display: none !important;
+}

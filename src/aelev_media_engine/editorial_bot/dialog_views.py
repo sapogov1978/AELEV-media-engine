@@ -93,7 +93,7 @@ def language_page(
 MATERIAL_LABELS = {
     MaterialKind.OWN: "Свой пост",
     MaterialKind.EXTERNAL: "Внешний материал",
-    MaterialKind.DEVELOPMENT: "Новость AELEV",
+    MaterialKind.DEVELOPMENT: "Новость разработки",
 }
 _QUEUE_LABELS = {
     QueueState.PREPARATION_PENDING: "Готовится",
@@ -202,7 +202,7 @@ def home(principal: Principal, button: ButtonFactory) -> TelegramAnswer:
         rows.append([button("Языки редакции", "mllist", None, 0)])
     return reply(
         _chat_id(principal),
-        "Редакция AELEV\n\nВыберите раздел или перешлите материал в этот чат.",
+        "Редакция\n\nВыберите раздел или перешлите материал в этот чат.",
         rows,
     )
 
@@ -349,7 +349,7 @@ async def queues(
     section: QueueSection = "dev",
 ) -> TelegramAnswer:
     limit, offset = _PAGE_SIZE + 1, page * _PAGE_SIZE
-    heading = "Очередь новостей AELEV" if section == "dev" else "Очередь внешних материалов"
+    heading = "Очередь новостей разработки" if section == "dev" else "Очередь внешних материалов"
     if section == "dev":
         queue = await read_development_queue(session, principal, limit=limit, offset=offset)
         entries = queue.items
@@ -372,7 +372,7 @@ async def queues(
         [
             button("Внешние материалы", "ext", None, 0)
             if section == "dev"
-            else button("Новости AELEV", "dev", None, 0),
+            else button("Новости разработки", "dev", None, 0),
             button("Медиаплан", "plan", None, 0),
         ]
     )
@@ -439,7 +439,7 @@ async def plan(
         time = f" {instant.astimezone(zone):%H:%M}" if instant is not None else ""
         lines.append(f"{date}{time} · {_plan_status(entry)}\n{title} · {kind}")
         rows.append([button(f"{date}{time} · {title}", "draft", entry.draft_id, 0)])
-    rows.append([button("Новости AELEV", "dev", None, 0), button("Внешние", "ext", None, 0)])
+    rows.append([button("Новости разработки", "dev", None, 0), button("Внешние", "ext", None, 0)])
     return reply(
         _chat_id(principal),
         heading + "\n\n" + ("\n\n".join(lines) or "На этой странице нет выпусков."),

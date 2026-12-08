@@ -1,7 +1,6 @@
 import base64
 import hmac
 import json
-import os
 import re
 import secrets
 from collections.abc import Mapping
@@ -18,6 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.security.access import record_audit
 from aelev_media_engine.security.models import Credential
 
@@ -66,9 +66,10 @@ class CredentialVault:
 
     @classmethod
     def from_environment(cls) -> Self:
+        environment = runtime_environment()
         try:
-            raw = json.loads(os.environ["AELEV_MEDIA_CREDENTIAL_KEYS_JSON"])
-            active_version = os.environ["AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY"]
+            raw = json.loads(environment["AELEV_MEDIA_CREDENTIAL_KEYS_JSON"])
+            active_version = environment["AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY"]
             if not isinstance(raw, dict):
                 raise CredentialConfigurationError()
             keys = {
