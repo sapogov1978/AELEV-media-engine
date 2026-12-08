@@ -87,8 +87,13 @@ jobs:
       - name: Проверить обе архитектуры и исходный коммит
         run: |
           ref=${BUILT_IMAGE:-$IMAGE:$VERSION}
+          docker buildx imagetools inspect --raw "$ref" > "$RUNNER_TEMP/index.json"
           for arch in amd64 arm64; do
-            container=$(docker create --pull=always --platform "linux/$arch" -e VERSION "$ref" python -c \
+            digest=$(jq -er --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | if length == 1 then .[0].digest else error("Expected one manifest for linux/" + $arch) end
+            ' "$RUNNER_TEMP/index.json")
+            container=$(docker create --pull=always --platform "linux/$arch" -e VERSION "$IMAGE@$digest" python -c \
               'from importlib.metadata import version; from os import environ; from aelev_media_engine.site import create_site; assert version("aelev-media-engine") == environ["VERSION"]; create_site()')
             image_id=$(docker inspect --format '{{.Image}}' "$container")
             docker image inspect "$image_id" | jq -e --arg arch "$arch" --arg sha "$REVISION" \
