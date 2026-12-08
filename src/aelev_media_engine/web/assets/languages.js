@@ -24,8 +24,7 @@ export async function mountLanguages() {
   const names = new Intl.Collator("ru");
   const catalog = new Map([
     ...profile.languages.map((tag) => [tag, languageName(tag)]),
-    ...languageOptions().sort(([left], [right]) => names.compare(left, right))
-      .map(([name, tag]) => [tag, name]),
+    ...languageOptions().sort(([, left], [, right]) => names.compare(left, right)),
   ]);
   const primary = element("select", undefined, { required: true });
   primary.setAttribute("aria-label", "Основной язык");

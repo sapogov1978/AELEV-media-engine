@@ -2,18 +2,14 @@
 
 """Проверка внутренних ссылок Markdown по содержимому индекса Git."""
 
+import io
 import posixpath
 import re
 import subprocess
 from urllib.parse import unquote, urlsplit
 
-
 DOCUMENT_LINK = re.compile(r"!?\[[^\]\n]+\]\((<[^>\n]+>|[^\s)]+)(?:\s+\"[^\n]*\")?\)")
 CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-
-
-def git_output(*arguments):
-    return subprocess.check_output(["git", *arguments]).decode("utf-8")
 
 
 def unresolved_links(path, content, tracked_paths, tracked_directories):
@@ -24,7 +20,7 @@ def unresolved_links(path, content, tracked_paths, tracked_directories):
             marker = fence.group(1)
             if active_fence is None:
                 active_fence = marker
-            elif marker.startswith(active_fence) and line[fence.end():].strip() == "":
+            elif marker.startswith(active_fence) and line[fence.end() :].strip() == "":
                 active_fence = None
             continue
         if active_fence is not None:
@@ -44,7 +40,12 @@ def unresolved_links(path, content, tracked_paths, tracked_directories):
 
 
 def main():
-    tracked_paths = {path for path in git_output("ls-files", "-z").split("\0") if path}
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"])
+    tracked_paths = {}
+    for entry in entries.split(b"\0"):
+        if entry:
+            metadata, path = entry.split(b"\t", 1)
+            tracked_paths[path.decode()] = metadata.split()[1]
     tracked_directories = {"."}
     for path in tracked_paths:
         directory = posixpath.dirname(path)
@@ -53,9 +54,15 @@ def main():
             directory = posixpath.dirname(directory)
 
     documents = sorted(path for path in tracked_paths if path.endswith(".md"))
+    requests = b"".join(tracked_paths[path] + b"\n" for path in documents)
+    blobs = io.BytesIO(subprocess.check_output(["git", "cat-file", "--batch"], input=requests))
     errors = []
     for path in documents:
-        content = git_output("show", f":{path}")
+        _, kind, size = blobs.readline().split()
+        if kind != b"blob":
+            raise ValueError(f"В индексе Git вместо документа найден другой объект: {path}")
+        content = blobs.read(int(size)).decode("utf-8")
+        blobs.read(1)  # Git завершает тело каждого объекта переводом строки.
         errors.extend(unresolved_links(path, content, tracked_paths, tracked_directories))
 
     if errors:

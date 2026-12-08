@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.ai.compatible import SearchUnavailable, search_urls
 from aelev_media_engine.ai.responses import ResponsesError
 from aelev_media_engine.ai.runtime import model_client
-from aelev_media_engine.ai.settings import ModelPrice, OpenAISettings
+from aelev_media_engine.ai.settings import HOSTED_ENDPOINTS, ModelPrice, OpenAISettings
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
@@ -175,7 +175,7 @@ async def check_model(data: ModelInput) -> ModelInput:
                 "required": ["connected"],
                 "additionalProperties": False,
             },
-            max_output_tokens=256,
+            max_output_tokens=1024 if data.provider in HOSTED_ENDPOINTS else 256,
         )
     except ResponsesError:
         raise InstallationError(

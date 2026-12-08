@@ -64,7 +64,11 @@ function address(value, originOnly = true) {
 }
 
 function updateHosting() {
-  const render = form.elements.hosting.value === "render";
+  const selection = form.querySelector('input[name="hosting"]:checked');
+  const details = document.getElementById("hosting-details");
+  const label = selection.closest("label");
+  if (label.nextElementSibling !== details) label.after(details);
+  const render = selection.value === "render";
   form.querySelector("[data-render]").hidden = !render;
   form.querySelector("[data-own]").hidden = render;
   portal.disabled = render;

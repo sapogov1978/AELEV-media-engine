@@ -2,11 +2,12 @@ from collections.abc import Mapping
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.ai.anthropic import AnthropicMessages
 from aelev_media_engine.ai.budget import AiBudget
 from aelev_media_engine.ai.compatible import ChatCompletions
 from aelev_media_engine.ai.editorial import OpenAIEditorialProvider
 from aelev_media_engine.ai.responses import OpenAIResponses
-from aelev_media_engine.ai.settings import OpenAISettings
+from aelev_media_engine.ai.settings import HOSTED_ENDPOINTS, OpenAISettings
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
 from aelev_media_engine.editorial.external_ranking import (
     RANKING_KIND,
@@ -36,6 +37,8 @@ from aelev_media_engine.worker import JobHandler
 
 
 def model_client(settings: OpenAISettings) -> OpenAIResponses | None:
+    if settings.api_base == HOSTED_ENDPOINTS["anthropic"]:
+        return AnthropicMessages(settings.api_key) if settings.api_key else None
     if settings.api_base:
         return ChatCompletions(
             settings.api_base, settings.api_key, response_format=settings.chat_format

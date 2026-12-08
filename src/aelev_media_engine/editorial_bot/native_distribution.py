@@ -106,9 +106,7 @@ async def open_section(dialog: _Dialog, name: str, page: int = 0) -> TelegramAns
     )
 
 
-async def _settings(
-    dialog: _Dialog, name: str, page: int = 0, *, notice: str | None = None
-) -> TelegramAnswer:
+async def _settings(dialog: _Dialog, *, notice: str | None = None) -> TelegramAnswer:
     authorize(dialog.principal, Action.MANAGE_PUBLICATIONS)
     pause = await get_pause(dialog.session, dialog.principal)
     quota = await read_external_quota(dialog.session, dialog.principal)
@@ -343,7 +341,7 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
     name = action.operation
     if name == "mdmenu" and dialog.verifies(action, supplied):
         await dialog.clear()
-        return await _settings(dialog, "distribution")
+        return await _settings(dialog)
     if name == "mdpause" and action.position in (0, 1):
         paused = await get_pause(dialog.session, dialog.principal)
         expected = paused.paused
@@ -359,7 +357,7 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
             DeliveryPause(paused=bool(action.position)),
             expected_paused=expected,
         )
-        return await _settings(dialog, "distribution")
+        return await _settings(dialog)
 
     if name == "mddevlimit":
         current = await development_quota(dialog.session, dialog.principal)
@@ -404,7 +402,7 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
             await set_external_quota(
                 dialog.session, dialog.principal, data, expected=expected_quota
             )
-            return await _settings(dialog, "distribution", notice="Часовой пояс сохранён.")
+            return await _settings(dialog, notice="Часовой пояс сохранён.")
         case "mdzoneedit":
             await dialog.begin("md_timezone", limit=quota.daily_limit, zone=quota.timezone)
             return _quota_prompt(dialog, "Введите часовой пояс. Например, Europe/Belgrade.")
@@ -432,7 +430,7 @@ async def receive(dialog: _Dialog, state: EditorialBotInput, text: str | None) -
             return _quota_prompt(dialog, "Введите целое число от 0 до 2 147 483 647.")
         await development_quota(dialog.session, dialog.principal, update)
         await dialog.clear()
-        return await _settings(dialog, "distribution", notice="Лимит новостей разработки сохранён.")
+        return await _settings(dialog, notice="Лимит новостей разработки сохранён.")
     limit, zone = state.data.get("limit"), state.data.get("zone")
     if type(limit) is not int or not isinstance(zone, str):
         return dialog.stale()
@@ -456,7 +454,7 @@ async def receive(dialog: _Dialog, state: EditorialBotInput, text: str | None) -
         return dialog.stale()
     await set_external_quota(dialog.session, dialog.principal, data, expected=expected)
     await dialog.clear()
-    return await _settings(dialog, "distribution", notice=notice)
+    return await _settings(dialog, notice=notice)
 
 
 async def _receive_link(

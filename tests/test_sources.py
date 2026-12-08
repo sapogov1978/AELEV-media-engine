@@ -21,7 +21,6 @@ from aelev_media_engine.security.models import Actor
 from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
-    ManualImport,
     SourceAccess,
     SourceDraft,
     SourceImportBatch,
@@ -38,9 +37,7 @@ from aelev_media_engine.sources.service import (
     SOURCE_REVISION_KIND,
     SourceConflict,
     SourcePermissionDenied,
-    development_history,
     get_source,
-    import_manual_source,
     import_source_batch,
     prepare_source_revision,
     read_source_revisions,
@@ -285,32 +282,23 @@ async def test_source_registry_authorization_and_history(
 
 
 @pytest.mark.postgres
-async def test_manual_import_metadata_and_idempotent_preparation(
+async def test_source_import_metadata_and_idempotent_preparation(
     editor_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    link = {"source_name": "Издание", "url": "https://example.test/news/1"}
-    actor_id = UUID((await editor_client.get("/api/v1/auth/session")).json()["actor"]["actor_id"])
-    results = []
-    for _ in range(2):
-        async with database_sessions.begin() as session:
-            actor = await session.get(Actor, actor_id)
-            assert actor is not None
-            principal = await principal_for_actor(session, actor)
-            results.append(
-                await import_manual_source(session, ManualImport.model_validate(link), principal)
-            )
-    first, second = results
-    assert first.source_id == second.source_id
+    source = await _register(editor_client, database_sessions, "example")
+    await _confirm(editor_client, database_sessions, source.id)
+    url = "https://example.test/news/1"
+    batch = SourceImportBatch(source_id=source.id, records=(_event("entry", url=url),))
+    first = await _import(database_sessions, batch)
+    second = await _import(database_sessions, batch)
+    assert first.source_id == second.source_id == source.id
     assert first.records[0].revision_id == second.records[0].revision_id
     assert first.records[0].job_id == second.records[0].job_id
     assert (first.records[0].created, second.records[0].created) == (True, False)
-    async with database_sessions() as session:
-        source = await get_source(session, first.source_id)
-        assert source.access == SourceAccess.EDITOR_PROVIDED
     revision = (await _revisions(database_sessions, source.id))[0]
-    assert revision.source_name == link["source_name"]
-    assert revision.url == link["url"]
+    assert revision.source_name == source.display_name
+    assert revision.url == url
     assert revision.published_at is None
     assert revision.prepared_at is None
 
@@ -365,9 +353,13 @@ async def test_development_history_supports_69_repositories_and_reads_each_after
         assert enabled.status_code == 200
     earlier = datetime(2026, 11, 1, tzinfo=UTC)
     shared = datetime(2026, 11, 2, tzinfo=UTC)
-    async with database_sessions.begin() as session:
-        waiting = await development_history(session, limit=100)
-    assert not waiting.available and (waiting.confirmed, waiting.completed) == (69, 0)
+    queue = "/api/v1/content/development?limit=100"
+    waiting = await editor_client.get(queue)
+    assert waiting.status_code == 200, waiting.text
+    assert waiting.json() == {"history_ready": False, "blocked_by": None, "items": []}
+    listing = await editor_client.get(_INTERNAL, params={"limit": 100})
+    assert listing.status_code == 200
+    assert len([source for source in listing.json() if source["enabled"]]) == 69
 
     pending = repositories[4]
     await _import(
@@ -391,16 +383,12 @@ async def test_development_history_supports_69_repositories_and_reads_each_after
             ),
         )
         if index == 0:
-            async with database_sessions.begin() as session:
-                first = await development_history(session, limit=100)
-            assert first.available and (first.confirmed, first.completed) == (69, 1)
-            assert [item.source_name for item in first.events] == ["repo-b"]
-            assert not first.undated
-    async with database_sessions.begin() as session:
-        state = await development_history(session, limit=100)
-    assert state.available and (state.confirmed, state.completed) == (69, 4)
-    assert len(state.events) == 4
-    assert not state.undated
+            first = (await editor_client.get(queue)).json()
+            assert first["history_ready"]
+            assert [item["source_name"] for item in first["items"]] == ["repo-b"]
+    state = (await editor_client.get(queue)).json()
+    assert state["history_ready"] and len(state["items"]) == 4
+    assert all(item["published_at"] is not None for item in state["items"])
 
     await _import(
         database_sessions,
@@ -413,11 +401,13 @@ async def test_development_history_supports_69_repositories_and_reads_each_after
             initial_complete=True,
         ),
     )
-    async with database_sessions.begin() as session:
-        ready = await development_history(session, limit=100)
-    assert ready.available
-    assert [item.source_name for item in ready.events] == ["repo-c", "repo-a", "repo-b", "repo-d"]
-    assert [item.external_id for item in ready.undated] == ["unverified-date"]
+    ready = (await editor_client.get(queue)).json()
+    assert ready["history_ready"]
+    events = [item for item in ready["items"] if item["published_at"] is not None]
+    assert [item["source_name"] for item in events] == ["repo-c", "repo-a", "repo-b", "repo-d"]
+    undated = [item for item in ready["items"] if item["published_at"] is None]
+    assert [item["source_name"] for item in undated] == [pending.display_name]
+    assert undated[0]["state"] == "date_unknown"
 
     async with database_sessions.begin() as session:
         paused = await revoke_source_access(session, pending.id)
@@ -425,9 +415,8 @@ async def test_development_history_supports_69_repositories_and_reads_each_after
         assert paused.access == SourceAccess.REVOKED
         assert paused.cursor == "cursor-final"
         assert paused.initial_completed_at is not None
-        public = await development_history(session, limit=100)
-    assert public.available and (public.confirmed, public.completed) == (68, 4)
-    assert public.events == ready.events and not public.undated
+    public = (await editor_client.get(queue)).json()
+    assert public["history_ready"] and public["items"] == events
     assert (await _revisions(database_sessions, pending.id))[0].external_id == "unverified-date"
 
     denied = await editor_client.put(

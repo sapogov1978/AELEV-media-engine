@@ -34,12 +34,12 @@
 
 ## ИИ и доказательства
 
-Веб-сервис и команда `worker` читают настройки модели из мастера или защищённого окружения. Оба способа поддерживают OpenAI и совместимый Chat Completions API. Модель отбирает материалы, готовит комментарии, проверяет факты, оценивает внешние посты и переводит оригинал. Внешние посты с настроенной оценкой попадают в очередь перевода после назначения слота. [Настройка модели](installation.md#модели-и-независимый-поиск), [Граница ИИ](adr/20261201-0005-ai-boundary.md)
+Веб-сервис и команда `worker` читают настройки модели из мастера или защищённого окружения. Оба способа поддерживают OpenAI Responses API, Claude Messages API и совместимые Chat Completions API. Модель отбирает материалы, готовит комментарии, проверяет факты, оценивает внешние посты и переводит оригинал. Внешние посты с настроенной оценкой попадают в очередь перевода после назначения слота. [Настройка модели](installation.md#модели-и-независимый-поиск), [Граница ИИ](adr/20261201-0005-ai-boundary.md)
 
 | Переменная | Назначение и начальное значение |
 | --- | --- |
 | `AELEV_MEDIA_OPENAI_API_KEY` | Ключ API поставщика. Для локальной модели без авторизации оставьте пустым. |
-| `AELEV_MEDIA_OPENAI_API_BASE` | Базовый адрес совместимого Chat Completions API. Если адрес пуст, приложение использует OpenAI Responses API. |
+| `AELEV_MEDIA_OPENAI_API_BASE` | Адрес API поставщика. Для Claude укажите `https://api.anthropic.com/v1`. Если адрес пуст, приложение использует OpenAI Responses API. |
 | `AELEV_MEDIA_OPENAI_CHAT_FORMAT` | Формат ответа совместимого API. Значения `json_object` и `json_schema`. По умолчанию `json_object`. |
 | `AELEV_MEDIA_OPENAI_SEARCH_URL` | Необязательный адрес SearXNG для независимого поиска. |
 | `AELEV_MEDIA_OPENAI_TRANSLATION_MODEL` | Локализация, `gpt-6-luna`. |
@@ -54,7 +54,14 @@
 | `AELEV_MEDIA_OPENAI_EVIDENCE_DOMAINS` | Список от 1 до 50 официальных доменов через запятую. Начальный список включает государственные, финансовые и технические источники. |
 | `AELEV_MEDIA_OPENAI_MODEL_PRICES` | Необязательный JSON по ID модели. Укажите `input_usd_per_million`, `output_usd_per_million` и верхний объём поиска `search_input_tokens_per_call`. Для фиксированного объёма укажите `fixed_search_input_tokens_per_call`. Для доплаты за длинный контекст укажите `long_context_threshold`. |
 
-OpenAI использует Responses API и встроенный веб-поиск. Для Chat Completions API приложение использует SearXNG, если указан его адрес. Инструмент поиска ищет подтверждения и опровержения в разрешённых доменах. Приложение читает до трёх найденных публичных документов через защищённое HTTPS-подключение. Фактчекер указывает фрагмент независимого документа. Если подтверждения нет, отчёт показывает предупреждение. Версии промпта и схемы сохраняются. Pydantic проверяет структурированные ответы. [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [Веб-поиск OpenAI](https://developers.openai.com/api/docs/guides/tools-web-search), [Контракт SearXNG](https://docs.searxng.org/dev/search_api.html)
+| Поставщик | Адрес для настройки из окружения | Как приложение получает результат |
+| --- | --- | --- |
+| Claude (Anthropic) | `https://api.anthropic.com/v1` | Модель возвращает результат по схеме инструмента Messages API. [Инструменты Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) |
+| DeepSeek | `https://api.deepseek.com` | Текстовая модель возвращает объект JSON. [Формат ответа DeepSeek](https://api-docs.deepseek.com/guides/json_mode) |
+| Kimi (Moonshot AI) | `https://api.moonshot.ai/v1` | Текстовая модель возвращает объект JSON. [Формат ответа Kimi](https://platform.moonshot.ai/docs/guide/use-json-mode-feature-of-kimi-api) |
+| Grok (xAI) | `https://api.x.ai/v1` | Приложение читает каталог языковых моделей и запрашивает структурированный ответ. [Каталог xAI](https://docs.x.ai/developers/rest-api-reference/inference/models), [формат ответа Grok](https://docs.x.ai/developers/model-capabilities/text/structured-outputs) |
+
+OpenAI использует Responses API и встроенный веб-поиск. Для Claude и совместимых Chat Completions API приложение использует SearXNG, если указан его адрес. Инструмент поиска ищет подтверждения и опровержения в разрешённых доменах. Приложение читает до трёх найденных публичных документов через защищённое HTTPS-подключение. Фактчекер указывает фрагмент независимого документа. Если подтверждения нет, отчёт показывает предупреждение. Версии промпта и схемы сохраняются. Pydantic проверяет структурированные ответы. [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [Веб-поиск OpenAI](https://developers.openai.com/api/docs/guides/tools-web-search), [Контракт SearXNG](https://docs.searxng.org/dev/search_api.html)
 
 Плановый проход ставит свежую подготовленную ревизию внешнего материала в отбор по действующей версии политики. Обработка использует заголовок и первые 12 000 символов текста. Исходная дата и права `STORE` и `MODEL` проверяются в зафиксированной и действующей политике. При отзыве во время запроса результат отбрасывается. Редактор с правом просмотра исходного текста видит короткое объяснение, иначе отображается только совпавшая редакционная тема.
 
@@ -157,7 +164,7 @@ OpenAI использует Responses API и встроенный веб-пои�
 
 ### Автоматические публикации Telegram
 
-Для первого подключения подходит отдельный публичный канал, созданный в приложении Telegram. Администратор добавляет бота с правом публиковать сообщения, а редактор указывает адрес выбранного языкового канала в реестре площадок. Два других назначения можно пока выключить и оставить без адресов. [Создание канала](https://telegram.org/faq_channels#q-how-do-i-create-a-channel), [права бота](https://core.telegram.org/bots/api#chatmemberadministrator)
+Для первого подключения подходит отдельный публичный канал, созданный в приложении Telegram. Администратор добавляет бота с правом публиковать сообщения, а редактор указывает адрес выбранного языкового канала в реестре площадок. Назначения для остальных языков можно оставить выключенными. [Создание канала](https://telegram.org/faq_channels#q-what-39s-a-channel), [права бота](https://core.telegram.org/bots/api#chatmemberadministrator)
 
 Приложение подбирает адаптер Telegram по адресу публичного канала. Передайте токен бота в поле `token`. Адаптер получает ID канала и права бота. Один бот обслуживает несколько языковых назначений, если администратор дал ему право отправки в каждом канале. [Права бота](https://core.telegram.org/bots/api#getchatmember), [подключение через API](#подключение-площадки-через-api)
 

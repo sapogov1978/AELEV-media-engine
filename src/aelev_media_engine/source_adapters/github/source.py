@@ -231,13 +231,6 @@ def _web_repository(
     return current, _commit_sha(ref.get("currentOid"))
 
 
-def github_push_identity(payload: bytes) -> int:
-    """Получить ID репозитория подтверждённой доставки push для поиска источника."""
-    return _repository_id(
-        object_value(object_value(json_value(payload)).get("repository")).get("id")
-    )
-
-
 def github_changelog_push(payload: bytes, source: GitHubSource) -> bool:
     """Решить, нужна ли синхронизация после проверенного webhook GitHub push."""
     push = object_value(json_value(payload))

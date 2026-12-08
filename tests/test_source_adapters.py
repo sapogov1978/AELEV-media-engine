@@ -16,14 +16,13 @@ from aelev_media_engine.source_adapters.github.source import (
     GitHubSource,
     GitHubWebReader,
     github_changelog_push,
-    github_push_identity,
     github_repository_address,
 )
 from aelev_media_engine.source_adapters.pages.source import read_web_page
 from aelev_media_engine.source_adapters.telegram.source import (
     TelegramBotChannel,
     normalize_telegram_update,
-    telegram_channel_id,
+    telegram_channel,
 )
 
 SHA_A = "a" * 40
@@ -216,7 +215,6 @@ def _push(**overrides: object) -> bytes:
 
 
 def test_github_push_identifies_path_and_requires_recheck_on_incomplete_delivery() -> None:
-    assert github_push_identity(_push()) == 15
     assert not github_changelog_push(_push(), SOURCE)
     assert github_changelog_push(_push(size=2), SOURCE)
     assert github_changelog_push(_push(deleted=True), SOURCE)
@@ -261,7 +259,7 @@ def test_telegram_keeps_original_publication_date_on_edit_and_masks_content() ->
     first = normalize_telegram_update(original, CHANNEL)
     second = normalize_telegram_update(edited, CHANNEL, include_content=True)
 
-    assert telegram_channel_id(original) == CHANNEL.chat_id
+    assert telegram_channel(original) == CHANNEL
     assert first is not None and second is not None
     assert first.external_id == second.external_id == "-1001234567890:7"
     assert first.url == second.url == "https://t.me/publisher_alpha/7"
@@ -275,7 +273,7 @@ def test_telegram_keeps_original_publication_date_on_edit_and_masks_content() ->
 def test_telegram_checks_channel_before_touching_message_and_caps_title() -> None:
     unrelated = _telegram(chat_fields={"id": -1009999999999}, fields={"date": None})
     assert normalize_telegram_update(unrelated, CHANNEL, include_content=True) is None
-    assert telegram_channel_id(_telegram(chat_fields={"type": "group"})) is None
+    assert telegram_channel(_telegram(chat_fields={"type": "group"})) is None
     assert normalize_telegram_update(b'{"update_id":182,"message":{}}', CHANNEL) is None
 
     hidden = normalize_telegram_update(
@@ -291,7 +289,7 @@ def test_telegram_checks_channel_before_touching_message_and_caps_title() -> Non
 )
 def test_telegram_converts_bot_id_to_participant_link(chat_id: int, channel_id: int) -> None:
     update = _telegram(chat_fields={"id": chat_id, "username": None})
-    assert telegram_channel_id(update) == chat_id
+    assert telegram_channel(update) == TelegramBotChannel(chat_id)
     record = normalize_telegram_update(update, TelegramBotChannel(chat_id))
     assert record is not None
     assert record.external_id == f"{chat_id}:7"
@@ -301,7 +299,7 @@ def test_telegram_converts_bot_id_to_participant_link(chat_id: int, channel_id: 
 @pytest.mark.parametrize("chat_id", [-1_000_000_000_000, -1_997_852_516_353])
 def test_telegram_rejects_ids_outside_the_channel_range(chat_id: int) -> None:
     with pytest.raises(SourceAdapterError, match="Ожидается числовой ID Telegram-канала"):
-        telegram_channel_id(_telegram(chat_fields={"id": chat_id}))
+        telegram_channel(_telegram(chat_fields={"id": chat_id}))
 
 
 def test_telegram_two_edits_in_same_second_keep_distinct_revisions() -> None:

@@ -150,14 +150,16 @@ class OpenAIResponses:
         body = await self._post(wire)
         return _parse_response(body, web_search=web_search, domains=domains)
 
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._key.get_secret_value()}"} if self._key else {}
+
     async def _post(self, content: bytes) -> bytes:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
             "Accept-Encoding": "identity",
+            **self._auth_headers(),
         }
-        if self._key is not None:
-            headers["Authorization"] = f"Bearer {self._key.get_secret_value()}"
         transport = self._transport
         connection = (
             nullcontext(transport)

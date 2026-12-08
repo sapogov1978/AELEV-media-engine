@@ -1,7 +1,7 @@
 [project]
 name = "aelev-media-engine"
 version = "0.1.0"
-description = "Редакционное приложение AELEV"
+description = "AELEV Media Engine — редакционное приложение для подготовки и публикации материалов"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.14,<2",

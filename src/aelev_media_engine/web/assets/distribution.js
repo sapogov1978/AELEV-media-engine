@@ -46,12 +46,6 @@ export function editorialInstant(value, timeZone) {
   return new Date(matches[0]).toISOString();
 }
 
-function localValue(value, timeZone) {
-  if (!value) return "";
-  const formatter = new Intl.DateTimeFormat("en-GB", { ...datetimeFields, timeZone });
-  return new Date(dateParts(formatter, new Date(value))).toISOString().slice(0, 16);
-}
-
 function card(title) {
   const section = element("section", undefined, { className: "card stack" });
   section.append(element("h2", title));
@@ -60,90 +54,6 @@ function card(title) {
 
 function checkedInput(name, value, props) {
   return element("input", undefined, { name, value, ...props });
-}
-
-function cancelControl(path, schedule, destinationId, refresh) {
-  const route = `${path}/destinations/${encodeURIComponent(destinationId)}/automatic`;
-  const snapshot = new URLSearchParams({ expected_approval_id: schedule.approval_id });
-  const confirm = element("details");
-  confirm.append(element("summary", "Отменить отправку"), button("Подтвердить отмену", async () => {
-    await api(`${route}?${snapshot}`, "DELETE");
-    await refresh();
-  }));
-  return confirm;
-}
-
-export async function deliveryDetails(draftId, refresh, allowTime = false, timeZone) {
-  const path = `/distribution/${encodeURIComponent(draftId)}`;
-  const [schedule, deliveries] = await Promise.all([
-    api(`${path}/schedule`).catch((error) => {
-      if (error.status === 404) return null;
-      throw error;
-    }),
-    api(`${path}/automatic`),
-  ]);
-  const panel = card("Отправка по площадкам");
-  if (schedule?.scheduled_at) panel.append(element("p", timeText(schedule.scheduled_at, timeZone)));
-  if (!deliveries.length && !schedule?.destinations.length && !schedule?.automatic_targets.length) {
-    panel.append(element("p", "Отправок пока нет."));
-  }
-  if (schedule?.approval_current && allowTime && timeZone) {
-    const node = form();
-    node.append(label(`Дата и время · ${timeZone}`, checkedInput("time", localValue(schedule.scheduled_at, timeZone),
-      { type: "datetime-local", required: true })), submitButton("Перенести выпуск"));
-    bindForm(node, async (current) => {
-      await api(`${path}/schedule`, "PUT", {
-        approval_id: schedule.approval_id,
-        scheduled_at: editorialInstant(new FormData(current).get("time"), timeZone),
-      });
-      await refresh();
-    });
-    panel.append(node);
-  }
-  const targets = schedule?.automatic_targets || [];
-  const currentDelivery = (entry) => entry.approval_id === schedule?.approval_id;
-  for (const target of targets) {
-    if (deliveries.some((entry) => currentDelivery(entry) && entry.destination_id === target.destination_id)) continue;
-    const row = element("div", undefined, { className: "stack" });
-    row.append(element("h3", `${target.platform_name} · ${languageName(target.language)}`),
-      externalLink(target.url), element("p", labels.pending));
-    if (schedule.approval_current) row.append(cancelControl(path, schedule, target.destination_id, refresh));
-    panel.append(row);
-  }
-  for (const item of deliveries) {
-    const state = item.cancelled_at ? "cancelled" : item.attempt_state || item.job_state || "pending";
-    const row = element("div", undefined, { className: "stack" });
-    const target = currentDelivery(item)
-      ? targets.find((candidate) => candidate.destination_id === item.destination_id)
-      : null;
-    row.append(element("h3", target ? `${target.platform_name} · ${languageName(target.language)}` : "Прежняя отправка"),
-      externalLink(item.destination_url),
-      element("p", labels[state] || "Ожидает результата"));
-    if (target && schedule.approval_current && !item.cancelled_at && !item.attempt_id) {
-      row.append(cancelControl(path, schedule, item.destination_id, refresh));
-    }
-    if (state === "published" && item.provider_reference?.startsWith("https://")) {
-      row.append(externalLink(item.provider_reference));
-    }
-    if (item.can_reconcile) {
-      const reconcile = async (url) => {
-        await api(`${path}/automatic/${encodeURIComponent(item.intent_id)}/reconcile`, "POST",
-          url ? { publication_url: url } : {});
-        await refresh();
-      };
-      if (item.can_verify_link) {
-        const node = form();
-        node.append(label("Адрес опубликованного поста, если вы его нашли",
-          checkedInput("url", "", { type: "url", placeholder: "https://" })), submitButton("Сверить отправку"));
-        bindForm(node, (current) => reconcile(String(new FormData(current).get("url")).trim()));
-        row.append(node);
-      } else {
-        row.append(button("Сверить отправку", () => reconcile()));
-      }
-    }
-    panel.append(row);
-  }
-  return panel;
 }
 
 function planEntry(item, timeZone) {

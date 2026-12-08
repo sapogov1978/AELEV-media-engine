@@ -1,5 +1,7 @@
 .git
 .codex
+.agents
+skills-lock.json
 .rms-memory
 .venv
 .pytest_cache
@@ -9,9 +11,14 @@
 .coverage
 **/__pycache__
 *.pyc
-.env
-.env.*
+**/.env
+**/.env.*
 **/.dev.vars*
+**/.wrangler
+**/*.pem
+**/*.key
+**/*.session
+**/*.session-*
 secrets
 runtime-data
 backups

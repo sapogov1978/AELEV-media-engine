@@ -1,6 +1,4 @@
 from datetime import datetime
-from hashlib import sha256
-from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from sqlalchemy import Select, and_, exists, func, or_, select, tuple_
@@ -17,9 +15,7 @@ from aelev_media_engine.source_adapters.contracts import revision_digest
 from aelev_media_engine.source_adapters.runtime import source_adapters
 from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import (
-    DevelopmentHistory,
     ImportedSourceRevision,
-    ManualImport,
     SourceAccess,
     SourceDraft,
     SourceImportBatch,
@@ -860,53 +856,6 @@ async def import_source_batch(
         )
 
 
-async def import_manual_source(
-    session: AsyncSession,
-    manual: ManualImport,
-    principal: Principal,
-    *,
-    now: datetime | None = None,
-) -> SourceImportResult:
-    authorize(principal, Action.MANAGE_SOURCES)
-    now = _now(now)
-    parsed = urlsplit(manual.url)
-    origin = urlunsplit((parsed.scheme, parsed.netloc.lower(), "", "", ""))
-    source = await register_source(
-        session,
-        SourceDraft(
-            adapter="manual", external_id=origin, display_name=manual.source_name, url=origin
-        ),
-        principal=principal,
-        now=now,
-    )
-    if source.status == SourceStatus.CANDIDATE:
-        await update_source(
-            session,
-            source.id,
-            SourceUpdate(access=SourceAccess.EDITOR_PROVIDED),
-            principal,
-            now=now,
-        )
-        await set_source_enabled(
-            session,
-            source.id,
-            True,
-            principal,
-            kind=SourceKind.EXTERNAL,
-            now=now,
-        )
-    published = as_utc(manual.published_at) if manual.published_at is not None else None
-    event = SourceImportEvent(
-        external_id=sha256(manual.url.encode()).hexdigest(),
-        revision=published.isoformat() if published else "undated",
-        url=manual.url,
-        published_at=published,
-    )
-    return await import_source_batch(
-        session, SourceImportBatch(source_id=source.id, records=(event,)), now=now
-    )
-
-
 async def prepare_source_revision(session: AsyncSession, lease: Lease) -> None:
     """Зафиксировать готовность ревизии в транзакции обработки задачи."""
     payload_id = lease.payload.get("revision_id")
@@ -1038,30 +987,3 @@ def current_development_revisions(sources: list[Source]) -> Select[tuple[SourceR
 
 def development_history_ready(sources: list[Source]) -> bool:
     return any(source.initial_completed_at is not None for source in sources)
-
-
-async def development_history(
-    session: AsyncSession, *, limit: int, offset: int = 0
-) -> DevelopmentHistory:
-    sources = await active_development_sources(session)
-    completed = sum(source.initial_completed_at is not None for source in sources)
-    available = development_history_ready(sources)
-    events: list[SourceRevisionView] = []
-    undated: list[SourceRevisionView] = []
-    if available:
-        latest = current_development_revisions(sources).offset(offset).limit(limit)
-        for condition, target in (
-            (SourceRevision.published_at.is_not(None), events),
-            (SourceRevision.published_at.is_(None), undated),
-        ):
-            target.extend(
-                revision_view(row) for row in await session.scalars(latest.where(condition))
-            )
-
-    return DevelopmentHistory(
-        available=available,
-        confirmed=len(sources),
-        completed=completed,
-        events=events,
-        undated=undated,
-    )

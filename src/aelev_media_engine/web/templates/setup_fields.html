@@ -20,8 +20,8 @@
 
 <fieldset class="stack" data-step="database">
   <legend>База данных</legend>
-  <label class="check"><input type="radio" name="database_kind" value="neon" checked> Neon</label>
-  <div class="stack" data-database-provider="neon">
+  <label class="check"><input type="radio" name="database_kind" value="neon" checked aria-controls="database-neon"> Neon</label>
+  <div id="database-neon" class="stack" data-database-provider="neon">
     {% if title == "Установка" %}
     <p>Если базы ещё нет, создайте проект с PostgreSQL 18 в Neon. В проекте откройте Connect и скопируйте строку подключения. <a href="https://console.neon.tech/" target="_blank" rel="noopener noreferrer">Открыть Neon</a></p>
     {% endif %}
@@ -42,8 +42,8 @@
       <label>Роль PostgreSQL <input name="neon_role" autocomplete="off" placeholder="Роль по умолчанию"></label>
     </div>
   </div>
-  <label class="check"><input type="radio" name="database_kind" value="postgresql"> Свой PostgreSQL</label>
-  <div class="stack" data-database-provider="postgresql">
+  <label class="check"><input type="radio" name="database_kind" value="postgresql" aria-controls="database-postgresql"> Свой PostgreSQL</label>
+  <div id="database-postgresql" class="stack" data-database-provider="postgresql">
     {% if title == "Установка" %}
     {{ provider_panel("database_panel", "Ссылка на панель своей базы (если есть)") }}
     {% endif %}
@@ -75,73 +75,88 @@
 </fieldset>
 <fieldset class="stack" data-step="deployment">
   <legend>Развёртывание</legend>
-  <label class="check"><input type="radio" name="deployment" value="render" checked> Render</label>
-  <label class="check"><input type="radio" name="deployment" value="self_hosted"> Свой сервер</label>
-  <label>Публичный HTTPS-адрес приложения <input name="public_url" data-public-url type="url" maxlength="1024" placeholder="https://news.example.org"></label>
-  {% if title == "Установка" %}
-  <p>По этому адресу Telegram будет передавать сообщения боту редакции.</p>
-  {% endif %}
-  <div class="stack" data-render-help hidden>
+  <label class="check"><input type="radio" name="deployment" value="render" checked aria-controls="deployment-details"> Render</label>
+  <div class="stack" data-choice-fields id="deployment-details">
+    <div class="stack" data-render-help hidden>
+      {% if title == "Установка" %}
+      <ol>
+        <li>В <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панели Render</a> выберите New → Web Service → Public Git Repository.</li>
+        <li>Вставьте адрес <a href="https://github.com/sapogov1978/AELEV-media-engine" target="_blank" rel="noopener noreferrer">репозитория проекта</a>. Если вы скачали приложение из своего репозитория, укажите его адрес.</li>
+        <li>Выберите Docker и тариф Free. Создайте сервис и скопируйте его HTTPS-адрес в поле ниже.</li>
+      </ol>
+      <p>Дождитесь первой сборки и нажмите «Далее». Мастер проверит, что приложение отвечает по указанному адресу.</p>
+      {% else %}
+      <p>Укажите HTTPS-адрес веб-сервиса из панели Render.</p>
+      {% endif %}
+    </div>
     {% if title == "Установка" %}
-    <ol>
-      <li>В <a href="https://dashboard.render.com/" target="_blank" rel="noopener noreferrer">панели Render</a> выберите New → Web Service → Public Git Repository.</li>
-      <li>Вставьте ссылку на публичный репозиторий, откуда скачали приложение.</li>
-      <li>Выберите Docker и тариф Free. Создайте сервис и скопируйте его HTTPS-адрес в поле выше.</li>
-    </ol>
-    <p>Дождитесь первой сборки и нажмите «Далее». Мастер проверит, что приложение отвечает по указанному адресу.</p>
-    {% else %}
-    <p>Укажите HTTPS-адрес веб-сервиса из панели Render.</p>
+    <div data-address-provider="self_hosted" hidden>
+      <p>Укажите адрес, по которому приложение доступно из интернета.</p>
+      {{ provider_panel("deployment_panel", "Ссылка на панель своего хостинга (если есть)") }}
+    </div>
+    {% endif %}
+    <label>Публичный HTTPS-адрес приложения <input name="public_url" data-public-url type="url" maxlength="1024" placeholder="https://news.example.org"></label>
+    {% if title == "Установка" %}
+    <p>По этому адресу Telegram будет передавать сообщения боту редакции.</p>
     {% endif %}
   </div>
-  {% if title == "Установка" %}
-  <div data-address-provider="self_hosted" hidden>
-    {{ provider_panel("deployment_panel", "Ссылка на панель своего хостинга (если есть)") }}
-  </div>
-  {% endif %}
+  <label class="check"><input type="radio" name="deployment" value="self_hosted" aria-controls="deployment-details"> Свой сервер</label>
 </fieldset>
 <fieldset class="stack" data-step="worker">
   <legend>Обработка задач</legend>
   {% if title != "Установка" %}
-  <label class="check" data-existing-scheduler hidden><input type="radio" name="worker" value="existing"> Внешний планировщик из прежней установки</label>
+  <label class="check" data-existing-scheduler hidden><input type="radio" name="worker" value="existing" aria-controls="worker-details"> Внешний планировщик из прежней установки</label>
   {% endif %}
-  <label class="check"><input type="radio" name="worker" value="cloudflare" checked> Cloudflare Worker</label>
-  <label class="check"><input type="radio" name="worker" value="local"> В приложении</label>
-  <label class="check"><input type="radio" name="worker" value="process"> Отдельная команда worker</label>
-  <label class="check"><input type="radio" name="worker" value="external"> Другой внешний планировщик</label>
-  <label data-worker-interval>Интервал проверки очереди, с
-    <input name="worker_interval" type="number" min="10" max="900" value="30">
-  </label>
-  <p data-worker="local">Приложение само проверяет очередь, пока веб-сервис запущен.</p>
-  <p data-worker-local-render hidden>На Render Free проверка очереди приостанавливается вместе с веб-сервисом.</p>
-  {% if title == "Установка" %}
-  <div class="stack" data-worker="external" hidden>
-    {{ setup_public_address("worker_public_url") }}
-    <p>Мастер создаст ключ доступа и проверит выполнение задачи после запуска приложения.</p>
-  </div>
-  {% endif %}
-  <div class="stack" data-worker-provider="external">
-    <label>Ссылка на настройки своего планировщика
-      <input name="worker_settings_url" type="url" placeholder="https://…" {% if title == "Установка" %}required{% endif %}>
+  <label class="check"><input type="radio" name="worker" value="cloudflare" checked aria-controls="worker-details"> Cloudflare Worker</label>
+  <div class="stack" data-choice-fields id="worker-details">
+    <p data-worker="local" hidden>Приложение само проверяет очередь, пока веб-сервис запущен.</p>
+    <p data-worker="process" hidden>Запустите <code>python -m aelev_media_engine worker</code> отдельным процессом на сервере приложения.</p>
+    <p data-worker-local-render hidden>На Render Free проверка очереди приостанавливается вместе с веб-сервисом.</p>
+    <label data-worker-interval>Интервал проверки очереди, с
+      <input name="worker_interval" type="number" min="10" max="900" value="30">
     </label>
-    <a data-open-scheduler target="_blank" rel="noopener noreferrer" hidden>Открыть настройки планировщика</a>
+    {% if title == "Установка" %}
+    <div class="stack" data-worker="external" hidden>
+      {{ setup_public_address("worker_public_url") }}
+      <p>Мастер создаст ключ доступа и проверит выполнение задачи после запуска приложения.</p>
+    </div>
+    {% endif %}
+    <div class="stack" data-worker-provider="external">
+      <label>Ссылка на настройки своего планировщика
+        <input name="worker_settings_url" type="url" placeholder="https://…" {% if title == "Установка" %}required{% endif %}>
+      </label>
+      <a data-open-scheduler target="_blank" rel="noopener noreferrer" hidden>Открыть настройки планировщика</a>
+    </div>
+    {% if title != "Установка" %}
+    <div class="stack" data-worker="external">
+      <label>Ключ доступа для планировщика
+        <input name="tick_secret" type="password" autocomplete="new-password" minlength="32">
+      </label>
+      <button type="button" data-generate-secret>Создать ключ</button>
+      <p>При замене ключа укажите то же значение в настройках планировщика. Адрес для отправки сигналов: <code data-tick-url></code>.</p>
+      <a data-worker-provider="cloudflare" href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener noreferrer">Открыть Cloudflare Workers</a>
+    </div>
+    {% endif %}
   </div>
-  {% if title != "Установка" %}
-  <div class="stack" data-worker="external">
-    <label>Ключ доступа для планировщика
-      <input name="tick_secret" type="password" autocomplete="new-password" minlength="32">
-    </label>
-    <button type="button" data-generate-secret>Создать ключ</button>
-    <p>При замене ключа укажите то же значение в настройках планировщика. Адрес для отправки сигналов: <code data-tick-url></code>.</p>
-    <a data-worker-provider="cloudflare" href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener noreferrer">Открыть Cloudflare Workers</a>
-  </div>
-  {% endif %}
+  <label class="check"><input type="radio" name="worker" value="local" aria-controls="worker-details"> В приложении</label>
+  <label class="check"><input type="radio" name="worker" value="process" aria-controls="worker-details"> Отдельная команда worker</label>
+  <label class="check"><input type="radio" name="worker" value="external" aria-controls="worker-details"> Другой внешний планировщик</label>
 </fieldset>
 <fieldset class="stack" data-step="model">
   <legend>Языковая модель</legend>
+  {% set model_providers = [
+    ("anthropic", "Claude (Anthropic)", "https://platform.claude.com/settings/keys"),
+    ("deepseek", "DeepSeek", "https://platform.deepseek.com/api_keys"),
+    ("kimi", "Kimi (Moonshot AI)", "https://platform.moonshot.ai/console/api-keys"),
+    ("xai", "Grok (xAI)", "https://console.x.ai/team/default/api-keys")
+  ] %}
   <label>Поставщик
     <select name="model_provider">
       <option value="openai">OpenAI</option>
       <option value="gemini">Google Gemini</option>
+      {% for id, name, url in model_providers %}
+      <option value="{{ id }}">{{ name }}</option>
+      {% endfor %}
       <option value="ollama">Ollama</option>
       <option value="compatible">Другой Chat Completions API</option>
       <option value="disabled">Без автоматической обработки</option>
@@ -149,6 +164,9 @@
   </label>
   <p data-model-provider="openai">Откройте <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">ключи OpenAI</a>. Создайте ключ, скопируйте его и вставьте в поле «Ключ API».</p>
   <p data-model-provider="gemini">Создайте ключ в <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> и вставьте его в поле «Ключ API».</p>
+  {% for id, name, url in model_providers %}
+  <p data-model-provider="{{ id }}">Создайте ключ в <a href="{{ url }}" target="_blank" rel="noopener noreferrer">панели {{ name }}</a>. Вставьте его в поле «Ключ API» и выберите модель из списка.</p>
+  {% endfor %}
   <p data-model-provider="ollama">Откройте <a href="https://docs.ollama.com/quickstart" target="_blank" rel="noopener noreferrer">настройку Ollama</a>. Запустите Ollama и вставьте адрес сервера. Для локального сервера оставьте поле ключа пустым.</p>
   <div class="stack" data-model-provider="compatible">
     <p>Вставьте адрес и ключ API своего поставщика.</p>
@@ -181,45 +199,49 @@
 </fieldset>
 <fieldset class="stack" data-step="storage">
   <legend>Хранилище S3</legend>
-  <p>Подключите приватный бакет. Приложение хранит здесь изображения и ежедневно сохраняет резервную копию в отдельную папку.</p>
-  <label><input name="storage_provider" type="radio" value="neon" checked> Neon Object Storage</label>
-  <label><input name="storage_provider" type="radio" value="s3"> Свой поставщик S3</label>
-  <div class="stack" data-storage-provider="neon">
-    <p>Откройте Object Storage в нужной ветке проекта Neon. Создайте приватный бакет и ключ с доступом к чтению, записи и удалению объектов. <a href="https://console.neon.tech/" target="_blank" rel="noopener noreferrer">Открыть Neon</a> · <a href="https://neon.com/docs/storage/authentication#mapping-to-your-s3-sdk" target="_blank" rel="noopener noreferrer">Где взять ключи</a></p>
+  <label><input name="storage_provider" type="radio" value="neon" checked aria-controls="storage-details"> Neon Object Storage</label>
+  <div class="stack" data-choice-fields id="storage-details">
+    <p>Подключите приватный бакет. Приложение хранит здесь изображения и ежедневно сохраняет резервную копию в отдельную папку.</p>
+    <div class="stack" data-storage-provider="neon">
+      <p>Откройте Object Storage в нужной ветке проекта Neon. Создайте приватный бакет и ключ с доступом к чтению, записи и удалению объектов. <a href="https://console.neon.tech/" target="_blank" rel="noopener noreferrer">Открыть Neon</a> · <a href="https://neon.com/docs/storage/authentication#mapping-to-your-s3-sdk" target="_blank" rel="noopener noreferrer">Где взять ключи</a></p>
+    </div>
+    <div class="stack" data-storage-provider="s3" hidden>
+      <p>Укажите адрес S3, регион, имя приватного бакета и ключи доступа.</p>
+      {% if title == "Установка" %}
+      {{ provider_panel("storage_panel", "Ссылка на панель поставщика S3 (если есть)") }}
+      {% endif %}
+    </div>
+    <div class="fields">
+      <label>Адрес S3 (Endpoint) <input name="storage_endpoint" type="url" placeholder="https://s3.example.org" {% if title == "Установка" %}required{% endif %}></label>
+      <label>Регион <input name="storage_region" autocomplete="off" {% if title == "Установка" %}required{% endif %}></label>
+      <label>Имя бакета <input name="storage_bucket" autocomplete="off" {% if title == "Установка" %}required{% endif %}></label>
+      <label>Ключ доступа (Access Key ID) <input name="storage_access_key" type="password" autocomplete="new-password" {% if title == "Установка" %}required{% endif %}></label>
+      <label>Секретный ключ (Secret Access Key) <input name="storage_secret_key" type="password" autocomplete="new-password" {% if title == "Установка" %}required{% endif %}></label>
+    </div>
   </div>
-  <div class="stack" data-storage-provider="s3" hidden>
-    <p>Укажите адрес S3, регион, имя приватного бакета и ключи доступа.</p>
-    {% if title == "Установка" %}
-    {{ provider_panel("storage_panel", "Ссылка на панель поставщика S3 (если есть)") }}
-    {% endif %}
-  </div>
-  <div class="fields">
-    <label>Адрес S3 (Endpoint) <input name="storage_endpoint" type="url" placeholder="https://s3.example.org" {% if title == "Установка" %}required{% endif %}></label>
-    <label>Регион <input name="storage_region" autocomplete="off" {% if title == "Установка" %}required{% endif %}></label>
-    <label>Имя бакета <input name="storage_bucket" autocomplete="off" {% if title == "Установка" %}required{% endif %}></label>
-    <label>Ключ доступа (Access Key ID) <input name="storage_access_key" type="password" autocomplete="new-password" {% if title == "Установка" %}required{% endif %}></label>
-    <label>Секретный ключ (Secret Access Key) <input name="storage_secret_key" type="password" autocomplete="new-password" {% if title == "Установка" %}required{% endif %}></label>
-  </div>
+  <label><input name="storage_provider" type="radio" value="s3" aria-controls="storage-details"> Свой поставщик S3</label>
 </fieldset>
 
 {% if title == "Установка" %}
 <fieldset class="stack" data-step="telegram">
   <legend>Бот Telegram</legend>
-  <p>Подключите бота для работы редакции в Telegram.</p>
-  <label><input name="bot_setup" type="radio" value="create" checked> Создать бота</label>
-  <label><input name="bot_setup" type="radio" value="existing"> Подключить своего бота</label>
-  <div data-bot-setup="create">
-    <ol>
-      <li>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather в Telegram</a>. Отправьте <code>/newbot</code>.</li>
-      <li>Отправьте название бота. Затем укажите имя на латинице с окончанием <code>bot</code>.</li>
-      <li>Скопируйте токен из ответа BotFather и вставьте его ниже.</li>
-    </ol>
+  <label><input name="bot_setup" type="radio" value="create" checked aria-controls="telegram-details"> Создать бота</label>
+  <div class="stack" data-choice-fields id="telegram-details">
+    <p>Подключите бота для работы редакции в Telegram.</p>
+    <div data-bot-setup="create">
+      <ol>
+        <li>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather в Telegram</a>. Отправьте <code>/newbot</code>.</li>
+        <li>Отправьте название бота. Затем укажите имя на латинице с окончанием <code>bot</code>.</li>
+        <li>Скопируйте токен из ответа BotFather и вставьте его ниже.</li>
+      </ol>
+    </div>
+    <p data-bot-setup="existing" hidden>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> и отправьте <code>/mybots</code>. Выберите бота и откройте <strong>API Token</strong>. Скопируйте токен в поле ниже.</p>
+    <div class="stack">
+      <label>Токен бота <input name="AELEV_MEDIA_EDITORIAL_BOT_TOKEN" data-component="password" type="password" autocomplete="new-password" required></label>
+      {{ setup_public_address("telegram_public_url") }}
+    </div>
   </div>
-  <p data-bot-setup="existing" hidden>Откройте <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> и отправьте <code>/mybots</code>. Выберите бота и откройте <strong>API Token</strong>. Скопируйте токен в поле ниже.</p>
-  <div class="stack">
-    <label>Токен бота <input name="AELEV_MEDIA_EDITORIAL_BOT_TOKEN" data-component="password" type="password" autocomplete="new-password" required></label>
-    {{ setup_public_address("telegram_public_url") }}
-  </div>
+  <label><input name="bot_setup" type="radio" value="existing" aria-controls="telegram-details"> Подключить своего бота</label>
 </fieldset>
 {% endif %}
 

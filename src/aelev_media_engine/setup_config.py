@@ -21,7 +21,13 @@ from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
-from aelev_media_engine.ai.settings import USD, ModelName, provider_url
+from aelev_media_engine.ai.settings import (
+    HOSTED_ENDPOINTS,
+    USD,
+    HostedProvider,
+    ModelName,
+    provider_url,
+)
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.image_storage import ImageStorageSettings
 from aelev_media_engine.operations.backup_key import archive_key_from_installation_key
@@ -118,7 +124,7 @@ class WorkerInput(SetupInput):
 
 
 class ModelConnection(SetupInput):
-    provider: Literal["openai", "gemini", "ollama", "compatible", "disabled"]
+    provider: HostedProvider | Literal["openai", "gemini", "ollama", "compatible", "disabled"]
     api_base: str | None = None
     api_key: Annotated[SecretStr, Field(min_length=1, max_length=4096)] | None = None
 
@@ -128,6 +134,8 @@ class ModelConnection(SetupInput):
         return provider_url(value) if value else None
 
     def endpoint(self) -> str | None:
+        if self.provider in HOSTED_ENDPOINTS:
+            return HOSTED_ENDPOINTS[self.provider]
         if self.provider in ("openai", "disabled"):
             return None
         return self.api_base or {

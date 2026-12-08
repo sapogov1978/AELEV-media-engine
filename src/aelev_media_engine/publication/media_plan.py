@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from itertools import chain
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -141,6 +142,8 @@ async def plan_platforms(
     session: AsyncSession,
     principal: Principal,
     automatic_adapter_keys: Set[str],
+    *,
+    platform_id: UUID | None = None,
 ) -> list[PlanPlatform]:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
     installed = publication_adapter_keys() | set(automatic_adapter_keys)
@@ -171,7 +174,7 @@ async def plan_platforms(
         )
         .exists()
     )
-    rows = await session.execute(
+    query = (
         select(Platform.id, Platform.name)
         .where(
             Platform.enabled,
@@ -179,6 +182,9 @@ async def plan_platforms(
         )
         .order_by(Platform.name, Platform.id)
     )
+    if platform_id is not None:
+        query = query.where(Platform.id == platform_id)
+    rows = await session.execute(query)
     return [PlanPlatform(id=row.id, name=row.name) for row in rows]
 
 
@@ -444,6 +450,7 @@ async def _entries(
     paused: bool,
     automatic_adapter_keys: Set[str],
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
+    include_titles: bool,
 ) -> tuple[list[tuple[PlanEntry, datetime | None]], list[PlanEntry]]:
     rows = (
         await session.execute(
@@ -492,16 +499,18 @@ async def _entries(
             select(PublicationApproval).where(PublicationApproval.id.in_(approval_ids))
         )
     }
-    revision_ids = {
-        target.revision_id
-        for approval in approvals.values()
-        for payload in approval.targets
-        if (target := Target.model_validate(payload)).revision_id is not None
-    }
-    revisions = await session.execute(
-        select(DraftRevision.id, DraftRevision.title).where(DraftRevision.id.in_(revision_ids))
-    )
-    titles = {revision_id: title for revision_id, title in revisions}
+    titles: dict[UUID, str | None] = {}
+    if include_titles:
+        revision_ids = {
+            target.revision_id
+            for approval in approvals.values()
+            for payload in approval.targets
+            if (target := Target.model_validate(payload)).revision_id is not None
+        }
+        revisions = await session.execute(
+            select(DraftRevision.id, DraftRevision.title).where(DraftRevision.id.in_(revision_ids))
+        )
+        titles = dict(revisions.tuples().all())
     entries: list[tuple[PlanEntry, datetime | None]] = []
     waiting_for_routes: list[PlanEntry] = []
     for draft, schedule, external_start in rows:
@@ -639,7 +648,7 @@ async def _entries(
 def _space_day(
     day: date,
     entries: list[PlanEntry],
-    saved: dict[tuple[date, UUID], PublicationDaySlot],
+    reservations: dict[UUID, PublicationDaySlot],
     zone: ZoneInfo,
     now: datetime,
 ) -> None:
@@ -658,11 +667,6 @@ def _space_day(
                 anchors.add(fixed)
         elif item.timing in {"scheduled", "forecast"}:
             flexible[item.draft_id] = item
-    reservations = {
-        key: slot
-        for (reserved_day, key), slot in saved.items()
-        if reserved_day == day and slot.started_at is None
-    }
     if flexible.keys() == reservations.keys() and all(
         slot.slot_at not in anchors
         and (slot.slot_until > now or flexible[key].kind is not MaterialKind.DEVELOPMENT)
@@ -844,12 +848,14 @@ async def read_media_plan(
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None,
     as_of: datetime | None = None,
     days_to_read: int = _DAYS,
+    include_titles: bool = True,
 ) -> MediaPlan:
-    authorize(principal, Action.MANAGE_PUBLICATIONS)
-    eligible = await plan_platforms(session, principal, automatic_adapter_keys)
-    platform = next((item for item in eligible if item.id == platform_id), None)
-    if platform is None:
+    eligible = await plan_platforms(
+        session, principal, automatic_adapter_keys, platform_id=platform_id
+    )
+    if not eligible:
         raise PlatformNotFound("Выберите подключённую площадку с адаптером публикации")
+    platform = eligible[0]
     control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
     zone = ZoneInfo(control.editorial_timezone)
     internal_limit = control.development_daily_limit
@@ -888,6 +894,7 @@ async def read_media_plan(
         paused=control.paused,
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
+        include_titles=include_titles,
     )
     existing = {entry.draft_id for entry, _ in entries}
     planned = (
@@ -994,7 +1001,15 @@ async def read_media_plan(
         async for news in pending_development_news(session, principal, sources):
             candidates[news.revision_id].append(news)
     released = (
-        set(await session.scalars(select(DevelopmentRelease.draft_id))) if development else set()
+        set(
+            await session.scalars(
+                select(DevelopmentRelease.draft_id).where(
+                    DevelopmentRelease.draft_id.in_(development.keys())
+                )
+            )
+        )
+        if development
+        else set()
     )
     revisions_in_plan = {entry.source_revision_id for entry in development.values()}
     importing_sources = [source.id for source in sources if source.initial_completed_at is None]
@@ -1123,6 +1138,10 @@ async def read_media_plan(
     waiting_entries = list(for_platform(unscheduled))
     unscheduled = []
     saved = await saved_slots(session, platform.id, first, calendar.dates[-1])
+    reservations: dict[date, dict[UUID, PublicationDaySlot]] = defaultdict(dict)
+    for (reserved_day, draft_id), slot in saved.items():
+        if slot.started_at is None:
+            reservations[reserved_day][draft_id] = slot
     for day in days.values():
         scoped = list(for_platform(day.entries))
         day.entries = [entry for entry in scoped if entry.timing is not None]
@@ -1147,7 +1166,7 @@ async def read_media_plan(
             unscheduled.append(entry)
     for day in days.values():
         dated = day.entries
-        _space_day(day.date, dated, saved, zone, now)
+        _space_day(day.date, dated, reservations[day.date], zone, now)
         day.entries = sorted(
             dated,
             key=lambda entry: (
@@ -1162,14 +1181,17 @@ async def read_media_plan(
             }
         )
         day.external.used = platform_external_counts[day.date]
-    visible = [
-        entry
-        for entry in [*unscheduled, *(item for day in days.values() for item in day.entries)]
-        if entry.blocker not in {"source_unavailable", "source_not_current"}
-    ]
-    titles = await current_original_titles(session, {entry.draft_id for entry in visible})
-    for entry in visible:
-        entry.title = titles.get(entry.draft_id)
+    if include_titles:
+        visible = [
+            entry
+            for entry in chain(
+                unscheduled, chain.from_iterable(day.entries for day in days.values())
+            )
+            if entry.blocker not in {"source_unavailable", "source_not_current"}
+        ]
+        titles = await current_original_titles(session, {entry.draft_id for entry in visible})
+        for entry in visible:
+            entry.title = titles.get(entry.draft_id)
     return MediaPlan(
         platform=platform,
         timezone=control.editorial_timezone,
@@ -1226,6 +1248,7 @@ async def book_day_slots(
             platform_id=platform.id,
             as_of=now,
             days_to_read=1,
+            include_titles=False,
             automatic_adapter_keys=adapter_keys,
             automatic_adapters=adapters,
         )

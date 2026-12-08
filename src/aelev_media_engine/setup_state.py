@@ -13,7 +13,7 @@ from sqlalchemy import inspect, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from aelev_media_engine.ai.settings import OpenAISettings
+from aelev_media_engine.ai.settings import OpenAISettings, hosted_provider
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine
 from aelev_media_engine.editorial.image_storage import ImageStorageSettings
@@ -66,7 +66,8 @@ def configuration_from_environment(settings: Settings, identity: UUID) -> Instal
         if tick
         else WorkerInput(mode="process"),
         model=ModelInput(
-            provider="compatible" if ai.api_base else "openai" if ai.api_key else "disabled",
+            provider=hosted_provider(ai.api_base)
+            or ("compatible" if ai.api_base else "openai" if ai.api_key else "disabled"),
             model=ai.translation_model,
             api_key=ai.api_key,
             api_base=ai.api_base,

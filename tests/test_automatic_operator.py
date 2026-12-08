@@ -23,7 +23,6 @@ from aelev_media_engine.editorial.service import _authorized_draft
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.automatic_operator import (
-    cancel_bound_automatic_delivery,
     cancel_scheduled_automatic_destination,
     ensure_automatic_intent,
     list_automatic_deliveries,
@@ -98,7 +97,7 @@ async def test_cancel_future_automatic_target_materializes_only_exact_intent_wit
         schedule.scheduled_at = scheduled_at + timedelta(hours=1)
         old_intent = await ensure_automatic_intent(session, schedule, automatic)
         assert old_intent.id == first.intent_id and old_intent.cancelled_at == first.cancelled_at
-        again = await cancel_bound_automatic_delivery(session, editor, draft, first.intent_id)
+        again = await cancel_scheduled_automatic_destination(session, editor, draft, dest)
         current = first.model_copy(update={"scheduled_at": schedule.scheduled_at})
         assert again == current
         assert await list_automatic_deliveries(session, editor, other) == []
