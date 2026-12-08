@@ -1,4 +1,5 @@
 import json
+from importlib.metadata import version
 
 import pytest
 from conftest import run_cli
@@ -34,6 +35,7 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
 
     assert response.status_code == 200
     schema = response.json()
+    assert schema["info"]["version"] == version("aelev-media-engine")
     assert [tag["name"] for tag in schema["tags"]][:3] == [
         "default",
         "authorization",

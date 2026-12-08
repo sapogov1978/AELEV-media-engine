@@ -22,13 +22,13 @@ AELEV Media Engine помогает редакции вести нескольк
 
 ## Установка
 
-Клонируйте репозиторий через Git. Выполните команду в терминале.
+Для установки версии 1.0.0 клонируйте репозиторий через Git. Выполните команду в терминале.
 
 ```sh
-git clone https://github.com/sapogov1978/AELEV-media-engine.git
+git clone --branch v1.0.0 https://github.com/sapogov1978/AELEV-media-engine.git
 ```
 
-Или [скачайте ZIP-архив репозитория](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/heads/main.zip) и распакуйте его целиком.
+Или [скачайте ZIP-архив версии 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.0.0.zip) и распакуйте его целиком.
 
 Откройте в браузере файл `install.html` из корневой папки проекта. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
 

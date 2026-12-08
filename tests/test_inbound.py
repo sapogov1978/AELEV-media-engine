@@ -73,7 +73,6 @@ def _settings() -> InboundSettings:
             "tick_secret": TICK_SECRET,
             "webhook_max_bytes": 128,
             "tick_max_jobs": 1,
-            "tick_max_seconds": 2,
         }
     )
 
@@ -599,8 +598,9 @@ async def test_tick_time_limit_acknowledges_partial_batch_without_changing_job_l
         raise AssertionError("provider fixture must time out")
 
     headers = _tick_headers(str(uuid4()))
+    settings = _settings().model_copy(update={"tick_max_seconds": 2})
     async with _client(
-        _settings(), migrated_schema, job_handlers={PROBE_KIND: PreparedHandler(wait_on_provider)}
+        settings, migrated_schema, job_handlers={PROBE_KIND: PreparedHandler(wait_on_provider)}
     ) as client:
         timed_out = await client.post("/internal/tick", headers=headers)
         replay = await client.post("/internal/tick", headers=headers)

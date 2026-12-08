@@ -3,6 +3,7 @@ import hmac
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
@@ -160,6 +161,7 @@ def create_app(
 
     app = FastAPI(
         title="AELEV Media Engine",
+        version=version("aelev-media-engine"),
         lifespan=lifespan,
         docs_url=None,
         openapi_tags=[
