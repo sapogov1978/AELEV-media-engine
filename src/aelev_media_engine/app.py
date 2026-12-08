@@ -9,6 +9,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.ai.runtime import build_configured_job_handlers
 from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.analytics.api import build_analytics_router
@@ -45,6 +46,7 @@ from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_transport import ControlDeliveryAdapter
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
+from aelev_media_engine.publication.variant_jobs import ShorteningProvider
 from aelev_media_engine.scheduling import schedule_for
 from aelev_media_engine.security.accounts import build_accounts_router
 from aelev_media_engine.security.api import build_security_router
@@ -74,6 +76,7 @@ def create_app(
     development_news_provider: DevelopmentNewsProvider | None = None,
     forward_comment_provider: ForwardCommentProvider | None = None,
     external_ranking_provider: ExternalRankingProvider | None = None,
+    shortening_provider: ShorteningProvider | None = None,
     image_storage: ImageStorage | None = None,
     control_adapters: Mapping[str, ControlDeliveryAdapter] | None = None,
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
@@ -107,6 +110,7 @@ def create_app(
             development_news_provider=development_news_provider,
             forward_comment_provider=forward_comment_provider,
             external_ranking_provider=external_ranking_provider,
+            shortening_provider=shortening_provider,
             image_storage=image_storage or configured_storage,
             openai_settings=openai_settings,
         ),
@@ -191,6 +195,10 @@ def create_app(
     app.include_router(
         build_accounts_router(sessions, editorial_bot, bot_token=editorial_bot_token)
     )
+    for module in adapter_modules("integration"):
+        account_router = getattr(module, "build_account_router", None)
+        if account_router is not None:
+            app.include_router(account_router(sessions, publication.refresh))
     app.include_router(build_web_router(sessions))
     app.include_router(build_form_router(sessions, editorial_bot_token))
     app.include_router(build_settings_router(sessions, configured, installation_store))

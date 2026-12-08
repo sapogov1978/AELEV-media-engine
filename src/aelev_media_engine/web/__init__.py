@@ -40,6 +40,7 @@ _ASSETS = {
     "profile.js": (_ASSET_DIRECTORY / "profile.js", "text/javascript"),
     "password-setup.js": (_ASSET_DIRECTORY / "password-setup.js", "text/javascript"),
     "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
+    "oauth-return.js": (_ASSET_DIRECTORY / "oauth-return.js", "text/javascript"),
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
     "tags.js": (_ASSET_DIRECTORY / "tags.js", "text/javascript"),
     "reports.js": (_ASSET_DIRECTORY / "reports.js", "text/javascript"),

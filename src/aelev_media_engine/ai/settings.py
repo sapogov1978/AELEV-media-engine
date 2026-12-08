@@ -18,7 +18,13 @@ from pydantic import (
 from aelev_media_engine.editorial.selection import SelectionTopic
 
 type AiTask = Literal[
-    "translation", "evidence", "fact_check", "development_news", "selection", "forward_comment"
+    "translation",
+    "evidence",
+    "fact_check",
+    "development_news",
+    "selection",
+    "forward_comment",
+    "shortening",
 ]
 type USD = Annotated[Decimal, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
 type ModelName = Annotated[

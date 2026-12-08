@@ -10,6 +10,11 @@ from pydantic import JsonValue, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.adapters.account_fields import AnalyticsCapability as AnalyticsCapability
+from aelev_media_engine.adapters.account_fields import (
+    BrowserAuthorization,
+    PublicationTextLimit,
+    PublishedTextFormat,
+)
 from aelev_media_engine.adapters.account_fields import CredentialField as CredentialField
 from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.analytics.contracts import MetricsProvider
@@ -50,6 +55,9 @@ class PublicationAccountSetup:
         ]
         | None
     ) = None
+    browser_authorization: BrowserAuthorization | None = None
+    text_limits: tuple[PublicationTextLimit, ...] = ()
+    preview_format: Callable[[AutomaticDeliveryRequest], PublishedTextFormat] | None = None
 
 
 def account_setups() -> dict[str, PublicationAccountSetup]:

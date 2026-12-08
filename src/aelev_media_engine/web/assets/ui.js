@@ -5,6 +5,9 @@ export function startTelegramSession(token) {
 export function telegramHeaders() {
   return telegramToken ? { Authorization: `Bearer ${telegramToken}` } : {};
 }
+export function platformAccessAnchor() {
+  return /^#platform-[0-9a-f-]{36}\/access-(?:shared|[0-9a-f-]{36})$/.test(location.hash) ? location.hash : "";
+}
 export function can(action) {
   return (document.body.dataset.permissions || "").split(" ").includes(action);
 }
@@ -72,7 +75,7 @@ export async function api(path, method = "GET", body, extraHeaders = {}, { keepa
   if (!response.ok) {
     if (response.status === 401 && document.body.dataset.page !== "login") {
       if (telegramToken) throw new Error("Сессия завершена. Откройте форму заново из чата.");
-      window.location.assign(document.body.dataset.loginUrl || "/manage/login");
+      window.location.assign((document.body.dataset.loginUrl || "/manage/login") + platformAccessAnchor());
     }
     const explanation = result?.detail;
     const error = new Error(typeof explanation === "string" ? explanation : "Не удалось выполнить запрос.");

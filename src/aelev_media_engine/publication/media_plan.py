@@ -59,6 +59,7 @@ from aelev_media_engine.publication.schemas import (
     PublicationPreview,
     Target,
 )
+from aelev_media_engine.publication.variants import queue_overlong_texts
 from aelev_media_engine.security.access import Action, Principal, authorize, principal_for_actor
 from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 from aelev_media_engine.sources.models import SourceRevision
@@ -1241,6 +1242,7 @@ async def book_day_slots(
     # Параллельные тики не должны менять одно и то же расписание.
     await session.execute(select(func.pg_advisory_xact_lock(PUBLICATION_PLAN_LOCK)))
     windows: dict[UUID, list[tuple[datetime, datetime]]] = defaultdict(list)
+    prepared: set[UUID] = set()
     for platform in await plan_platforms(session, principal, adapter_keys):
         plan = await read_media_plan(
             session,
@@ -1252,6 +1254,29 @@ async def book_day_slots(
             automatic_adapter_keys=adapter_keys,
             automatic_adapters=adapters,
         )
+        # У новой площадки первая новость может ждать сокращения ещё до первого слота.
+        waiting = next(
+            (
+                entry
+                for entry in plan.unscheduled
+                if entry.kind is MaterialKind.DEVELOPMENT
+                and entry.blocker == "automatic_route_unavailable"
+                and entry.approval_id is not None
+            ),
+            None,
+        )
+        if waiting and waiting.draft_id not in prepared:
+            preview = await get_preview(
+                session,
+                principal,
+                waiting.draft_id,
+                lock_source_policy=False,
+                lock_draft=False,
+                automatic_adapter_keys=adapter_keys,
+                automatic_adapters=adapters,
+            )
+            await queue_overlong_texts(session, preview)
+            prepared.add(waiting.draft_id)
         saved = await saved_slots(session, platform.id, day, day, lock=True)
         regular = [
             e

@@ -408,7 +408,67 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
   return area;
 }
 
-function previewPanel(draft, review, preview, canDecide) {
+const variantStates = {
+  fits: "Полный текст помещается", invalid: "Площадка не принимает этот вариант", over_limit: "Текст превышает лимит",
+  proposed: "Нужно согласовать сокращение", approved: "Сокращение согласовано",
+};
+
+function variantView(draft, item, photo, canDecide, refresh, requireSaved) {
+  const node = element("div", undefined, { className: "stack" });
+  const status = copy("");
+  status.setAttribute("aria-live", "polite");
+  const rendered = copy("");
+  const units = { code_points: "символов", utf16_units: "ед. UTF-16", utf8_bytes: "байт", weighted: "единиц длины" };
+  function show(result) {
+    status.textContent = `${variantStates[result.state]}. ${result.used} из ${result.maximum} ${units[result.unit] ?? "единиц длины"}.`;
+    if (result.reason) status.textContent += " " + result.reason;
+    rendered.textContent = result.rendered;
+  }
+  show(item);
+  node.append(status, rendered);
+  if (photo) node.append(photo);
+  if (!canDecide || !["over_limit", "proposed"].includes(item.state)) return node;
+  const title = fieldInput("title", item.title || "", { required: Boolean(item.title), maxLength: 300 });
+  const body = element("textarea", undefined, {
+    name: "text", value: item.text, required: true, maxLength: 100000, className: "editorial-text",
+  });
+  const path = `/approvals/${encodeURIComponent(draft.id)}/variants/${encodeURIComponent(item.destination_id)}`;
+  const values = () => ({ fingerprint: item.fingerprint, title: title.value || null, text: body.value });
+  let visible = item.state === "proposed" ? JSON.stringify(values()) : null;
+  const accept = button("Согласовать вариант", async () => {
+    requireSaved();
+    if (JSON.stringify(values()) !== visible) throw new Error("Сначала просмотрите изменённый вариант.");
+    await api(path, "POST", values());
+    await refresh();
+    showStatus("Вариант для площадки согласован.");
+  }, "primary");
+  accept.disabled = !visible;
+  let revision = 0;
+  for (const input of [title, body]) input.addEventListener("input", () => {
+    revision++;
+    visible = null;
+    accept.disabled = true;
+    status.textContent = "Текст изменён. Обновите предпросмотр.";
+  });
+  const edit = form();
+  if (item.title) edit.append(label("Заголовок для площадки", title));
+  edit.append(label("Текст для площадки", body),
+    actions(submitButton("Обновить предпросмотр"), accept));
+  bindForm(edit, async () => {
+    requireSaved();
+    const current = revision;
+    const payload = values();
+    const inspected = await api(path, "POST", { ...payload, preview_only: true });
+    if (current !== revision) return;
+    show(inspected);
+    visible = inspected.state === "proposed" ? JSON.stringify(payload) : null;
+    accept.disabled = !visible;
+  });
+  node.append(edit);
+  return node;
+}
+
+function previewPanel(draft, review, preview, canDecide, refresh, requireSaved) {
   const area = card("Предпросмотр выпуска");
   const photo = image(preview || draft);
   const versions = review.languages;
@@ -421,8 +481,24 @@ function previewPanel(draft, review, preview, canDecide) {
   const showCitationMode = Object.values(versions).some((item) => item.text_with_fact_citations)
     || (canDecide && reviewVersions(draft, review).some(([, item]) => item.state === "warning"));
   const content = element("div", undefined, { className: "stack" });
+  const destinations = select("preview_destination", { "": "Полный текст" }, "");
+  const destinationLabel = label("Площадка предпросмотра", destinations);
+  const citationLabel = label("Ссылки фактчекинга", citationMode);
+  function setDestinations() {
+    destinations.replaceChildren(new Option("Полный текст", ""));
+    for (const item of preview?.destination_texts || []) {
+      if (item.language === view.value) destinations.add(new Option(item.platform_name, item.destination_id));
+    }
+    destinationLabel.hidden = destinations.length < 2;
+  }
   function render() {
     content.replaceChildren();
+    const target = preview?.destination_texts?.find((item) => item.destination_id === destinations.value);
+    citationLabel.hidden = !showCitationMode || Boolean(target);
+    if (target) {
+      content.append(variantView(draft, target, photo, canDecide && preview.variants_allowed, refresh, requireSaved));
+      return;
+    }
     const item = versions[view.value];
     if (item?.text) {
       if (item.title) content.append(element("strong", item.title));
@@ -435,11 +511,12 @@ function previewPanel(draft, review, preview, canDecide) {
       if (tags.length) content.append(copy(tags.join(" ")));
     } else content.append(copy("Перевод для этого языка ещё не готов."));
   }
-  view.addEventListener("change", render);
+  view.addEventListener("change", () => { setDestinations(); render(); });
+  destinations.addEventListener("change", render);
   citationMode.addEventListener("change", render);
   if (selected.length > 1) area.append(label("Язык предпросмотра", view));
-  if (showCitationMode) area.append(label("Ссылки фактчекинга", citationMode));
-  area.append(content);
+  area.append(destinationLabel, citationLabel, content);
+  setDestinations();
   render();
   return { area, photo, citationMode };
 }
@@ -817,7 +894,7 @@ export async function mountEditorial(initialPost) {
         showStatus(result.status === "queued" ? "Проверка фактов в очереди." : "Проверка фактов завершена.");
       })));
     }
-    const shownPreview = previewPanel(draft, review, preview, canDecide);
+    const shownPreview = previewPanel(draft, review, preview, canDecide, refresh, requireSaved);
     shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
       canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired, preview?.external_plan));
     const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);

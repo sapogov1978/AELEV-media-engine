@@ -18,7 +18,12 @@ from pydantic import (
     model_validator,
 )
 
-from aelev_media_engine.adapters.account_fields import AnalyticsCapability, CredentialPurpose
+from aelev_media_engine.adapters.account_fields import (
+    AnalyticsCapability,
+    BrowserAuthorization,
+    CredentialPurpose,
+    PublicationTextLimit,
+)
 from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
@@ -137,6 +142,8 @@ class PlatformAdapterView(BaseModel):
     display_name: str
     fields: list[AdapterFieldView]
     analytics: tuple[AnalyticsCapability, ...] = ()
+    text_limits: tuple[PublicationTextLimit, ...] = ()
+    browser_authorization: BrowserAuthorization | None = None
 
 
 class PlatformView(BaseModel):
@@ -235,6 +242,21 @@ class PublicationText(BaseModel):
     report_id: UUID | None
 
 
+class DestinationText(BaseModel):
+    destination_id: UUID
+    platform_name: str
+    language: Language
+    fingerprint: str
+    title: str | None
+    text: str
+    rendered: str
+    used: int
+    maximum: int
+    unit: str
+    state: Literal["fits", "over_limit", "proposed", "approved", "invalid"]
+    reason: str | None = None
+
+
 class PublicationSource(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -264,6 +286,8 @@ class PublicationPreview(BaseModel):
     selected_platform_names: list[str]
     unavailable_platform_names: list[str]
     languages: dict[Language, PublicationText]
+    variants_allowed: bool = False
+    destination_texts: list[DestinationText] = Field(default_factory=list)
     release_languages: tuple[Language, ...] = ()
     image: DraftImageView | None
     source: PublicationSource | None

@@ -4,7 +4,7 @@ import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -18,6 +18,8 @@ from test_publication_targets import Sessions, _choose, _confirm, _platform, _re
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine import jobs
+from aelev_media_engine.adapters.telegram.formatting import render_telegram_post
+from aelev_media_engine.adapters.viber.control import viber_control_text
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings, _store_event
@@ -25,8 +27,10 @@ from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import automatic_worker, control_worker
 from aelev_media_engine.publication.control_routes import propose_control_route
 from aelev_media_engine.publication.models import Platform
+from aelev_media_engine.publication.registry import list_platform_adapters
+from aelev_media_engine.security.access import Principal
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
-from aelev_media_engine.security.models import Credential
+from aelev_media_engine.security.models import Credential, Role
 
 _PACKAGE = """
 from dataclasses import dataclass
@@ -165,6 +169,31 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
 """
 
 
+def test_catalog_limits_match_the_payload_accepted_by_each_adapter() -> None:
+    editor = Principal(uuid4(), "editor", None, frozenset({Role.EDITOR}))
+    catalog = {item.key: item.model_dump(mode="json") for item in list_platform_adapters(editor)}
+    assert catalog["telegram"]["text_limits"] == [
+        {"field": "text", "maximum": 4096, "unit": "utf16_units"},
+        {"field": "caption", "maximum": 1024, "unit": "utf16_units"},
+    ]
+    for rule in catalog["telegram"]["text_limits"]:
+        photo = rule["field"] == "caption"
+        # Title, paragraph breaks and tag take eight UTF-16 units together.
+        body = "📈" * ((rule["maximum"] - 8) // 2)
+        assert render_telegram_post(title="Hi", text=body, tags=["#x"], has_photo=photo)
+        assert (
+            render_telegram_post(title="Hi", text=body + "!", tags=["#x"], has_photo=photo) is None
+        )
+
+    assert catalog["viber"]["text_limits"] == [
+        {"field": "text", "maximum": 7000, "unit": "code_points"}
+    ]
+    body = "📈" * 6995
+    assert len(viber_control_text("A", body)) == 7000
+    with pytest.raises(ValueError):
+        viber_control_text("A", body + "!")
+
+
 def test_publication_adapters_load_without_provider_input_packages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -192,7 +221,7 @@ sys.meta_path.insert(0, BlockProviderInputs())
 from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.adapters.publication import account_setups
 
-assert set(account_setups()) == {'telegram', 'viber'}
+assert set(account_setups()) == {'telegram', 'viber', 'x'}
 assert len(list(adapter_modules('cli'))) == 2
 """,
         ],
@@ -437,6 +466,7 @@ async def test_added_platform_dispatches_through_installed_adapter(
             item for item in (await client.get(f"{channels}/adapters")).json() if item["key"] == key
         ]
         assert adapter["display_name"] == key
+        assert adapter["text_limits"] == []
         assert adapter["fields"][0]["name"] == "token"
         assert [item["purpose"] for item in adapter["fields"]] == [
             "publication",

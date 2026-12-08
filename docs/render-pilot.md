@@ -176,6 +176,18 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON aelev_media.publication_day_slots TO ael
 GRANT SELECT ON aelev_media.publication_development_platform_releases, aelev_media.publication_day_slots TO aelev_media_backup;
 ```
 
+После миграции `0063_publication_variants` разрешите приложению сохранять и согласовывать короткие тексты для площадок.
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON aelev_media.publication_variants TO aelev_media_app;
+```
+
+Если резервные копии создаёт роль `aelev_media_backup`, разрешите ей читать эти тексты.
+
+```sql
+GRANT SELECT ON aelev_media.publication_variants TO aelev_media_backup;
+```
+
 Проверьте строку подключения `aelev_media_app` до выкладки. Команда читает версию, схему, имя роли и проверяет чтение таблиц очереди. Ожидаются PostgreSQL 18, схема `aelev_media` и роль `aelev_media_app`. Права создания объектов схемы и чтения `alembic_version` должны быть недоступны роли приложения.
 
 ```sh

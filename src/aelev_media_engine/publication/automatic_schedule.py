@@ -371,6 +371,7 @@ async def enqueue_due_automatic_deliveries(
     if only_approval is not None:
         statement = statement.where(PublicationSchedule.approval_id == only_approval)
     rows = await session.execute(statement)
+    prepared: set[UUID] = set()
     for (
         draft_id,
         approval_id,
@@ -396,6 +397,12 @@ async def enqueue_due_automatic_deliveries(
         resolved = Target.model_validate(
             {**values, "route_id": route_id, "route_version": route_version}
         )
+        if draft_id not in prepared:
+            from aelev_media_engine.publication.variants import prepare_review_variants
+
+            approval = await session.get_one(PublicationApproval, approval_id)
+            await prepare_review_variants(session, draft_id, approval.review_id)
+            prepared.add(draft_id)
         intent = await ensure_automatic_intent(
             session, current, resolved, development=kind is MaterialKind.DEVELOPMENT
         )

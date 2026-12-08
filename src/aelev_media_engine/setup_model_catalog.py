@@ -28,7 +28,7 @@ _NON_TEXT = re.compile(
     r"(?:^|[-:])(?:audio|image|realtime|transcribe|tts|live|embedding|codex)(?:[-:]|$)"
 )
 _GEMINI_SECTION = re.compile(r'^## .+?{% id="([\w.-]+)" %}\s*$', re.MULTILINE)
-_MODEL_NAME = TypeAdapter[str](ModelName)  # type: ignore[arg-type]
+_MODEL_NAME = TypeAdapter[str](ModelName)
 _FREE = ModelPrice(input_usd_per_million=Decimal(0), output_usd_per_million=Decimal(0))
 _price_cache: dict[str, tuple[float, dict[str, ModelPrice]]] = {}
 

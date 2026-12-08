@@ -183,6 +183,16 @@ async def admit_automatic_delivery(
     localized = preview.languages[target.language]
     if localized.text is None or localized.revision_id != target.revision_id:
         raise PublicationConflict("Согласованный текст для этого аккаунта недоступен")
+    variant = next(
+        (
+            item
+            for item in preview.destination_texts
+            if item.destination_id == intent.destination_id
+        ),
+        None,
+    )
+    if variant and variant.state not in {"fits", "approved"}:
+        raise DeferJob(now + _ADMISSION_DELAY)
     draft = await session.get_one(Draft, intent.draft_id)
 
     if draft.kind is MaterialKind.EXTERNAL:
@@ -253,8 +263,8 @@ async def admit_automatic_delivery(
             draft,
             route,
             attempt_id=attempt_id,
-            title=localized.title,
-            text=localized.text,
+            title=variant.title if variant else localized.title,
+            text=variant.text if variant else localized.text,
             image=preview.image,
             source=preview.source,
         ),

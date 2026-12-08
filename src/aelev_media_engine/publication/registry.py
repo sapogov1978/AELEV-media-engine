@@ -134,6 +134,10 @@ def list_platform_adapters(principal: Principal) -> list[PlatformAdapterView]:
             display_name=setup.display_name or key,
             fields=[AdapterFieldView.model_validate(field) for field in setup.fields],
             analytics=setup.analytics,
+            browser_authorization=(
+                setup.browser_authorization.for_instance() if setup.browser_authorization else None
+            ),
+            text_limits=setup.text_limits,
         )
         for key, setup in sorted(_account_setups().items())
     ]

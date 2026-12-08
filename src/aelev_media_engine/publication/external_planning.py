@@ -127,6 +127,10 @@ async def _prepare_translations(
             slot_key=as_utc(plan.slot_at).isoformat() if plan.slot_at is not None else None,
         )
 
+        from aelev_media_engine.publication.variants import prepare_review_variants
+
+        await prepare_review_variants(session, draft.id, plan.original_review_id)
+
 
 async def _import_waiting_approvals(session: AsyncSession, now: datetime, limit: int) -> None:
     latest = (

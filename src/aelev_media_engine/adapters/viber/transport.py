@@ -3,6 +3,7 @@ import re
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.account_fields import PublicationTextLimit
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.egress import (
@@ -13,6 +14,7 @@ from aelev_media_engine.security.egress import (
 )
 
 VIBER_CHANNEL_ORIGIN = "https://chatapi.viber.com"
+TEXT_LIMIT = PublicationTextLimit("text", 7000, "code_points")
 _VIBER_TOKEN = re.compile(r"[A-Za-z0-9_+=/-]{20,512}")
 
 
@@ -40,7 +42,7 @@ async def request_viber_control_post(
         raise ExternalRequestError("credential_scope")
     if credential_ref.origin != VIBER_CHANNEL_ORIGIN:
         raise ExternalRequestError("credential_origin")
-    if credential_ref.revision is None or not sender_id or not 0 < len(text) <= 7000:
+    if credential_ref.revision is None or not sender_id or not 0 < len(text) <= TEXT_LIMIT.maximum:
         raise ExternalRequestError("invalid_publication_request")
 
     async def resolve() -> SecretStr:

@@ -86,6 +86,7 @@ from aelev_media_engine.publication.schemas import (
     ApprovalView,
     ApproveInput,
     DeliveryPause,
+    DestinationText,
     DevelopmentQuotaInput,
     DevelopmentQuotaView,
     ExternalPlanView,
@@ -102,6 +103,7 @@ from aelev_media_engine.publication.schemas import (
     ScheduleView,
     SelectionInput,
 )
+from aelev_media_engine.publication.variants import approve_destination_text
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.worker import JobHandler
@@ -140,6 +142,13 @@ class ReconcileAutomaticInput(Input):
 
 class RequeuePostInput(Input):
     approval_id: UUID
+
+
+class DestinationTextInput(Input):
+    fingerprint: PreviewToken
+    title: str | None = Field(default=None, max_length=1000)
+    text: str = Field(min_length=1, max_length=100_000)
+    preview_only: bool = False
 
 
 class UrgentExternalInput(Input):
@@ -566,6 +575,33 @@ def build_publication_router(
                 data,
                 automatic_adapter_keys=automatic_adapter_keys,
                 automatic_adapters=automatic_adapters,
+            )
+
+    @router.post(
+        "/approvals/{draft_id:uuid}/variants/{destination_id:uuid}",
+        tags=["approvals"],
+        summary="Проверить или согласовать текст для площадки",
+    )
+    async def variant(
+        draft_id: UUID,
+        destination_id: UUID,
+        data: DestinationTextInput,
+        request: Request,
+        bearer: BearerCredentials,
+    ) -> DestinationText:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            return await approve_destination_text(
+                session,
+                principal,
+                draft_id,
+                destination_id,
+                fingerprint=data.fingerprint,
+                title=data.title,
+                text=data.text,
+                preview_only=data.preview_only,
             )
 
     @router.post(
