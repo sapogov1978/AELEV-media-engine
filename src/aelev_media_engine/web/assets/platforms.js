@@ -73,6 +73,12 @@ function accessValues(fields) {
   return Object.fromEntries(entered.map(([name, field]) => [name, field.input.value]));
 }
 
+function controlBadge(routeId, confirmed) {
+  const badge = chip(confirmed ? "Контрольная публикация подтверждена" : "Ожидает контрольной публикации", confirmed);
+  badge.id = `control-badge-${routeId}`;
+  return badge;
+}
+
 function destinationFields(language, destination, openRoute) {
   const group = element("fieldset", undefined, { className: "destination stack" });
   const url = element("input", undefined, {
@@ -93,6 +99,7 @@ function destinationFields(language, destination, openRoute) {
     status.append(chip(destination.credentials_configured ? "Доступ настроен" : "Доступ не задан",
       destination.credentials_configured));
     if (destination.control_route_id) {
+      status.append(controlBadge(destination.control_route_id, Boolean(destination.qualified_at)));
       status.append(button("Проверить маршрут", () => openRoute(destination.control_route_id)));
     }
     group.append(status);
@@ -307,13 +314,31 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
   return node;
 }
 
-const controlStates = {
-  reserved: "Готовится к отправке",
-  accepted: "Площадка приняла пост",
-  unknown: "Результат неизвестен",
-  published: "Пост опубликован",
-  absent: "Площадка не подтвердила публикацию",
-};
+function controlStatus({ route, approval, adapter_available, editor_confirms }) {
+  if (approval.revoked_at) return "Согласование отозвано.";
+  if (approval.attempt_state === "published") return "Контрольный пост опубликован.";
+  if (approval.rejection_message) return approval.rejection_message;
+  if (!route.current) return "Настройки аккаунта изменились. Откройте проверку текущего аккаунта.";
+  if (!adapter_available) return "Адаптер недоступен. Проверьте его подключение в настройках площадки.";
+  if (approval.attempt_state === "absent") return "Площадка не подтвердила публикацию. Проверьте аккаунт и настройки доступа.";
+  if (approval.attempt_state === "accepted" && editor_confirms) {
+    return "Площадка приняла пост. Откройте канал и подтвердите, что пост виден.";
+  }
+  if (approval.job_state === "dead_letter" || !["running", "queued"].includes(approval.job_state)) {
+    return approval.attempt_state
+      ? "Автоматическая проверка завершилась без подтверждения. Проверьте пост в канале."
+      : "Обработчик не выполнил отправку. Обратитесь к администратору.";
+  }
+  if (approval.attempt_state === "accepted") return "Площадка приняла пост. Система проверяет, появился ли он в канале.";
+  if (approval.attempt_state === "unknown") return "Результат отправки неизвестен. Откройте аккаунт и проверьте, появился ли пост. Повторная отправка может создать дубль.";
+  if (approval.job_state === "running") return "Обработчик выполняет отправку. Действий от вас не требуется.";
+  if (approval.attempt_state === "reserved") return "Система проверит результат начатой отправки.";
+  if (new Date(approval.scheduled_at).getTime() > Date.now()) {
+    return "Пост запланирован. Отправка начнётся после указанного времени. Действий от вас не требуется.";
+  }
+  return "Запрос на отправку принят. Действий от вас не требуется.";
+}
+
 const localTime = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
 
 function controlContent(title, text) {
@@ -333,7 +358,7 @@ function controlPreview(container, path, route, reload) {
     label("Заголовок", title),
     label("Текст контрольного поста", text),
     label(`Время (${zone})`, date),
-    element("p", "Оставьте время пустым для отправки при первой возможности."),
+    element("p", "Оставьте время пустым, чтобы начать отправку сразу после согласования."),
     submitButton("Предпросмотр контрольного поста"),
   );
   bindForm(controls, () => {
@@ -345,7 +370,7 @@ function controlPreview(container, path, route, reload) {
     }
     const payload = {
       expected_route_token: route.route_token,
-      scheduled_at: scheduled.toISOString(),
+      scheduled_at: date.value ? scheduled.toISOString() : null,
       title: title.value.trim() || null,
       text: value,
     };
@@ -353,12 +378,13 @@ function controlPreview(container, path, route, reload) {
     preview.append(
       element("h3", "Предпросмотр контрольного поста"),
       externalLink(route.destination_url),
-      element("p", date.value ? localTime.format(scheduled) : "При первой возможности"),
+      element("p", date.value ? localTime.format(scheduled) : "Сразу после согласования"),
       controlContent(payload.title, payload.text),
-      button("Согласовать контрольный пост", async () => {
+      button(date.value ? "Согласовать на выбранное время" : "Согласовать и отправить сейчас", async () => {
+        showStatus(payload.scheduled_at ? "Сохраняем время отправки…" : "Запускаем отправку…");
         await api(`${path}/approvals`, "POST", payload);
         await reload();
-        showStatus("Контрольный пост поставлен в очередь.");
+        showStatus(payload.scheduled_at ? "Время отправки сохранено." : "Запрос на немедленную отправку принят.");
       }, "primary"),
       button("Вернуться к тексту", () => preview.replaceWith(controls)),
     );
@@ -368,16 +394,20 @@ function controlPreview(container, path, route, reload) {
 }
 
 function controlResult(container, path, route, approval, availability, reload) {
-  const status = approval.revoked_at ? "Согласование отозвано" :
-    controlStates[approval.attempt_state] ??
-      (approval.job_state === "dead_letter" ? "Отправка завершилась ошибкой" : "Задача ждёт отправки");
   container.append(
-    element("p", status),
-    element("p", localTime.format(new Date(approval.scheduled_at))),
+    element("p", `Отправка разрешена с ${localTime.format(new Date(approval.scheduled_at))} (${localTime.resolvedOptions().timeZone}).`),
     controlContent(approval.title, approval.text),
   );
   if (!route.current || approval.revoked_at) return;
   const approvalPath = `${path}/approvals/${encodeURIComponent(approval.id)}`;
+  if (approval.can_start_new_test && availability.adapter_available) {
+    container.append(button("Подготовить новый контрольный пост", async () => {
+      const next = await api(`${approvalPath}/new-test`, "POST");
+      const card = container.closest("details[id^='platform-']");
+      history.replaceState(null, "", `#${card.id}/control-${next.id}`);
+      location.reload();
+    }));
+  }
   if (!approval.attempt_state) {
     container.append(button("Отозвать согласование", async () => {
       await api(approvalPath, "DELETE");
@@ -403,23 +433,66 @@ function controlResult(container, path, route, approval, availability, reload) {
 
 async function openControlRoute(host, routeId) {
   const path = `/channels/control-routes/${encodeURIComponent(routeId)}`;
-  async function reload() {
-    const panel = await api(`${path}/panel`);
+  const view = element("div", undefined, { className: "stack" });
+  const message = element("p", undefined, { role: "status", hidden: true });
+  host.replaceChildren(message, view);
+  host.hidden = false;
+  let timer, request = 0, previous;
+  const active = () => view.isConnected && !host.hidden;
+  const close = () => {
+    clearTimeout(timer);
+    host.replaceChildren();
+    host.hidden = true;
+  };
+  function poll() {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!active()) return;
+      if (document.hidden || host.closest("details")?.open === false) poll();
+      else void reload(true);
+    }, 15000);
+  }
+  async function reload(background = false) {
+    clearTimeout(timer);
+    const current = ++request;
+    let panel;
+    try {
+      panel = await api(`${path}/panel`);
+    } catch (error) {
+      if (!active() || current !== request) return;
+      message.hidden = false;
+      message.textContent = "Не удалось получить состояние. Панель повторит проверку автоматически.";
+      poll();
+      if (!background) showStatus(error.message);
+      return;
+    }
+    if (!active() || current !== request) return;
     const { route, approval } = panel;
-    host.hidden = false;
-    host.replaceChildren(
+    const watching = route.current && approval && !approval.revoked_at && !route.qualified_at
+      && !["published", "absent"].includes(approval.attempt_state)
+      && ["queued", "running"].includes(approval.job_state)
+      && !(panel.editor_confirms && approval.attempt_state === "accepted");
+    if (watching) poll();
+    let status = approval ? controlStatus(panel) : "";
+    if (watching) status += " Статус обновляется автоматически.";
+    if (message.textContent !== status) message.textContent = status;
+    message.hidden = !status;
+    const snapshot = JSON.stringify(panel);
+    if (background && snapshot === previous) return;
+    previous = snapshot;
+    if (route.current) document.getElementById(`control-badge-${routeId}`)
+      ?.replaceWith(controlBadge(routeId, Boolean(route.qualified_at)));
+    const refresh = () => reload();
+    view.replaceChildren(
       element("h3", `Контрольный пост · ${languageName(route.language)}`),
       externalLink(route.destination_url),
     );
-    if (!route.current) host.append(element("p", "Откройте актуальный маршрут площадки."));
-    else if (route.qualified_at) host.append(element("p", "Маршрут прошёл проверку."));
-    else if (!panel.adapter_available) host.append(element("p", "Адаптер пока недоступен."));
-    else if (!approval) controlPreview(host, path, route, reload);
-    if (approval) controlResult(host, path, route, approval, panel, reload);
-    host.append(button("Обновить маршрут", reload), button("Закрыть маршрут", () => {
-      host.replaceChildren();
-      host.hidden = true;
-    }));
+    if (!route.current) view.append(element("p", "Откройте актуальный маршрут площадки."));
+    else if (route.qualified_at) view.append(element("p", "Проверка пройдена. Можно выпускать посты в этот аккаунт."));
+    else if (!panel.adapter_available) view.append(element("p", "Адаптер пока недоступен."));
+    else if (!approval) controlPreview(view, path, route, refresh);
+    if (approval) controlResult(view, path, route, approval, panel, refresh);
+    view.append(button("Обновить маршрут", refresh), button("Закрыть маршрут", close));
   }
   await reload();
   host.focus();
@@ -447,6 +520,7 @@ async function showPlatforms() {
 
   async function listPlatforms() {
     const platforms = await api("/channels");
+    let openRequestedControl;
     records().replaceChildren(...platforms.map((platform) => {
       const card = element("details", undefined, { id: `platform-${platform.id}`, className: "card" });
       card.open = location.hash.split("/")[0] === `#${card.id}` || new URLSearchParams(location.search).get("platform") === platform.id;
@@ -460,6 +534,9 @@ async function showPlatforms() {
       const control = element("section", undefined, {
         className: "stack", hidden: true, tabIndex: -1,
       });
+      const destination = platform.destinations.find((item) => item.control_route_id
+        && location.hash === `#${card.id}/control-${item.control_route_id}`);
+      if (destination) openRequestedControl = () => openControlRoute(control, destination.control_route_id);
       card.append(
         summary, platformForm(platform, catalog, refresh, profile.languages,
           (route) => openControlRoute(control, route)),
@@ -467,6 +544,7 @@ async function showPlatforms() {
       );
       return card;
     }));
+    if (openRequestedControl) await openRequestedControl();
     if (!platforms.length) {
       records().append(element("p", "Площадок пока нет.", { className: "empty" }));
     }

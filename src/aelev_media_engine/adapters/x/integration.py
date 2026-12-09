@@ -44,9 +44,10 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
         authorize_url=AUTHORIZE_URL,
         developer_url="https://console.x.com/",
         instructions=(
-            "Откройте настройки приложения X. Включите OAuth 2.0 и доступ Read and write. "
-            "В поле Callback URI вставьте адрес ниже. Из раздела Keys and Tokens скопируйте "
-            "Client ID и Client Secret, если X выдал секрет."
+            "В приложении X откройте OAuth 2.0 keys → User authentication settings. "
+            "Выберите Web App. В поле Callback URI / Redirect URL вставьте адрес ниже. "
+            "Если требуется Website URL, укажите адрес вашей веб-панели. Сохраните настройки. "
+            "Скопируйте Client ID и выданный X Client Secret в поля этой формы."
         ),
         client_fields=("client_id", "client_secret"),
     ),

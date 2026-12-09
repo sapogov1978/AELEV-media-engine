@@ -19,7 +19,7 @@ def _without_nul(value: str) -> str:
 
 class ControlApprovalInput(Input):
     expected_route_token: PreviewToken
-    scheduled_at: AwareDatetime
+    scheduled_at: AwareDatetime | None = None
     title: (
         Annotated[
             str,
@@ -55,4 +55,6 @@ class ControlApprovalView(BaseModel):
     title: str | None
     text: str
     attempt_state: ControlAttemptState | None
+    rejection_message: str | None = None
+    can_start_new_test: bool = False
     revoked_at: datetime | None

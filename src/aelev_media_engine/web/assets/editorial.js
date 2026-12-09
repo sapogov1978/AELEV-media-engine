@@ -557,8 +557,47 @@ function checkboxGroup(caption, values, selected, name, allLabel) {
   return group;
 }
 
+function accountSetupNotes(preview, channels) {
+  const notes = [];
+  let needsAccess = false;
+  let needsControlPost = false;
+  for (const target of preview.targets) {
+    const channel = channels.find((item) => item.id === target.platform_id);
+    const account = channel?.destinations.find((item) => item.id === target.destination_id);
+    if (!account) continue;
+    const scope = channel.credential_mode === "shared" ? "shared" : account.id;
+    const configured = account.credentials_configured || (scope === "shared" && channel.shared_credentials_configured);
+    const variant = preview.destination_texts.find((item) => item.destination_id === account.id);
+    const name = `${channel.name} · ${languageName(account.language)}`;
+    if (account.control_route_id && !account.qualified_at) {
+      needsControlPost = true;
+      const line = copy(`${name}. Доступ подключён. Для «Опубликовать сейчас» сначала подтвердите контрольную публикацию. `);
+      line.append(element("a", "Открыть контрольную публикацию", {
+        href: `/manage/settings/platforms#platform-${channel.id}/control-${account.control_route_id}`,
+      }));
+      notes.push(line);
+      continue;
+    }
+    if (variant && ["invalid", "over_limit", "proposed"].includes(variant.state)) {
+      notes.push(copy(`${name}. Проверьте вариант текста для площадки в предпросмотре.`));
+      continue;
+    }
+    const reason = !channel.adapter ? "Подключите адаптер площадки."
+      : configured ? "Проверьте готовность аккаунта в настройках площадки." : "Подключите аккаунт для отправки.";
+    const line = copy(`${name}. ${reason} `);
+    const connect = channel.adapter && !configured;
+    if (connect) needsAccess = true;
+    const link = element("a", connect ? `Подключить ${channel.name}` : `Настройки ${channel.name}`, {
+      href: `/manage/settings/platforms#platform-${channel.id}${connect ? "/access-" + scope : ""}`,
+    });
+    line.append(link);
+    notes.push(line);
+  }
+  return { notes, needsAccess, needsControlPost };
+}
+
 function publicationPanel(draft, review, preview, { photo, citationMode }, refresh, afterApproval, timeZone,
-    canChange, requireSaved, sourceDetails, profile) {
+    canChange, requireSaved, sourceDetails, profile, channels) {
   const area = card("Публикация");
   const own = draft.kind === "own";
   const autoSave = own && canChange && review.stage === "localized"
@@ -667,7 +706,9 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     }
     addSelectionForm(node);
   }
-  if (preview.blocker && !["material_language_required", "review_pending"].includes(preview.blocker)) {
+  const waitingForChannel = own && preview.own_release_ready && !preview.own_immediate_available
+    && ["automatic_route_unavailable", "choose_destinations", "unavailable_platforms", "review_pending"].includes(preview.blocker);
+  if (preview.blocker && !waitingForChannel && !["material_language_required", "review_pending"].includes(preview.blocker)) {
     area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
   }
   if (preview.external_plan) {
@@ -717,8 +758,10 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   }
   if (canChange && !preview.approval?.current) {
     const time = ready && own ? fieldInput("time", "", { type: "datetime-local" }) : null;
-    if (time) area.append(label(`Дата и время выпуска · ${timeZone}`, time));
+    if (time) area.append(label(`Дата и время выпуска · ${timeZone} (необязательно)`, time));
     let publishing = false;
+    let publishError = "";
+    let receipt = "";
     let saveTimer;
     let saveError = "";
     let reloadNeeded = false;
@@ -755,23 +798,32 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       return refresh(true);
     });
     const publish = async (now) => {
-      requireSaved();
-      if (!draft.author_approved && citationMode.value !== String(preview.include_fact_citations)) {
-        throw new Error("Согласуйте выбранный вариант в предпросмотре.");
-      }
-      if (publishing) return;
+      if (publishing || receipt) return;
       publishing = true;
+      publishError = "";
       area.inert = true;
       update();
       try {
+        requireSaved();
+        if (!draft.author_approved && citationMode.value !== String(preview.include_fact_citations)) {
+          throw new Error("Согласуйте выбранный вариант в предпросмотре.");
+        }
         await api(path, "POST", {
           expected_preview_token: preview.preview_token,
           publish_now: now,
           scheduled_at: now ? null : editorialInstant(time?.value, timeZone),
           ...(draft.author_approved ? { include_fact_citations: citationMode.value === "true" } : {}),
         });
-        await afterApproval();
-        showStatus(now ? "Отправка запрошена. Результат появится в медиаплане." : "Пост в очереди.");
+        receipt = now ? "Отправка запрошена. Результат появится в медиаплане."
+          : waitingForChannel && accountSetup.needsAccess ? "Пост в очереди. Отправка ждёт подключения выбранного канала."
+          : waitingForChannel && accountSetup.needsControlPost ? "Пост в очереди. Отправка ждёт контрольной публикации."
+          : "Пост в очереди.";
+        releaseButtons.remove();
+        await afterApproval(receipt);
+        showStatus(receipt);
+      } catch (error) {
+        publishError = receipt ? receipt + " Обновите список постов."
+          : error.message || "Не удалось отправить запрос на выпуск.";
       } finally {
         publishing = false;
         area.inert = false;
@@ -780,6 +832,10 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     };
     const immediate = button("Опубликовать сейчас", () => publish(true), "primary");
     const queue = button("Опубликовать в очередь", () => publish(false));
+    const releaseButtons = actions(immediate, queue);
+    const setup = element("div");
+    const accountSetup = accountSetupNotes(preview, channels);
+    setup.append(...accountSetup.notes);
     const state = copy("");
     state.setAttribute("role", "status");
     const update = () => {
@@ -791,8 +847,12 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       const missingRoute = own && ready && !preview.own_immediate_available;
       retry.hidden = !autoSave || !saveError;
       retry.textContent = reloadNeeded ? "Обновить карточку" : "Повторить сохранение";
-      state.hidden = ready && !(changed || photoMissing || unsavedSelection || missingRoute);
-      if (autoSave && unsavedSelection) state.textContent = !chosenLanguages().length
+      setup.hidden = !missingRoute || unsavedSelection;
+      queue.classList.toggle("primary", own && !queue.disabled && immediate.disabled);
+      immediate.classList.toggle("primary", !own || !immediate.disabled);
+      state.hidden = !publishError && ready && !(changed || photoMissing || unsavedSelection || missingRoute);
+      if (publishError) state.textContent = publishError;
+      else if (autoSave && unsavedSelection) state.textContent = !chosenLanguages().length
         ? "Выберите хотя бы один язык публикации." : saveError || "Сохраняем выбор…";
       else if (unsavedSelection) state.textContent = "Сохраните выбор площадок и языков перед выпуском.";
       else if (!ready) {
@@ -804,10 +864,14 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       else if (photoMissing) state.textContent = !photo || photo.complete
         ? "Фото выпуска недоступно. Откройте предпросмотр снова."
         : "Загружаем фото выпуска.";
-      else if (missingRoute) state.textContent = "Для отправки сейчас выберите площадку с готовым каналом на выбранном языке.";
+      else if (missingRoute && !queueAllowed) state.hidden = true;
+      else if (missingRoute) state.textContent = setup.childElementCount
+        ? "Этот пост уже можно поставить в очередь."
+        : "Можно поставить пост в очередь. Для отправки выберите площадку с готовым каналом на выбранном языке.";
     };
     for (const node of selections.keys()) node.addEventListener("change", () => {
       saveError = "";
+      publishError = "";
       reloadNeeded = false;
       update();
       if (autoSave) {
@@ -819,7 +883,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     photo?.addEventListener("load", update);
     photo?.addEventListener("error", update);
     update();
-    area.append(state, actions(immediate, queue), retry);
+    area.append(setup, state, releaseButtons, retry);
   }
   return area;
 }
@@ -950,10 +1014,13 @@ export async function mountEditorial(initialPost) {
       if (current !== generation) return;
       if (changed && canApprove) preview = await api(previewPath);
     }
-    const [review, tagItems, quota] = await Promise.all([
+    const [review, tagItems, quota, channels] = await Promise.all([
       api(`${draftPath}/review`),
       editable ? api("/tags") : [],
       canApprove ? api("/distribution/external-quota") : null,
+      draft.kind === "own" && canDecide && preview?.own_release_ready
+        && !preview.own_immediate_available && preview.targets.length
+        ? api("/channels").catch(() => []) : [],
     ]);
     if (current !== generation) return;
     if (draft.kind !== "own") {
@@ -1028,9 +1095,9 @@ export async function mountEditorial(initialPost) {
     const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);
     const panels = own ? [tabs("own"), info, factReport, shownPreview.area] : [info, factReport, shownPreview.area];
     if (preview) {
-      const afterApproval = own ? compose : () => list({ searchText: "" });
+      const afterApproval = own ? (message) => compose(0, message) : () => list({ searchText: "" });
       panels.push(publicationPanel(draft, review, preview, shownPreview, refresh, afterApproval,
-        quota.timezone, canDecide, requireSaved, sourceDetails, profile));
+        quota.timezone, canDecide, requireSaved, sourceDetails, profile, channels));
     }
     if (editable && can("process_inbox") && !own && !draft.editor_requested_at && !draft.has_release_approval) {
       panels.push(actions(button("Передать редактору", async () => {
@@ -1073,7 +1140,7 @@ export async function mountEditorial(initialPost) {
     }, status.acquired ? 30_000 : 5_000);
   }
 
-  async function compose(offset = 0) {
+  async function compose(offset = 0, message = "") {
     const current = ++generation;
     clearInterval(timer);
     await endReview();
@@ -1142,14 +1209,33 @@ export async function mountEditorial(initialPost) {
       editor.querySelector(".editorial-actions").append(prepare);
     }
     const draftList = card("Черновики своих постов");
+    let notice;
+    if (message) {
+      notice = copy(message);
+      notice.setAttribute("role", "status");
+      notice.tabIndex = -1;
+      draftList.append(notice);
+    }
     const rows = drafts.slice(0, PAGE).map((draft) => {
       const row = element("div", undefined, { className: "editorial-actions" });
       row.append(element("strong", draft.title || "Черновик без заголовка"),
         button("Открыть черновик", () => open(draft.id, true, () => compose(offset))));
+      if (can("create_content")) row.append(button("Удалить", async () => {
+        const title = draft.title ? `«${draft.title}»` : "без заголовка";
+        if (!window.confirm(`Удалить черновик ${title}?`)) return;
+        try {
+          await api(`/content/${encodeURIComponent(draft.id)}?version=${draft.version}`, "DELETE");
+          const nextOffset = drafts.length === 1 ? Math.max(0, offset - PAGE) : offset;
+          await compose(nextOffset, "Черновик удалён.");
+        } catch (error) {
+          await compose(offset, error.message || "Не удалось удалить черновик.");
+        }
+      }, "danger"));
       return row;
     });
     draftList.append(...(rows.length ? rows : [copy("Черновиков пока нет.")]), counter(drafts, offset, compose));
     area.replaceChildren(tabs("own"), editor, draftList);
+    notice?.focus();
   }
 
   function tabs(active) {

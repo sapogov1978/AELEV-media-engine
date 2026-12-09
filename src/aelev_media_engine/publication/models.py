@@ -18,7 +18,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from aelev_media_engine.db import Base
 from aelev_media_engine.editorial.models import _LANGUAGE_TYPE, Language
@@ -52,6 +52,10 @@ class Platform(Base):
         UniqueConstraint("name", name="uq_publication_platform_name"),
         CheckConstraint("version > 0", name="ck_publication_platform_version"),
         CheckConstraint(
+            "access_only_updates >= 0 AND access_only_updates < version",
+            name="ck_publication_platform_access_only_updates",
+        ),
+        CheckConstraint(
             "credential_mode IN ('shared', 'separate')", name="ck_publication_platform_access_mode"
         ),
     )
@@ -59,7 +63,9 @@ class Platform(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(300))
     enabled: Mapped[bool]
-    version: Mapped[int]
+    version: Mapped[int] = mapped_column()
+    access_only_updates: Mapped[int] = mapped_column(server_default="0")
+    destination_version: Mapped[int] = column_property(version - access_only_updates)
     adapter_key: Mapped[str | None] = mapped_column(String(64))
     credential_mode: Mapped[CredentialMode] = mapped_column(String(8), server_default="shared")
     credential_generation: Mapped[int] = mapped_column(server_default="1")

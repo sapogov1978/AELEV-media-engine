@@ -6,7 +6,7 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import ColumnElement, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,7 +27,11 @@ from aelev_media_engine.editorial.models import (
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.freshness import EXTERNAL_LIFETIME, expired_unpublished
-from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
+from aelev_media_engine.publication.models import (
+    OwnReleaseRequest,
+    PublicationApproval,
+    PublicationSchedule,
+)
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -327,6 +331,8 @@ async def _existing_draft(
         .execution_options(populate_existing=True)
     )
     draft = results.one_or_none()
+    if draft is not None and draft.deleted_at is not None:
+        raise DraftConflict("Черновик из этого запроса уже удалён")
     if draft is not None and draft.request_fingerprint != fingerprint:
         raise DraftConflict("Идентификатор операции уже использован для другого черновика")
     return draft
@@ -483,7 +489,7 @@ async def _authorized_draft(
     lock: bool = True,
     exclusive: bool = False,
 ) -> Draft:
-    statement = select(Draft).where(Draft.id == draft_id)
+    statement = select(Draft).where(Draft.id == draft_id, Draft.deleted_at.is_(None))
     if lock:
         statement = statement.with_for_update(read=action is Action.READ_CONTENT and not exclusive)
     results = await session.scalars(statement.execution_options(populate_existing=True))
@@ -546,6 +552,60 @@ async def get_draft_for_change(
     return draft
 
 
+async def _current_own_request(
+    session: AsyncSession, draft: Draft, request: OwnReleaseRequest
+) -> bool:
+    from aelev_media_engine.editorial.review import current_translation_approval
+    from aelev_media_engine.publication.own_release import release_signature
+
+    return (
+        request.approval_id is None
+        and draft.archived_at is None
+        and await current_translation_approval(session, draft, request.original_review_id)
+        and request.signature == await release_signature(session, draft, request.original_review_id)
+    )
+
+
+async def has_release_approval(session: AsyncSession, draft: Draft) -> bool:
+    if await session.get(PublicationSchedule, draft.id) is not None:
+        return True
+    if draft.kind is not MaterialKind.OWN:
+        return False
+    request = await session.get(OwnReleaseRequest, draft.id)
+    return request is not None and await _current_own_request(session, draft, request)
+
+
+async def delete_own_draft(
+    session: AsyncSession, principal: Principal, draft_id: UUID, *, version: int
+) -> None:
+    authorize(principal, Action.CREATE_CONTENT)
+    draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
+    if draft is None:
+        raise DraftNotFound("Черновик не найден")
+    if draft.deleted_at is not None:
+        if version == draft.version - 1:
+            return
+        raise DraftNotFound("Черновик не найден")
+    if draft.kind is not MaterialKind.OWN:
+        raise DraftConflict("Удалить можно только собственный черновик")
+    await ensure_draft_review_available(session, principal, draft_id)
+    if draft.version != version:
+        raise DraftConflict("Черновик изменился. Откройте его заново перед удалением.")
+    if await has_release_approval(session, draft):
+        raise DraftConflict("Пост уже передан на выпуск")
+    await session.execute(delete(OwnReleaseRequest).where(OwnReleaseRequest.draft_id == draft_id))
+    await session.execute(delete(DraftReviewSession).where(DraftReviewSession.draft_id == draft_id))
+    draft.deleted_at = utc_now()
+    draft.version += 1
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=draft_id,
+        action="editorial.draft_deleted",
+        now=draft.deleted_at,
+    )
+
+
 async def request_editor_review(
     session: AsyncSession, principal: Principal, draft_id: UUID, *, version: int
 ) -> Draft:
@@ -590,7 +650,8 @@ async def list_drafts(
 ) -> list[tuple[Draft, str | None]]:
     _page(limit, offset)
     statement = select(Draft).where(
-        Draft.archived_at.is_not(None) if archived else Draft.archived_at.is_(None)
+        Draft.deleted_at.is_(None),
+        Draft.archived_at.is_not(None) if archived else Draft.archived_at.is_(None),
     )
     authorize(principal, Action.READ_CONTENT)
     if source_group == "external":
@@ -600,6 +661,18 @@ async def list_drafts(
     elif source_group == "own":
         statement = statement.where(Draft.kind == MaterialKind.OWN)
     order = Draft.archived_at.desc() if archived else Draft.created_at.desc()
+    check_pending = (
+        release_approved is not None
+        and not archived
+        and source_group in (None, "own")
+        and await session.scalar(
+            select(
+                select(OwnReleaseRequest.draft_id)
+                .where(OwnReleaseRequest.approval_id.is_(None))
+                .exists()
+            )
+        )
+    )
     if release_approved is not None:
         approved_at = (
             select(PublicationApproval.created_at)
@@ -612,9 +685,16 @@ async def list_drafts(
             .correlate(Draft)
             .scalar_subquery()
         )
+        release_time: ColumnElement[datetime] = approved_at
+        if check_pending:
+            statement = statement.outerjoin(
+                OwnReleaseRequest,
+                (OwnReleaseRequest.draft_id == Draft.id) & OwnReleaseRequest.approval_id.is_(None),
+            )
+            release_time = func.coalesce(approved_at, OwnReleaseRequest.checked_at)
         if release_approved:
-            statement = statement.where(approved_at.is_not(None))
-            order = approved_at.desc()
+            statement = statement.where(release_time.is_not(None))
+            order = release_time.desc()
             if source_group == "external":
                 expired_release = (
                     select(PublicationSchedule.draft_id)
@@ -637,14 +717,34 @@ async def list_drafts(
             .scalar_subquery()
         )
         statement = statement.where(title.icontains(search, autoescape=True))
-    results = await session.scalars(
+    statement = (
         statement.order_by(order, Draft.id.desc())
-        .limit(limit)
-        .offset(offset)
-        .with_for_update(read=True)
+        .with_for_update(read=True, of=Draft)
         .execution_options(populate_existing=True)
     )
-    drafts = list(results)
+    if check_pending:
+        # Проверяем заявку до учёта смещения. После ручной правки она может устареть.
+        rows = await session.stream(
+            statement.add_columns(OwnReleaseRequest).execution_options(yield_per=limit)
+        )
+        drafts = []
+        try:
+            async for draft, request in rows.tuples():
+                if (
+                    request is not None
+                    and await _current_own_request(session, draft, request) != release_approved
+                ):
+                    continue
+                if offset:
+                    offset -= 1
+                    continue
+                drafts.append(draft)
+                if len(drafts) == limit:
+                    break
+        finally:
+            await rows.close()
+    else:
+        drafts = list(await session.scalars(statement.limit(limit).offset(offset)))
     # Прочитать заголовки после захвата замков страницы черновиков.
     by_draft_id = await current_original_titles(session, {draft.id for draft in drafts})
     return [(draft, by_draft_id.get(draft.id)) for draft in drafts]

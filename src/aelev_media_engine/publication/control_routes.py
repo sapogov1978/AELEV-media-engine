@@ -40,6 +40,13 @@ from aelev_media_engine.security.models import Actor
 
 _ADAPTER_KEY = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 _CREDENTIAL_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}")
+_REJECTIONS = {
+    "invalid_post": "Площадка отклонила содержание запроса. Проверьте текст контрольного поста.",
+    "authentication": "Площадка отклонила данные входа (HTTP 401). Подключите аккаунт заново.",
+    "payment_required": "Площадка требует оплаты (HTTP 402). Проверьте баланс API.",
+    "permission": "Площадка запретила отправку (HTTP 403). Проверьте права приложения и аккаунта.",
+    "credential_unavailable": "Отправка не началась. Проверьте подключение аккаунта.",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +190,17 @@ def _approval_view(
         title=approval.title,
         text=approval.text,
         attempt_state=attempt.state if attempt is not None else None,
+        rejection_message=_REJECTIONS.get(attempt.rejection)
+        if attempt and attempt.rejection
+        else None,
+        can_start_new_test=_can_start_new_test(attempt),
         revoked_at=as_utc(approval.revoked_at) if approval.revoked_at is not None else None,
+    )
+
+
+def _can_start_new_test(attempt: ControlAttempt | None) -> bool:
+    return attempt is not None and (
+        attempt.state == "absent" or (attempt.state == "unknown" and not attempt.provider_reference)
     )
 
 
@@ -222,6 +239,7 @@ async def propose_control_route(
     credential_ref: str,
     now: datetime,
     expected_destination_url: str | None = None,
+    replace_approval_id: UUID | None = None,
 ) -> ControlRouteView:
     """Принять конфигурацию, подготовленную доверенным компонентом интеграции."""
     if (
@@ -246,7 +264,14 @@ async def propose_control_route(
             select(ControlApproval).where(ControlApproval.route_id == latest.id)
         )
         attempt = await _attempt(session, approval.id) if approval is not None else None
-        if (approval is None or approval.revoked_at is None) and (
+        if replace_approval_id is not None:
+            if (
+                approval is None
+                or approval.id != replace_approval_id
+                or not _can_start_new_test(attempt)
+            ):
+                raise PublicationConflict("Откройте актуальную контрольную публикацию")
+        elif (approval is None or approval.revoked_at is None) and (
             attempt is None or attempt.state != "absent"
         ):
             return _route_view(latest, True)
@@ -263,6 +288,35 @@ async def propose_control_route(
     )
     session.add(route)
     return _route_view(route, True)
+
+
+async def start_new_control_test(
+    session: AsyncSession, principal: Principal, route_id: UUID, approval_id: UUID
+) -> ControlRouteView:
+    authorize(principal, Action.APPROVE_PUBLICATION)
+    route = await read_control_route(session, principal, route_id)
+    approval = await read_control_approval(session, principal, route_id, approval_id)
+    if not route.current or not approval.can_start_new_test:
+        raise PublicationConflict("Для этой попытки новая проверка недоступна")
+    record = await _route(session, route.id)
+    now = utc_now()
+    new_route = await propose_control_route(
+        session,
+        route.destination_id,
+        adapter_key=route.adapter_key,
+        credential_ref=record.credential_ref,
+        expected_destination_url=route.destination_url,
+        replace_approval_id=approval_id,
+        now=now,
+    )
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=approval_id,
+        action="publication.control_new_test_requested",
+        now=now,
+    )
+    return new_route
 
 
 async def read_control_route(
@@ -284,14 +338,35 @@ async def approve_control_route(
         session, route, platform, target
     ) or data.expected_route_token != _route_token(route):
         raise PublicationConflict("Маршрут изменился и требует нового предпросмотра")
-    digest = _content_digest(route, data.scheduled_at, data.title, data.text)
     existing = await session.scalar(
         select(ControlApproval).where(ControlApproval.route_id == route_id)
     )
+    now = utc_now()
+    scheduled = data.scheduled_at or (existing.scheduled_at if existing else now)
+    if data.scheduled_at is None and existing and as_utc(scheduled) > now:
+        raise PublicationConflict("Для этой версии маршрута уже назначена отложенная отправка")
+    digest = _content_digest(route, scheduled, data.title, data.text)
     if existing is not None:
         if existing.revoked_at is not None or existing.content_digest != digest:
             raise PublicationConflict("Для этой версии маршрута уже существует контрольное решение")
         return _approval_view(existing, await _attempt(session, existing.id))
+    unresolved_text = await session.scalar(
+        select(ControlAttempt.id)
+        .join(ControlApproval, ControlApproval.id == ControlAttempt.approval_id)
+        .join(ControlRoute, ControlRoute.id == ControlApproval.route_id)
+        .where(
+            ControlRoute.destination_url == route.destination_url,
+            ControlRoute.adapter_key == route.adapter_key,
+            ControlAttempt.state == "unknown",
+            ControlAttempt.provider_reference.is_(None),
+            ControlApproval.text == data.text,
+        )
+        .limit(1)
+    )
+    if unresolved_text is not None:
+        raise PublicationConflict(
+            "Введите другой текст. Результат прошлой отправки этого текста неизвестен."
+        )
     approval = ControlApproval(
         id=uuid4(),
         route_id=route_id,
@@ -299,8 +374,8 @@ async def approve_control_route(
         title=data.title,
         text=data.text,
         content_digest=digest,
-        scheduled_at=as_utc(data.scheduled_at),
-        approved_at=utc_now(),
+        scheduled_at=as_utc(scheduled),
+        approved_at=now,
     )
     session.add(approval)
     record_audit(
@@ -485,6 +560,7 @@ async def record_control_observation(
         observation.provider_reference is not None and attempt.provider_reference is None
     ):
         attempt.state = observation.state
+        attempt.rejection = observation.rejection
         attempt.provider_reference = observation.provider_reference or attempt.provider_reference
         attempt.observed_at = as_utc(now)
         record_audit(

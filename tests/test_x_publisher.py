@@ -23,6 +23,7 @@ from aelev_media_engine.adapters.x.transport import X_ORIGIN, XTransport, rate_r
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
+from aelev_media_engine.publication.control_transport import ControlDeliveryRequest
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.egress import (
@@ -145,6 +146,40 @@ async def test_x_lookup_requires_the_same_post_account_text_link_media_and_attem
     get.return_value = _response(404, {})
     assert (await adapter.lookup(request_data, result.provider_reference)).state == "unknown"
     assert create.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "rejection"),
+    [
+        (400, "invalid_post"),
+        (401, "authentication"),
+        (402, "payment_required"),
+        (403, "permission"),
+        (422, "invalid_post"),
+        (503, None),
+    ],
+)
+async def test_control_create_reports_only_definite_refusals(
+    account: XAccount, monkeypatch: pytest.MonkeyPatch, status: int, rejection: str | None
+) -> None:
+    adapter = XPublisher(account, MagicMock(), MagicMock())
+    request = ControlDeliveryRequest(
+        uuid4(),
+        uuid4(),
+        account.account_url,
+        Language("en"),
+        str(account.credential_id),
+        None,
+        "Control post",
+    )
+    create = AsyncMock(return_value=_response(status, {"detail": "provider-private-details"}))
+    monkeypatch.setattr(adapter, "_create_post", create)
+    outcome = await adapter.publish(request)
+    assert outcome.rejection == rejection
+    assert outcome.state == ("absent" if rejection else "unknown")
+    assert outcome.provider_reference is None
+    assert "provider-private-details" not in outcome.model_dump_json()
+    create.assert_awaited_once()
 
 
 async def test_loss_of_create_receipt_and_rate_limiting(

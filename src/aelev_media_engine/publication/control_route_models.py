@@ -62,6 +62,7 @@ class ControlAttempt(Base):
         ForeignKey("publication_control_approvals.id"), unique=True
     )
     state: Mapped[ControlAttemptState] = mapped_column(String(10))
+    rejection: Mapped[str | None] = mapped_column(String(32))
     provider_reference: Mapped[str | None] = mapped_column(String(512))
     reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

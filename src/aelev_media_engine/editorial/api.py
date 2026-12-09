@@ -59,8 +59,10 @@ from aelev_media_engine.editorial.service import (
     configure_material,
     create_draft,
     current_revisions,
+    delete_own_draft,
     edit_draft,
     get_draft,
+    has_release_approval,
     list_draft_edits,
     list_drafts,
     replay_sourced_draft,
@@ -68,7 +70,6 @@ from aelev_media_engine.editorial.service import (
 )
 from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
 from aelev_media_engine.jobs import as_utc, utc_now
-from aelev_media_engine.publication.models import PublicationSchedule
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -287,7 +288,7 @@ async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal)
         image=image_view(image) if image is not None else None,
         author_approved=draft.author_approved,
         available_release_languages=available_release_languages(draft),
-        has_release_approval=await session.get(PublicationSchedule, draft.id) is not None,
+        has_release_approval=await has_release_approval(session, draft),
         can_edit=draft.archived_at is None and await can_edit_draft(session, principal, draft),
         **DraftSummary.model_validate(draft)
         .model_copy(update={"title": original.title, "release_languages": release_languages(draft)})
@@ -691,6 +692,21 @@ def build_editorial_router(
             choice = await read_json_request(request, TagSelection, invalid_detail=_INVALID_REQUEST)
             draft = await set_draft_tags(session, principal, draft_id, choice)
             return await _draft_view(session, draft, principal)
+
+    @router.delete(
+        "/{draft_id:uuid}",
+        status_code=204,
+        summary="Удалить собственный черновик",
+        description="Редактор или администратор удаляет собственный пост до передачи на выпуск.",
+    )
+    async def remove_draft(
+        draft_id: UUID,
+        version: Annotated[int, Query(ge=1, description="Текущая версия черновика")],
+        request: Request,
+        bearer: BearerCredentials,
+    ) -> None:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            await delete_own_draft(session, principal, draft_id, version=version)
 
     @router.get("/{draft_id:uuid}", summary="Открыть черновик")
     async def show_draft(request: Request, draft_id: UUID, bearer: BearerCredentials) -> DraftView:

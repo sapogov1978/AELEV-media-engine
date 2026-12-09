@@ -1,13 +1,16 @@
 import asyncio
+import logging
 from collections.abc import Mapping, Set
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, lock_current_lease, utc_now
+from aelev_media_engine.publication.control_route_models import ControlAttempt
 from aelev_media_engine.publication.control_routes import (
     get_control_attempt,
     record_control_observation,
@@ -24,13 +27,16 @@ from aelev_media_engine.worker import (
     DeferJob,
     Handler,
     InvalidJobPayload,
+    JobHandler,
     LostLease,
     PreparedHandler,
     RetryJob,
+    run_batch,
 )
 
 CONTROL_DELIVERY_KIND = "publication.control_delivery"
 _RECONCILE_DELAY = timedelta(seconds=30)
+logger = logging.getLogger(__name__)
 
 
 async def _latest_control_job(session: AsyncSession, approval_id: UUID) -> Job | None:
@@ -53,10 +59,8 @@ async def control_delivery_state(session: AsyncSession, approval_id: UUID) -> Jo
 
 async def enqueue_control_delivery(
     session: AsyncSession, approval_id: UUID, *, scheduled_at: datetime
-) -> None:
-    if await control_delivery_state(session, approval_id) is not None:
-        return
-    await enqueue(
+) -> UUID:
+    job = await enqueue(
         session,
         kind=CONTROL_DELIVERY_KIND,
         idempotency_key=str(approval_id),
@@ -65,6 +69,38 @@ async def enqueue_control_delivery(
         available_at=scheduled_at,
         max_attempts=8,
     )
+    return job.id
+
+
+async def dispatch_control_now(
+    sessions: async_sessionmaker[AsyncSession], job_id: UUID, approval_id: UUID, handler: JobHandler
+) -> None:
+    handlers = {CONTROL_DELIVERY_KIND: handler}
+    try:
+        result = await run_batch(sessions, handlers, job_ids=(job_id,), max_jobs=1)
+        if not result.claimed:
+            return
+        async with sessions() as session:
+            next_check = await session.scalar(
+                select(Job.available_at).where(
+                    Job.id == job_id,
+                    Job.state == JobState.QUEUED,
+                    select(ControlAttempt.id)
+                    .where(
+                        ControlAttempt.approval_id == approval_id,
+                        ControlAttempt.state == "accepted",
+                    )
+                    .exists(),
+                )
+            )
+        if next_check is None:
+            return
+        delay = (as_utc(next_check) - utc_now()).total_seconds()
+        if delay <= _RECONCILE_DELAY.total_seconds():
+            await asyncio.sleep(max(0, delay))
+            await run_batch(sessions, handlers, job_ids=(job_id,), max_jobs=1)
+    except (SQLAlchemyError, TimeoutError):
+        logger.warning("Контрольный выпуск %s ожидает планового запуска", approval_id)
 
 
 async def enqueue_control_reconciliation(
@@ -176,7 +212,11 @@ def build_control_delivery_handler(
             if lookup_supported:
                 raise RetryJob(utc_now() + _RECONCILE_DELAY)
             observation = unknown
-        if publish and observation.state in {"published", "absent"}:
+        if (
+            publish
+            and observation.state in {"published", "absent"}
+            and observation.rejection is None
+        ):
             state = "accepted" if observation.state == "published" else "unknown"
             observation = observation.model_copy(
                 update={"state": state, "provider_post_id": None, "published_at": None}

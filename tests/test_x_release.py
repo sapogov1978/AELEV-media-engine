@@ -189,7 +189,9 @@ async def test_x_qualified_account_publishes_exact_approval_once(
         assert route["qualified_at"] is None and not posts
         control = {
             "expected_route_token": route["route_token"],
-            "scheduled_at": (utc_now() - timedelta(seconds=1)).isoformat(),
+            "scheduled_at": None
+            if scenario == "confirmed"
+            else (utc_now() - timedelta(seconds=1)).isoformat(),
             "text": _CONTROL,
         }
         invalid = await client.post(
@@ -198,9 +200,15 @@ async def test_x_qualified_account_publishes_exact_approval_once(
         assert invalid.status_code == 422 and not posts
         approval = await client.post(route_path + "/approvals", json=control, headers=csrf(client))
         assert approval.status_code == 200, approval.text
-        await _tick(client)
-        assert (await client.get(route_path)).json()["qualified_at"] is None
-        await _tick(client)
+        if scenario == "confirmed":
+            replay = await client.post(
+                route_path + "/approvals", json=control, headers=csrf(client)
+            )
+            assert replay.status_code == 200 and replay.json()["id"] == approval.json()["id"]
+        else:
+            await _tick(client)
+            assert (await client.get(route_path)).json()["qualified_at"] is None
+            await _tick(client)
         assert (await client.get(route_path)).json()["qualified_at"]
         assert [text for text, _ in posts.values()] == [_CONTROL]
 

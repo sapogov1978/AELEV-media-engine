@@ -85,6 +85,7 @@ async def translation_input(
     )
     if (
         draft is None
+        or draft.deleted_at is not None
         or draft.archived_at is not None
         or draft.source_revision_id != source_revision_id
         or draft.request_id != request_id
