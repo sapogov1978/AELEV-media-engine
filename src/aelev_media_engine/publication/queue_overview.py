@@ -66,7 +66,9 @@ async def queue_overview(session: AsyncSession) -> dict[str, object]:
             continue
         elif states and states <= {"published", "cancelled"} and approval.targets:
             continue
-        elif draft.version != approval.draft_version or "absent" in states:
+        elif draft.version != approval.draft_version or any(
+            d.state == "absent" and d.rejection in {None, "invalid_post"} for d in destinations
+        ):
             stage = QueueStage.REVIEW
         elif not approval.targets:
             stage = QueueStage.DESTINATIONS

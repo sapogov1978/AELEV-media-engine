@@ -225,6 +225,18 @@ class Target(BaseModel):
     route_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class ChannelSelectionInput(Input):
+    included: StrictBool = Field(description="Выпускать эту новость в выбранном канале.")
+
+
+class DevelopmentChannel(BaseModel):
+    destination_id: UUID
+    platform_id: UUID
+    platform_name: str
+    language: Language
+    included: bool
+
+
 class AutomaticRouteOption(BaseModel):
     destination_id: UUID
     platform_name: str
@@ -303,6 +315,7 @@ class PublicationPreview(BaseModel):
     include_fact_citations: bool = True
     tags: list[str] = Field(default_factory=list)
     available_platform_names: list[str]
+    development_channels: list[DevelopmentChannel] = Field(default_factory=list)
     selected_platform_names: list[str]
     unavailable_platform_names: list[str]
     languages: dict[Language, PublicationText]

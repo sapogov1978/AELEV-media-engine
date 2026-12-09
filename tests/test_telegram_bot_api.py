@@ -21,6 +21,7 @@ from aelev_media_engine.adapters.telegram.bot_api import (
     call_telegram_bot,
 )
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto, request_telegram_bot
+from aelev_media_engine.publication.control_transport import DeliveryRefused
 from aelev_media_engine.security.credentials import (
     CredentialScope,
     CredentialUnavailable,
@@ -316,3 +317,49 @@ async def test_telegram_bot_requires_successful_object_and_keeps_reflected_token
             is None
         )
     assert not wire.responses
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (400, "invalid_post"),
+        (401, "authentication"),
+        (403, "permission"),
+        (429, "rate_limited"),
+        (503, None),
+    ],
+)
+async def test_telegram_delivery_distinguishes_refusal_from_lost_response(
+    wire: Wire, vault: AsyncMock, code: int, reason: str | None
+) -> None:
+    wire.responses.append(
+        response(
+            code,
+            json.dumps(
+                {"ok": False, "error_code": code, "parameters": {"retry_after": 7200}}
+            ).encode(),
+            _JSON,
+        )
+    )
+    request = call_telegram_bot(
+        "sendMessage",
+        {"chat_id": -1000000000010, "text": "Текст"},
+        scope=_SCOPE,
+        credential=CredentialReference(uuid4(), _SCOPE, TELEGRAM_BOT_ORIGIN, b"frozen"),
+        vault=vault,
+        sessions=async_sessionmaker(),
+        attempt_id=uuid4(),
+        report_refusal=True,
+    )
+    if reason is None:
+        assert await request is None
+    else:
+        with pytest.raises(DeliveryRefused) as result:
+            await request
+        assert result.value.reason == reason
+        if code == 429:
+            from datetime import UTC, datetime, timedelta
+
+            assert result.value.retry_at is not None and result.value.retry_at > datetime.now(
+                UTC
+            ) + timedelta(minutes=119)

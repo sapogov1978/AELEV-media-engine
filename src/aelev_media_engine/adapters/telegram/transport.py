@@ -110,6 +110,7 @@ async def request_telegram_bot(
     setup_token: SecretStr | None = None,
     attempt_id: UUID | None = None,
     photo: TelegramPhoto | None = None,
+    report_refusal: bool = False,
 ) -> ExternalResponse:
     """Запросить разрешённый метод Bot API через закреплённый HTTPS-адрес."""
     if scope.provider != "telegram" or scope.operation != "publish":
@@ -175,7 +176,13 @@ async def request_telegram_bot(
             ) as response:
                 if response.status in egress._REDIRECTS:
                     raise ExternalRequestError("too_many_redirects")
-                result = await egress._read_response(response, endpoint, types, 131_072)
+                result = await egress._read_response(
+                    response,
+                    endpoint,
+                    types,
+                    131_072,
+                    read_error_body=report_refusal and response.status in (400, 401, 403, 429),
+                )
                 if token_bytes in result.body:
                     raise ExternalRequestError("unsupported_response")
                 return ExternalResponse(

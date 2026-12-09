@@ -16,6 +16,7 @@ from aelev_media_engine.publication.approval import (
     approve,
     get_preview,
     requeue_expired_post,
+    set_development_channel,
     set_selection,
 )
 from aelev_media_engine.publication.automatic_operator import (
@@ -24,6 +25,7 @@ from aelev_media_engine.publication.automatic_operator import (
     cancel_scheduled_automatic_destination,
     list_automatic_deliveries,
     reconcile_automatic_delivery,
+    retry_rejected_deliveries,
 )
 from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
 from aelev_media_engine.publication.automatic_transport import (
@@ -88,6 +90,7 @@ from aelev_media_engine.publication.schemas import (
     AdapterRequestView,
     ApprovalView,
     ApproveInput,
+    ChannelSelectionInput,
     DeliveryPause,
     DestinationText,
     DevelopmentQuotaInput,
@@ -566,7 +569,8 @@ def build_publication_router(
         tags=["approvals"],
         summary="Выбрать площадки для внешнего или собственного поста",
         description=(
-            "Новости разработки выходят на всех площадках. Для внешнего или собственного поста "
+            "Для новости разработки выберите отдельные каналы через /channels/{destination_id}. "
+            "Для внешнего или собственного поста "
             "в `platform_names` укажите названия площадок из предпросмотра, "
             "в `expected_version` передайте его `selection_version`. "
             "Для собственного поста можно сохранить языки тем же запросом. "
@@ -601,6 +605,28 @@ def build_publication_router(
                 automatic_adapter_keys=automatic_adapter_keys,
                 automatic_adapters=automatic_adapters,
             )
+
+    @router.put(
+        "/approvals/{draft_id:uuid}/channels/{destination_id:uuid}",
+        tags=["approvals"],
+        summary="Включить или исключить канал для новости разработки",
+        status_code=204,
+    )
+    async def development_channel(
+        draft_id: UUID,
+        destination_id: UUID,
+        data: ChannelSelectionInput,
+        request: Request,
+        bearer: BearerCredentials,
+    ) -> Response:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            await set_development_channel(
+                session, principal, draft_id, destination_id, included=data.included
+            )
+        return Response(status_code=204)
 
     @router.post(
         "/approvals/{draft_id:uuid}/variants/{destination_id:uuid}",
@@ -838,6 +864,19 @@ def build_publication_router(
                 automatic_adapter_keys=automatic_adapter_keys,
                 automatic_adapters=automatic_adapters,
             )
+
+    @router.post(
+        "/distribution/platforms/{platform_id:uuid}/retry-rejected",
+        tags=["distribution"],
+        summary="Повторить отклонённые отправки на выбранную площадку",
+        description="Возвращает число языковых версий, для которых ускорен повтор отправки.",
+    )
+    async def retry_rejected(request: Request, bearer: BearerCredentials, platform_id: UUID) -> int:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            return await retry_rejected_deliveries(session, principal, platform_id)
 
     @router.get(
         "/distribution/{draft_id:uuid}/automatic",

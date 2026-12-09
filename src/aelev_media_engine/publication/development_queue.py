@@ -3,9 +3,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, func, literal, or_, select, tuple_
+from sqlalchemy import ColumnElement, any_, func, literal, or_, select, tuple_
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstrumentedAttribute
+from sqlalchemy.orm import InstrumentedAttribute, aliased
 
 from aelev_media_engine.editorial.development_news import Decision, DevelopmentProposal
 from aelev_media_engine.editorial.models import Draft, MaterialKind
@@ -60,11 +61,29 @@ async def lock_development_queue(session: AsyncSession, revision_id: UUID | None
     return sources
 
 
+def development_skipped_on_platform(
+    platform_id: UUID | InstrumentedAttribute[UUID],
+) -> ColumnElement[bool]:
+    """Все настроенные каналы площадки исключены выбором языков или выбором каналов."""
+    channel = aliased(Destination)
+    configured = (
+        select(channel.id)
+        .where(channel.platform_id == platform_id, channel.enabled, channel.url.is_not(None))
+        .correlate_except(channel)
+    )
+    eligible = configured.where(
+        channel.language == any_(func.coalesce(Draft.release_languages, Draft.working_languages)),
+        ~Draft.excluded_development_channels.contains(array([channel.id])),
+    )
+    return configured.exists() & ~eligible.exists()
+
+
 async def pending_development_news(
     session: AsyncSession,
     principal: Principal,
     sources: list[Source],
     *,
+    platform_id: UUID,
     before: SourceRevision | None = None,
 ) -> AsyncIterator[PendingDevelopmentNews]:
     """Прочитать события, которые ещё могут занять место в очереди."""
@@ -91,6 +110,7 @@ async def pending_development_news(
         .where(
             SourceRevision.published_at.is_not(None),
             DevelopmentRelease.source_revision_id.is_(None),
+            Draft.id.is_(None) | ~development_skipped_on_platform(platform_id),
             Draft.id.is_not(None)
             | (
                 (
@@ -137,8 +157,11 @@ async def _require_earliest(
     principal: Principal,
     sources: list[Source],
     revision: SourceRevision,
+    platform_id: UUID,
 ) -> None:
-    async for news in pending_development_news(session, principal, sources, before=revision):
+    async for news in pending_development_news(
+        session, principal, sources, platform_id=platform_id, before=revision
+    ):
         if news.draft_id is None and (
             news.job_state is JobState.DEAD_LETTER or news.preparation == "unavailable"
         ):
@@ -172,6 +195,7 @@ def platform_archive_head(platform_id: UUID | InstrumentedAttribute[UUID]) -> Co
             Destination.platform_id == platform_id,
             AutomaticDeliveryAttempt.draft_id == DevelopmentRelease.draft_id,
             AutomaticDeliveryAttempt.state.in_(("reserved", "unknown", "absent")),
+            ~Draft.excluded_development_channels.contains(array([Destination.id])),
         )
         .correlate_except(AutomaticDeliveryAttempt, Destination)
         .exists()
@@ -179,7 +203,8 @@ def platform_archive_head(platform_id: UUID | InstrumentedAttribute[UUID]) -> Co
     return (
         select(DevelopmentRelease.source_revision_id)
         .join(SourceRevision, SourceRevision.id == DevelopmentRelease.source_revision_id)
-        .where(or_(~started, unresolved))
+        .join(Draft, Draft.id == DevelopmentRelease.draft_id)
+        .where(~development_skipped_on_platform(platform_id), or_(~started, unresolved))
         .order_by(
             SourceRevision.published_at,
             SourceRevision.source_external_id,
@@ -187,7 +212,7 @@ def platform_archive_head(platform_id: UUID | InstrumentedAttribute[UUID]) -> Co
             SourceRevision.id,
         )
         .limit(1)
-        .correlate_except(DevelopmentRelease, SourceRevision)
+        .correlate_except(DevelopmentRelease, SourceRevision, Draft)
         .scalar_subquery()
     )
 
@@ -220,7 +245,7 @@ async def reserve_development_release(
             raise PublicationDeferred(
                 "Дождитесь завершения первичного импорта репозитория этой новости"
             )
-    await _require_earliest(session, principal, sources, revision)
+    await _require_earliest(session, principal, sources, revision, platform_id)
     if revision.published_at > now:
         raise PublicationDeferred("Время события ченджлога ещё не наступило")
     head_id = await session.scalar(select(platform_archive_head(platform_id)))

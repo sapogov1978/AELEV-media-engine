@@ -361,7 +361,7 @@ async def test_connected_x_links_to_control_post_before_first_send(
         if scenario != "scheduled":
             await page.get_by_role("button", name="Согласовать и отправить сейчас").click()
             expected = (
-                "Площадка требует оплаты (HTTP 402)"
+                "Недостаточно средств. Пополните баланс площадки."
                 if scenario == "payment-required"
                 else "Результат отправки неизвестен. Откройте аккаунт"
             )
@@ -412,3 +412,32 @@ async def test_connected_x_links_to_control_post_before_first_send(
         ).to_be_visible()
         await page.clock.fast_forward(60000)
         assert polls == ["GET", "GET"]
+
+
+async def test_development_channel_checkbox_saves_one_platform_only(
+    release_client: ReleaseFixture, database_sessions: Sessions
+) -> None:
+    from test_development_release import prepare_channel_selection_draft
+    from test_publication_targets import _platform
+
+    client = release_client[0]
+    for name, slug in (("Первая", "one"), ("Вторая", "two")):
+        await _register(client, _platform(name, slug))
+    await prepare_channel_selection_draft(client, database_sessions)
+    async with _editor_page(client) as page:
+        await page.get_by_role("button", name="Посты из внутренних источников", exact=True).click()
+        await page.get_by_role("button", name="Открыть черновик", exact=True).click()
+        first = page.get_by_role("checkbox", name="Первая · Английский", exact=True)
+        second = page.get_by_role("checkbox", name="Вторая · Английский", exact=True)
+        await pw.expect(first).to_be_checked()
+        async with page.expect_response(
+            lambda res: res.request.method == "PUT" and "/channels/" in res.url
+        ) as saved:
+            await first.uncheck()
+        assert (await saved.value).status == 204
+        await pw.expect(first).not_to_be_checked()
+        await pw.expect(second).to_be_checked()
+        await page.get_by_role("button", name="Назад к списку", exact=True).click()
+        await page.get_by_role("button", name="Открыть черновик", exact=True).click()
+        await pw.expect(first).not_to_be_checked()
+        await pw.expect(second).to_be_checked()

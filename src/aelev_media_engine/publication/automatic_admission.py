@@ -32,7 +32,11 @@ from aelev_media_engine.publication.models import (
     PublicationSchedule,
     PublicationSelection,
 )
-from aelev_media_engine.publication.registry import PublicationConflict, PublicationDeferred
+from aelev_media_engine.publication.registry import (
+    ChannelExcluded,
+    PublicationConflict,
+    PublicationDeferred,
+)
 from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.access import (
     Action,
@@ -97,6 +101,11 @@ async def admit_automatic_delivery(
         else []
     )
     preview = await get_preview(session, principal, intent.draft_id, lock_for_release=True)
+    if origin.kind is MaterialKind.DEVELOPMENT and any(
+        item.destination_id == intent.destination_id and not item.included
+        for item in preview.development_channels
+    ):
+        raise ChannelExcluded("Редактор исключил канал для этой новости")
     if (
         preview.approval is None
         or not preview.approval.current

@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import String, Uuid, any_, case, cast, column, func, literal, or_, select, true
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, array
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -57,7 +57,10 @@ async def _wake_due_deferred_deliveries(session: AsyncSession, now: datetime, li
         select(AutomaticDeliveryAttempt.id)
         .where(
             AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
-            AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+            or_(
+                AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+                AutomaticDeliveryAttempt.rejection.is_not(None),
+            ),
         )
         .exists()
     )
@@ -173,6 +176,7 @@ def _scheduled_targets() -> LateralFromClause:
             EditorialReview.id == PublicationApproval.review_id,
             EditorialReview.draft_id == Draft.id,
             destination.enabled,
+            ~Draft.excluded_development_channels.contains(array([destination.id])),
             platform.enabled,
             destination.language
             == any_(func.coalesce(Draft.release_languages, Draft.working_languages)),
@@ -218,6 +222,16 @@ async def enqueue_due_automatic_deliveries(
     has_attempt = (
         select(AutomaticDeliveryAttempt.id)
         .where(AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id)
+        .exists()
+    )
+    refused_by_same_adapter = (
+        select(AutomaticDeliveryAttempt.id)
+        .where(
+            AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
+            AutomaticDeliveryAttempt.state == "absent",
+            AutomaticDeliveryAttempt.rejection != "invalid_post",
+            AutomaticDeliveryAttempt.adapter_key == ControlRoute.adapter_key,
+        )
         .exists()
     )
     has_delivery_for_window = (
@@ -311,13 +325,10 @@ async def enqueue_due_automatic_deliveries(
             or_(
                 target["route_id"].as_string().is_(None),
                 cast(Platform.version, String) == target["platform_version"].as_string(),
-                (Draft.kind == MaterialKind.OWN)
-                & (
-                    cast(Platform.destination_version, String)
-                    == func.coalesce(
-                        target["destination_version"].as_string(),
-                        target["platform_version"].as_string(),
-                    )
+                cast(Platform.destination_version, String)
+                == func.coalesce(
+                    target["destination_version"].as_string(),
+                    target["platform_version"].as_string(),
                 ),
             ),
             or_(
@@ -356,9 +367,14 @@ async def enqueue_due_automatic_deliveries(
             ),
             or_(
                 AutomaticDeliveryIntent.id.is_(None),
-                or_(AutomaticDeliveryIntent.route_id != ControlRoute.id, needs_requeue)
-                & AutomaticDeliveryIntent.cancelled_at.is_(None)
-                & ~has_attempt,
+                AutomaticDeliveryIntent.cancelled_at.is_(None)
+                & (
+                    (needs_requeue & ~has_attempt)
+                    | (
+                        (AutomaticDeliveryIntent.route_id != ControlRoute.id)
+                        & (~has_attempt | refused_by_same_adapter)
+                    )
+                ),
             ),
         )
         .order_by(

@@ -33,7 +33,7 @@ from aelev_media_engine.editorial.development_news import (
     build_development_news_handler,
 )
 from aelev_media_engine.job_models import Job, JobState
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.publication import automatic_worker, media_plan
 from aelev_media_engine.publication.automatic_admission import admit_automatic_delivery
 from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
@@ -50,7 +50,7 @@ from aelev_media_engine.sources.service import (
     import_source_batch,
     prepare_source_revision,
 )
-from aelev_media_engine.worker import run_batch
+from aelev_media_engine.worker import Handler, PreparedHandler, run_batch
 
 pytestmark = pytest.mark.postgres
 
@@ -106,6 +106,24 @@ async def _draft_news(client: AsyncClient, revision_id: UUID) -> str:
     )
     assert response.status_code == 201, response.text
     return str(response.json()["id"])
+
+
+async def prepare_channel_selection_draft(client: AsyncClient, sessions: Sessions) -> str:
+    editor = await editor_principal(client, sessions)
+    async with sessions.begin() as session:
+        source = await _source(session, editor, 0)
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=2, name="event"),),
+                advance_cursor=True,
+                next_cursor="done",
+                initial_complete=True,
+            ),
+        )
+    await run_batch(sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    return await _draft_news(client, batch.records[0].revision_id)
 
 
 async def _schedule_news(
@@ -791,3 +809,172 @@ async def test_shared_limit_and_mixed_slots_govern_delivery_on_each_platform(
     assert response.status_code == 200
     now += timedelta(days=1)
     assert (await today(other["id"]))["development"] == {"limit": 0, "used": 0, "forecast": 0}
+
+
+async def test_development_channel_selection_controls_forecast_delivery_and_backfill(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, publisher = development_publication
+    now = (
+        utc_now()
+        .astimezone(ZoneInfo("Europe/Belgrade"))
+        .replace(hour=14, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
+    for module in (automatic_worker, media_plan):
+        monkeypatch.setattr(module, "utc_now", lambda: now)
+    editor = await editor_principal(client, database_sessions)
+    first = await _register(client, _platform("Первая", "first"))
+    second = await _register(client, _platform("Вторая", "second"))
+    for platform in (first, second):
+        await _qualify_fixture_routes(database_sessions, platform)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 0)
+        records = []
+        for i in range(2):
+            event = _event(source, _EFFECT, days_ago=100 - i, name=f"event-{i}")
+            records.append(
+                event.model_copy(update={"url": event.url.split("#")[0] + f"#L{10 + i}"})
+            )
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=tuple(records),
+                advance_cursor=True,
+                next_cursor="done",
+                initial_complete=True,
+            ),
+        )
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    old, new = [
+        (await _schedule_news(client, database_sessions, record.revision_id, first["name"])).split(
+            "/"
+        )[-2]
+        for record in batch.records
+    ]
+    path = f"/api/v1/approvals/{old}"
+    preview = (await client.get(path)).json()
+    channels = preview["development_channels"]
+    assert len(channels) == 6 and all(item["included"] for item in channels)
+
+    async def select_channel(item: dict, included: bool) -> int:
+        return (
+            await client.put(
+                f"{path}/channels/{item['destination_id']}",
+                headers=csrf(client),
+                json={"included": included},
+            )
+        ).status_code
+
+    async def plan_for(platform: dict) -> dict:
+        response = await client.get(
+            "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    # Задачи уже созданы, но вызов адаптера пока не начался.
+    async with database_sessions.begin() as session:
+        await enqueue_due_automatic_deliveries(
+            session, now, 30, adapter_keys={PUBLICATION_FIXTURE_KEY}
+        )
+    english = next(
+        item for item in channels if item["platform_id"] == first["id"] and item["language"] == "en"
+    )
+    assert await select_channel(english, False) == 204
+    assert await select_channel(english, False) == 204
+    before = (await plan_for(second))["days"][0]["entries"]
+    assert {t["language"] for t in before[0]["destinations"]} == {"ru", "en", "sr-Latn"}
+    for item in channels:
+        if item["platform_id"] == second["id"]:
+            assert await select_channel(item, False) == 204
+    first_remaining = [
+        item for item in channels if item["platform_id"] == first["id"] and item != english
+    ]
+
+    async def queued_job_ids() -> set[UUID]:
+        async with database_sessions() as session:
+            return set(
+                await session.scalars(
+                    select(Job.id).where(
+                        Job.kind == AUTOMATIC_DELIVERY_KIND, Job.state == JobState.QUEUED
+                    )
+                )
+            )
+
+    queued_before = await queued_job_ids()
+    assert queued_before
+    for item in first_remaining:
+        assert await select_channel(item, False) == 204
+    disabled = (await client.get(path)).json()
+    assert disabled["targets"] == [] and disabled["blocker"] == "choose_destinations"
+    assert disabled["approval"]["current"]
+    for item in first_remaining:
+        assert await select_channel(item, True) == 204
+    assert await queued_job_ids() == queued_before
+    first_plan = await plan_for(first)
+    [entry] = first_plan["days"][0]["entries"]
+    assert entry["draft_id"] == old
+    assert {item["language"] for item in entry["destinations"]} == {"ru", "sr-Latn"}
+    second_plan = await plan_for(second)
+    assert [e["draft_id"] for e in second_plan["days"][0]["entries"]] == [new]
+    assert old not in {e["draft_id"] for day in second_plan["days"] for e in day["entries"]}
+    assert old not in {e["draft_id"] for e in second_plan["unscheduled"]}
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    old_url = (await client.get(f"/api/v1/content/{old}")).json()["source_url"]
+    new_url = (await client.get(f"/api/v1/content/{new}")).json()["source_url"]
+    assert old_url != new_url and len(publisher.sent) == 5
+    assert {req.destination_url for req in publisher.sent if req.source_url == old_url} == {
+        "https://first.test/ru",
+        "https://first.test/sr-Latn",
+    }
+    assert {req.destination_url for req in publisher.sent if req.source_url == new_url} == {
+        "https://second.test/ru",
+        "https://second.test/en",
+        "https://second.test/sr-Latn",
+    }
+    russian = next(
+        item for item in channels if item["platform_id"] == first["id"] and item["language"] == "ru"
+    )
+    assert await select_channel(russian, False) == 409
+    queued_before = await queued_job_ids()
+    assert await select_channel(english, True) == 204
+    [english_job] = await queued_job_ids() - queued_before
+    assert await select_channel(english, False) == 204
+    handler = build_automatic_delivery_handler(
+        {PUBLICATION_FIXTURE_KEY: publisher}, admit=admit_automatic_delivery
+    )
+
+    async def reinclude_before_finish(sessions: Sessions, lease: Lease) -> Handler:
+        finish = await handler.prepare(sessions, lease)
+        assert await select_channel(english, True) == 204
+        return finish
+
+    await run_batch(
+        database_sessions,
+        {AUTOMATIC_DELIVERY_KIND: PreparedHandler(reinclude_before_finish)},
+        job_ids=[english_job],
+        max_jobs=1,
+        clock=lambda: now,
+    )
+    assert await queued_job_ids() == queued_before | {english_job}
+    now += timedelta(minutes=2)
+    later = await _register(client, _platform("Новая", "later"))
+    await _qualify_fixture_routes(database_sessions, later)
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert [req.destination_url for req in publisher.sent if req.source_url == old_url].count(
+        "https://first.test/en"
+    ) == 1
+    assert {
+        req.destination_url
+        for req in publisher.sent
+        if req.source_url == old_url and "later.test" in req.destination_url
+    } == {
+        "https://later.test/ru",
+        "https://later.test/en",
+        "https://later.test/sr-Latn",
+    }

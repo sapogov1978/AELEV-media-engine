@@ -182,6 +182,47 @@ async def test_control_create_reports_only_definite_refusals(
     create.assert_awaited_once()
 
 
+async def test_payment_refusal_allows_resending_only_before_x_accepts_the_post(
+    account: XAccount, request_data: AutomaticDeliveryRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = XPublisher(account, MagicMock(), MagicMock())
+    create = AsyncMock(side_effect=[_response(402, {}), _response(201, {"id": "456"})])
+    monkeypatch.setattr(adapter, "_create_post", create)
+    rejected = await adapter.publish(request_data)
+    assert (rejected.state, rejected.rejection) == ("absent", "payment_required")
+
+    accepted = await adapter.publish(request_data)
+    monkeypatch.setattr(adapter, "_get_post", AsyncMock(return_value=_response(402, {})))
+    pending = await adapter.lookup(request_data, accepted.provider_reference)
+    assert pending.state == "unknown" and pending.rejection is None
+    assert (
+        pending.provider_reference == accepted.provider_reference and pending.retry_at is not None
+    )
+    assert create.await_count == 2
+
+
+async def test_photo_payment_refusal_leaves_post_unsent(
+    account: XAccount, request_data: AutomaticDeliveryRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = DraftImageView(
+        id=uuid4(), media_type="image/png", size=2048, sha256="a" * 64, url="/image"
+    )
+    sessions = MagicMock()
+    sessions.return_value.__aenter__.return_value.get = AsyncMock(return_value=MagicMock())
+    adapter = XPublisher(account, MagicMock(), sessions, MagicMock())
+    monkeypatch.setattr("aelev_media_engine.adapters.x.publisher.image_view", lambda record: image)
+    monkeypatch.setattr(
+        "aelev_media_engine.adapters.x.publisher.read_image", AsyncMock(return_value=b"photo")
+    )
+    monkeypatch.setattr("aelev_media_engine.adapters.x.publisher.access_reference", AsyncMock())
+    monkeypatch.setattr(XTransport, "upload", AsyncMock(return_value=_response(402, {})))
+    create = AsyncMock()
+    monkeypatch.setattr(adapter, "_create_post", create)
+    rejected = await adapter.publish(replace(request_data, image=image))
+    assert (rejected.state, rejected.rejection) == ("absent", "payment_required")
+    create.assert_not_awaited()
+
+
 async def test_loss_of_create_receipt_and_rate_limiting(
     account: XAccount, request_data: AutomaticDeliveryRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -197,7 +238,7 @@ async def test_loss_of_create_receipt_and_rate_limiting(
     create.reset_mock(side_effect=True)
     create.return_value = _response(429, {}, {"retry-after": "60"})
     limited = await adapter.publish(request_data)
-    assert limited.state == "unknown" and limited.provider_reference is not None
+    assert limited.state == "absent" and limited.rejection == "rate_limited" and limited.retry_at
     assert (await adapter.lookup(request_data, limited.provider_reference)).state == "unknown"
     assert (
         await adapter.lookup(request_data, f"x:rate:{request_data.attempt_id}:1")
@@ -222,10 +263,13 @@ async def test_long_rate_limit_reschedules_without_reposting_or_losing_an_accept
     monkeypatch.setattr(adapter, "_get_post", get)
 
     rejected = await adapter.publish(request_data)
-    assert rejected.state == "unknown"
+    assert rejected.state == "absent" and rejected.rejection == "rate_limited"
     assert rejected.retry_at is not None and rejected.retry_at >= reset
-    waiting = await adapter.lookup(request_data, rejected.provider_reference)
-    assert waiting.next_check_at(now + timedelta(seconds=30)) == rejected.retry_at
+    assert rejected.next_check_at(now + timedelta(seconds=30)) == rejected.retry_at
+    # A receipt saved by an earlier release still observes the provider deadline.
+    legacy = f"x:rate:{request_data.attempt_id}:{int(reset.timestamp())}"
+    waiting = await adapter.lookup(request_data, legacy)
+    assert waiting.state == "unknown" and waiting.retry_at == reset
     get.assert_not_called()
 
     create.return_value = _response(201, {"id": "456"})

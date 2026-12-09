@@ -660,7 +660,30 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   const selected = new Set(preview.selected_platform_names);
   const platforms = [...new Set([...preview.available_platform_names, ...selected])];
   if (draft.kind === "development") {
-    area.append(copy("Новости разработки выходят на всех площадках. У каждой площадки своя очередь с первой новости."));
+    const scope = element("fieldset", undefined, { className: "roles" });
+    scope.append(element("legend", "Каналы для этой новости"));
+    const channels = preview.development_channels || [];
+    if (!channels.length) scope.append(copy("Пока нет каналов на языках выпуска."));
+    for (const channel of channels) {
+      const checkbox = fieldInput("developmentChannel", channel.destination_id, {
+        type: "checkbox", checked: channel.included, disabled: !canChange,
+      });
+      checkbox.addEventListener("change", async () => {
+        scope.disabled = true;
+        try {
+          requireSaved();
+          await api(`${path}/channels/${channel.destination_id}`, "PUT", { included: checkbox.checked });
+          await refresh();
+        } catch (error) {
+          checkbox.checked = channel.included;
+          showStatus(error.message, true);
+        } finally {
+          scope.disabled = false;
+        }
+      });
+      scope.append(label(`${channel.platform_name} · ${languageName(channel.language)}`, checkbox));
+    }
+    area.append(scope);
   } else if (canChange && platforms.length) {
     const controls = [checkboxGroup("Площадки", platforms.map((name) => [name, name]),
       [...selected], "platform", "Все площадки")];
@@ -709,7 +732,9 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   const waitingForChannel = own && preview.own_release_ready && !preview.own_immediate_available
     && ["automatic_route_unavailable", "choose_destinations", "unavailable_platforms", "review_pending"].includes(preview.blocker);
   if (preview.blocker && !waitingForChannel && !["material_language_required", "review_pending"].includes(preview.blocker)) {
-    area.append(copy(blockers[preview.blocker] || "Проверьте условия выпуска."));
+    area.append(copy(draft.kind === "development" && preview.blocker === "choose_destinations"
+      ? "Все каналы этой новости исключены из медиаплана."
+      : blockers[preview.blocker] || "Проверьте условия выпуска."));
   }
   if (preview.external_plan) {
     const plan = preview.external_plan;

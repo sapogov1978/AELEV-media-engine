@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal, Protocol, Self
 from uuid import UUID
 
@@ -8,10 +8,44 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, StringConstraints, mo
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.schemas import AccountURL
 
+ACCOUNT_RETRY_DELAY = timedelta(hours=6)
+
 type ControlState = Literal["published", "accepted", "absent", "unknown"]
 type ControlRejection = Literal[
-    "invalid_post", "authentication", "payment_required", "permission", "credential_unavailable"
+    "invalid_post",
+    "authentication",
+    "payment_required",
+    "permission",
+    "credential_unavailable",
+    "temporary_failure",
+    "rate_limited",
 ]
+
+
+REJECTION_MESSAGES = {
+    "invalid_post": "Площадка отклонила содержание. Проверьте текст и вложение.",
+    "authentication": "Площадка отклонила данные входа. Подключите аккаунт заново.",
+    "payment_required": "Недостаточно средств. Пополните баланс площадки.",
+    "permission": "Площадка запретила отправку. Проверьте права на публикацию.",
+    "credential_unavailable": "Проверьте данные доступа к аккаунту.",
+    "temporary_failure": "Отправка временно недоступна. Версия ожидает повтора.",
+    "rate_limited": "Площадка ограничила частоту запросов. Версия ожидает повтора.",
+}
+
+CONTROL_REJECTION_MESSAGES = {
+    **REJECTION_MESSAGES,
+    "temporary_failure": "Отправка временно недоступна. Позже подготовьте новый контрольный пост.",
+    "rate_limited": "Площадка ограничила запросы. Позже подготовьте новый контрольный пост.",
+}
+
+
+class DeliveryRefused(Exception):
+    """Адаптер установил, что пост не был отправлен."""
+
+    def __init__(self, reason: ControlRejection, retry_at: datetime | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_at = retry_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +72,38 @@ class ControlObservation(BaseModel):
     provider_post_id: Annotated[str, StringConstraints(min_length=1, max_length=128)] | None = None
     published_at: AwareDatetime | None = None
     retry_at: AwareDatetime | None = None
+
+    def retry_after_refusal(self, now: datetime) -> datetime:
+        if self.retry_at is not None:
+            return self.retry_at
+        if self.rejection in {"rate_limited", "temporary_failure"}:
+            return now + timedelta(minutes=5)
+        return now + ACCOUNT_RETRY_DELAY
+
+    def delivery_result(
+        self, *, publishing: bool, previous_reference: str | None, now: datetime
+    ) -> Self:
+        if not publishing and self.rejection is not None:
+            # Отказ в чтении статуса ничего не говорит о наличии поста.
+            return self.model_copy(
+                update={
+                    "state": "unknown",
+                    "rejection": None,
+                    "provider_reference": previous_reference,
+                    "retry_at": self.retry_after_refusal(now),
+                }
+            )
+        if publishing and self.rejection is None and self.state in {"published", "absent"}:
+            return self.model_copy(
+                update={
+                    "state": "accepted" if self.state == "published" else "unknown",
+                    "provider_post_id": None,
+                    "published_at": None,
+                }
+            )
+        if self.rejection == "rate_limited" and self.retry_at is None:
+            return self.model_copy(update={"retry_at": self.retry_after_refusal(now)})
+        return self
 
     def next_check_at(self, earliest: datetime) -> datetime:
         return max(earliest, self.retry_at) if self.retry_at is not None else earliest

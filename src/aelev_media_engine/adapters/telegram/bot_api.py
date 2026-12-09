@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID
 
@@ -17,8 +18,16 @@ from aelev_media_engine.adapters.telegram.transport import (
     TelegramPhoto,
     request_telegram_bot,
 )
+from aelev_media_engine.publication.control_transport import ControlRejection, DeliveryRefused
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 from aelev_media_engine.security.egress import CredentialReference, ExternalRequestError
+
+_REJECTIONS: dict[int, ControlRejection] = {
+    400: "invalid_post",
+    401: "authentication",
+    403: "permission",
+    429: "rate_limited",
+}
 
 
 async def call_telegram_bot(
@@ -32,6 +41,7 @@ async def call_telegram_bot(
     setup_token: SecretStr | None = None,
     attempt_id: UUID | None = None,
     photo: TelegramPhoto | None = None,
+    report_refusal: bool = False,
 ) -> dict[str, object] | None:
     try:
         content = json.dumps(dict(parameters), ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -45,10 +55,22 @@ async def call_telegram_bot(
             setup_token=setup_token,
             attempt_id=attempt_id,
             photo=photo,
+            report_refusal=report_refusal,
         )
+        decoded = json.loads(response.body)
+        if isinstance(decoded, dict) and decoded.get("ok") is False and report_refusal:
+            code = decoded.get("error_code")
+            if type(code) is int and code in _REJECTIONS and response.status_code in (200, code):
+                reason = _REJECTIONS[code]
+                retry_at = None
+                parameters_out = decoded.get("parameters")
+                if reason == "rate_limited" and isinstance(parameters_out, dict):
+                    seconds = parameters_out.get("retry_after")
+                    if type(seconds) is int and 0 < seconds <= 2**31 - 1:
+                        retry_at = datetime.now(UTC) + timedelta(seconds=seconds)
+                raise DeliveryRefused(reason, retry_at)
         if not 200 <= response.status_code < 300:
             return None
-        decoded = json.loads(response.body)
     except (ExternalRequestError, SQLAlchemyError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(decoded, dict) or decoded.get("ok") is not True:

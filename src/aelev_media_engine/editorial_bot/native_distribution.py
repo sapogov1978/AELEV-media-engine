@@ -16,8 +16,10 @@ from aelev_media_engine.publication.automatic_operator import (
     cancel_scheduled_automatic_destination,
     list_automatic_deliveries,
     reconcile_automatic_delivery,
+    retry_rejected_deliveries,
 )
 from aelev_media_engine.publication.automatic_transport import PublicationURLVerifier
+from aelev_media_engine.publication.control_transport import REJECTION_MESSAGES
 from aelev_media_engine.publication.delivery import get_pause, set_pause
 from aelev_media_engine.publication.external_quota import (
     development_quota,
@@ -72,6 +74,8 @@ class _Destination:
             return "отправка не началась"
         if self.entry.cancelled_at is not None:
             return "отменена"
+        if self.entry.rejection:
+            return REJECTION_MESSAGES[self.entry.rejection]
         if self.entry.attempt_state is not None:
             return _DELIVERY_STATES[self.entry.attempt_state]
         return "ждёт отправки"
@@ -336,6 +340,16 @@ async def _delivery_action(
 
 async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> TelegramAnswer:
     authorize(dialog.principal, Action.MANAGE_PUBLICATIONS)
+    if action.operation == "mdretry" and action.target is not None:
+        if not dialog.verifies(action, supplied):
+            return dialog.stale()
+        count = await retry_rejected_deliveries(dialog.session, dialog.principal, action.target)
+        return dialog.message(
+            f"Готовы к повторной отправке: {count}."
+            if count
+            else "Отправки уже ожидают обработки.",
+            [dialog.button("Медиаплан", "plan", action.target)],
+        )
     if action.target is not None:
         return await _delivery_action(dialog, action, supplied, action.target)
     name = action.operation

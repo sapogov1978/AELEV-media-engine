@@ -58,6 +58,7 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
         setup_token: SecretStr | None = None,
         attempt_id: UUID | None = None,
         photo: TelegramPhoto | None = None,
+        report_refusal: bool = False,
     ) -> dict[str, object]:
         if method == "getMe":
             return {"id": 21, "is_bot": True}
@@ -80,6 +81,7 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
                 )
             return chat
         assert method == "sendMessage" and attempt_id is not None and photo is None
+        assert report_refusal
         assert credential is not None and vault is not None and sessions is not None
         async with sessions() as session:
             token = await vault.resolve(

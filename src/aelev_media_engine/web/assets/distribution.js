@@ -70,7 +70,7 @@ function planEntry(item, timeZone) {
   }
   if (item.scheduled_at) card.append(element("p", timeText(item.scheduled_at, timeZone)));
   for (const account of item.destinations) {
-    card.append(element("p", `${account.platform} · ${languageName(account.language)} · ${labels[account.state] || ""}`));
+    card.append(element("p", `${account.platform} · ${languageName(account.language)} · ${account.rejection_message ? "Не опубликовано · " + account.rejection_message : labels[account.state] || ""}`));
     if (account.publication_url) card.append(externalLink(account.publication_url));
   }
   if (document.body.dataset.telegramForm) {
@@ -150,7 +150,7 @@ export async function mountDistribution(selectedId = "") {
     try {
       const plan = await api(`/content/media-plan?${new URLSearchParams({ platform_id: id })}`);
       if (requestNumber === latestRequest && calendar.isConnected) {
-        calendar.replaceChildren(...planSections(plan), button("Обновить медиаплан", openPlan));
+        calendar.replaceChildren(...planSections(plan, openPlan), button("Обновить медиаплан", openPlan));
       }
     } catch (error) {
       if (requestNumber === latestRequest && calendar.isConnected) {
@@ -164,10 +164,18 @@ export async function mountDistribution(selectedId = "") {
   await openPlan();
 }
 
-function planSections(plan) {
+function planSections(plan, refresh) {
   const sections = [];
   const dates = card(`Медиаплан · ${plan.platform.name}`);
   dates.append(element("p", `Часовой пояс редакции · ${plan.timezone}`));
+  if (plan.waiting_for_retry) {
+    dates.append(element("p", `Языковых версий для повторной отправки: ${plan.waiting_for_retry}.`),
+      button("Повторить отклонённые отправки", async () => {
+        const count = await api(`/distribution/platforms/${plan.platform.id}/retry-rejected`, "POST");
+        await refresh();
+        showStatus(count ? `Готовы к повторной отправке: ${count}.` : "Отправки уже ожидают обработки.");
+      }));
+  }
   for (const day of plan.days) {
     const date = new Date(day.date + "T00:00:00Z");
     const group = element("section", undefined, { className: "stack" });

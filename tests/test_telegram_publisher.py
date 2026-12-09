@@ -2,7 +2,8 @@ import json
 from base64 import b64encode
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from hashlib import sha256
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,7 +21,9 @@ from aelev_media_engine.adapters.telegram.post import TelegramPublicPost
 from aelev_media_engine.adapters.telegram.publisher import TelegramAccount, TelegramPublisher
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.editorial.image_api import image_view
+from aelev_media_engine.editorial.image_storage import ImageStorageUnavailable
+from aelev_media_engine.editorial.models import DraftImage, Language
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
@@ -214,6 +217,60 @@ async def test_telegram_checks_the_editor_link_without_sending_again(
         )
         assert result.state == expected
     assert [call.args[0] for call in api.await_args_list] == ["getChat"] * 3
+
+
+@pytest.mark.parametrize(
+    ("size", "storage_available", "reason"),
+    [
+        ((100, 1), True, "invalid_post"),
+        ((9501, 500), True, "invalid_post"),
+        (None, True, "invalid_post"),
+        ((2, 2), False, "temporary_failure"),
+    ],
+    ids=["aspect-ratio", "dimensions", "invalid-file", "storage-offline"],
+)
+async def test_photo_refusal_before_sending(
+    monkeypatch: pytest.MonkeyPatch,
+    size: tuple[int, int] | None,
+    storage_available: bool,
+    reason: str,
+) -> None:
+    content = _png("blue", size=size) if size is not None else b"invalid image"
+    attachment = DraftImage(
+        id=uuid4(),
+        draft_id=uuid4(),
+        media_type="image/png",
+        size=len(content),
+        sha256=sha256(content).hexdigest(),
+    )
+    sessions = MagicMock()
+    sessions.return_value.__aenter__.return_value.get.return_value = attachment
+    account = TelegramAccount(uuid4(), _CHANNEL, -1001234567890)
+    storage = AsyncMock()
+    storage.get.return_value = content
+    if not storage_available:
+        storage.get.side_effect = ImageStorageUnavailable()
+    adapter = TelegramPublisher(account, MagicMock(), sessions, storage)
+    monkeypatch.setattr(adapter, "_verified_credential", AsyncMock())
+    send = AsyncMock()
+    monkeypatch.setattr(adapter, "_call", send)
+    request = AutomaticDeliveryRequest(
+        uuid4(),
+        uuid4(),
+        uuid4(),
+        _CHANNEL,
+        Language.RU,
+        str(account.credential_id),
+        "Фото",
+        "Текст",
+        image=image_view(attachment),
+    )
+
+    result = await adapter.publish(request)
+
+    assert result.state == "absent"
+    assert result.rejection == reason
+    send.assert_not_awaited()
 
 
 @pytest.mark.postgres
