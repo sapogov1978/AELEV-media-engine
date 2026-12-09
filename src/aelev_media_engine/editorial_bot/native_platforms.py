@@ -11,6 +11,7 @@ from pydantic import JsonValue, SecretStr, ValidationError
 from aelev_media_engine.editorial.language_settings import read_language_settings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial_bot.dialog_views import ButtonRows, language_name, language_page
+from aelev_media_engine.editorial_bot.ingress import CONTROL_NOW
 from aelev_media_engine.editorial_bot.input_state import current_input
 from aelev_media_engine.editorial_bot.photo_transport import (
     EditorialBotTransportError,
@@ -31,6 +32,7 @@ from aelev_media_engine.publication.control_routes import (
     read_control_route,
     read_route_control_approval,
     revoke_control_approval,
+    start_new_control_test,
 )
 from aelev_media_engine.publication.control_worker import (
     control_delivery_state,
@@ -72,7 +74,10 @@ _CONTROL_PAGE_SIZE = 2800
 _ROUTE_STATES = {
     "reserved": "готовится к отправке",
     "accepted": "площадка приняла пост",
-    "unknown": "результат неизвестен",
+    "unknown": (
+        "результат неизвестен. Откройте аккаунт и проверьте, появился ли пост. "
+        "Повторная отправка может создать дубль"
+    ),
     "published": "пост опубликован",
     "absent": "площадка не подтвердила публикацию",
 }
@@ -542,7 +547,7 @@ async def _control_view(
     if approval is not None:
         state = await control_delivery_state(dialog.session, approval.id)
         zone = await dialog.zone()
-        lines.extend(_control_status(approval, state, zone))
+        lines.extend(_control_status(approval, state, zone, dialog.now))
         content = approval.text
         pages = max(1, (len(content) + _CONTROL_PAGE_SIZE - 1) // _CONTROL_PAGE_SIZE)
         if not 0 <= page < pages:
@@ -565,6 +570,17 @@ async def _control_view(
                 ]
             )
         if route.current and approval.revoked_at is None:
+            if approval.can_start_new_test:
+                rows.append(
+                    [
+                        dialog.button(
+                            "Подготовить новый контрольный пост",
+                            "mpnewtest",
+                            route_id,
+                            version=route.route_token,
+                        )
+                    ]
+                )
             if (
                 page + 1 == pages
                 and approval.attempt_state == "accepted"
@@ -599,18 +615,20 @@ async def _control_view(
 
 
 def _control_status(
-    approval: ControlApprovalView, job: JobState | None, zone: ZoneInfo
+    approval: ControlApprovalView, job: JobState | None, zone: ZoneInfo, now: datetime
 ) -> list[str]:
     if approval.revoked_at is not None:
         return ["Согласование отозвано."]
+    if approval.rejection_message:
+        return [approval.rejection_message]
     if approval.attempt_state is not None:
         status = _ROUTE_STATES[approval.attempt_state]
+    elif job is JobState.DEAD_LETTER:
+        status = "отправка завершилась ошибкой. Обратитесь к администратору"
+    elif approval.scheduled_at > now:
+        status = "отправка запланирована. Действий от вас не требуется"
     else:
-        status = (
-            "задача ждёт отправки"
-            if job is not JobState.DEAD_LETTER
-            else "отправка завершилась ошибкой"
-        )
+        status = "запрос принят. Нажмите «Обновить», чтобы узнать результат"
     return [
         f"Состояние — {status}.",
         f"Согласованное время — {approval.scheduled_at.astimezone(zone):%d.%m.%Y %H:%M}.",
@@ -636,6 +654,11 @@ async def _control_action(dialog: _Dialog, action: DialogAction, supplied: str) 
     approval = await read_route_control_approval(dialog.session, dialog.principal, route.id)
     if approval is None:
         return await _control_view(dialog, route.id)
+    if action.operation == "mpnewtest":
+        new_route = await start_new_control_test(
+            dialog.session, dialog.principal, route.id, approval.id
+        )
+        return await _control_view(dialog, new_route.id)
     if action.operation == "mprevoke":
         await revoke_control_approval(dialog.session, dialog.principal, route.id, approval.id)
         return await _control_view(dialog, route.id, "Согласование отозвано.")
@@ -679,14 +702,16 @@ async def _control_title(
 
 
 async def _control_time(
-    dialog: _Dialog, state: EditorialBotInput, time: datetime
+    dialog: _Dialog, state: EditorialBotInput, time: datetime | None
 ) -> TelegramAnswer:
-    flow = await dialog.begin("mp_cconfirm", **{**state.data, "scheduled": time.isoformat()})
+    flow = await dialog.begin(
+        "mp_cconfirm", **{**state.data, "scheduled": time.isoformat() if time else None}
+    )
     return await _control_preview(dialog, state, time, flow)
 
 
 async def _control_preview(
-    dialog: _Dialog, state: EditorialBotInput, time: datetime, flow: UUID, *, page: int = 0
+    dialog: _Dialog, state: EditorialBotInput, time: datetime | None, flow: UUID, *, page: int = 0
 ) -> TelegramAnswer:
     route = await read_control_route(
         dialog.session, dialog.principal, UUID(str(state.data["route"]))
@@ -716,9 +741,13 @@ async def _control_preview(
         )
     rows.append([dialog.button("Отмена", "mproute", route.id)])
     progress = f" · {page + 1} из {pages}" if pages > 1 else ""
+    when = (
+        f"Выпуск {time.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})"
+        if time
+        else "Отправка сразу после согласования."
+    )
     text = (
-        f"Контрольный пост · {language_name(route.language)}{progress}\n"
-        f"Выпуск {time.astimezone(zone):%d.%m.%Y в %H:%M} ({zone.key})\n\n"
+        f"Контрольный пост · {language_name(route.language)}{progress}\n{when}\n\n"
         + (f"{title}\n\n" if title else "")
         + content[start : start + _CONTROL_PAGE_SIZE]
     )
@@ -745,9 +774,15 @@ async def _commit_control(dialog: _Dialog, state: EditorialBotInput) -> Telegram
         except ValueError:
             return dialog.message("Адаптер не принимает такой текст. Подготовьте пост заново.")
     approval = await approve_control_route(dialog.session, dialog.principal, route.id, data)
-    await enqueue_control_delivery(dialog.session, approval.id, scheduled_at=approval.scheduled_at)
+    job_id = await enqueue_control_delivery(
+        dialog.session, approval.id, scheduled_at=approval.scheduled_at
+    )
+    message = "Контрольный пост поставлен в очередь."
+    if data.scheduled_at is None:
+        dialog.session.info[CONTROL_NOW] = (job_id, approval.id)
+        message = "Запрос на немедленную отправку принят."
     await dialog.clear()
-    return await _control_view(dialog, route.id, "Контрольный пост поставлен в очередь.")
+    return await _control_view(dialog, route.id, message)
 
 
 async def _flow_callback(dialog: _Dialog, action: DialogAction, supplied: str) -> TelegramAnswer:
@@ -775,7 +810,7 @@ async def _flow_callback(dialog: _Dialog, action: DialogAction, supplied: str) -
     if action.operation == "mpnotitle" and state.action == "mp_ctitle":
         return await _control_title(dialog, state, None)
     if action.operation == "mpnow" and state.action == "mp_cdate":
-        return await _control_time(dialog, state, dialog.now)
+        return await _control_time(dialog, state, None)
     if action.operation == "mpmore" and state.action == "mp_cdate":
         await dialog.begin("mp_ctext", **state.data)
         return dialog.message("Отправьте продолжение контрольного поста.")
@@ -783,7 +818,9 @@ async def _flow_callback(dialog: _Dialog, action: DialogAction, supplied: str) -
         return await _control_preview(
             dialog,
             state,
-            datetime.fromisoformat(str(state.data["scheduled"])),
+            datetime.fromisoformat(str(state.data["scheduled"]))
+            if state.data["scheduled"]
+            else None,
             state.id,
             page=action.position,
         )
@@ -798,7 +835,7 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
     if operation in {"mpcreate", "mpnotitle", "mpnow", "mpmore", "mpcpage", "mpsendtest"}:
         return await _flow_callback(dialog, action, supplied)
     if (
-        operation in {"mpcontrol", "mprevoke", "mpconfirm", "mpreconcile"}
+        operation in {"mpcontrol", "mprevoke", "mpconfirm", "mpreconcile", "mpnewtest"}
         and action.target is not None
     ):
         return await _control_action(dialog, action, supplied)
@@ -967,7 +1004,7 @@ async def _receive_control(dialog: _Dialog, state: EditorialBotInput, text: str)
         flow = await dialog.begin("mp_cdate", **{**state.data, "text": updated})
         return dialog.message(
             f"Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ. Часовой пояс — {zone.key}.",
-            [dialog.button("При первой возможности", "mpnow", flow, version=str(flow))],
+            [dialog.button("Отправить сейчас", "mpnow", flow, version=str(flow))],
             [dialog.button("Добавить продолжение", "mpmore", flow, version=str(flow))],
             [dialog.button("Отмена", "mproute", UUID(str(state.data["route"])))],
         )

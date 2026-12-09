@@ -43,9 +43,12 @@ from aelev_media_engine.publication.control_routes import (
     read_control_route,
     read_route_control_approval,
     revoke_control_approval,
+    start_new_control_test,
 )
 from aelev_media_engine.publication.control_worker import (
+    CONTROL_DELIVERY_KIND,
     control_delivery_state,
+    dispatch_control_now,
     enqueue_control_delivery,
     enqueue_control_reconciliation,
 )
@@ -406,11 +409,11 @@ def build_publication_router(
         "/channels/control-routes/{route_id:uuid}/approvals",
         tags=["channels"],
         summary="Согласовать отдельную контрольную публикацию",
-        description="Передайте токен маршрута из его карточки, текст и время контрольного выпуска.",
+        description="Без scheduled_at приложение начинает отправку сразу после согласования.",
         openapi_extra=json_request_body(ControlApprovalInput),
     )
     async def approve_route_control(
-        request: Request, bearer: BearerCredentials, route_id: UUID
+        request: Request, bearer: BearerCredentials, route_id: UUID, tasks: BackgroundTasks
     ) -> ControlApprovalView:
         async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
             session,
@@ -433,8 +436,13 @@ def build_publication_router(
                 except ValueError as error:
                     raise HTTPException(422, str(error)) from None
             approved = await approve_control_route(session, principal, route_id, data)
-            await enqueue_control_delivery(session, approved.id, scheduled_at=approved.scheduled_at)
-            return approved
+            job_id = await enqueue_control_delivery(
+                session, approved.id, scheduled_at=approved.scheduled_at
+            )
+        handler = (job_handlers or {}).get(CONTROL_DELIVERY_KIND)
+        if data.scheduled_at is None and handler is not None:
+            tasks.add_task(dispatch_control_now, sessions, job_id, approved.id, handler)
+        return approved
 
     @router.get(
         "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}",
@@ -480,6 +488,20 @@ def build_publication_router(
                 adapter_keys=control_adapter_keys,
                 without_lookup=controls_without_lookup,
             )
+
+    @router.post(
+        "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}/new-test",
+        tags=["channels"],
+        summary="Подготовить новую проверку после неудачной контрольной отправки",
+    )
+    async def new_control_test(
+        request: Request, bearer: BearerCredentials, route_id: UUID, approval_id: UUID
+    ) -> ControlRouteView:
+        async with editor(request, bearer, Action.APPROVE_PUBLICATION, mutation=True) as (
+            session,
+            principal,
+        ):
+            return await start_new_control_test(session, principal, route_id, approval_id)
 
     @router.delete(
         "/channels/control-routes/{route_id:uuid}/approvals/{approval_id:uuid}",

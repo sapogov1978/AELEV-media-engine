@@ -195,6 +195,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON aelev_media.publication_own_requests TO 
 GRANT SELECT ON aelev_media.publication_own_requests TO aelev_media_backup;
 ```
 
+Перед выкладкой примените миграции с `0065_own_draft_removal` по `0067_control_rejection` от имени владельца таблиц. Они добавляют поля в `editorial_drafts`, `publication_platforms` и `publication_control_attempts`. Приложение использует существующие права на эти таблицы. У прежних контрольных попыток поле причины отказа остаётся пустым.
+
 Проверьте строку подключения `aelev_media_app` до выкладки. Команда читает версию, схему, имя роли и проверяет чтение таблиц очереди. Ожидаются PostgreSQL 18, схема `aelev_media` и роль `aelev_media_app`. Права создания объектов схемы и чтения `alembic_version` должны быть недоступны роли приложения.
 
 ```sh

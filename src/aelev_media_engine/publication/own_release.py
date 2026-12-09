@@ -49,7 +49,7 @@ async def release_signature(session: AsyncSession, draft: Draft, review_id: UUID
         platform_versions = [
             (str(platform_id), version)
             for platform_id, version in await session.execute(
-                select(Platform.id, Platform.version)
+                select(Platform.id, Platform.destination_version)
                 .where(Platform.id.in_(selection.platform_ids))
                 .order_by(Platform.id)
             )

@@ -47,9 +47,10 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
             now=now,
         )
     assert "credential_ref" not in route.model_dump()
+    scheduled = now + timedelta(minutes=1)
     consent = ControlApprovalInput(
         expected_route_token=route.route_token,
-        scheduled_at=now + timedelta(minutes=1),
+        scheduled_at=scheduled,
         title="Контрольная публикация",
         text="Проверка конкретного аккаунта",
     )
@@ -80,7 +81,7 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
 
     async def reserve() -> ControlAttemptReservation:
         async with database_sessions.begin() as session:
-            return await reserve_control_attempt(session, approval.id, now=consent.scheduled_at)
+            return await reserve_control_attempt(session, approval.id, now=scheduled)
 
     results = await asyncio.gather(reserve(), reserve(), return_exceptions=True)
     attempt = next(item for item in results if isinstance(item, ControlAttemptReservation))
@@ -102,7 +103,7 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
                     state="published",
                     provider_reference="proof",
                 ),
-                now=consent.scheduled_at,
+                now=scheduled,
             )
         with pytest.raises(PublicationConflict, match="другой"):
             await record_control_observation(
@@ -114,7 +115,7 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
                     state="published",
                     provider_reference="proof",
                 ),
-                now=consent.scheduled_at,
+                now=scheduled,
             )
         await record_control_observation(
             session,
@@ -125,7 +126,7 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
                 state="accepted",
                 provider_reference="proof",
             ),
-            now=consent.scheduled_at,
+            now=scheduled,
         )
         assert (await read_control_route(session, editor, route.id)).qualified_at is None
 
@@ -140,16 +141,12 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
             state="published",
             provider_reference="proof",
         )
-        published = await record_control_observation(
-            session, approval.id, receipt, now=consent.scheduled_at
-        )
+        published = await record_control_observation(session, approval.id, receipt, now=scheduled)
         assert published.state == "published"
         await record_control_observation(
-            session, approval.id, receipt, now=consent.scheduled_at + timedelta(minutes=1)
+            session, approval.id, receipt, now=scheduled + timedelta(minutes=1)
         )
-        assert (
-            await read_control_route(session, editor, route.id)
-        ).qualified_at == consent.scheduled_at
+        assert (await read_control_route(session, editor, route.id)).qualified_at == scheduled
         assert (
             await read_control_approval(session, editor, route.id, approval.id)
         ).attempt_state == ("published")

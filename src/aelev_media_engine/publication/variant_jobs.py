@@ -11,6 +11,7 @@ from aelev_media_engine.editorial.forward_model_policy import draft_forwarded_so
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review_models import EditorialReview, ReviewDecision
+from aelev_media_engine.editorial.service import DraftNotFound
 from aelev_media_engine.jobs import Lease, utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.schemas import DestinationText, PublicationPreview
@@ -44,6 +45,8 @@ async def _current(
     session: AsyncSession, draft_id: UUID, destination_id: UUID, key: str
 ) -> tuple[Draft, PublicationPreview, DestinationText, tuple[tuple[UUID, int], ...]] | None:
     draft = await session.get(Draft, draft_id)
+    if draft is None or draft.deleted_at is not None:
+        return None
     actor = await session.scalar(
         select(Actor)
         .join(EditorialReview, EditorialReview.editor_id == Actor.id)
@@ -56,7 +59,7 @@ async def _current(
         .order_by(EditorialReview.created_at.desc(), EditorialReview.id.desc())
         .limit(1)
     )
-    if not draft or not actor or not actor.enabled:
+    if not actor or not actor.enabled:
         return None
     principal = await principal_for_actor(session, actor)
     if not permits(principal, Action.APPROVE_PUBLICATION):
@@ -78,7 +81,10 @@ async def _current(
         if forwarded is None:
             return None
         policy = forwarded
-    preview = await get_preview(session, principal, draft_id, lock_for_release=True)
+    try:
+        preview = await get_preview(session, principal, draft_id, lock_for_release=True)
+    except DraftNotFound:
+        return None
     if not preview.variants_allowed:
         return None
     item = next(

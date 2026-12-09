@@ -302,6 +302,7 @@ async def platform_views(
                     credentials_configured=credential_id is not None,
                     credential_fields=binding.credential_fields if binding else None,
                     control_route_id=route_id,
+                    qualified_at=route.qualified_at if route_id and route else None,
                 )
             )
         views.append(
@@ -768,16 +769,15 @@ async def update_platform(
         platform.shared_credential_id = None
         platform.shared_credential_fields = None
         platform.credential_generation += 1
-    changed = (
-        reset_access
-        or (platform.name, platform.enabled) != (data.name, data.enabled)
-        or any(
-            (current.url, current.enabled)
-            != (requested[current.language].url, requested[current.language].enabled)
-            for current in platform.destinations
-        )
+    destinations_changed = (platform.name, platform.enabled) != (data.name, data.enabled) or any(
+        (current.url, current.enabled)
+        != (requested[current.language].url, requested[current.language].enabled)
+        for current in platform.destinations
     )
+    changed = destinations_changed or reset_access
     if changed:
+        if not destinations_changed:
+            platform.access_only_updates += 1
         platform.name = data.name
         platform.enabled = data.enabled
         platform.adapter_key = adapter_key

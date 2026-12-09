@@ -1,6 +1,7 @@
 """Публикация в X и проверка поста по его идентификатору."""
 
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from unicodedata import normalize
@@ -22,14 +23,23 @@ from aelev_media_engine.publication.automatic_transport import AutomaticDelivery
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
+    ControlRejection,
     ControlState,
 )
 from aelev_media_engine.security.credentials import CredentialUnavailable, CredentialVault
 from aelev_media_engine.security.egress import ExternalRequestError, ExternalResponse
 
 type XRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
+logger = logging.getLogger(__name__)
 _SHORT_URL = re.compile(r"https://t\.co/[A-Za-z0-9]+")
 _MEDIA_KEY = re.compile(r"[1-9][0-9]{0,4}_[1-9][0-9]{0,19}")
+_CONTROL_REJECTIONS: dict[int, ControlRejection] = {
+    400: "invalid_post",
+    401: "authentication",
+    402: "payment_required",
+    403: "permission",
+    422: "invalid_post",
+}
 _RECEIPT = re.compile(r"([1-9][0-9]{0,19}):(-|[1-9][0-9]{0,4}_[1-9][0-9]{0,19})")
 _DELIVERY_ERRORS = (
     ExternalRequestError,
@@ -56,6 +66,7 @@ def _observation(
     reference: str | None = None,
     *,
     retry_at: datetime | None = None,
+    rejection: ControlRejection | None = None,
 ) -> ControlObservation:
     return ControlObservation(
         attempt_id=request.attempt_id,
@@ -63,6 +74,7 @@ def _observation(
         state=state,
         provider_reference=reference,
         retry_at=retry_at,
+        rejection=rejection,
     )
 
 
@@ -245,8 +257,25 @@ class XPublisher:
             response = await self._create_post(
                 _text(request), media[0] if media else None, attempt_id=request.attempt_id
             )
-        except _DELIVERY_ERRORS:
+        except CredentialUnavailable:
+            if isinstance(request, ControlDeliveryRequest):
+                return _observation(request, "absent", rejection="credential_unavailable")
             return _observation(request)
+        except _DELIVERY_ERRORS as error:
+            if isinstance(request, ControlDeliveryRequest):
+                reason = (
+                    error.code if isinstance(error, ExternalRequestError) else type(error).__name__
+                )
+                logger.warning("Контрольная отправка X %s: %s", request.attempt_id, reason)
+            return _observation(request)
+        if isinstance(request, ControlDeliveryRequest) and response.status_code != 201:
+            logger.warning(
+                "Контрольная отправка X %s: HTTP %d", request.attempt_id, response.status_code
+            )
+        if isinstance(request, ControlDeliveryRequest) and (
+            rejection := _CONTROL_REJECTIONS.get(response.status_code)
+        ):
+            return _observation(request, "absent", rejection=rejection)
         if response.status_code == 429:
             reset = rate_reset(response.headers, datetime.now(UTC))
             return _observation(

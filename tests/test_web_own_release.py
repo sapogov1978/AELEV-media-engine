@@ -1,17 +1,26 @@
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
 import test_own_release_translations
 from httpx import AsyncClient
-from test_editorial_translation import _jobs_for
+from pydantic import SecretStr
+from test_editorial_api import editorial_client as editorial_client
+from test_editorial_translation import _approve_original, _jobs_for
 from test_own_release_translations import ReleaseFixture
-from test_publication_targets import Sessions
+from test_publication_targets import Sessions, _choose, _register
+from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
+from test_telegram_publication_runtime import vault_settings as vault_settings
 
+from aelev_media_engine.adapters.x import account as x_account
+from aelev_media_engine.adapters.x.publisher import XPublisher
+from aelev_media_engine.security.egress import ExternalRequestError, ExternalResponse
 from aelev_media_engine.security.sessions import CSRF_COOKIE, SESSION_COOKIE
 
 release_client = test_own_release_translations.release_client
@@ -19,9 +28,8 @@ pw = pytest.importorskip("playwright.async_api")
 pytestmark = pytest.mark.postgres
 
 
-@pytest.fixture
-async def editor_page(release_client: ReleaseFixture) -> AsyncIterator[Any]:
-    client, _, _ = release_client
+@asynccontextmanager
+async def _editor_page(client: AsyncClient) -> AsyncIterator[Any]:
     origin = str(client.base_url).rstrip("/")
 
     async def serve_from_app(route: Any) -> None:
@@ -70,6 +78,12 @@ async def editor_page(release_client: ReleaseFixture) -> AsyncIterator[Any]:
             yield page
         finally:
             await browser.close()
+
+
+@pytest.fixture
+async def editor_page(release_client: ReleaseFixture) -> AsyncIterator[Any]:
+    async with _editor_page(release_client[0]) as page:
+        yield page
 
 
 @pytest.mark.parametrize("now", [True, False], ids=["now", "scheduled"])
@@ -127,3 +141,274 @@ async def test_own_buttons_after_choosing_language_and_platform(
         assert datetime.fromisoformat(release["scheduled_at"]) == slot
     jobs = await _jobs_for(database_sessions, post_id)
     assert [job.payload["target_language"] for job in jobs] == ["en"]
+
+
+@pytest.mark.parametrize("translate", [False, True], ids=["english-only", "awaiting-translation"])
+async def test_english_post_can_queue_for_x_without_credentials(
+    editorial_client: AsyncClient, database_sessions: Sessions, translate: bool
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    profile_url = "https://x.com/editorial_test"
+    platform = await _register(
+        client,
+        {
+            "name": "X",
+            "destinations": [
+                {"language": "en", "url": profile_url, "enabled": True},
+                {"language": "ru", "enabled": False},
+                {"language": "sr-Latn", "enabled": False},
+            ],
+        },
+    )
+    account = next(item for item in platform["destinations"] if item["language"] == "en")
+    assert platform["adapter"] == "x" and platform["enabled"] and account["enabled"]
+    assert account["url"] == profile_url and account["control_route_id"] is None
+    assert not platform["shared_credentials_configured"] and not account["credentials_configured"]
+    title = "Platform update"
+    async with _editor_page(client) as page:
+        await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+        await page.locator("select[name=language]").select_option("en")
+        await page.get_by_label("Заголовок", exact=True).fill(title)
+        await page.get_by_label("Текст", exact=True).fill("A short editorial update for X.")
+        await page.get_by_role("checkbox", name="X", exact=True).check()
+        await page.get_by_role("button", name="К согласованию и публикации").click()
+        async with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/review")
+        ) as reviewing:
+            await page.get_by_role("button", name="Согласовать оригинал").click()
+        response = await reviewing.value
+        assert response.ok, await response.text()
+        draft_id = (await response.json())["draft_id"]
+        await pw.expect(page.get_by_role("checkbox", name="X", exact=True)).to_be_checked()
+        await page.get_by_role("checkbox", name="Все языки", exact=True).uncheck()
+        await page.get_by_role("checkbox", name="Английский", exact=True).check()
+        if translate:
+            await page.get_by_role("checkbox", name="Русский", exact=True).check()
+        queue = page.get_by_role("button", name="Опубликовать в очередь", exact=True)
+        await pw.expect(queue).to_be_enabled()
+        await pw.expect(
+            page.get_by_role("button", name="Опубликовать сейчас", exact=True)
+        ).to_be_disabled()
+        await pw.expect(page.locator("input[type=datetime-local]")).to_have_value("")
+        draft = (await client.get(f"/api/v1/content/{draft_id}")).json()
+        assert draft["language"] == "en"
+        assert set(draft["release_languages"]) == ({"en", "ru"} if translate else {"en"})
+        assert await _jobs_for(database_sessions, draft_id) == []
+        release = page.locator("section").filter(
+            has=page.get_by_role("heading", name="Публикация", exact=True)
+        )
+        await pw.expect(
+            release.get_by_text("X · Английский. Подключите аккаунт для отправки.")
+        ).to_be_visible()
+        settings = release.get_by_role("link", name="Подключить X", exact=True)
+        await pw.expect(settings).to_be_visible()
+        settings_url = urljoin(page.url, await settings.get_attribute("href"))
+        assert urlsplit(settings_url).path == "/manage/settings/platforms"
+        assert urlsplit(settings_url).fragment == f"platform-{platform['id']}/access-shared"
+        settings_page = await page.context.new_page()
+        try:
+            await settings_page.goto(settings_url)
+            account_card = settings_page.locator(f'details[id="platform-{platform["id"]}"]')
+            await pw.expect(account_card).to_have_js_property("open", True)
+        finally:
+            await settings_page.close()
+        async with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/approvals/" + draft_id)
+        ) as publishing:
+            await queue.click()
+        response = await publishing.value
+        assert response.ok, await response.text()
+        payload = response.request.post_data_json
+        assert payload["publish_now"] is False and payload["scheduled_at"] is None
+        submitted = await response.json()
+        if translate:
+            assert submitted["publish_now"] is False and submitted["draft_id"] == draft_id
+        else:
+            assert submitted["current"]
+        own_drafts = page.get_by_role("heading", name="Черновики своих постов", exact=True).locator(
+            ".."
+        )
+        await pw.expect(own_drafts.get_by_role("status")).to_contain_text(
+            "Пост в очереди. Отправка ждёт подключения выбранного канала."
+        )
+        await pw.expect(own_drafts.get_by_text(title, exact=True)).to_have_count(0)
+        active = await client.get(
+            "/api/v1/content", params={"source_group": "own", "release_approved": False}
+        )
+        assert active.is_success, active.text
+        assert draft_id not in {item["id"] for item in active.json()}
+        await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+        list_heading = page.get_by_role("heading", name="Черновики своих постов", exact=True)
+        await pw.expect(list_heading).to_be_visible()
+        await pw.expect(list_heading.locator("..").get_by_text(title, exact=True)).to_have_count(0)
+        jobs = await _jobs_for(database_sessions, draft_id)
+        assert [job.payload["target_language"] for job in jobs] == (["ru"] if translate else [])
+
+
+async def test_delete_own_draft_from_list(editor_page: Any, release_client: ReleaseFixture) -> None:
+    page = editor_page
+    client = release_client[0]
+    await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+    await page.get_by_label("Заголовок", exact=True).fill("Черновик для удаления")
+    await page.get_by_label("Текст", exact=True).fill("Текст черновика")
+    async with page.expect_response(
+        lambda r: r.request.method == "POST" and r.url.endswith("/api/v1/content")
+    ) as creating:
+        await page.get_by_role("button", name="Сохранить черновик", exact=True).click()
+    draft = await (await creating.value).json()
+    delete_button = page.get_by_role("button", name="Удалить", exact=True)
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    await delete_button.click()
+    await pw.expect(delete_button).to_be_enabled()
+    assert (await client.get("/api/v1/content/" + draft["id"])).status_code == 200
+    page.once("dialog", lambda dialog: dialog.accept())
+    async with page.expect_response(lambda r: r.request.method == "DELETE") as deleting:
+        await delete_button.click()
+    assert (await deleting.value).status == 204
+    await pw.expect(page.get_by_role("status").filter(has_text="Черновик удалён.")).to_be_visible()
+    await pw.expect(delete_button).to_have_count(0)
+    assert (await client.get("/api/v1/content/" + draft["id"])).status_code == 404
+
+
+@pytest.mark.usefixtures("vault_settings")
+@pytest.mark.parametrize("scenario", ["lost-response", "payment-required", "scheduled"])
+async def test_connected_x_links_to_control_post_before_first_send(
+    editorial_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    async def identity(_token: SecretStr) -> tuple[str, str]:
+        return "1001", "editorial_test"
+
+    monkeypatch.setattr(x_account, "authenticated_user", identity)
+    sent = []
+
+    async def create_post(
+        _publisher: XPublisher, text: str, media_id: str | None, *, attempt_id: UUID
+    ) -> ExternalResponse:
+        sent.append(text)
+        if scenario == "payment-required":
+            return ExternalResponse(402, "application/json", {}, b"", "https://api.x.com/2/tweets")
+        raise ExternalRequestError("timeout")
+
+    monkeypatch.setattr(XPublisher, "_create_post", create_post)
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = await _register(
+        client,
+        {
+            "name": "X",
+            "credential_mode": "separate",
+            "destinations": [
+                {"language": "ru", "enabled": False},
+                {"language": "sr-Latn", "enabled": False},
+                {
+                    "language": "en",
+                    "url": "https://x.com/editorial_test",
+                    "credentials": {
+                        "access_token": "fixture",
+                        "refresh_token": "refresh",
+                        "client_id": "client",
+                    },
+                },
+            ],
+        },
+    )
+    dest = next(item for item in platform["destinations"] if item["language"] == "en")
+    assert dest["control_route_id"] and dest["qualified_at"] is None
+    created = await client.post(
+        "/api/v1/content",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "title": "Тестовый пост",
+            "text": "Исходный текст.",
+            "author_approved": True,
+        },
+    )
+    assert created.status_code == 201
+    draft = created.json()
+    resource = "/api/v1/content/" + draft["id"]
+    await _approve_original(client, resource)
+    languages = await client.put(
+        resource + "/release-languages",
+        headers=csrf(client),
+        json={"version": draft["version"], "languages": ["en"]},
+    )
+    assert languages.is_success, languages.text
+    await _choose(client, draft["id"], 0, ["X"])
+    async with _editor_page(client) as page:
+        await page.goto(str(client.base_url).rstrip("/") + "/manage/posts?post=" + draft["id"])
+        await pw.expect(page.get_by_role("button", name="Опубликовать сейчас")).to_be_disabled()
+        await pw.expect(page.get_by_role("button", name="Опубликовать в очередь")).to_be_enabled()
+        link = page.get_by_role("link", name="Открыть контрольную публикацию")
+        await link.click()
+        await pw.expect(
+            page.get_by_role("heading", name="Контрольный пост · Английский")
+        ).to_be_visible()
+        await pw.expect(page.get_by_label("Текст контрольного поста")).to_be_visible()
+        await pw.expect(
+            page.get_by_role("button", name="Предпросмотр контрольного поста")
+        ).to_be_visible()
+
+        await page.clock.install()
+        if scenario == "scheduled":
+            scheduled = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+            await page.locator('input[type="datetime-local"]').fill(scheduled)
+        await page.get_by_label("Текст контрольного поста").fill("Проверка первой отправки")
+        await page.get_by_role("button", name="Предпросмотр контрольного поста").click()
+        if scenario != "scheduled":
+            await page.get_by_role("button", name="Согласовать и отправить сейчас").click()
+            expected = (
+                "Площадка требует оплаты (HTTP 402)"
+                if scenario == "payment-required"
+                else "Результат отправки неизвестен. Откройте аккаунт"
+            )
+            await pw.expect(page.get_by_text(expected, exact=False)).to_be_visible()
+            old_path = f"/api/v1/channels/control-routes/{dest['control_route_id']}/panel"
+            prior = (await client.get(old_path)).json()
+            if scenario == "payment-required":
+                assert prior["approval"]["attempt_state"] == "absent"
+                assert prior["approval"]["job_state"] == "succeeded"
+            await page.get_by_role("button", name="Подготовить новый контрольный пост").click()
+            await pw.expect(page.get_by_label("Текст контрольного поста")).to_be_visible()
+            assert (await client.get(old_path)).json()["route"]["qualified_at"] is None
+            if scenario == "lost-response":
+                await page.get_by_label("Текст контрольного поста").fill("Проверка первой отправки")
+                await page.get_by_role("button", name="Предпросмотр контрольного поста").click()
+                await page.get_by_role("button", name="Согласовать и отправить сейчас").click()
+                await pw.expect(
+                    page.get_by_text("Введите другой текст.", exact=False)
+                ).to_be_visible()
+            assert sent == ["Проверка первой отправки"]
+            return
+        await page.get_by_role("button", name="Согласовать на выбранное время").click()
+        await pw.expect(
+            page.get_by_text("Пост запланирован. Отправка начнётся", exact=False)
+        ).to_be_visible()
+        endpoint = f"/api/v1/channels/control-routes/{dest['control_route_id']}/panel"
+        panel = (await client.get(endpoint)).json()
+        assert panel["approval"]["job_state"] == "queued"
+        assert not sent
+        polls = []
+
+        async def observe(route: Any) -> None:
+            polls.append(route.request.method)
+            await route.fulfill(json=panel)
+
+        await page.route("**" + endpoint, observe)
+        panel["approval"]["attempt_state"] = "accepted"
+        await page.clock.fast_forward(15001)
+        await pw.expect(page.get_by_text("Площадка приняла пост.", exact=False)).to_be_visible()
+        panel["approval"].update(attempt_state="published", job_state="succeeded")
+        panel["route"]["qualified_at"] = panel["approval"]["scheduled_at"]
+        await page.clock.fast_forward(15001)
+        await pw.expect(
+            page.get_by_text("Контрольный пост опубликован.", exact=True)
+        ).to_be_visible()
+        await pw.expect(
+            page.get_by_text("Контрольная публикация подтверждена", exact=True)
+        ).to_be_visible()
+        await page.clock.fast_forward(60000)
+        assert polls == ["GET", "GET"]

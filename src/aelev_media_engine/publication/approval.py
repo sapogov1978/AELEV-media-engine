@@ -330,6 +330,11 @@ def _targets(
                 platform_id=platform.id,
                 platform_name=platform.name,
                 platform_version=platform.version,
+                destination_version=(
+                    platform.destination_version
+                    if review.draft.kind is MaterialKind.OWN and platform.access_only_updates
+                    else None
+                ),
                 destination_id=destination.id,
                 language=destination.language,
                 url=url,
@@ -380,15 +385,20 @@ def _delivery_block(
 
 def _approved_target(target: Target, saved: Target) -> Target:
     # Подключение маршрута сохраняет согласование для прежнего аккаунта.
+    same_destination_version = target.destination_version is not None and (
+        target.destination_version == (saved.destination_version or saved.platform_version)
+    )
+    keep_version = saved.mode == "automatic" and (
+        saved.route_id is None or same_destination_version
+    )
     return target.model_copy(
         update={
             "route_id": saved.route_id,
             "route_version": saved.route_version,
-            "platform_version": (
-                saved.platform_version
-                if saved.mode == "automatic" and saved.route_id is None
-                else target.platform_version
-            ),
+            "platform_version": saved.platform_version if keep_version else target.platform_version,
+            "destination_version": saved.destination_version
+            if keep_version
+            else target.destination_version,
         }
     )
 

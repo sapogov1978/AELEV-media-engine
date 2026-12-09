@@ -67,7 +67,8 @@ async def automatic_attempt_adapters(
 
 async def _check_draft(session: AsyncSession, principal: Principal, draft_id: UUID) -> None:
     authorize(principal, Action.MANAGE_PUBLICATIONS)
-    if await session.get(Draft, draft_id) is None:
+    draft = await session.get(Draft, draft_id)
+    if draft is None or draft.deleted_at is not None:
         raise DraftNotFound("Черновик не найден")
 
 

@@ -9,6 +9,9 @@ from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.publication.schemas import AccountURL
 
 type ControlState = Literal["published", "accepted", "absent", "unknown"]
+type ControlRejection = Literal[
+    "invalid_post", "authentication", "payment_required", "permission", "credential_unavailable"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +31,7 @@ class ControlObservation(BaseModel):
     attempt_id: UUID
     destination_url: AccountURL
     state: ControlState
+    rejection: ControlRejection | None = None
     provider_reference: Annotated[str, StringConstraints(min_length=1, max_length=512)] | None = (
         None
     )
@@ -40,6 +44,8 @@ class ControlObservation(BaseModel):
 
     @model_validator(mode="after")
     def published_has_reference(self) -> Self:
+        if self.rejection is not None and (self.state != "absent" or self.provider_reference):
+            raise ValueError("Отказ относится к попытке без опубликованного поста")
         if self.state == "published" and self.provider_reference is None:
             raise ValueError("Для опубликованного контрольного поста нужен внешний идентификатор")
         if self.provider_post_id is not None and self.state != "published":

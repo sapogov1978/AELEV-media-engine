@@ -125,6 +125,9 @@ class DestinationView(BaseModel):
     credentials_configured: bool = False
     credential_fields: list[str] | None = None
     control_route_id: UUID | None = None
+    qualified_at: datetime | None = Field(
+        default=None, description="Время подтверждения контрольной публикации для аккаунта."
+    )
 
 
 class AdapterFieldView(BaseModel):
@@ -207,6 +210,11 @@ class Target(BaseModel):
     platform_id: UUID
     platform_name: str
     platform_version: int
+    destination_version: int | None = Field(
+        default=None,
+        description="Версия назначения собственного поста без учёта смены данных доступа.",
+        exclude_if=lambda value: value is None,
+    )
     destination_id: UUID
     language: Language
     url: str

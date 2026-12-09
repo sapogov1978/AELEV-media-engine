@@ -54,6 +54,10 @@ from aelev_media_engine.inbound import (
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
+from aelev_media_engine.publication.control_worker import (
+    CONTROL_DELIVERY_KIND,
+    dispatch_control_now,
+)
 from aelev_media_engine.security.access import (
     MAX_TELEGRAM_USER_ID,
     Action,
@@ -76,6 +80,7 @@ type TelegramAnswer = dict[str, JsonValue]
 type CommandHandler = Callable[
     [AsyncSession, Principal, TelegramUpdate], Awaitable[TelegramAnswer | None]
 ]
+CONTROL_NOW = "editorial_bot.control_now"
 URGENT_APPROVAL = "editorial_bot.urgent_approval"
 
 
@@ -342,10 +347,11 @@ def build_editorial_bot_router(
         reply: JSONResponse | None = None
         post_id: UUID | None = None
         menu_names: tuple[str, ...] | None = None
+        control_now: tuple[UUID, UUID] | None = None
         urgent_approval: UUID | None = None
 
         async def apply(session: AsyncSession, _name: str, _body: bytes, now: datetime) -> None:
-            nonlocal answer, reply, post_id, urgent_approval, menu_names
+            nonlocal answer, reply, post_id, urgent_approval, control_now, menu_names
             result = await _handle_private_update(
                 session, update_id, update, now=now, secret=secret, command_handler=command_handler
             )
@@ -355,6 +361,7 @@ def build_editorial_bot_router(
                 answer = result
             menu_names = session.info.get("telegram_menu")
             urgent_approval = session.info.get(URGENT_APPROVAL)
+            control_now = session.info.get(CONTROL_NOW)
             if answer is not None:
                 reply = JSONResponse(answer)
 
@@ -365,6 +372,9 @@ def build_editorial_bot_router(
         contact = _private_contact(update)
         if accepted and contact and bot_token and menu_names is not None:
             background_tasks.add_task(menus.refresh, bot_token, contact.user_id, menu_names)
+        control_handler = (job_handlers or {}).get(CONTROL_DELIVERY_KIND)
+        if accepted and control_now is not None and control_handler is not None:
+            background_tasks.add_task(dispatch_control_now, sessions, *control_now, control_handler)
         urgent_handler = (job_handlers or {}).get(AUTOMATIC_DELIVERY_KIND)
         if accepted and urgent_approval is not None and urgent_handler is not None:
             background_tasks.add_task(

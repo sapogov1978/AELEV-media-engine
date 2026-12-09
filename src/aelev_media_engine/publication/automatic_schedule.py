@@ -311,6 +311,14 @@ async def enqueue_due_automatic_deliveries(
             or_(
                 target["route_id"].as_string().is_(None),
                 cast(Platform.version, String) == target["platform_version"].as_string(),
+                (Draft.kind == MaterialKind.OWN)
+                & (
+                    cast(Platform.destination_version, String)
+                    == func.coalesce(
+                        target["destination_version"].as_string(),
+                        target["platform_version"].as_string(),
+                    )
+                ),
             ),
             or_(
                 Draft.kind == MaterialKind.DEVELOPMENT,

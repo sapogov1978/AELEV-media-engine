@@ -219,7 +219,7 @@ async def request_manual_fact_check(
 ) -> ManualFactCheckStatus:
     authorize(principal, Action.APPROVE_PUBLICATION)
     draft = await session.get(Draft, draft_id)
-    if draft is None:
+    if draft is None or draft.deleted_at is not None:
         raise DraftNotFound("Черновик не найден")
     source_revision_id = draft.source_revision_id
     if not fact_check_on_request(draft):
@@ -235,7 +235,9 @@ async def request_manual_fact_check(
             ) from None
 
     draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
-    if draft is None or draft.source_revision_id != source_revision_id:
+    if draft is None or draft.deleted_at is not None:
+        raise DraftNotFound("Черновик не найден")
+    if draft.source_revision_id != source_revision_id:
         raise DraftConflict("Источник черновика изменился. Откройте новость заново")
     if draft.archived_at is not None:
         raise DraftConflict("Пост находится в архиве")
@@ -321,6 +323,7 @@ async def _input(
     )
     if (
         draft is None
+        or draft.deleted_at is not None
         or draft.archived_at is not None
         or draft.source_revision_id != source_revision_id
         or draft.request_id != request_id

@@ -1,6 +1,7 @@
 import base64
 import json
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -73,7 +74,9 @@ async def test_private_platform_menu_picks_adapter_from_account_address(
     assert [item["language"] for item in destinations if item["enabled"]] == ["ru"]
 
 
+@pytest.mark.parametrize("immediate", [False, True], ids=["scheduled", "now"])
 async def test_private_platform_credentials_are_masked_and_control_post_requires_approval(
+    immediate: bool,
     editorial_bot_client: AsyncClient,
     database_sessions: Sessions,
     monkeypatch: pytest.MonkeyPatch,
@@ -84,6 +87,7 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
     )
     monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "test")
     secret = uuid4().hex
+    sent = []
 
     async def call_bot(
         method: TelegramMethod,
@@ -92,7 +96,13 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
         setup_token: SecretStr | None = None,
         **kwargs: object,
     ) -> dict[str, object]:
-        assert setup_token is not None and setup_token.get_secret_value() == secret
+        if setup_token is not None:
+            assert setup_token.get_secret_value() == secret
+        else:
+            assert kwargs.get("credential") is not None
+        if method == "sendMessage":
+            sent.append(parameters["text"])
+            return {}
         if method == "getMe":
             return {"id": 93, "is_bot": True}
         if method == "getChat":
@@ -137,7 +147,13 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
     date = await chat.type(first)
     await chat.press(date, "Добавить продолжение")
     date = await chat.type(second)
-    preview = await chat.press(date, "При первой возможности")
+    if immediate:
+        preview = await chat.press(date, "Отправить сейчас")
+        assert "Отправка сразу после согласования." in preview["text"]
+    else:
+        preview = await chat.type(
+            (datetime.now(UTC) + timedelta(days=1)).strftime("%d.%m.%Y %H:%M")
+        )
     assert first in preview["text"]
     assert "Согласовать контрольный пост" not in _bot_buttons(preview)
     preview = await chat.press(preview, "Далее")
@@ -147,7 +163,11 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
     async with database_sessions() as session:
         assert await session.scalar(select(Job.id).where(Job.kind == CONTROL_DELIVERY_KIND)) is None
     result = await chat.press(preview, "Согласовать контрольный пост")
-    assert "Контрольный пост поставлен в очередь" in result["text"]
+    assert (
+        "Запрос на немедленную отправку принят"
+        if immediate
+        else "Контрольный пост поставлен в очередь"
+    ) in result["text"]
     async with database_sessions() as session:
         assert (
             await session.scalar(select(Job.id).where(Job.kind == CONTROL_DELIVERY_KIND))
@@ -157,6 +177,14 @@ async def test_private_platform_credentials_are_masked_and_control_post_requires
     assert panel["adapter_available"] is True
     approval = panel["approval"]
     assert approval["text"] == f"{first}\n\n{second}"
+    if immediate:
+        assert approval["attempt_state"] == "unknown"
+        refreshed = await chat.press(result, "Обновить")
+        next_test = await chat.press(refreshed, "Подготовить новый контрольный пост")
+        assert "Для проверки согласуйте отдельный контрольный пост." in next_test["text"]
+        assert sent == [approval["text"]]
+        return
+    assert not sent
     assert approval["job_state"] == "queued"
     revoked = await editorial_bot_client.delete(
         f"{route_path}/approvals/{approval['id']}", headers=csrf(editorial_bot_client)

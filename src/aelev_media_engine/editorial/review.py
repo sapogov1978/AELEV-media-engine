@@ -185,7 +185,7 @@ async def record_fact_check(
     normalized = _normalize_findings(findings, verdict)
     # Тот же замок сериализует изменение черновика и решение редактора.
     draft = await session.get(Draft, draft_id, with_for_update=True, populate_existing=True)
-    if draft is None:
+    if draft is None or draft.deleted_at is not None:
         raise DraftNotFound("Черновик не найден")
     matching_revision = await session.scalar(
         select(DraftRevision.id).where(
