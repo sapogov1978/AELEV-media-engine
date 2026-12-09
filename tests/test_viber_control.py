@@ -162,7 +162,8 @@ async def test_viber_token_can_be_replaced_without_reentering_channel_name(
 
 
 @pytest.mark.parametrize(
-    "result", ["accepted", "timeout", "wrong_channel", "stale", "revoked", "missing_receipt"]
+    "result",
+    ["accepted", "timeout", "permission", "wrong_channel", "stale", "revoked", "missing_receipt"],
 )
 async def test_viber_control_respects_approval_and_never_repeats_send(
     result: str,
@@ -215,7 +216,9 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
             200,
             "application/json",
             {},
-            b'{"status":0,"message_token":7451876841241793}',
+            b'{"status":7}'
+            if result == "permission"
+            else b'{"status":0,"message_token":7451876841241793}',
             "https://chatapi.viber.com/pa/post",
         )
 
@@ -284,6 +287,8 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
 
         accepted = result in {"accepted", "stale", "missing_receipt"}
         expected = "accepted" if accepted else "unknown"
+        if result in {"permission", "wrong_channel"}:
+            expected = "absent"
         for _ in range(3):
             async with database_sessions.begin() as session:
                 await session.execute(

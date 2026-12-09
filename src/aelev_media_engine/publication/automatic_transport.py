@@ -44,7 +44,7 @@ class AutomaticDeliveryAdapter(Protocol):
         """Проверить, сможет ли адаптер передать весь согласованный материал."""
 
     async def publish(self, request: AutomaticDeliveryRequest) -> ControlObservation:
-        """Отправить согласованный материал с attempt_id как устойчивым ключом."""
+        """Отправить пост. При подтверждённом отказе вернуть absent с причиной и сроком повтора."""
 
     async def lookup(
         self, request: AutomaticDeliveryRequest, provider_reference: str | None

@@ -19,7 +19,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
-from aelev_media_engine.publication.control_transport import ControlState
+from aelev_media_engine.publication.control_transport import ControlRejection, ControlState
 
 type AutomaticAttemptState = Literal["reserved", "accepted", "unknown", "published", "absent"]
 OCCUPIED_AUTOMATIC_STATES = ("reserved", "accepted", "unknown", "published")
@@ -95,7 +95,9 @@ class AutomaticDeliveryAttempt(Base):
     state: Mapped[AutomaticAttemptState] = mapped_column(String(10))
     provider_reference: Mapped[str | None] = mapped_column(String(512))
     provider_post_id: Mapped[str | None] = mapped_column(String(128))
+    rejection: Mapped[ControlRejection | None] = mapped_column(String(32))
     send_number: Mapped[int]
+    retry_not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
@@ -116,6 +118,7 @@ class AutomaticDeliveryObservation(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     attempt_id: Mapped[UUID] = mapped_column(ForeignKey("publication_automatic_attempts.id"))
+    rejection: Mapped[ControlRejection | None] = mapped_column(String(32))
     send_number: Mapped[int]
     state: Mapped[ControlState] = mapped_column(String(10))
     provider_reference: Mapped[str | None] = mapped_column(String(512))

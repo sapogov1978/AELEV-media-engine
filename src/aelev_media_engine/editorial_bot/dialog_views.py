@@ -451,6 +451,9 @@ async def plan(
         heading += "\nВыпуск на паузе."
     rows = []
     lines = []
+    if media_plan.waiting_for_retry:
+        heading += f"\nЯзыковых версий для повторной отправки: {media_plan.waiting_for_retry}."
+        rows.append([button("Повторить отклонённые отправки", "mdretry", platform_id, 0)])
     for date, entry in batch:
         kind = MATERIAL_LABELS[entry.kind]
         title = kind

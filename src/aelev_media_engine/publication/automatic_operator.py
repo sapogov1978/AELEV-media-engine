@@ -2,30 +2,104 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Select, String, case, cast, func, select, update
+from sqlalchemy.dialects.postgresql import array, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import DraftNotFound, _authorized_draft
-from aelev_media_engine.job_models import JobState
+from aelev_media_engine.job_models import Job, JobState
+from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.automatic_worker import (
+    AUTOMATIC_DELIVERY_KIND,
     AutomaticDeliveryStatus,
     cancel_automatic_delivery,
     enqueue_automatic_reconciliation,
     get_automatic_delivery_status,
 )
 from aelev_media_engine.publication.control_route_models import ControlRoute
-from aelev_media_engine.publication.models import PublicationApproval, PublicationSchedule
+from aelev_media_engine.publication.models import (
+    Destination,
+    PublicationApproval,
+    PublicationSchedule,
+)
 from aelev_media_engine.publication.registry import PublicationConflict
 from aelev_media_engine.publication.schedule import ScheduleNotFound
 from aelev_media_engine.publication.schemas import Target
-from aelev_media_engine.security.access import Action, Principal, authorize
+from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+
+
+def _waiting_for_retry(platform_id: UUID) -> Select[tuple[UUID]]:
+    return (
+        select(Job.id)
+        .join(
+            AutomaticDeliveryIntent,
+            Job.payload["intent_id"].as_string() == cast(AutomaticDeliveryIntent.id, String),
+        )
+        .join(
+            AutomaticDeliveryAttempt,
+            AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
+        )
+        .join(Draft, Draft.id == AutomaticDeliveryIntent.draft_id)
+        .join(Destination, Destination.id == AutomaticDeliveryIntent.destination_id)
+        .join(PublicationSchedule, PublicationSchedule.draft_id == AutomaticDeliveryIntent.draft_id)
+        .where(
+            Job.kind == AUTOMATIC_DELIVERY_KIND,
+            Job.state == JobState.QUEUED,
+            Job.payload["publication_url"].as_string().is_(None),
+            ~Draft.excluded_development_channels.contains(array([Destination.id])),
+            AutomaticDeliveryAttempt.state == "absent",
+            AutomaticDeliveryAttempt.rejection.is_not(None),
+            AutomaticDeliveryAttempt.rejection != "invalid_post",
+            AutomaticDeliveryAttempt.retry_not_before.is_(None)
+            | (AutomaticDeliveryAttempt.retry_not_before <= utc_now()),
+            AutomaticDeliveryIntent.cancelled_at.is_(None),
+            PublicationSchedule.approval_id == AutomaticDeliveryIntent.approval_id,
+            Destination.platform_id == platform_id,
+        )
+    )
+
+
+async def pending_retry_count(session: AsyncSession, platform_id: UUID) -> int:
+    return (
+        await session.scalar(
+            select(func.count()).select_from(_waiting_for_retry(platform_id).subquery())
+        )
+        or 0
+    )
+
+
+async def retry_rejected_deliveries(
+    session: AsyncSession, principal: Principal, platform_id: UUID
+) -> int:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    now = utc_now()
+    jobs = await session.scalars(
+        update(Job)
+        .where(
+            Job.id.in_(_waiting_for_retry(platform_id)),
+            Job.state == JobState.QUEUED,
+            Job.available_at > now,
+        )
+        .values(available_at=now, updated_at=now)
+        .returning(Job.id)
+        .execution_options(synchronize_session=False)
+    )
+    count = len(jobs.all())
+    if count:
+        record_audit(
+            session,
+            actor_id=principal.actor_id,
+            subject_id=platform_id,
+            action="publication.rejected_resumed",
+            now=now,
+        )
+    return count
 
 
 class AutomaticDeliveryEntry(AutomaticDeliveryStatus):
@@ -198,14 +272,36 @@ async def ensure_automatic_intent(
         raise PublicationConflict("Запись автоматической отправки относится к другому назначению")
     if intent.route_id != target.route_id and intent.cancelled_at is None:
         attempt = await session.scalar(
-            select(AutomaticDeliveryAttempt.id).where(
-                AutomaticDeliveryAttempt.intent_id == intent.id
-            )
+            select(AutomaticDeliveryAttempt).where(AutomaticDeliveryAttempt.intent_id == intent.id)
         )
-        if attempt is None:
-            intent.route_id = target.route_id
-            if development:
-                intent.development_target = target.model_dump(mode="json")
+        if attempt is not None:
+            route = await session.get_one(ControlRoute, target.route_id)
+            previous = await session.get_one(ControlRoute, intent.route_id)
+            snapshot = attempt.request_snapshot
+            if (
+                attempt.state != "absent"
+                or attempt.rejection in (None, "invalid_post")
+                or route.qualified_at is None
+                or route.adapter_key != previous.adapter_key
+                or route.adapter_key != attempt.adapter_key
+                or previous.destination_id != route.destination_id
+                or previous.destination_url != route.destination_url
+                or previous.language != route.language
+                or route.destination_id != target.destination_id
+                or route.destination_url != target.url
+                or route.language != target.language
+                or snapshot.get("route_id") != str(previous.id)
+                or snapshot.get("credential_ref") != previous.credential_ref
+            ):
+                return intent
+            attempt.request_snapshot = {
+                **snapshot,
+                "route_id": str(route.id),
+                "credential_ref": route.credential_ref,
+            }
+        intent.route_id = target.route_id
+        if development:
+            intent.development_target = target.model_dump(mode="json")
     return intent
 
 

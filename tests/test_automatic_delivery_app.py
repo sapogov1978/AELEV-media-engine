@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import hmac
+from collections import Counter
+from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID, uuid4
 
@@ -27,13 +29,16 @@ from test_publication_targets import (
 )
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine import jobs
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication import automatic_worker
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
+from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.control_route_schemas import ControlApprovalInput
 from aelev_media_engine.publication.control_routes import (
     approve_control_route,
@@ -385,3 +390,187 @@ async def test_automatic_selection_migration_preserves_existing_manual_approval(
     assert restored["approval"]["targets"] == approved.targets
     assert not restored["approval"]["current"]
     assert not restored["available_automatic_routes"]
+
+
+async def test_retry_resumes_only_rejected_languages_of_selected_platform(
+    database_sessions: Sessions, migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recovered = False
+    sends: Counter[str] = Counter()
+    requests: dict[str, list[AutomaticDeliveryRequest]] = {}
+
+    class Publisher(PublicationFixturePublisher):
+        def permits_target(self, request: AutomaticDeliveryRequest) -> bool:
+            return super().permits_target(request) or request.credential_ref == (
+                f"renewed:{request.destination_id}"
+            )
+
+        async def publish(self, request: AutomaticDeliveryRequest) -> ControlObservation:
+            sends[request.destination_url] += 1
+            requests.setdefault(request.destination_url, []).append(request)
+            if request.destination_url == "https://second.test/ru":
+                return ControlObservation(
+                    attempt_id=request.attempt_id,
+                    destination_url=request.destination_url,
+                    state="absent",
+                    rejection="rate_limited",
+                    retry_at=utc_now() + timedelta(hours=2),
+                )
+            if request.destination_url == "https://second.test/en":
+                raise TimeoutError
+            if request.language != "ru" and not recovered:
+                return ControlObservation(
+                    attempt_id=request.attempt_id,
+                    destination_url=request.destination_url,
+                    state="absent",
+                    rejection="payment_required" if request.language == "en" else "permission",
+                )
+            return await super().publish(request)
+
+        async def lookup(
+            self, request: AutomaticDeliveryRequest, provider_reference: str | None
+        ) -> ControlObservation:
+            if request.destination_url == "https://second.test/en":
+                return ControlObservation(
+                    attempt_id=request.attempt_id,
+                    destination_url=request.destination_url,
+                    state="absent",
+                    rejection="permission",
+                )
+            return await super().lookup(request, provider_reference)
+
+    monkeypatch.setattr(automatic_worker, "_RECONCILE_DELAY", timedelta(0))
+    monkeypatch.setattr(jobs, "retry_delay", lambda _: timedelta(0))
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        inbound_settings=InboundSettings(tick_secret=SecretStr(_TICK_SECRET), tick_max_jobs=20),
+        automatic_adapters={PUBLICATION_FIXTURE_KEY: Publisher()},
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        platforms = []
+        for slug in ("first", "second"):
+            platform = await _register(client, _platform(slug, slug))
+            await _qualify_fixture_routes(database_sessions, platform)
+            platforms.append(platform)
+        draft = await _new_draft(client, "Один пост для двух площадок.")
+        await _approve_texts(client, database_sessions, draft)
+        preview = await _choose(client, draft, 0, ["first", "second"])
+        approval = await _confirm(client, draft, preview["preview_token"])
+        path = f"/api/v1/distribution/{draft}"
+        result = await client.put(
+            path + "/schedule",
+            headers=csrf(client),
+            json={"approval_id": approval["id"], "scheduled_at": utc_now().isoformat()},
+        )
+        assert result.status_code == 200, result.text
+        for _ in range(3):
+            await _tick(client)
+
+        async def states() -> dict[str, tuple[str, str | None]]:
+            records = (await client.get(path + "/automatic")).json()
+            return {r["destination_url"]: (r["attempt_state"], r["rejection"]) for r in records}
+
+        before = await states()
+        paid = ("absent", "payment_required")
+        forbidden = ("absent", "permission")
+        assert before == {
+            "https://first.test/ru": ("published", None),
+            "https://first.test/en": paid,
+            "https://first.test/sr-Latn": forbidden,
+            "https://second.test/ru": ("absent", "rate_limited"),
+            "https://second.test/en": ("unknown", None),
+            "https://second.test/sr-Latn": forbidden,
+        }
+        plan = (
+            await client.get(
+                "/api/v1/content/media-plan", params={"platform_id": platforms[0]["id"]}
+            )
+        ).json()
+        assert plan["waiting_for_retry"] == 2
+        targets = [
+            t
+            for day in plan["days"]
+            for e in day["entries"]
+            if e["draft_id"] == draft
+            for t in e["destinations"]
+        ]
+        assert {t["language"] for t in targets if t["rejection"]} == {
+            "en",
+            "sr-Latn",
+        }
+        counts = sends.copy()
+        recovered = True
+        async with database_sessions.begin() as session:
+            for url in ("https://first.test/en", "https://first.test/ru", "https://second.test/en"):
+                first_request = requests[url][0]
+                replacement = await propose_control_route(
+                    session,
+                    first_request.destination_id,
+                    adapter_key=PUBLICATION_FIXTURE_KEY,
+                    credential_ref=f"renewed:{first_request.destination_id}",
+                    now=utc_now(),
+                )
+                assert replacement.id != first_request.route_id
+                await session.flush()
+                persisted = await session.get_one(ControlRoute, replacement.id)
+                persisted.qualified_at = utc_now()
+        retry = f"/api/v1/distribution/platforms/{platforms[0]['id']}/retry-rejected"
+        responses = await asyncio.gather(
+            *(client.post(retry, headers=csrf(client)) for _ in range(2))
+        )
+        assert sorted(r.json() for r in responses) == [0, 2]
+        for _ in range(3):
+            await _tick(client)
+        after = await states()
+        changed = {url for url in before if before[url] != after[url]}
+        assert changed == {"https://first.test/en", "https://first.test/sr-Latn"}
+        assert all(after[url] == ("published", None) for url in changed)
+        assert sends - counts == Counter({url: 1 for url in changed})
+        first, retried = requests["https://first.test/en"]
+        assert first.route_id != retried.route_id
+        assert retried == replace(
+            first, route_id=retried.route_id, credential_ref=f"renewed:{first.destination_id}"
+        )
+
+        # Наступил срок планового повтора для второй площадки.
+        async with database_sessions.begin() as session:
+            waiting = (await client.get(path + "/automatic")).json()
+            [last] = [r for r in waiting if r["rejection"] == "permission"]
+            job = (
+                await session.scalars(
+                    select(Job).where(
+                        Job.kind == AUTOMATIC_DELIVERY_KIND,
+                        Job.payload["intent_id"].as_string() == last["intent_id"],
+                    )
+                )
+            ).one()
+            assert job.available_at > utc_now() + timedelta(hours=5)
+            job.available_at = utc_now()
+        for _ in range(2):
+            await _tick(client)
+        after = await states()
+        assert after["https://second.test/sr-Latn"] == ("published", None)
+        assert after["https://second.test/en"] == ("unknown", None)
+        assert sends - counts == Counter(
+            {url: 1 for url in (*changed, "https://second.test/sr-Latn")}
+        )
+
+        second_retry = f"/api/v1/distribution/platforms/{platforms[1]['id']}/retry-rejected"
+        assert (await client.post(second_retry, headers=csrf(client))).json() == 0
+        async with database_sessions.begin() as session:
+            limited = next(r for r in waiting if r["rejection"] == "rate_limited")
+            await session.execute(
+                update(Job)
+                .where(
+                    Job.kind == AUTOMATIC_DELIVERY_KIND,
+                    Job.payload["intent_id"].as_string() == limited["intent_id"],
+                )
+                .values(available_at=utc_now())
+            )
+        await _tick(client)
+        assert sends["https://second.test/ru"] == 1

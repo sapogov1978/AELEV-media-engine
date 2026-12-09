@@ -9,6 +9,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, lock_current_lease, utc_now
 from aelev_media_engine.publication.automatic_models import (
@@ -24,9 +25,12 @@ from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryRequest,
     PublicationURLVerifier,
 )
-from aelev_media_engine.publication.control_transport import ControlObservation
+from aelev_media_engine.publication.control_transport import (
+    ControlObservation,
+    ControlRejection,
+)
 from aelev_media_engine.publication.delivery import require_delivery_active
-from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.registry import ChannelExcluded, PublicationConflict
 from aelev_media_engine.publication.schemas import AccountURL
 from aelev_media_engine.security.access import AuthorizationError, record_audit
 from aelev_media_engine.worker import (
@@ -68,6 +72,7 @@ class AutomaticDeliveryStatus(BaseModel):
     job_state: JobState | None
     attempt_id: UUID | None
     attempt_state: AutomaticAttemptState | None
+    rejection: ControlRejection | None = None
     provider_reference: str | None
     send_number: int | None
     cancelled_at: datetime | None
@@ -133,6 +138,7 @@ async def get_automatic_delivery_status(
         job_state=None if job is None else job.state,
         attempt_id=None if attempt is None else attempt.id,
         attempt_state=None if attempt is None else attempt.state,
+        rejection=None if attempt is None else attempt.rejection,
         provider_reference=None if attempt is None else attempt.provider_reference,
         send_number=None if attempt is None else attempt.send_number,
         cancelled_at=intent.cancelled_at,
@@ -167,6 +173,13 @@ async def enqueue_automatic_delivery(
 ) -> None:
     key = str(intent_id) if route_id is None else f"{intent_id}:route:{route_id}"
     if requeued_at is not None:
+        pending = select(Job.id).where(
+            *_job_scope(intent_id),
+            Job.payload["publication_url"].as_string().is_(None),
+            Job.state.in_(_UNFINISHED),
+        )
+        if await session.scalar(select(pending.exists())):
+            return
         key = f"{key}:requeue:{as_utc(requeued_at).isoformat()}"
     await enqueue(
         session,
@@ -387,6 +400,8 @@ async def _reserve(
         attempt.send_number += 1
         attempt.reserved_at = now
         attempt.state = "reserved"
+        attempt.rejection = None
+        attempt.retry_not_before = None
         attempt.provider_reference = None
         action = "publication.automatic_resubmitted"
     record_audit(session, actor_id=None, subject_id=attempt.id, action=action, now=now)
@@ -427,6 +442,7 @@ async def _observe(
             attempt_id=attempt.id,
             send_number=attempt.send_number,
             state=observation.state,
+            rejection=observation.rejection,
             provider_reference=observation.provider_reference,
             observed_at=now,
             published_at=observation.published_at
@@ -434,7 +450,9 @@ async def _observe(
             else None,
         )
     )
+    attempt.retry_not_before = observation.retry_at if observation.rejection else None
     attempt.state = observation.state
+    attempt.rejection = observation.rejection
     attempt.provider_reference = observation.provider_reference or attempt.provider_reference
     attempt.provider_post_id = observation.provider_post_id
     record_audit(
@@ -448,6 +466,20 @@ async def _observe(
 
 async def _noop(_session: AsyncSession, _lease: Lease) -> None:
     return None
+
+
+async def _finish_excluded_channel(session: AsyncSession, lease: Lease) -> None:
+    if not await lock_current_lease(session, lease, now=utc_now()):
+        raise LostLease
+    intent = await _intent(session, _intent_id(lease))
+    excluded = await session.scalar(
+        select(Draft.excluded_development_channels)
+        .where(Draft.id == intent.draft_id)
+        .with_for_update()
+    )
+    # Редактор мог вернуть канал в очередь между проверкой допуска и завершением задачи.
+    if excluded is not None and intent.destination_id not in excluded:
+        raise DeferJob(utc_now())
 
 
 async def _verify_evidence(
@@ -520,6 +552,14 @@ def build_automatic_delivery_handler(
                 if intent.cancelled_at is not None:
                     return _noop
                 attempt = await _attempt(session, intent_id)
+                if attempt is not None and attempt.state == "absent":
+                    if attempt.rejection == "invalid_post":
+                        return _noop
+                    if (
+                        attempt.retry_not_before is not None
+                        and attempt.retry_not_before > utc_now()
+                    ):
+                        raise DeferJob(attempt.retry_not_before)
                 publish = attempt is None or attempt.state == "absent"
                 if publish:
                     attempt, request, adapter = await _reserve(
@@ -538,6 +578,8 @@ def build_automatic_delivery_handler(
                 reference = attempt.provider_reference
         except _DeliveryCancelled:
             return _noop
+        except ChannelExcluded:
+            return _finish_excluded_channel
         except (AuthorizationError, PublicationConflict):
             raise InvalidJobPayload("Автоматический выпуск не прошёл проверку допуска") from None
 
@@ -571,16 +613,20 @@ def build_automatic_delivery_handler(
             or observation.destination_url != request.destination_url
         ):
             raise RetryJob(utc_now() + _RECONCILE_DELAY)
-        if publish and observation.state in {"published", "absent"}:
-            state = "accepted" if observation.state == "published" else "unknown"
-            observation = observation.model_copy(
-                update={"state": state, "provider_post_id": None, "published_at": None}
-            )
+        observation = observation.delivery_result(
+            publishing=publish, previous_reference=reference, now=utc_now()
+        )
 
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):
                 raise LostLease
             await _observe(session, intent_id, expected, observation)
+        if observation.rejection == "invalid_post":
+            return _noop
+        if observation.rejection is not None:
+            raise DeferJob(observation.retry_after_refusal(utc_now()))
+        if observation.retry_at is not None and observation.state == "unknown":
+            raise DeferJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         if observation.state != "published":
             raise RetryJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         return _noop

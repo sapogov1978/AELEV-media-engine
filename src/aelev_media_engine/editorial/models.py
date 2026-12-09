@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    Uuid,
     false,
 )
 from sqlalchemy import text as sql_text
@@ -108,6 +109,9 @@ class Draft(Base):
     author_approved: Mapped[bool] = mapped_column(server_default=false())
     editor_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     tags: Mapped[list[str]] = mapped_column(JSONB, server_default=sql_text("'[]'::jsonb"))
+    excluded_development_channels: Mapped[list[UUID]] = mapped_column(
+        ARRAY(Uuid), server_default=sql_text("'{}'::uuid[]")
+    )
     source_revision_id: Mapped[UUID | None] = mapped_column(ForeignKey("source_revisions.id"))
     source_url: Mapped[str | None] = mapped_column(String(2048))
     article_url: Mapped[str | None] = mapped_column(String(2048))

@@ -123,10 +123,12 @@ from aelev_media_engine.publication.approval import (
     approve,
     finalize_ranked_review,
     get_preview,
+    set_development_channel,
     set_selection,
 )
 from aelev_media_engine.publication.automatic_operator import list_automatic_deliveries
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.control_transport import REJECTION_MESSAGES
 from aelev_media_engine.publication.development_queue import DEFAULT_DEVELOPMENT_TAG
 from aelev_media_engine.publication.external_planning import reserve_urgent_external
 from aelev_media_engine.publication.external_quota import read_external_quota
@@ -238,6 +240,11 @@ class _Adapters(TypedDict):
 
 
 def _platform_version(preview: PublicationPreview) -> str:
+    if preview.development_channels:
+        identities = [
+            (str(item.destination_id), item.included) for item in preview.development_channels
+        ]
+        return preview.preview_token + ":" + json.dumps(identities)
     return preview.preview_token + ":" + json.dumps(preview.available_platform_names)
 
 
@@ -726,7 +733,9 @@ class _Dialog:
         if action and not self.verifies(action, supplied, version):
             return self.stale(draft_id)
         selected = ", ".join(preview.selected_platform_names) or (
-            "подключите площадку"
+            "каналы для этой новости не выбраны"
+            if preview.development_channels
+            else "подключите площадку"
             if review.draft.kind is MaterialKind.DEVELOPMENT
             else "площадки ещё не выбраны"
         )
@@ -795,7 +804,11 @@ class _Dialog:
             sections.append("Выпуск · при первой возможности")
         ready = preview.own_release_ready if own else preview.texts_ready
         if preview.blocker is not None and not (ready and preview.blocker == "review_pending"):
-            sections.append(_BLOCKERS[preview.blocker])
+            sections.append(
+                "Все каналы этой новости исключены из медиаплана."
+                if preview.development_channels and preview.blocker == "choose_destinations"
+                else _BLOCKERS[preview.blocker]
+            )
         if not ready and preview.blocker != "review_pending":
             sections.append("Сначала согласуйте тексты.")
         sections.extend(
@@ -806,7 +819,7 @@ class _Dialog:
         if preview.destination_texts and preview.variants_allowed:
             tools.append(self.button("Текст по площадкам", "mvlist", draft_id))
         if review.draft.kind is MaterialKind.DEVELOPMENT:
-            sections.append("Каждая площадка выпускает новости разработки с первой новости.")
+            tools.append(self.button("Выбрать каналы", "targets", draft_id))
         else:
             tools.append(self.button("Выбрать площадки", "targets", draft_id))
         if review.draft.kind is MaterialKind.EXTERNAL:
@@ -980,19 +993,28 @@ class _Dialog:
         self, draft_id: UUID, page: int, *, action: DialogAction | None = None, supplied: str = ""
     ) -> TelegramAnswer:
         preview = await self.preview(draft_id)
-        if (await self.session.get_one(Draft, draft_id)).kind is MaterialKind.DEVELOPMENT:
-            return await self.publication_card(draft_id)
+        development = (await self.session.get_one(Draft, draft_id)).kind is MaterialKind.DEVELOPMENT
         version = _platform_version(preview)
         if action and not self.verifies(action, supplied, version):
             return self.stale(draft_id)
-        options = preview.available_platform_names
+        if development:
+            options = [
+                ("✓ " if channel.included else "□ ")
+                + f"{channel.platform_name} · {language_name(channel.language)}"
+                for channel in preview.development_channels
+            ]
+        else:
+            options = [
+                ("✓ " if name in preview.selected_platform_names else "") + name
+                for name in preview.available_platform_names
+            ]
         start = page * 6
         if start and start >= len(options):
             return self.stale(draft_id)
         rows = [
             [
                 self.button(
-                    ("✓ " if name in preview.selected_platform_names else "") + name,
+                    name,
                     "toggle",
                     draft_id,
                     index,
@@ -1008,11 +1030,15 @@ class _Dialog:
             nav.append(self.button("Далее", "targets", draft_id, page + 1))
         if nav:
             rows.append(nav)
-        if _route_options(preview):
+        if not development and _route_options(preview):
             rows.append([self.button("Языковые аккаунты", "routes", draft_id)])
         rows.append([self.button("К предпросмотру", "release", draft_id)])
         return self.message(
-            "Площадки выпуска\nНажмите название, чтобы изменить выбор."
+            (
+                "Каналы для этой новости. Нажмите канал, чтобы изменить выбор."
+                if development
+                else "Площадки выпуска\nНажмите название, чтобы изменить выбор."
+            )
             if options
             else "Площадки ещё не подключены. Пост можно поставить в очередь.",
             *rows,
@@ -1130,11 +1156,14 @@ class _Dialog:
 
     async def status(self, draft_id: UUID) -> TelegramAnswer:
         entries = await list_automatic_deliveries(self.session, self.principal, draft_id)
-        lines = [
-            f"{entry.destination_url}\n"
-            f"{_DELIVERY.get(entry.attempt_state or entry.job_state or '', 'Готовится к выпуску')}"
-            for entry in entries
-        ]
+        lines = []
+        for entry in entries:
+            status = _DELIVERY.get(
+                entry.attempt_state or entry.job_state or "", "Готовится к выпуску"
+            )
+            if entry.rejection:
+                status = REJECTION_MESSAGES[entry.rejection]
+            lines.append(f"{entry.destination_url}\n{status}")
         try:
             schedule = await read_schedule(self.session, self.principal, draft_id, **self.adapters)
         except ScheduleNotFound:
@@ -1648,6 +1677,18 @@ class _Dialog:
         if name == "toggle":
             if not self.verifies(action, supplied, _platform_version(preview)):
                 return self.stale(target)
+            if preview.development_channels:
+                if position >= len(preview.development_channels):
+                    return self.stale(target)
+                channel = preview.development_channels[position]
+                await set_development_channel(
+                    self.session,
+                    self.principal,
+                    target,
+                    channel.destination_id,
+                    included=not channel.included,
+                )
+                return await self.platforms(target, position // 6)
             if position >= len(preview.available_platform_names):
                 return self.stale(target)
             names = set(preview.selected_platform_names)

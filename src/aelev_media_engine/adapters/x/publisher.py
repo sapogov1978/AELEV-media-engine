@@ -21,10 +21,12 @@ from aelev_media_engine.editorial.images import MAX_IMAGE_BYTES, read_image
 from aelev_media_engine.editorial.models import DraftImage
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
+    ACCOUNT_RETRY_DELAY,
     ControlDeliveryRequest,
     ControlObservation,
     ControlRejection,
     ControlState,
+    DeliveryRefused,
 )
 from aelev_media_engine.security.credentials import CredentialUnavailable, CredentialVault
 from aelev_media_engine.security.egress import ExternalRequestError, ExternalResponse
@@ -33,7 +35,7 @@ type XRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
 logger = logging.getLogger(__name__)
 _SHORT_URL = re.compile(r"https://t\.co/[A-Za-z0-9]+")
 _MEDIA_KEY = re.compile(r"[1-9][0-9]{0,4}_[1-9][0-9]{0,19}")
-_CONTROL_REJECTIONS: dict[int, ControlRejection] = {
+_REJECTIONS: dict[int, ControlRejection] = {
     400: "invalid_post",
     401: "authentication",
     402: "payment_required",
@@ -229,7 +231,13 @@ class XPublisher:
             return None
         photo = await read_image(self._storage, record)
         credential = await access_reference(self._account, self._vault, self._sessions, media=True)
-        result = _data(await self._transport.upload(credential, photo), (200, 201))
+        response = await self._transport.upload(credential, photo)
+        if rejection := _REJECTIONS.get(response.status_code):
+            raise DeliveryRefused(rejection)
+        if response.status_code == 429:
+            delay = rate_reset(response.headers, datetime.now(UTC))
+            raise DeliveryRefused("rate_limited", datetime.fromtimestamp(delay, UTC))
+        result = _data(response, (200, 201))
         media_id, media_key = result.get("id"), result.get("media_key")
         if not isinstance(media_id, str) or not valid_id(media_id):
             return None
@@ -251,16 +259,23 @@ class XPublisher:
             return _observation(request)
         try:
             image = request.image if isinstance(request, AutomaticDeliveryRequest) else None
-            media = await self._upload_photo(image) if image is not None else None
-            if image is not None and media is None:
-                return _observation(request)
+            media = None
+            if image is not None:
+                try:
+                    media = await self._upload_photo(image)
+                except CredentialUnavailable:
+                    raise DeliveryRefused("credential_unavailable") from None
+                except _DELIVERY_ERRORS:
+                    raise DeliveryRefused("temporary_failure") from None
+                if media is None:
+                    raise DeliveryRefused("temporary_failure")
             response = await self._create_post(
                 _text(request), media[0] if media else None, attempt_id=request.attempt_id
             )
+        except DeliveryRefused as error:
+            return _observation(request, "absent", rejection=error.reason, retry_at=error.retry_at)
         except CredentialUnavailable:
-            if isinstance(request, ControlDeliveryRequest):
-                return _observation(request, "absent", rejection="credential_unavailable")
-            return _observation(request)
+            return _observation(request, "absent", rejection="credential_unavailable")
         except _DELIVERY_ERRORS as error:
             if isinstance(request, ControlDeliveryRequest):
                 reason = (
@@ -272,15 +287,14 @@ class XPublisher:
             logger.warning(
                 "Контрольная отправка X %s: HTTP %d", request.attempt_id, response.status_code
             )
-        if isinstance(request, ControlDeliveryRequest) and (
-            rejection := _CONTROL_REJECTIONS.get(response.status_code)
-        ):
+        if rejection := _REJECTIONS.get(response.status_code):
             return _observation(request, "absent", rejection=rejection)
         if response.status_code == 429:
             reset = rate_reset(response.headers, datetime.now(UTC))
             return _observation(
                 request,
-                reference=f"x:rate:{request.attempt_id}:{reset}",
+                "absent",
+                rejection="rate_limited",
                 retry_at=datetime.fromtimestamp(reset, UTC),
             )
         post_id = _data(response, (201,)).get("id")
@@ -345,6 +359,10 @@ class XPublisher:
             response = await self._get_post(post_id)
         except (*_DELIVERY_ERRORS, ValueError):
             return _observation(request)
+        if response.status_code == 402 and isinstance(request, AutomaticDeliveryRequest):
+            return _observation(
+                request, reference=reference, retry_at=datetime.now(UTC) + ACCOUNT_RETRY_DELAY
+            )
         if response.status_code == 429:
             reset = rate_reset(response.headers, datetime.now(UTC))
             return _observation(

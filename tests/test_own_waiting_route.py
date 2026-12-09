@@ -39,8 +39,10 @@ from aelev_media_engine.config import Settings
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import automatic_worker, control_worker
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.control_routes import propose_control_route
+from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.publication.models import Platform
 from aelev_media_engine.security.egress import ExternalResponse
 
@@ -215,11 +217,13 @@ async def test_queued_own_post_waits_for_qualified_x_account(
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["automatic", "pinned"])
 @pytest.mark.parametrize("previous_rotations", [0, 1], ids=["old-snapshot", "new-snapshot"])
+@pytest.mark.parametrize("refused", [False, True], ids=["unstarted", "refused"])
 async def test_queued_own_post_rebinds_only_implicit_routes_after_key_rotation(
     publication_client: AsyncClient,
     database_sessions: Sessions,
     explicit: bool,
     previous_rotations: int,
+    refused: bool,
 ) -> None:
     client = publication_client
     await create_owner(client)
@@ -255,6 +259,23 @@ async def test_queued_own_post_rebinds_only_implicit_routes_after_key_rotation(
     [saved] = approval["targets"]
     assert saved["route_id"] == str(old_route)
     assert ("destination_version" in saved) == bool(previous_rotations)
+    if refused:
+
+        class RevokedCredentials(PublicationFixturePublisher):
+            async def publish(self, request: AutomaticDeliveryRequest) -> ControlObservation:
+                self.sent.append(request)
+                return ControlObservation(
+                    state="absent",
+                    rejection="authentication",
+                    attempt_id=request.attempt_id,
+                    destination_url=request.destination_url,
+                )
+
+        revoked = RevokedCredentials()
+        await _dispatch_due_publications(database_sessions, revoked, utc_now())
+        assert [item.route_id for item in revoked.sent] == [old_route]
+        retry = f"/api/v1/distribution/platforms/{platform_id}/retry-rejected"
+        assert (await client.post(retry, headers=csrf(client))).json() == 1
     async with database_sessions.begin() as session:
         value = await session.get_one(Platform, platform_id)
         value.version += 1

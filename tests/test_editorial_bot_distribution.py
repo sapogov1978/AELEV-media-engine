@@ -320,3 +320,28 @@ async def test_distribution_controls_bind_the_exact_destination(
         controls = _bot_buttons(await chat.press(refreshed, destination))
         assert "Сверить результат" in controls
         assert "Указать ссылку на пост" not in controls
+
+
+async def test_editor_excludes_and_restores_one_news_channel_in_chat(
+    operator: tuple[EditorChat, _Publisher], database_sessions: Sessions
+) -> None:
+    from test_development_release import prepare_channel_selection_draft
+
+    chat, _ = operator
+    await _register(chat.client, _platform("Канал", "channel"))
+    draft_id = await prepare_channel_selection_draft(chat.client, database_sessions)
+    listing = await chat.type("/drafts")
+    card = await chat.press(
+        listing,
+        next(label for label in _bot_buttons(listing) if label.startswith("Очередь выдерживает")),
+    )
+    preview = await chat.press(card, "Подготовить выпуск")
+    options = await chat.press(preview, "Выбрать каналы")
+    changed = await chat.press(options, "✓ Канал · Английский")
+    assert "□ Канал · Английский" in _bot_buttons(changed)
+    assert "✓ Канал · Русский" in _bot_buttons(changed)
+    assert "устарела" in (await chat.press(options, "✓ Канал · Английский"))["text"]
+    preview = (await chat.client.get(f"/api/v1/approvals/{draft_id}")).json()
+    assert {target["language"] for target in preview["targets"]} == {"ru", "sr-Latn"}
+    restored = await chat.press(changed, "□ Канал · Английский")
+    assert "✓ Канал · Английский" in _bot_buttons(restored)

@@ -28,12 +28,14 @@ from aelev_media_engine.adapters.telegram.post import read_telegram_post
 from aelev_media_engine.adapters.telegram.transport import TelegramPhoto, request_telegram_bot
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
-from aelev_media_engine.editorial.images import read_image
+from aelev_media_engine.editorial.images import IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES, read_image
 from aelev_media_engine.editorial.models import DraftImage
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
+    ControlRejection,
+    DeliveryRefused,
 )
 from aelev_media_engine.security.credentials import (
     CredentialScope,
@@ -178,6 +180,18 @@ def _unknown(request: TelegramRequest) -> ControlObservation:
     )
 
 
+def _refused(
+    request: TelegramRequest, reason: ControlRejection, retry_at: datetime | None = None
+) -> ControlObservation:
+    return ControlObservation(
+        attempt_id=request.attempt_id,
+        destination_url=request.destination_url,
+        state="absent",
+        rejection=reason,
+        retry_at=retry_at,
+    )
+
+
 class TelegramPublisher:
     def __init__(
         self,
@@ -213,6 +227,7 @@ class TelegramPublisher:
         *,
         attempt_id: UUID | None = None,
         photo: TelegramPhoto | None = None,
+        report_refusal: bool = False,
     ) -> dict[str, object] | None:
         return await call_telegram_bot(
             method,
@@ -223,20 +238,29 @@ class TelegramPublisher:
             sessions=self._sessions,
             attempt_id=attempt_id,
             photo=photo,
+            report_refusal=report_refusal,
         )
 
-    async def _verified_credential(self) -> CredentialReference | None:
+    async def _verified_credential(
+        self, *, report_refusal: bool = False
+    ) -> CredentialReference | None:
         try:
             async with self._sessions() as session:
                 revision = await self._vault.revision(
                     session, self._account.credential_id, self._scope
                 )
-        except (CredentialUnavailable, SQLAlchemyError):
+        except CredentialUnavailable:
+            if report_refusal:
+                raise DeliveryRefused("credential_unavailable") from None
+            return None
+        except SQLAlchemyError:
             return None
         credential = CredentialReference(
             self._account.credential_id, self._scope, TELEGRAM_BOT_ORIGIN, revision
         )
-        chat = await self._call(credential, "getChat", {"chat_id": self._account.chat_id})
+        chat = await self._call(
+            credential, "getChat", {"chat_id": self._account.chat_id}, report_refusal=report_refusal
+        )
         if _channel(chat, self._account.username) != self._account.chat_id:
             return None
         return credential
@@ -262,41 +286,57 @@ class TelegramPublisher:
         count = result.get("result")
         return count if type(count) is int and 0 <= count < 2**63 else None
 
-    async def _read_photo(self, image: DraftImageView) -> TelegramPhoto | None:
+    async def _read_photo(self, image: DraftImageView) -> TelegramPhoto:
+        if (
+            image.media_type not in IMAGE_MEDIA_TYPES.values()
+            or not 0 < image.size <= MAX_IMAGE_BYTES
+        ):
+            raise DeliveryRefused("invalid_post")
         if self._image_storage is None:
-            return None
+            raise DeliveryRefused("temporary_failure")
         try:
             async with self._sessions() as session:
                 attachment = await session.get(DraftImage, image.id)
             if attachment is None or image_view(attachment) != image:
-                return None
+                raise DeliveryRefused("invalid_post")
             content = await read_image(self._image_storage, attachment)
-            with Image.open(BytesIO(content), formats=("PNG", "JPEG")) as photo:
+        except (SQLAlchemyError, ImageStorageUnavailable, OSError) as error:
+            raise DeliveryRefused("temporary_failure") from error
+        try:
+            with Image.open(BytesIO(content), formats=list(IMAGE_MEDIA_TYPES)) as photo:
+                if IMAGE_MEDIA_TYPES.get(photo.format or "") != image.media_type:
+                    raise DeliveryRefused("invalid_post")
                 width, height = photo.size
-        except (SQLAlchemyError, ImageStorageUnavailable, OSError, Image.DecompressionBombError):
-            return None
+        except (OSError, Image.DecompressionBombError) as error:
+            raise DeliveryRefused("invalid_post") from error
         if width + height > 10_000 or max(width, height) > 20 * min(width, height):
-            return None
+            raise DeliveryRefused("invalid_post")
         return TelegramPhoto(image.media_type, content)
 
     async def publish(self, request: TelegramRequest) -> ControlObservation:
         post = _publication_post(request)
         if post is None or not self.permits_target(request):
             return _unknown(request)
-        credential = await self._verified_credential()
+        try:
+            credential = await self._verified_credential(report_refusal=True)
+        except DeliveryRefused as error:
+            reason = "credential_unavailable" if error.reason == "invalid_post" else error.reason
+            return _refused(request, reason, error.retry_at)
         if credential is None:
-            return _unknown(request)
+            return _refused(request, "temporary_failure")
         image = request.image if isinstance(request, AutomaticDeliveryRequest) else None
-        photo = await self._read_photo(image) if image is not None else None
-        if image is not None and photo is None:
-            return _unknown(request)
-        result = await self._call(
-            credential,
-            post.method,
-            {"chat_id": self._account.chat_id, **post.parameters()},
-            attempt_id=request.attempt_id,
-            photo=photo,
-        )
+        try:
+            photo = await self._read_photo(image) if image is not None else None
+            result = await self._call(
+                credential,
+                post.method,
+                {"chat_id": self._account.chat_id, **post.parameters()},
+                attempt_id=request.attempt_id,
+                photo=photo,
+                report_refusal=True,
+            )
+        except DeliveryRefused as error:
+            return _refused(request, error.reason, error.retry_at)
         if (
             result is None
             or not post.matches(result)

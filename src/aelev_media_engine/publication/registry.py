@@ -51,6 +51,10 @@ class PublicationConflict(ValueError):
     pass
 
 
+class ChannelExcluded(PublicationConflict):
+    pass
+
+
 class PublicationDeferred(PublicationConflict):
     pass
 

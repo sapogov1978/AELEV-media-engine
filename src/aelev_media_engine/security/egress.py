@@ -319,14 +319,23 @@ def _response_headers(response: httpcore.Response) -> dict[str, str]:
 
 
 async def _read_response(
-    response: httpcore.Response, endpoint: _Endpoint, types: frozenset[str], limit: int
+    response: httpcore.Response,
+    endpoint: _Endpoint,
+    types: frozenset[str],
+    limit: int,
+    *,
+    read_error_body: bool = False,
 ) -> ExternalResponse:
     headers = _response_headers(response)
     media = _header_values(response, b"content-type")
     content_type = media[0].decode("latin-1").split(";", 1)[0].strip().lower() if media else None
-    if response.status in (204, 304) or response.status >= 400:
+    if response.status in (204, 304) or (response.status >= 400 and not read_error_body):
         return ExternalResponse(response.status, content_type, headers, b"", endpoint.url)
-    if not 200 <= response.status < 300 or len(media) != 1 or content_type not in types:
+    if (
+        (not 200 <= response.status < 300 and not (read_error_body and response.status >= 400))
+        or len(media) != 1
+        or content_type not in types
+    ):
         raise ExternalRequestError("unsupported_response")
     encodings = _header_values(response, b"content-encoding")
     if encodings and [value.strip().lower() for value in encodings] != [b"identity"]:

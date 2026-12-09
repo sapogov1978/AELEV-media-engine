@@ -21,12 +21,57 @@ from aelev_media_engine.publication.control_routes import (
     reserve_control_attempt,
     revoke_control_approval,
 )
-from aelev_media_engine.publication.control_transport import ControlObservation
+from aelev_media_engine.publication.control_transport import ControlObservation, ControlRejection
 from aelev_media_engine.publication.registry import PublicationConflict
 from aelev_media_engine.security.access import AuthorizationError, Principal
 from aelev_media_engine.security.models import Role
 
 pytestmark = pytest.mark.postgres
+
+
+@pytest.mark.parametrize("reason", ["rate_limited", "temporary_failure"])
+async def test_refused_control_post_requires_new_control(
+    editorial_client: AsyncClient, database_sessions: Sessions, reason: ControlRejection
+) -> None:
+    await create_owner(editorial_client)
+    await login(editorial_client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(editorial_client, database_sessions)
+    platform = await _register(editorial_client, _platform("Контроль", "stand"))
+    now = utc_now()
+    async with database_sessions.begin() as session:
+        route = await propose_control_route(
+            session,
+            UUID(platform["destinations"][0]["id"]),
+            adapter_key="stand",
+            credential_ref="media/control/ru",
+            now=now,
+        )
+        approval = await approve_control_route(
+            session,
+            editor,
+            route.id,
+            ControlApprovalInput(
+                expected_route_token=route.route_token, scheduled_at=now, text="Проверка"
+            ),
+        )
+        reserved = await reserve_control_attempt(session, approval.id, now=now)
+        await record_control_observation(
+            session,
+            approval.id,
+            ControlObservation(
+                attempt_id=reserved.request.attempt_id,
+                destination_url=reserved.request.destination_url,
+                state="absent",
+                rejection=reason,
+            ),
+            now=now,
+        )
+        result = await read_control_approval(session, editor, route.id, approval.id)
+        assert result.can_start_new_test
+        assert (
+            result.rejection_message
+            and "подготовьте новый контрольный пост" in result.rejection_message
+        )
 
 
 async def test_control_route_activates_only_once_with_exact_confirmed_result(

@@ -212,15 +212,9 @@ def build_control_delivery_handler(
             if lookup_supported:
                 raise RetryJob(utc_now() + _RECONCILE_DELAY)
             observation = unknown
-        if (
-            publish
-            and observation.state in {"published", "absent"}
-            and observation.rejection is None
-        ):
-            state = "accepted" if observation.state == "published" else "unknown"
-            observation = observation.model_copy(
-                update={"state": state, "provider_post_id": None, "published_at": None}
-            )
+        observation = observation.delivery_result(
+            publishing=publish, previous_reference=operation.provider_reference, now=utc_now()
+        )
 
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):

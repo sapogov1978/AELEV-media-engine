@@ -34,6 +34,10 @@ from aelev_media_engine.publication.automatic_content import (
     automatic_delivery_request,
     publication_source,
 )
+from aelev_media_engine.publication.automatic_models import (
+    AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
+)
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.external_planning import clear_slot, reserve_urgent_external
@@ -43,6 +47,7 @@ from aelev_media_engine.publication.models import (
     DevelopmentRelease,
     ExternalPublicationPlan,
     ExternalRelease,
+    ManualDeliveryAttempt,
     OwnReleaseRequest,
     Platform,
     PublicationApproval,
@@ -67,6 +72,7 @@ from aelev_media_engine.publication.schemas import (
     ApprovalView,
     AutomaticRouteOption,
     DestinationText,
+    DevelopmentChannel,
     ExternalPlanView,
     OwnReleaseView,
     PublicationPreview,
@@ -332,7 +338,7 @@ def _targets(
                 platform_version=platform.version,
                 destination_version=(
                     platform.destination_version
-                    if review.draft.kind is MaterialKind.OWN and platform.access_only_updates
+                    if platform.access_only_updates
                     else None
                 ),
                 destination_id=destination.id,
@@ -430,6 +436,20 @@ async def _preview(
         for platform in platforms
         for target in _targets(platform, review, selected_routes, current_routes)
     ]
+    development_channels = []
+    if draft.kind is MaterialKind.DEVELOPMENT:
+        excluded = set(draft.excluded_development_channels)
+        development_channels = [
+            DevelopmentChannel(
+                destination_id=target.destination_id,
+                platform_id=target.platform_id,
+                platform_name=target.platform_name,
+                language=target.language,
+                included=target.destination_id not in excluded,
+            )
+            for target in targets
+        ]
+        targets = [target for target in targets if target.destination_id not in excluded]
     image = await get_draft_image(session, draft.id)
     attachment = image_view(image) if image is not None else None
     source_material = publication_source(draft)
@@ -508,11 +528,13 @@ async def _preview(
     delivery_block = _delivery_block(
         targets,
         unavailable_names,
-        duplicate_destinations=_duplicates_destination_url(
-            platforms, selected_languages, selected_routes.keys()
-        ),
+        duplicate_destinations=len({target.url for target in targets}) != len(targets),
     )
-    if draft.kind is MaterialKind.DEVELOPMENT and delivery_block == "choose_destinations":
+    if (
+        draft.kind is MaterialKind.DEVELOPMENT
+        and not development_channels
+        and delivery_block == "choose_destinations"
+    ):
         delivery_block = "automatic_route_unavailable"
     identity: tuple[object, ...] = (
         str(draft.id),
@@ -652,7 +674,12 @@ async def _preview(
         include_fact_citations=include_fact_citations,
         tags=draft.tags,
         available_platform_names=await available_platform_names(session, selected_languages),
-        selected_platform_names=sorted(platform.name for platform in platforms),
+        development_channels=development_channels,
+        selected_platform_names=(
+            sorted({target.platform_name for target in targets})
+            if draft.kind is MaterialKind.DEVELOPMENT
+            else sorted(platform.name for platform in platforms)
+        ),
         unavailable_platform_names=unavailable_names,
         languages=languages,
         destination_texts=formatted,
@@ -717,6 +744,78 @@ async def get_preview(
     )
 
 
+async def set_development_channel(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    destination_id: UUID,
+    *,
+    included: bool,
+) -> None:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    draft = await get_draft_for_change(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
+    if draft.kind is not MaterialKind.DEVELOPMENT:
+        raise PublicationConflict("Выбор канала относится к новости разработки")
+    destination = await session.get(Destination, destination_id)
+    if destination is None or destination.language not in release_languages(draft):
+        raise PublicationConflict("Канал недоступен для этой новости")
+    excluded = set(draft.excluded_development_channels)
+    if included == (destination_id not in excluded):
+        return
+    if included:
+        excluded.remove(destination_id)
+    else:
+        started = (
+            select(AutomaticDeliveryAttempt.id)
+            .where(
+                AutomaticDeliveryAttempt.draft_id == draft.id,
+                AutomaticDeliveryAttempt.destination_id == destination_id,
+                AutomaticDeliveryAttempt.state != "absent",
+            )
+            .exists()
+        )
+        previous = (
+            select(ManualDeliveryAttempt.id)
+            .where(
+                ManualDeliveryAttempt.draft_id == draft.id,
+                ManualDeliveryAttempt.destination_id == destination_id,
+                ManualDeliveryAttempt.state.in_(("started", "published")),
+            )
+            .exists()
+        )
+        if await session.scalar(select(started | previous)):
+            raise PublicationConflict("Отправка в этот канал уже началась")
+        excluded.add(destination_id)
+    draft.excluded_development_channels = sorted(excluded)
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=draft.id,
+        action="publication.channel_included" if included else "publication.channel_excluded",
+        now=utc_now(),
+    )
+    if included:
+        # Вернуть задачу, если обработчик уже пропустил ранее исключённый канал.
+        from aelev_media_engine.publication.automatic_worker import enqueue_automatic_delivery
+
+        intent = await session.scalar(
+            select(AutomaticDeliveryIntent)
+            .join(
+                PublicationSchedule,
+                PublicationSchedule.approval_id == AutomaticDeliveryIntent.approval_id,
+            )
+            .where(
+                AutomaticDeliveryIntent.draft_id == draft.id,
+                AutomaticDeliveryIntent.destination_id == destination_id,
+                AutomaticDeliveryIntent.cancelled_at.is_(None),
+            )
+        )
+        if intent is not None:
+            await enqueue_automatic_delivery(
+                session, intent.id, scheduled_at=None, requeued_at=utc_now()
+            )
+
+
 async def set_selection(
     session: AsyncSession,
     principal: Principal,
@@ -730,7 +829,7 @@ async def set_selection(
     source = await _publication_source_policy(session, draft_id)
     draft = await get_draft_for_change(session, principal, draft_id, Action.MANAGE_PUBLICATIONS)
     if draft.kind is MaterialKind.DEVELOPMENT:
-        raise PublicationConflict("Новости разработки выходят на всех площадках автоматически")
+        raise PublicationConflict("Для новости разработки выберите каналы в карточке поста")
     selection = await session.get(PublicationSelection, draft_id, populate_existing=True)
     version = selection.version if selection is not None else 0
     if data.expected_version != version:

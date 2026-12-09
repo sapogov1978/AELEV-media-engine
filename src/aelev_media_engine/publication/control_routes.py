@@ -22,6 +22,7 @@ from aelev_media_engine.publication.control_route_schemas import (
     ControlRouteView,
 )
 from aelev_media_engine.publication.control_transport import (
+    CONTROL_REJECTION_MESSAGES,
     ControlDeliveryRequest,
     ControlObservation,
 )
@@ -40,13 +41,6 @@ from aelev_media_engine.security.models import Actor
 
 _ADAPTER_KEY = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 _CREDENTIAL_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}")
-_REJECTIONS = {
-    "invalid_post": "Площадка отклонила содержание запроса. Проверьте текст контрольного поста.",
-    "authentication": "Площадка отклонила данные входа (HTTP 401). Подключите аккаунт заново.",
-    "payment_required": "Площадка требует оплаты (HTTP 402). Проверьте баланс API.",
-    "permission": "Площадка запретила отправку (HTTP 403). Проверьте права приложения и аккаунта.",
-    "credential_unavailable": "Отправка не началась. Проверьте подключение аккаунта.",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +184,7 @@ def _approval_view(
         title=approval.title,
         text=approval.text,
         attempt_state=attempt.state if attempt is not None else None,
-        rejection_message=_REJECTIONS.get(attempt.rejection)
+        rejection_message=CONTROL_REJECTION_MESSAGES.get(attempt.rejection)
         if attempt and attempt.rejection
         else None,
         can_start_new_test=_can_start_new_test(attempt),

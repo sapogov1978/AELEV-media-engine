@@ -21,8 +21,10 @@ from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
 )
+from aelev_media_engine.publication.automatic_operator import pending_retry_count
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.control_transport import REJECTION_MESSAGES, ControlRejection
 from aelev_media_engine.publication.daily_slots import (
     PUBLICATION_PLAN_LOCK,
     SLOT_GRACE,
@@ -33,6 +35,7 @@ from aelev_media_engine.publication.daily_slots import (
 )
 from aelev_media_engine.publication.development_queue import (
     PendingDevelopmentNews,
+    development_skipped_on_platform,
     pending_development_news,
 )
 from aelev_media_engine.publication.external_quota import editorial_midnight
@@ -100,6 +103,8 @@ class PlanDestination(BaseModel):
     title: str | None = None
     url: str
     mode: Literal["manual", "automatic"]
+    rejection: ControlRejection | None = None
+    rejection_message: str | None = None
     state: DeliveryState = "pending"
     attempt_id: UUID | None = None
     started_at: datetime | None = None
@@ -193,6 +198,7 @@ async def plan_platforms(
 
 class MediaPlan(BaseModel):
     platform: PlanPlatform
+    waiting_for_retry: int = 0
     timezone: str
     as_of: datetime
     paused: bool
@@ -208,6 +214,7 @@ class _Delivery:
     publication_url: str | None = None
     provider_post_id: str | None = None
     target: Target | None = None
+    rejection: ControlRejection | None = None
 
 
 type _Deliveries = dict[tuple[UUID, UUID, str], _Delivery]
@@ -267,6 +274,7 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
             AutomaticDeliveryAttempt.state,
             AutomaticDeliveryAttempt.reserved_at,
             AutomaticDeliveryAttempt.provider_post_id,
+            AutomaticDeliveryAttempt.rejection,
         )
         .where(AutomaticDeliveryIntent.draft_id.in_(draft_ids))
         .outerjoin(
@@ -274,13 +282,14 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
             AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
         )
     )
-    for intent, attempt_id, state, reserved_at, provider_post_id in automatic:
+    for intent, attempt_id, state, reserved_at, provider_post_id, rejection in automatic:
         key = (intent.approval_id, intent.destination_id, intent.destination_url)
         results[intent.draft_id][key] = _Delivery(
             "cancelled" if intent.cancelled_at else state or "pending",
             attempt_id,
             _instant(reserved_at),
             provider_post_id=provider_post_id,
+            rejection=rejection,
             target=Target.model_validate(intent.development_target)
             if intent.development_target
             else None,
@@ -299,6 +308,10 @@ def _destination(
         url=target.url,
         mode=target.mode,
         state=delivery.state,
+        rejection=delivery.rejection,
+        rejection_message=REJECTION_MESSAGES.get(delivery.rejection)
+        if delivery.rejection
+        else None,
         attempt_id=delivery.attempt_id,
         started_at=delivery.started_at,
         publication_url=delivery.publication_url,
@@ -384,15 +397,21 @@ def _development_entries(
     start: datetime,
     paused: bool,
     platform: PlanPlatform,
+    skipped: bool,
 ) -> Iterator[tuple[PlanEntry, datetime | None]]:
     active = {
         target.destination_id: target
         for target in preview.targets
         if target.platform_id == platform.id
     }
+    excluded = set(draft.excluded_development_channels)
     destinations: list[PlanDestination] = []
     occupied = set()
     for (approval_id, dest_id, url), result in deliveries.items():
+        if (dest_id in excluded or skipped) and (
+            result.started_at is None or result.state == "absent"
+        ):
+            continue
         if result.started_at is None and approval_id != approval.id:
             continue
         historical = result.target or next(
@@ -418,6 +437,8 @@ def _development_entries(
     for target in active.values():
         if (target.destination_id, target.url) not in occupied:
             destinations.append(_destination(target, _Delivery("pending"), titles))
+    if not destinations and skipped:
+        return
     started = min((t.started_at for t in destinations if t.started_at), default=None)
     if started and started < start and all(t.state == "published" for t in destinations):
         return
@@ -461,6 +482,8 @@ async def _entries(
                 Draft,
                 PublicationSchedule,
                 ExternalRelease.started_at,
+                (Draft.kind == MaterialKind.DEVELOPMENT)
+                & development_skipped_on_platform(platform.id),
             )
             .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
             .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
@@ -490,11 +513,11 @@ async def _entries(
             .order_by(Draft.created_at, Draft.id)
         )
     ).all()
-    draft_ids = {draft.id for draft, _, _ in rows}
+    draft_ids = {draft.id for draft, _, _, _ in rows}
     if not draft_ids:
         return [], []
     results = await _delivery_results(session, draft_ids)
-    approval_ids = {schedule.approval_id for _, schedule, _ in rows}
+    approval_ids = {schedule.approval_id for _, schedule, _, _ in rows}
     approval_ids.update(key[0] for deliveries in results.values() for key in deliveries)
     approvals = {
         approval.id: approval
@@ -516,7 +539,7 @@ async def _entries(
         titles = dict(revisions.tuples().all())
     entries: list[tuple[PlanEntry, datetime | None]] = []
     waiting_for_routes: list[PlanEntry] = []
-    for draft, schedule, external_start in rows:
+    for draft, schedule, external_start, skipped in rows:
         deliveries = results[draft.id]
         approval = approvals[schedule.approval_id]
         if draft.kind is MaterialKind.DEVELOPMENT:
@@ -531,7 +554,16 @@ async def _entries(
             )
             entries.extend(
                 _development_entries(
-                    draft, approval, deliveries, approvals, titles, preview, start, paused, platform
+                    draft,
+                    approval,
+                    deliveries,
+                    approvals,
+                    titles,
+                    preview,
+                    start,
+                    paused,
+                    platform,
+                    skipped,
                 )
             )
             continue
@@ -1038,7 +1070,9 @@ async def read_media_plan(
 
     candidates: dict[UUID, list[PendingDevelopmentNews]] = defaultdict(list)
     if development and development_history_ready(sources):
-        async for news in pending_development_news(session, principal, sources):
+        async for news in pending_development_news(
+            session, principal, sources, platform_id=platform.id
+        ):
             candidates[news.revision_id].append(news)
     released = (
         set(
@@ -1234,6 +1268,7 @@ async def read_media_plan(
             entry.title = titles.get(entry.draft_id)
     return MediaPlan(
         platform=platform,
+        waiting_for_retry=await pending_retry_count(session, platform.id),
         timezone=control.editorial_timezone,
         as_of=now,
         paused=control.paused,

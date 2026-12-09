@@ -20,6 +20,7 @@ from aelev_media_engine.adapters.viber.transport import (
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
+    ControlRejection,
 )
 from aelev_media_engine.security.credentials import (
     CredentialScope,
@@ -30,6 +31,16 @@ from aelev_media_engine.security.egress import CredentialReference, ExternalRequ
 
 VIBER_ADAPTER_KEY = "viber"
 _INVITATION = re.compile(r"[A-Za-z0-9+/=]{8,512}")
+_REJECTIONS: dict[int, ControlRejection] = {
+    2: "authentication",
+    3: "invalid_post",
+    4: "invalid_post",
+    7: "permission",
+    8: "credential_unavailable",
+    9: "permission",
+    10: "credential_unavailable",
+    12: "rate_limited",
+}
 _CHANNEL_ID = re.compile(r"pa:[0-9]{1,40}")
 
 
@@ -129,7 +140,16 @@ class ViberControlPublisher:
                 )
             channel = await discover_viber_channel(token)
             if channel.id != account.channel_id or len(channel.sender_ids) != 1:
-                return outcome
+                return outcome.model_copy(
+                    update={"state": "absent", "rejection": "credential_unavailable"}
+                )
+        except CredentialUnavailable:
+            return outcome.model_copy(
+                update={"state": "absent", "rejection": "credential_unavailable"}
+            )
+        except (ExternalRequestError, SQLAlchemyError, ValueError):
+            return outcome.model_copy(update={"state": "absent", "rejection": "temporary_failure"})
+        try:
             response = await request_viber_control_post(
                 CredentialReference(
                     account.credential_id, account.scope, VIBER_CHANNEL_ORIGIN, revision
@@ -142,11 +162,11 @@ class ViberControlPublisher:
             reply = json.loads(response.body) if response.status_code == 200 else None
         except (ExternalRequestError, CredentialUnavailable, SQLAlchemyError, ValueError):
             return outcome
-        if (
-            not isinstance(reply, dict)
-            or type(reply.get("status")) is not int
-            or reply["status"] != 0
-        ):
+        if not isinstance(reply, dict) or type(status := reply.get("status")) is not int:
+            return outcome
+        if reason := _REJECTIONS.get(status):
+            return outcome.model_copy(update={"state": "absent", "rejection": reason})
+        if status != 0:
             return outcome
         reference = f"viber:v1:{request.attempt_id}"
         message_token = reply.get("message_token")
