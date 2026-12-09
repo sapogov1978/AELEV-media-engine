@@ -73,7 +73,7 @@ OpenAI использует Responses API и встроенный веб-пои�
 
 ## Распространение
 
-Для канала WhatsApp редактор привязывает номер через Whapi.Cloud и указывает ссылку на канал для каждого языка. [Настройка и контрольный пост](whatsapp-channel.md)
+Адаптер WhatsApp Channels запланирован. Требования включают привязку по QR-коду, выбор канала и выпуск текста или фотографии с подписью. [Условия приёмки](whatsapp-channel.md)
 
 Для WhatsApp, Threads, Facebook, Reddit, LinkedIn и X действуют [спецификация адаптеров публикации](publication-adapters.md) и [очередь задач](publication-adapter-tasks.md).
 
