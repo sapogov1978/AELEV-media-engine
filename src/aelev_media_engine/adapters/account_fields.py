@@ -40,6 +40,13 @@ class BrowserAuthorization:
 
 
 @dataclass(frozen=True, slots=True)
+class QRCodeAuthorization:
+    start_path: str
+    status_path: str
+    finish_path: str
+
+
+@dataclass(frozen=True, slots=True)
 class AnalyticsCapability:
     label: str
     access: AnalyticsAccess

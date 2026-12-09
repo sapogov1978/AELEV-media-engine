@@ -58,7 +58,7 @@
 | [0056](20261208-0056-destination-text.md) | Полный текст и согласованный вариант для каждого назначения | Принят |
 | [0057](20261208-0057-own-release-translations.md) | Перевод собственного поста при выпуске | Принят |
 | [0058](20261209-0058-development-channel-selection.md) | Выбор каналов для отдельной новости разработки | Принят |
-| [0059](20261209-0059-whatsapp-channel-access.md) | Публикация в WhatsApp Channels через Whapi.Cloud | Принят |
+| [0060](20261209-0060-whatsapp-web.md) | Собственный адаптер WhatsApp Web и привязка номера по QR-коду | Принят |
 
 ## Полностью заменённые решения
 
@@ -67,3 +67,4 @@
 | [0016](obsolete/20261203-0016-telegram-forwarding-availability.md) | Внешний пост выходит в Telegram одним сообщением со ссылкой на оригинал. | [0020](20261204-0020-telegram-external-post-with-link.md) |
 | [0046](obsolete/20261207-0046-installer-browser-launch.md) | Локальную команду запуска заменил архив из [0048](obsolete/20261207-0048-desktop-installer-launch.md). Теперь пользователь открывает корневой файл `install.html`. | [0049](20261208-0049-browser-installation.md) |
 | [0048](obsolete/20261207-0048-desktop-installer-launch.md) | Корневой файл `install.html` открывает мастер в браузере на любой системе. | [0049](20261208-0049-browser-installation.md) |
+| [0059](obsolete/20261209-0059-whatsapp-channel-access.md) | Браузером управляет собственный адаптер. | [0060](20261209-0060-whatsapp-web.md) |

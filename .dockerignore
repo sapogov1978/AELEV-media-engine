@@ -10,6 +10,8 @@ skills-lock.json
 .uv-cache
 .coverage
 **/__pycache__
+**/node_modules
+src/aelev_media_engine/adapters/whatsapp/browser
 *.pyc
 **/.env
 **/.env.*

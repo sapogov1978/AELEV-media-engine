@@ -1,0 +1,56 @@
+x-whatsapp-client: &whatsapp-client
+  AELEV_MEDIA_WHATSAPP_WEB_URL: http://whatsapp-web:8080
+  AELEV_MEDIA_WHATSAPP_WEB_SECRET: ""
+  AELEV_MEDIA_WHATSAPP_WEB_SECRET_FILE: /run/whatsapp-key/secret
+
+services:
+  whatsapp-init:
+    image: node:24.14.0-bookworm-slim@sha256:d8e448a56fc63242f70026718378bd4b00f8c82e78d20eefb199224a4d8e33d8
+    network_mode: none
+    volumes:
+      - whatsapp_internal_key:/run/whatsapp-key
+    command:
+      - node
+      - -e
+      - |
+        const fs = require('node:fs');
+        const key = '/run/whatsapp-key/secret';
+        if (!fs.existsSync(key)) {
+          const temp = key + '.new';
+          fs.writeFileSync(temp, require('node:crypto').randomBytes(32).toString('hex'), {mode: 0o444});
+          fs.renameSync(temp, key);
+        }
+
+  whatsapp-web:
+    build: ./src/aelev_media_engine/adapters/whatsapp/browser
+    restart: unless-stopped
+    shm_size: 256m
+    environment:
+      AELEV_MEDIA_WHATSAPP_WEB_SECRET_FILE: /run/whatsapp-key/secret
+      AELEV_MEDIA_WHATSAPP_WEB_DATA_DIR: /data
+    volumes:
+      - whatsapp_internal_key:/run/whatsapp-key:ro
+      - whatsapp_browser_data:/data
+    depends_on:
+      whatsapp-init:
+        condition: service_completed_successfully
+
+  web:
+    environment: *whatsapp-client
+    volumes:
+      - whatsapp_internal_key:/run/whatsapp-key:ro
+    depends_on:
+      whatsapp-web:
+        condition: service_started
+
+  worker:
+    environment: *whatsapp-client
+    volumes:
+      - whatsapp_internal_key:/run/whatsapp-key:ro
+    depends_on:
+      whatsapp-web:
+        condition: service_started
+
+volumes:
+  whatsapp_browser_data:
+  whatsapp_internal_key:

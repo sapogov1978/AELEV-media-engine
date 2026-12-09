@@ -14,6 +14,7 @@ from aelev_media_engine.adapters.account_fields import (
     BrowserAuthorization,
     PublicationTextLimit,
     PublishedTextFormat,
+    QRCodeAuthorization,
 )
 from aelev_media_engine.adapters.account_fields import CredentialField as CredentialField
 from aelev_media_engine.adapters.discovery import adapter_modules
@@ -58,6 +59,7 @@ class PublicationAccountSetup:
     browser_authorization: BrowserAuthorization | None = None
     text_limits: tuple[PublicationTextLimit, ...] = ()
     preview_format: Callable[[AutomaticDeliveryRequest], PublishedTextFormat] | None = None
+    qr_authorization: QRCodeAuthorization | None = None
 
 
 def account_setups() -> dict[str, PublicationAccountSetup]:

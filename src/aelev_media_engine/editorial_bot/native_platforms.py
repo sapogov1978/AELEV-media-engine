@@ -253,17 +253,21 @@ def _destination_card(
     item = _destination(platform, language)
     state = "Назначение включено" if item.enabled else "Назначение выключено"
     access = "Доступ настроен" if item.credentials_configured else "Доступ не задан"
-    rows = [
-        [
-            dialog.button(
-                "Изменить адрес" if item.url else "Задать адрес",
-                "mpurl",
-                platform.id,
-                index,
-                version=_version(platform),
-            )
-        ]
-    ]
+    adapter = _access_fields(dialog, platform) if platform.adapter else None
+    pairing = adapter and adapter.qr_authorization
+    rows: ButtonRows = []
+    if not pairing:
+        rows.append(
+            [
+                dialog.button(
+                    "Изменить адрес" if item.url else "Задать адрес",
+                    "mpurl",
+                    platform.id,
+                    index,
+                    version=_version(platform),
+                )
+            ]
+        )
     if item.url:
         rows.insert(0, [{"text": "Открыть аккаунт", "url": item.url}])
         rows.append(
@@ -280,17 +284,17 @@ def _destination_card(
                 ),
             ]
         )
-        if platform.adapter and platform.credential_mode == "separate":
-            rows.append(
-                [
-                    _access_button(
-                        dialog,
-                        platform,
-                        index,
-                        "Заменить доступ" if item.credentials_configured else "Задать доступ",
-                    )
-                ]
-            )
+    if (item.url or pairing) and platform.adapter and platform.credential_mode == "separate":
+        rows.append(
+            [
+                _access_button(
+                    dialog,
+                    platform,
+                    index,
+                    "Заменить доступ" if item.credentials_configured else "Задать доступ",
+                )
+            ]
+        )
     if item.control_route_id is not None:
         rows.append([dialog.button("Проверить маршрут", "mproute", item.control_route_id)])
     rows.append([dialog.button("К площадке", "mpcard", platform.id)])
@@ -302,14 +306,22 @@ def _access_button(
     dialog: _Dialog, platform: PlatformView, index: int, fallback: str
 ) -> dict[str, JsonValue]:
     adapter = _access_fields(dialog, platform)
-    if adapter and adapter.browser_authorization:
-        label = f"Подключить через {adapter.display_name}"
+    if adapter and (adapter.browser_authorization or adapter.qr_authorization):
+        label = (
+            "Подключить номер по QR-коду"
+            if adapter.qr_authorization
+            else f"Подключить через {adapter.display_name}"
+        )
         if dialog.public_origin:
             scope = (
                 "shared"
                 if index == _COMMON
                 else str(_destination(platform, _languages(platform)[index]).id)
             )
+            if adapter.qr_authorization:
+                section = f"platforms?platform={platform.id}&access={scope}"
+                if rows := dialog.form_rows(label, section):
+                    return rows[0][0]
             page = f"{dialog.public_origin}/manage/settings/platforms"
             return {"text": label, "url": f"{page}#platform-{platform.id}/access-{scope}"}
         fallback = label
@@ -409,13 +421,17 @@ def _access_mode_card(dialog: _Dialog, platform: PlatformView) -> TelegramAnswer
 
 async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> TelegramAnswer:
     fields = _access_fields(dialog, platform)
-    if fields is None or not fields.fields:
+    if fields is None or not (fields.fields or fields.qr_authorization):
         return _card(dialog, platform, "Сначала подключите подходящий адаптер.")
     if (index == _COMMON) != (platform.credential_mode == "shared"):
         return _card(dialog, platform, "Откройте текущий режим доступа.")
-    if index != _COMMON and _destination(platform, _languages(platform)[index]).url is None:
+    if (
+        not fields.qr_authorization
+        and index != _COMMON
+        and _destination(platform, _languages(platform)[index]).url is None
+    ):
         return _destination_card(dialog, platform, index, "Сначала задайте адрес аккаунта.")
-    if fields.browser_authorization:
+    if fields.browser_authorization or fields.qr_authorization:
         if not dialog.public_origin:
             return dialog.message(
                 "Задайте публичный адрес редакции в настройках.",
@@ -479,7 +495,7 @@ async def _save_access(
     dialog: _Dialog, platform: PlatformView, state: EditorialBotInput, text: str
 ) -> TelegramAnswer:
     fields = _access_fields(dialog, platform)
-    if fields and fields.browser_authorization:
+    if fields and (fields.browser_authorization or fields.qr_authorization):
         await dialog.clear()
         return _card(dialog, platform, "Для подключения используйте кнопку авторизации площадки.")
     values = text.splitlines()

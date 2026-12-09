@@ -136,11 +136,14 @@ def list_platform_adapters(principal: Principal) -> list[PlatformAdapterView]:
         PlatformAdapterView(
             key=key,
             display_name=setup.display_name or key,
-            fields=[AdapterFieldView.model_validate(field) for field in setup.fields],
+            fields=[]
+            if setup.qr_authorization
+            else [AdapterFieldView.model_validate(field) for field in setup.fields],
             analytics=setup.analytics,
             browser_authorization=(
                 setup.browser_authorization.for_instance() if setup.browser_authorization else None
             ),
+            qr_authorization=setup.qr_authorization,
             text_limits=setup.text_limits,
         )
         for key, setup in sorted(_account_setups().items())
@@ -457,6 +460,16 @@ def _credential_updates(data: PlatformInput) -> dict[Language, AccountCredential
     return updates
 
 
+def _require_interactive_credentials(adapter_key: str | None, data: PlatformInput) -> None:
+    if adapter_key and (
+        data.credentials is not None
+        or any(item.credentials is not None for item in data.destinations)
+    ):
+        setup = _account_setups().get(adapter_key)
+        if setup and setup.qr_authorization:
+            raise InvalidPlatformAccount("Подключите номер по QR-коду в настройках площадки")
+
+
 def _required_account_fields(
     setup: PublicationAccountSetup, fields: AccountCredentials
 ) -> set[str]:
@@ -700,12 +713,14 @@ async def create_platform(
     configured = await read_language_settings(session, lock=True)
     if {item.language for item in data.destinations} != set(configured.languages):
         raise InvalidPlatformAccount("Укажите по одному назначению для каждого языка редакции")
+    adapter_key = _resolve_platform_adapter(data)
+    _require_interactive_credentials(adapter_key, data)
     platform = Platform(
         id=uuid4(),
         name=data.name,
         enabled=data.enabled,
         version=1,
-        adapter_key=_resolve_platform_adapter(data),
+        adapter_key=adapter_key,
         credential_mode=_credential_mode(data),
         destinations=[
             Destination(id=uuid4(), language=item.language, url=item.url, enabled=item.enabled)
@@ -719,7 +734,12 @@ async def create_platform(
 
 
 async def update_platform(
-    session: AsyncSession, principal: Principal, platform_id: UUID, data: PlatformUpdate
+    session: AsyncSession,
+    principal: Principal,
+    platform_id: UUID,
+    data: PlatformUpdate,
+    *,
+    qr_paired: bool = False,
 ) -> Platform:
     authorize(principal, Action.MANAGE_DESTINATIONS)
     await read_language_settings(session, lock=True)
@@ -738,6 +758,8 @@ async def update_platform(
     if requested.keys() != {item.language for item in platform.destinations}:
         raise PublicationConflict("Языки площадки изменились. Откройте её настройки повторно.")
     adapter_key = _resolve_platform_adapter(data, platform.adapter_key)
+    if not qr_paired:
+        _require_interactive_credentials(adapter_key, data)
     credential_mode = _credential_mode(data, platform.credential_mode)
     if (
         data.credentials is not None

@@ -1,151 +1,144 @@
 import asyncio
+import ipaddress
 import json
-import re
 from base64 import b64encode
-from urllib.parse import quote
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+from uuid import UUID
 
 import httpcore
 from pydantic import SecretStr
 
-from aelev_media_engine.adapters.whatsapp import INVITE_CODE_PATTERN, NEWSLETTER_ID_PATTERN
-from aelev_media_engine.editorial.images import IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.egress import ExternalRequestError, ExternalResponse
 
-ORIGIN = "https://gate.whapi.cloud"
-_NEWSLETTER_ID = re.compile(NEWSLETTER_ID_PATTERN)
-_INVITE_CODE = re.compile(INVITE_CODE_PATTERN)
-_MESSAGE_KEY = re.compile(r"[A-Za-z0-9._]{4,30}-[A-Za-z0-9._]{4,30}(?:-[A-Za-z0-9._]{2,30}){0,2}")
-_JSON = frozenset({"application/json"})
 
-
-async def _request(
-    token: SecretStr, path: str, payload: dict[str, object] | None = None
-) -> ExternalResponse:
-    endpoint = egress._parse_endpoint(ORIGIN + path)
-    if endpoint.origin != ORIGIN:
-        raise ExternalRequestError("credential_origin")
-    secret = token.get_secret_value()
-    if not egress._valid_header(secret) or any(c.isspace() for c in secret):
-        raise ExternalRequestError("credential_unavailable")
-    headers = {
-        **egress._request_headers(None, _JSON),
-        "host": endpoint.authority,
-        "authorization": f"Bearer {secret}",
-    }
-    content = b""
-    if payload is not None:
-        content = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        headers.update({"content-type": "application/json", "content-length": str(len(content))})
-    log_context = egress._EXTERNAL_REQUEST.set(True)
+def gateway_config() -> tuple[str, str]:
+    env = runtime_environment()
+    origin = env.get("AELEV_MEDIA_WHATSAPP_WEB_URL", "").rstrip("/")
+    secret = env.get("AELEV_MEDIA_WHATSAPP_WEB_SECRET", "")
     try:
-        async with asyncio.timeout(20):
-            addresses = await egress._addresses(endpoint)
-            async with egress._pinned_exchange(
-                endpoint,
-                addresses,
-                ssl_context=httpcore.default_ssl_context(),
-                method="GET" if payload is None else "POST",
-                url=endpoint.url,
-                headers=headers,
-                content=content,
-                timeout_seconds=15,
+        if not secret and (location := env.get("AELEV_MEDIA_WHATSAPP_WEB_SECRET_FILE")):
+            secret = Path(location).read_text(encoding="ascii").strip()
+        parsed = urlsplit(origin)
+        host = parsed.hostname
+        if (
+            not host
+            or parsed.scheme not in {"https", "http"}
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or any(ord(ch) <= 32 or ord(ch) >= 127 or ch == "\\" for ch in origin)
+            or not 0 < (parsed.port or 443) <= 65535
+            or len(secret) < 32
+            or not all(33 <= ord(ch) < 127 for ch in secret)
+        ):
+            raise ValueError
+        if parsed.scheme == "http" and host not in {"localhost", "whatsapp-web"}:
+            ip = ipaddress.ip_address(host)
+            if not (ip.is_private or ip.is_loopback) or ip.is_unspecified or ip.is_multicast:
+                raise ValueError
+    except (ValueError, OSError):
+        raise ExternalRequestError("credential_unavailable") from None
+    return origin, secret
+
+
+async def request(
+    profile: SecretStr, path: str, payload: dict[str, object] | None = None
+) -> ExternalResponse:
+    origin, secret = gateway_config()
+    try:
+        session_id = UUID(profile.get_secret_value())
+    except ValueError:
+        raise ExternalRequestError("credential_unavailable") from None
+    if not path.startswith("/v1/") or "#" in path:
+        raise ValueError("Некорректный адрес службы WhatsApp Web")
+    url = origin + path
+    headers = {
+        "authorization": "Bearer " + secret,
+        "x-whatsapp-session": str(session_id),
+        "accept": "application/json",
+    }
+    body = b""
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        headers["content-type"] = "application/json"
+    marker = egress._EXTERNAL_REQUEST.set(True)
+    try:
+        async with asyncio.timeout(60), httpcore.AsyncConnectionPool() as pool:
+            async with pool.stream(
+                "POST" if payload is not None else "GET",
+                url,
+                headers=list(headers.items()),
+                content=body,
             ) as response:
-                result = await egress._read_response(
-                    response, endpoint, _JSON, 2_097_152, read_error_body=True
+                # Служба может передавать QR-код. Ограничиваем объём до чтения всего ответа.
+                result = bytearray()
+                content_type = next(
+                    (value for key, value in response.headers if key.lower() == b"content-type"),
+                    b"",
                 )
-                if secret.encode() in result.body:
+                if content_type.split(b";", 1)[0].lower().strip() != b"application/json":
                     raise ExternalRequestError("unsupported_response")
-                return result
+                async for chunk in response.aiter_stream():
+                    if len(result) + len(chunk) > 1_048_576:
+                        raise ExternalRequestError("response_too_large")
+                    result.extend(chunk)
+                return ExternalResponse(response.status, "application/json", {}, bytes(result), url)
     except (TimeoutError, httpcore.TimeoutException):
         raise ExternalRequestError("timeout") from None
-    except (httpcore.NetworkError, httpcore.ProtocolError, OSError, ValueError):
+    except (httpcore.NetworkError, httpcore.ProtocolError, OSError):
         raise ExternalRequestError("network_failed") from None
     finally:
-        egress._EXTERNAL_REQUEST.reset(log_context)
+        egress._EXTERNAL_REQUEST.reset(marker)
 
 
-def _channel_path(newsletter_id: str) -> str:
-    if not _NEWSLETTER_ID.fullmatch(newsletter_id):
-        raise ValueError("Укажите ID канала WhatsApp")
-    return "/newsletters/" + quote(newsletter_id, safe="")
-
-
-async def newsletter_by_invite(token: SecretStr, invite_code: str) -> ExternalResponse:
-    if not _INVITE_CODE.fullmatch(invite_code):
-        raise ValueError("Проверьте ссылку на канал WhatsApp")
-    return await _request(token, "/newsletters/link/" + invite_code)
-
-
-async def newsletter_history(token: SecretStr, newsletter_id: str) -> ExternalResponse:
-    return await _request(token, _channel_path(newsletter_id) + "/messages?count=100")
-
-
-async def message_by_id(token: SecretStr, message_id: str) -> ExternalResponse | None:
-    if not _MESSAGE_KEY.fullmatch(message_id):
-        return None
-    return await _request(token, "/messages/" + message_id)
-
-
-async def send_newsletter_post(
-    token: SecretStr, newsletter_id: str, text: str, photo: tuple[str, bytes] | None
-) -> ExternalResponse:
-    if not _NEWSLETTER_ID.fullmatch(newsletter_id) or not text.strip():
-        raise ValueError("Проверьте канал и текст публикации")
-    if photo is None:
-        return await _request(
-            token, "/messages/text", {"to": newsletter_id, "body": text, "no_link_preview": True}
-        )
-    media_type, content = photo
-    if media_type not in IMAGE_MEDIA_TYPES.values() or not 0 < len(content) <= MAX_IMAGE_BYTES:
-        raise ValueError("Проверьте формат и размер изображения")
-    extension = "jpg" if media_type == "image/jpeg" else "png"
-    media = f"data:{media_type};name=photo.{extension};base64," + b64encode(content).decode("ascii")
-    return await _request(
-        token,
-        "/messages/image",
-        {"to": newsletter_id, "caption": text, "media": media, "no_encode": True},
-    )
-
-
-def _read_json_object(response: ExternalResponse) -> dict[str, object]:
-    if response.status_code in {401, 403}:
-        raise ExternalRequestError("credential_unavailable")
-    if response.status_code != 200:
-        raise ExternalRequestError("unsupported_response")
+def as_object(response: ExternalResponse) -> dict[str, object]:
     try:
-        value = json.loads(response.body)
+        data = json.loads(response.body)
     except (ValueError, RecursionError):
-        raise ExternalRequestError("unsupported_response") from None
-    if not isinstance(value, dict):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def session_status(profile: SecretStr) -> ExternalResponse:
+    return await request(profile, "/v1/session")
+
+
+async def claim(profile: SecretStr) -> None:
+    response = await request(profile, "/v1/session/claim", {})
+    if response.status_code != 200 or as_object(response).get("status") != "claimed":
         raise ExternalRequestError("unsupported_response")
-    return value
 
 
-def _same_message(message: object, newsletter_id: str, message_id: str) -> bool:
-    return (
-        isinstance(message, dict)
-        and message.get("id") == message_id
-        and message.get("chat_id") == newsletter_id
-        and message.get("from_me") is True
-    )
+async def channels(profile: SecretStr, url: str | None = None) -> ExternalResponse:
+    return await request(profile, "/v1/channels" + ("?" + urlencode({"url": url}) if url else ""))
 
 
-async def find_newsletter_message(
-    token: SecretStr, newsletter_id: str, message_id: str
-) -> dict[str, object] | None:
-    if not _NEWSLETTER_ID.fullmatch(newsletter_id):
-        raise ValueError("Укажите ID канала WhatsApp")
-    response = await message_by_id(token, message_id)
-    if response is not None and response.status_code != 404:
-        message = _read_json_object(response)
-        if _same_message(message, newsletter_id, message_id) and message.get("status") is not None:
-            return message
-    history = _read_json_object(await newsletter_history(token, newsletter_id))
-    messages = history.get("messages")
-    if not isinstance(messages, list):
-        raise ExternalRequestError("unsupported_response")
-    for message in messages:
-        if isinstance(message, dict) and _same_message(message, newsletter_id, message_id):
-            return message
-    return None
+async def send_post(
+    profile: SecretStr,
+    channel: str,
+    url: str,
+    attempt: UUID,
+    text: str,
+    image: tuple[str, bytes] | None,
+) -> ExternalResponse:
+    payload: dict[str, object] = {
+        "channel_id": channel,
+        "channel_url": url,
+        "text": text,
+        "request_id": str(attempt),
+    }
+    if image:
+        mime, content = image
+        payload["image"] = {"mime_type": mime, "data": b64encode(content).decode("ascii")}
+    return await request(profile, "/v1/messages", payload)
+
+
+async def lookup_post(
+    profile: SecretStr, channel: str, url: str, attempt: UUID
+) -> ExternalResponse:
+    query = urlencode({"channel_id": channel, "channel_url": url})
+    return await request(profile, f"/v1/messages/{attempt}?{query}")

@@ -3,7 +3,6 @@ from aelev_media_engine.editorial.service import MAX_DRAFT_TEXT
 from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 
-# Whapi.Cloud не указывает пределы для текста и подписи в канале. Применяем предел редакции.
 _TEXT_LIMIT = PublicationTextLimit("text", MAX_DRAFT_TEXT, "code_points")
 _CAPTION_LIMIT = PublicationTextLimit("caption", MAX_DRAFT_TEXT, "code_points")
 TEXT_LIMITS = (_TEXT_LIMIT, _CAPTION_LIMIT)

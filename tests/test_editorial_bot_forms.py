@@ -93,6 +93,30 @@ async def test_private_forms_use_linked_identity_and_current_permissions(
         assert (await client.get("/api/v1/auth/profile", headers=headers)).json()[
             "login"
         ] == "operator"
+        await login(client, "owner", _OWNER_PASSWORD)
+        platform = await client.post(
+            "/api/v1/channels",
+            headers=csrf(client),
+            json={
+                "name": "Редакционный канал",
+                "adapter": "whatsapp",
+                "credential_mode": "separate",
+                "destinations": [
+                    {"language": code, "enabled": False} for code in ("ru", "en", "sr-Latn")
+                ],
+            },
+        )
+        assert platform.status_code == 201, platform.text
+        menu = await chat.type("/platforms", user=_TELEGRAM_USER)
+        card = await chat.press(menu, "Редакционный канал", user=_TELEGRAM_USER)
+        account = await chat.press(card, "Английский · без адреса", user=_TELEGRAM_USER)
+        launch = _bot_buttons(account)["Подключить номер по QR-коду"]["web_app"]["url"]
+        assert "/telegram/forms/platforms?" in launch
+        assert platform.json()["id"] in launch
+        opened_pairing = await client.post(launch, json=_launch(_TELEGRAM_USER))
+        assert opened_pairing.status_code == 200
+        assert opened_pairing.json()["page"] == "platforms"
+        client.cookies.clear()
         for section in (
             "overview",
             "posts",

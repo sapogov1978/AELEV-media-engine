@@ -63,6 +63,8 @@ summary .chip { margin-left: .65rem; vertical-align: middle; }
 details > form { margin-top: 1rem; }
 .stack { display: grid; gap: .9rem; }
 .stack[hidden] { display: none; }
+.pairing-qr { display: block; max-width: 100%; height: auto; }
+.destination label[hidden] { display: none; }
 #password-setup label[hidden] { display: none; }
 .fields, .destinations { display: grid; gap: .85rem; }
 .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -2,6 +2,7 @@ import {
   api, bindForm, button, chip, element, externalLink, form, label, languageName, records, showStatus,
   submitButton,
 } from "./ui.js";
+import { qrAccess } from "./qr-access.js";
 
 const analyticsAccess = {
   public: "Публичные данные. Отдельный доступ не нужен.",
@@ -157,16 +158,20 @@ function browserAccess(adapter, platform, language, configured, canConnect, save
   return panel;
 }
 
-function platformAccess(adapter, platform, language, ...settings) {
+function platformAccess(adapter, platform, language, configured, canConnect, savedSettings, refresh) {
   const target = language ? platform?.destinations.find((item) => item.language === language)?.id : "shared";
   const section = platform && target ? `platform-${platform.id}/access-${target}` : "";
-  if (document.body.dataset.telegramForm && section) {
+  if (document.body.dataset.telegramForm && section && !adapter.qr_authorization) {
     const link = externalLink(new URL(`/manage/settings/platforms#${section}`, location.origin).href);
     link.textContent = `Подключить через ${adapter.display_name}`;
     return link;
   }
-  const panel = browserAccess(adapter, platform, language, ...settings);
-  if (section && location.hash === "#" + section) {
+  const panel = adapter.qr_authorization
+    ? qrAccess(adapter, platform, language, configured, savedSettings, refresh)
+    : browserAccess(adapter, platform, language, configured, canConnect, savedSettings);
+  const query = new URLSearchParams(location.search);
+  if (section && (location.hash === "#" + section
+      || (query.get("platform") === platform.id && query.get("access") === target))) {
     panel.open = true;
     requestAnimationFrame(() => { if (panel.isConnected) panel.scrollIntoView({ block: "center" }); });
   }
@@ -223,26 +228,31 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
       account.access.replaceChildren();
       account.fields = new Map();
       account.saved = [];
+      account.url.readOnly = Boolean(selected?.qr_authorization);
+      account.url.parentElement.hidden = account.url.readOnly && !account.url.value;
+      account.enabled.parentElement.hidden = account.url.readOnly && !account.url.value;
+      account.group.hidden = Boolean(selected?.qr_authorization && !account.url.value
+        && selectedMode() === "shared");
     }
-    mode.hidden = !schema.length;
+    mode.hidden = !schema.length && !selected?.qr_authorization;
     if (mode.hidden) return;
     const sameScope = selected.key === platform?.adapter && selectedMode() === platform?.credential_mode;
     modeNote.hidden = selectedMode() === platform?.credential_mode
       || !(platform?.shared_credentials_configured
         || platform?.destinations.some((item) => item.credentials_configured));
-    if (selected.browser_authorization) {
+    if (selected.browser_authorization || selected.qr_authorization) {
       const savedSettings = () => sameScope && name.value.trim() === platform.name
         && enabled.checked === platform.enabled && accounts.every((account) =>
           (account.url.value.trim() || null) === account.destination.url
           && account.enabled.checked === account.destination.enabled);
       if (selectedMode() === "shared") {
         common.append(platformAccess(selected, platform, null, sameScope && platform.shared_credentials_configured,
-          sameScope && platform.destinations.some((item) => item.enabled), savedSettings));
+          sameScope && platform.destinations.some((item) => item.enabled), savedSettings, refresh));
       } else {
         for (const account of accounts) {
           account.access.append(platformAccess(selected, platform, account.language,
             sameScope && account.destination.credentials_configured, sameScope && account.destination.enabled,
-            savedSettings));
+            savedSettings, refresh));
         }
       }
       return;
@@ -285,6 +295,7 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
   actions.append(submitButton(platform ? "Сохранить площадку" : "Добавить"));
   node.append(metadata, label("Площадка включена", enabled), analytics, mode, common, destinations, actions);
   bindForm(node, async () => {
+    let openPairing;
     const payload = {
       name: name.value.trim(),
       enabled: enabled.checked,
@@ -303,12 +314,24 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
       await api(`/channels/${encodeURIComponent(platform.id)}`, "PUT", payload);
     } else {
       payload.adapter = select.value || null;
-      await api("/channels", "POST", payload);
+      const added = await api("/channels", "POST", payload);
+      if (adapters.find((item) => item.key === select.value)?.qr_authorization) openPairing = added.id;
       node.reset();
       for (const account of accounts) account.url.required = account.enabled.checked;
       initializeAccess();
     }
     await refresh();
+    if (openPairing) {
+      const card = document.getElementById(`platform-${openPairing}`);
+      if (card) {
+        card.open = true;
+        const pairing = card.querySelector("[data-qr-access]");
+        if (pairing) {
+          pairing.open = true;
+          pairing.scrollIntoView({ block: "center" });
+        }
+      }
+    }
     showStatus(platform ? "Площадка обновлена." : "Площадка добавлена.");
   });
   return node;

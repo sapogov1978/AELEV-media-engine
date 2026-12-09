@@ -27,11 +27,15 @@ AELEV Media Engine помогает редакции вести нескольк
 | Telegram | Автоматическая публикация текста, ссылок и фотографий в канал. Приложение собирает просмотры публичных постов. |
 | Viber | При проверке подключения приложение отправляет тестовый текст. Редактор подтверждает, что пост появился в канале. Для автоматической публикации обычных постов из медиаплана требуется доработка адаптера. [Результат проверки в Viber](docs/integration-qualification.md#канал-viber-для-int-04) |
 
-**X** проходит приёмку перед выпуском. На стенде проверены публикация текста и изображений, а также подготовка короткой версии поста. Осталась проверка в реальном профиле. [Подключение X](docs/x-account.md)
+**X.** На стенде проверили отправку текста и изображений, а также сокращение длинных постов. Профиль подключён. X взимает плату за публикацию через API. [Подключение X](docs/x-account.md) · [Тарифы X API](https://docs.x.com/x-api/getting-started/pricing)
 
-**WhatsApp Channels** проходит приёмку. Адаптер Whapi.Cloud отправляет текст или фотографию с подписью в выбранный языковой канал. Для подключения редактору нужны ссылка на канал и токен связанного номера. [Подключение WhatsApp](docs/whatsapp-channel.md)
+**WhatsApp Channels.** Собственный адаптер подключает номер по QR-коду и управляет WhatsApp Web. Редактор выбирает канал и отправляет текст или фото с подписью. Для браузера нужен контейнер с постоянным хранилищем. Проверка публикации в реальном канале ещё предстоит. [Подключение WhatsApp](docs/whatsapp-channel.md)
 
-В план разработки входят Threads, Facebook, Reddit и LinkedIn. [Статус адаптеров](docs/publication-adapter-tasks.md)
+Платные интеграции проект разрабатывает только за счёт целевых пожертвований. Дальнейшая работа над X, включая проверку в реальном профиле, отложена до такого пожертвования. В плане также остаются Threads, Facebook, Reddit и LinkedIn. [План и статус адаптеров](docs/publication-adapter-tasks.md)
+
+### Keep our X channel running
+
+Our target is 120 posts per language each month. X charges $0.20 to publish a post with a link. At that rate, $1 covers five posts, $24 covers one language for a month, and $72 covers three. [Support our X channel](https://github.com/sponsors/sapogov1978) · [X API pricing](https://docs.x.com/x-api/getting-started/pricing)
 
 ## Установка
 

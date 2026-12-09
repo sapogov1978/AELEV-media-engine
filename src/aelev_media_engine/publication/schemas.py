@@ -23,6 +23,7 @@ from aelev_media_engine.adapters.account_fields import (
     BrowserAuthorization,
     CredentialPurpose,
     PublicationTextLimit,
+    QRCodeAuthorization,
 )
 from aelev_media_engine.adapters.discovery import normalize_destination
 from aelev_media_engine.editorial.image_api import DraftImageView
@@ -148,6 +149,7 @@ class PlatformAdapterView(BaseModel):
     analytics: tuple[AnalyticsCapability, ...] = ()
     text_limits: tuple[PublicationTextLimit, ...] = ()
     browser_authorization: BrowserAuthorization | None = None
+    qr_authorization: QRCodeAuthorization | None = None
 
 
 class PlatformView(BaseModel):

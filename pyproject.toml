@@ -40,6 +40,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/aelev_media_engine"]
+exclude = ["/src/aelev_media_engine/adapters/whatsapp/browser"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

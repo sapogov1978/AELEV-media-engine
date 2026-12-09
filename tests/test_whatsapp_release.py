@@ -1,8 +1,8 @@
 import json
 from base64 import b64decode
 from datetime import timedelta
-from hashlib import sha256
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -27,28 +27,13 @@ from aelev_media_engine.security.egress import ExternalRequestError, ExternalRes
 pytestmark = pytest.mark.postgres
 
 _CODE = "AbCdEfGhIjKlMnOpQrStUvWx"
-_CHANNEL = "120363000000000001@newsletter"
 _URL = f"https://whatsapp.com/channel/{_CODE}"
 _CONTROL = "Проверка канала"
 _TITLE = "Новости редакции"
 _TEXT = "Разбираем результаты исследования."
 
 
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "text",
-        "photo",
-        "lost-response",
-        "http-202",
-        "missing-status",
-        "provider-size-limit",
-        "confirmed-failure",
-        "repeated-failure",
-        "unrelated-failure",
-        "incomplete-failure",
-    ],
-)
+@pytest.mark.parametrize("scenario", ["text", "photo", "lost-response", "unknown", "rejected"])
 async def test_whatsapp_qualified_channel_publishes_approved_post_once(
     migrated_schema: Settings,
     vault_settings: None,
@@ -59,91 +44,60 @@ async def test_whatsapp_qualified_channel_publishes_approved_post_once(
     posts: list[dict[str, Any]] = []
     submissions: list[str] = []
     storage = ImageStorageFixture()
-    token = "fixture-whapi-token"
-    info = {
-        "id": _CHANNEL,
-        "type": "newsletter",
-        "role": "admin",
-        "invite_code": _CODE,
-        "name": "Новости",
-        "subscribers_count": 5,
-    }
+    monkeypatch.setenv("AELEV_MEDIA_WHATSAPP_WEB_URL", "http://whatsapp-web:8787")
+    monkeypatch.setenv("AELEV_MEDIA_WHATSAPP_WEB_SECRET", "S" * 48)
+    device_sessions: set[str] = set()
 
     async def provider(
         credential: SecretStr, path: str, payload: dict[str, object] | None = None
     ) -> ExternalResponse:
-        assert credential.get_secret_value() == token
+        device_sessions.add(credential.get_secret_value())
+        status = 200
         data: dict[str, Any]
-        if path in {f"/newsletters/link/{_CODE}", "/newsletters/120363000000000001%40newsletter"}:
-            assert payload is None
-            data = info
-        elif path == "/newsletters/120363000000000001%40newsletter/messages?count=100":
-            assert payload is None
-            history = [{**p, "status": "sent"} for p in posts]
-            if scenario == "missing-status" and len(history) == 2:
-                history[-1].pop("status")
-            if scenario in {
-                "confirmed-failure",
-                "repeated-failure",
-                "unrelated-failure",
-                "incomplete-failure",
-            }:
-                failed = history[1:] if scenario == "repeated-failure" else history[1:2]
-                for item in failed:
-                    item["status"] = "failed"
-                    if scenario == "unrelated-failure":
-                        item["text"] = {"body": "Другой пост"}
-                    elif scenario == "incomplete-failure":
-                        item.pop("timestamp")
-            data = {"messages": history}
-        else:
-            assert payload is not None and payload["to"] == _CHANNEL
-            submissions.append(path)
-            if scenario == "provider-size-limit" and len(submissions) > 1:
-                return ExternalResponse(
-                    413,
-                    "application/json",
-                    {},
-                    b'{"error":{"code":413,"message":"Request body too large"}}',
-                    transport.ORIGIN + path,
-                )
-            message: dict[str, Any] = {
-                "id": f"ABCD{len(posts):04d}",
-                "from_me": True,
-                "chat_id": _CHANNEL,
-                "timestamp": int(utc_now().timestamp()),
-                "status": "pending",
+        if path == "/v1/session/claim":
+            assert payload == {}
+            data = {"status": "claimed"}
+        elif path == "/v1/session":
+            data = {"status": "connected"}
+        elif path.startswith("/v1/channels"):
+            data = {
+                "channels": [{"id": _CODE, "url": _URL, "name": "Новости", "can_publish": True}]
             }
-            if path == "/messages/text":
-                message.update(type="text", text={"body": payload["body"]})
+        elif path == "/v1/messages":
+            assert (
+                payload is not None
+                and payload["channel_id"] == _CODE
+                and payload["channel_url"] == _URL
+            )
+            submissions.append(str(payload["request_id"]))
+            if scenario == "rejected" and len(submissions) > 1:
+                data = {"status": "absent", "reason": "invalid_post"}
+                status = 413
             else:
-                assert path == "/messages/image" and scenario == "photo"
-                media = payload["media"]
-                assert isinstance(media, str)
-                content = b64decode(media.split(",", 1)[1], validate=True)
-                assert [content] == list(storage.objects.values())
-                message.update(
-                    type="image",
-                    image={
-                        "caption": payload["caption"],
-                        "id": "fixture-media",
-                        "mime_type": "image/png",
-                        "sha256": sha256(content).hexdigest(),
-                    },
-                )
-            posts.append(message)
-            if len(posts) == 2 and scenario == "lost-response":
-                raise ExternalRequestError("timeout")
-            data = {"sent": True, "message": message}
+                message = {
+                    "id": payload["request_id"],
+                    "channel_id": _CODE,
+                    "status": "published",
+                    "message_id": f"ui-post-{len(posts) + 1}",
+                }
+                posts.append({**message, "text": payload["text"], "image": payload.get("image")})
+                data = message
+                if len(posts) == 2 and scenario == "lost-response":
+                    raise ExternalRequestError("timeout")
+                if len(posts) == 2 and scenario == "unknown":
+                    status = 202
+                    data = {"id": payload["request_id"], "channel_id": _CODE, "status": "unknown"}
+        else:
+            msg_id = path.split("?", 1)[0].rsplit("/", 1)[1]
+            [message] = [p for p in posts if p["id"] == msg_id]
+            data = dict(message)
+            if len(posts) == 2 and scenario == "unknown":
+                data["status"] = "unknown"
         return ExternalResponse(
-            202 if scenario == "http-202" and payload is not None and len(posts) == 2 else 200,
-            "application/json",
-            {},
-            json.dumps(data).encode(),
-            transport.ORIGIN + path,
+            status, "application/json", {}, json.dumps(data).encode(), "http://whatsapp-web" + path
         )
 
-    monkeypatch.setattr(transport, "_request", provider)
+    monkeypatch.setattr(transport, "request", provider)
     monkeypatch.setattr(control_worker, "_RECONCILE_DELAY", timedelta(0))
     monkeypatch.setattr(automatic_worker, "_RECONCILE_DELAY", timedelta(0))
     monkeypatch.setattr(jobs, "retry_delay", lambda _: timedelta(0))
@@ -162,15 +116,45 @@ async def test_whatsapp_qualified_channel_publishes_approved_post_once(
             client,
             {
                 "name": "Обновления",
-                "credentials": {"token": token},
+                "adapter": "whatsapp",
                 "destinations": [
-                    {"language": "ru", "url": _URL},
+                    {"language": "ru", "enabled": False},
                     {"language": "en", "enabled": False},
                     {"language": "sr-Latn", "enabled": False},
                 ],
             },
         )
-        assert platform["adapter"] == "whatsapp" and token not in json.dumps(platform)
+        assert platform["adapter"] == "whatsapp"
+        setup = "/api/v1/channels/whatsapp/pair"
+        base_setup = {
+            "platform_id": platform["id"],
+            "expected_version": platform["version"],
+            "language": None,
+        }
+
+        async def pair(action, body):
+            return await client.post(f"{setup}/{action}", headers=csrf(client), json=body)
+
+        start = await pair("start", base_setup)
+        assert start.status_code == 200, start.text
+        body = {**base_setup, "attempt": start.json()["attempt"]}
+        assert (await pair("start", base_setup)).json()["attempt"] == body["attempt"]
+        invalid = await pair("status", {**body, "attempt": str(uuid4())})
+        assert invalid.status_code == 409
+        status = await pair("status", body)
+        assert status.status_code == 200, status.text
+        assert status.json()["channels"] == [{"url": _URL, "name": "Новости"}]
+        assert "no-store" in status.headers["cache-control"]
+        finish = {**body, "destinations": [{"language": "ru", "url": _URL}]}
+        result = await pair("finish", finish)
+        assert result.status_code == 200, result.text
+        assert (await pair("finish", finish)).status_code == 409
+        platform = next(
+            p
+            for p in (await client.get("/api/v1/channels")).json()
+            if p["id"] == base_setup["platform_id"]
+        )
+        assert len(device_sessions) == 1 and next(iter(device_sessions)) not in json.dumps(platform)
         [channel] = [item for item in platform["destinations"] if item["enabled"]]
         route = f"/api/v1/channels/control-routes/{channel['control_route_id']}"
         before = (await client.get(route)).json()
@@ -188,7 +172,7 @@ async def test_whatsapp_qualified_channel_publishes_approved_post_once(
         for _ in range(2):
             await _tick(client)
         assert (await client.get(route)).json()["qualified_at"]
-        assert [p["text"]["body"] for p in posts] == [_CONTROL]
+        assert [p["text"] for p in posts] == [_CONTROL]
 
         created = await client.post(
             "/api/v1/content",
@@ -241,40 +225,142 @@ async def test_whatsapp_qualified_channel_publishes_approved_post_once(
             },
         )
         assert released.status_code == 200, released.text
-        for _ in range(10 if scenario == "repeated-failure" else 4):
+        for _ in range(4):
             await _tick(client)
         history_path = f"/api/v1/distribution/{draft_id}/automatic"
         [delivery] = (await client.get(history_path)).json()
         assert delivery["destination_id"] == channel["id"]
         assert len(submissions) == delivery["send_number"] + 1
-        if scenario == "repeated-failure":
-            assert 1 < delivery["send_number"] <= 8 and delivery["job_state"] == "dead_letter"
-            assert delivery["attempt_state"] == "absent"
-            await _tick(client)
-            assert (await client.get(history_path)).json() == [delivery]
-            assert len(submissions) == delivery["send_number"] + 1 and not wire.dials
-            return
-        assert delivery["send_number"] == (2 if scenario == "confirmed-failure" else 1)
-        if scenario == "provider-size-limit":
+        assert delivery["send_number"] == 1
+        if scenario == "rejected":
             assert delivery["attempt_state"] == "absent" and delivery["rejection"] == "invalid_post"
-            assert len(posts) == 1 and not wire.dials
+            assert len(posts) == 1
             return
-        expected_status = (
-            "unknown"
-            if scenario
-            in {
-                "lost-response",
-                "http-202",
-                "missing-status",
-                "unrelated-failure",
-                "incomplete-failure",
-            }
-            else "published"
-        )
-        assert delivery["attempt_state"] == expected_status
-        assert len(posts) == len(submissions)
-        if scenario == "confirmed-failure":
-            assert posts[2]["text"] == posts[1]["text"] and posts[2]["id"] != posts[1]["id"]
-        rendered = posts[1]["image"]["caption"] if scenario == "photo" else posts[1]["text"]["body"]
-        assert rendered == variant["rendered"]
+        assert delivery["attempt_state"] == ("unknown" if scenario == "unknown" else "published")
+        assert len(posts) == 2 and len(set(submissions)) == 2
+        assert posts[1]["text"] == variant["rendered"]
+        if scenario == "photo":
+            image = posts[1]["image"]
+            assert image["mime_type"] == "image/png"
+            assert [b64decode(image["data"], validate=True)] == list(storage.objects.values())
+        else:
+            assert posts[1]["image"] is None
         assert not wire.dials
+
+
+async def test_pairing_is_private_and_separate_for_each_selected_language(
+    migrated_schema: Settings, vault_settings: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from base64 import b64encode
+
+    from test_whatsapp_account import channel, reply
+
+    monkeypatch.setenv("AELEV_MEDIA_WHATSAPP_WEB_URL", "http://whatsapp-web:8787")
+    monkeypatch.setenv("AELEV_MEDIA_WHATSAPP_WEB_SECRET", "S" * 48)
+    scanned = False
+    claim_error = False
+    confirmed_profiles = []
+    code_by_profile: dict[str, str] = {}
+    qr = "data:image/png;base64," + b64encode(_png("blue")).decode()
+
+    async def device(profile: SecretStr, path: str, payload=None):
+        key = profile.get_secret_value()
+        if path == "/v1/session/claim":
+            assert scanned and payload == {}
+            if claim_error:
+                return reply({"status": "unknown"}, 503)
+            confirmed_profiles.append(key)
+            return reply({"status": "claimed"})
+        if path == "/v1/session":
+            if not scanned:
+                return reply({"status": "qr", "qr": qr})
+            return reply({"status": "connected"})
+        assert path.startswith("/v1/channels")
+        code = code_by_profile.setdefault(key, ["A" * 24, "B" * 24][min(len(code_by_profile), 1)])
+        return reply({"channels": [channel(code)]})
+
+    monkeypatch.setattr(transport, "request", device)
+    app = create_app(
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    )
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
+        AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as other,
+    ):
+        await create_owner(client)
+        await login(client, "owner", _OWNER_PASSWORD)
+        await login(other, "owner", _OWNER_PASSWORD)
+        options = {
+            "name": "Каналы",
+            "adapter": "whatsapp",
+            "credential_mode": "separate",
+            "destinations": [
+                {"language": lang, "enabled": False} for lang in ["ru", "en", "sr-Latn"]
+            ],
+        }
+        platform = await _register(client, options)
+        root = "/api/v1/channels/whatsapp/pair/"
+        for index, language in enumerate(["ru", "en"]):
+            body = {
+                "language": language,
+                "platform_id": platform["id"],
+                "expected_version": platform["version"],
+            }
+            unauthorized = await client.post(root + "start", json=body)
+            assert unauthorized.status_code == 403
+            start = await client.post(root + "start", json=body, headers=csrf(client))
+            assert start.status_code == 200, start.text
+            attempt = {**body, "attempt": start.json()["attempt"]}
+            stolen = await other.post(root + "status", json=attempt, headers=csrf(other))
+            assert stolen.status_code == 409
+            scanned = False
+            status = await client.post(root + "status", json=attempt, headers=csrf(client))
+            assert status.json() == {"status": "qr", "qr": qr, "attempt": attempt["attempt"]}
+            url = "https://whatsapp.com/channel/" + ["A" * 24, "B" * 24][index]
+            finish = {**attempt, "destinations": [{"language": language, "url": url}]}
+            paired = await client.post(root + "finish", json=finish, headers=csrf(client))
+            assert paired.status_code == 409
+            scanned = True
+            status = await client.post(root + "status", json=attempt, headers=csrf(client))
+            assert status.json()["channels"][0]["url"] == url
+            wrong = {
+                **finish,
+                "destinations": [
+                    {"language": language, "url": "https://whatsapp.com/channel/" + "W" * 24}
+                ],
+            }
+            assert (
+                await client.post(root + "finish", json=wrong, headers=csrf(client))
+            ).status_code == 422
+            assert len(confirmed_profiles) == index
+            claim_error = True
+            rejected = await client.post(root + "finish", json=finish, headers=csrf(client))
+            assert rejected.status_code == 503
+            unchanged = (await client.get("/api/v1/channels")).json()[0]
+            assert unchanged == platform
+            assert (
+                await client.post(root + "status", json=attempt, headers=csrf(client))
+            ).status_code == 200
+            claim_error = False
+            assert (
+                await client.post(root + "finish", json=finish, headers=csrf(client))
+            ).status_code == 200
+            assert len(confirmed_profiles) == index + 1
+            platform = (await client.get("/api/v1/channels")).json()[0]
+        assert set(confirmed_profiles) == set(code_by_profile)
+        assert len(code_by_profile) == 2
+        assert [d["credentials_configured"] for d in platform["destinations"] if d["enabled"]] == [
+            True,
+            True,
+        ]
+        assert not platform["shared_credentials_configured"]
+        attack = {
+            **options,
+            "credential_mode": "shared",
+            "credentials": {"session_id": next(iter(code_by_profile))},
+        }
+        # Наличие настоящего UUID профиля не даёт права внести его через обычную форму.
+        assert (
+            await client.post("/api/v1/channels", json=attack, headers=csrf(client))
+        ).status_code == 422
