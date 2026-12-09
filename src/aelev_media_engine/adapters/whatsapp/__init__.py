@@ -1,0 +1,2 @@
+INVITE_CODE_PATTERN = r"[A-Za-z0-9]{24}"
+NEWSLETTER_ID_PATTERN = r"[0-9]{10,18}@newsletter"
