@@ -93,6 +93,7 @@ class AutomaticDeliveryAttempt(Base):
     adapter_key: Mapped[str] = mapped_column(String(64))
     request_snapshot: Mapped[dict[str, object]] = mapped_column(JSONB)
     state: Mapped[AutomaticAttemptState] = mapped_column(String(10))
+    prepared_media_reference: Mapped[str | None] = mapped_column(String(512))
     provider_reference: Mapped[str | None] = mapped_column(String(512))
     provider_post_id: Mapped[str | None] = mapped_column(String(128))
     rejection: Mapped[ControlRejection | None] = mapped_column(String(32))
