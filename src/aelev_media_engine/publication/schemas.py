@@ -22,6 +22,7 @@ from aelev_media_engine.adapters.account_fields import (
     AnalyticsCapability,
     BrowserAuthorization,
     CredentialPurpose,
+    DeviceLink,
     PublicationTextLimit,
 )
 from aelev_media_engine.adapters.discovery import normalize_destination
@@ -148,6 +149,7 @@ class PlatformAdapterView(BaseModel):
     analytics: tuple[AnalyticsCapability, ...] = ()
     text_limits: tuple[PublicationTextLimit, ...] = ()
     browser_authorization: BrowserAuthorization | None = None
+    device_link: DeviceLink | None = None
 
 
 class PlatformView(BaseModel):

@@ -221,7 +221,10 @@ sys.meta_path.insert(0, BlockProviderInputs())
 from aelev_media_engine.adapters.discovery import adapter_modules
 from aelev_media_engine.adapters.publication import account_setups
 
-assert set(account_setups()) == {'telegram', 'viber', 'x'}
+assert set(account_setups()) == {
+    'facebook', 'linkedin', 'reddit', 'telegram',
+    'threads', 'viber', 'whatsapp', 'x',
+}
 assert len(list(adapter_modules('cli'))) == 2
 """,
         ],

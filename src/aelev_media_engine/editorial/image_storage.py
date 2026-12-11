@@ -1,7 +1,7 @@
 import asyncio
 import os
 from collections.abc import Mapping
-from typing import Protocol, Self
+from typing import Protocol, Self, runtime_checkable
 from urllib.parse import urlsplit
 
 import boto3
@@ -18,6 +18,11 @@ class ImageStorage(Protocol):
     async def put(self, key: str, content: bytes, media_type: str) -> None: ...
 
     async def get(self, key: str, size: int) -> bytes: ...
+
+
+@runtime_checkable
+class TemporaryImageAccess(Protocol):
+    async def signed_read_url(self, key: str) -> str: ...
 
 
 class ImageStorageSettings(BaseModel):
@@ -116,6 +121,19 @@ class S3ImageStorage:
             return await asyncio.to_thread(self._read, key, size)
         except (BotoCoreError, ClientError, OSError):
             raise ImageStorageUnavailable("Не удалось прочитать изображение") from None
+
+    async def signed_read_url(self, key: str) -> str:
+        try:
+            return await asyncio.to_thread(
+                self._client.generate_presigned_url,
+                "get_object",
+                Params={"Bucket": self._bucket, "Key": key},
+                ExpiresIn=900,
+            )
+        except (BotoCoreError, ClientError, OSError):
+            raise ImageStorageUnavailable(
+                "Не удалось открыть временный доступ к изображению"
+            ) from None
 
     async def delete(self, key: str) -> None:
         try:

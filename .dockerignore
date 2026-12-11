@@ -24,3 +24,6 @@ runtime-data
 backups
 graphify-out
 docs/draft.txt
+deploy/reddit-devvit/node_modules
+deploy/reddit-devvit/dist
+deploy/reddit-devvit/.devvit

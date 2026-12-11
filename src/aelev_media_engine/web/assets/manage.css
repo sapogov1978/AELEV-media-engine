@@ -104,6 +104,7 @@ legend { padding: 0 .28rem; font-size: .9rem; font-weight: 700; }
 .access summary { font-size: .87rem; }
 .access label { margin-top: .6rem; }
 .access > :is(dl, fieldset, p) { margin-top: .65rem; }
+.device-link-qr:not([hidden]) { display: block; max-inline-size: min(100%, 14rem); block-size: auto; margin-block: .65rem; }
 .credential-mode label + label { margin-top: .35rem; }
 .adapter-request h3 { font-size: 1rem; margin: 0; }
 .adapter-request + .adapter-request { border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .8rem; }

@@ -157,16 +157,123 @@ function browserAccess(adapter, platform, language, configured, canConnect, save
   return panel;
 }
 
-function platformAccess(adapter, platform, language, ...settings) {
+function deviceAccess(adapter, platform, language, configured, canConnect, savedSettings, refresh) {
+  const settings = adapter.device_link;
+  const panel = element("details", undefined, { className: "access" });
+  panel.append(element("summary", configured ? "Обновить привязку устройства" : "Подключить устройство"));
+  if (!canConnect) {
+    panel.append(element("p", "Включите языковое назначение, введите адрес канала и сохраните площадку."));
+    return panel;
+  }
+  const status = element("p", undefined, { role: "status", hidden: true });
+  const qr = element("canvas", undefined, { className: "device-link-qr", hidden: true });
+  qr.setAttribute("role", "img");
+  qr.setAttribute("aria-label", "QR-код для привязки устройства");
+  let timer, run = 0, displayed;
+  const active = (current) => panel.isConnected && panel.open && run === current;
+  function clearQR() {
+    qr.hidden = true;
+    qr.width = 0;
+    qr.height = 0;
+    displayed = undefined;
+  }
+  function show(message) {
+    status.hidden = !message;
+    if (status.textContent !== message) status.textContent = message;
+  }
+  function end(message) {
+    run++;
+    clearTimeout(timer);
+    clearQR();
+    start.hidden = false;
+    show(message);
+  }
+  async function draw(value, current) {
+    if (!/^data:image\/png;base64,[a-z0-9+/]+={0,2}$/i.test(value ?? "")) {
+      throw new Error("Не удалось открыть QR-код. Запросите новый код.");
+    }
+    if (value === displayed) return;
+    const bytes = Uint8Array.from(atob(value.split(",", 2)[1]), (character) => character.charCodeAt(0));
+    const image = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+    try {
+      if (!active(current)) return;
+      qr.width = image.width;
+      qr.height = image.height;
+      qr.getContext("2d").drawImage(image, 0, 0);
+      qr.hidden = false;
+      displayed = value;
+    } finally {
+      image.close();
+    }
+  }
+  async function poll(payload, current) {
+    if (!active(current)) return;
+    try {
+      if (!document.hidden) {
+        const result = await api(settings.status_path, "POST", payload);
+        if (!active(current)) return;
+        if (result.status === "linked") {
+          end("Устройство подключено. Проверьте маршрут для отправки постов.");
+          history.replaceState(null, "", `#platform-${platform.id}`);
+          try {
+            await refresh();
+            showStatus("Устройство подключено. Проверьте маршрут для отправки постов.");
+          } catch {
+            showStatus("Устройство подключено. Обновите страницу, чтобы увидеть маршрут.");
+          }
+          return;
+        }
+        if (result.status === "failed") {
+          end(result.message || "Не удалось подключить устройство. Повторите попытку.");
+          return;
+        }
+        if (result.status === "qr") {
+          await draw(result.qr, current);
+          if (!active(current)) return;
+          show("Отсканируйте QR-код. Система проверит подключение автоматически.");
+        } else {
+          clearQR();
+          show("Загружаем QR-код…");
+        }
+      }
+      timer = setTimeout(() => void poll(payload, current), 2500);
+    } catch (error) {
+      if (active(current)) end(error.message);
+    }
+  }
+  const start = button("Показать QR-код", async () => {
+    if (!savedSettings()) throw new Error("Сначала сохраните изменения площадки.");
+    const current = ++run;
+    const payload = { platform_id: platform.id, expected_version: platform.version, language };
+    show("Загружаем QR-код…");
+    try {
+      const result = await api(settings.start_path, "POST", payload);
+      if (!active(current)) return;
+      start.hidden = true;
+      void poll({ ...payload, attempt: result.attempt }, current);
+    } catch (error) {
+      if (active(current)) end(error.message);
+    }
+  });
+  panel.addEventListener("toggle", () => { if (!panel.open) end(""); });
+  panel.append(element("p", settings.instructions), status, qr, start);
+  return panel;
+}
+
+function platformAccess(adapter, platform, language, configured, canConnect, savedSettings, refresh) {
   const target = language ? platform?.destinations.find((item) => item.language === language)?.id : "shared";
   const section = platform && target ? `platform-${platform.id}/access-${target}` : "";
-  if (document.body.dataset.telegramForm && section) {
+  if (!adapter.device_link && document.body.dataset.telegramForm && section) {
     const link = externalLink(new URL(`/manage/settings/platforms#${section}`, location.origin).href);
     link.textContent = `Подключить через ${adapter.display_name}`;
     return link;
   }
-  const panel = browserAccess(adapter, platform, language, ...settings);
-  if (section && location.hash === "#" + section) {
+  const panel = adapter.device_link
+    ? deviceAccess(adapter, platform, language, configured, canConnect, savedSettings, refresh)
+    : browserAccess(adapter, platform, language, configured, canConnect, savedSettings);
+  const query = new URLSearchParams(location.search);
+  if (section && (location.hash === "#" + section
+      || (query.get("platform") === platform.id && query.get("access") === target))) {
     panel.open = true;
     requestAnimationFrame(() => { if (panel.isConnected) panel.scrollIntoView({ block: "center" }); });
   }
@@ -224,25 +331,25 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
       account.fields = new Map();
       account.saved = [];
     }
-    mode.hidden = !schema.length;
+    mode.hidden = !schema.length && !selected?.device_link;
     if (mode.hidden) return;
     const sameScope = selected.key === platform?.adapter && selectedMode() === platform?.credential_mode;
     modeNote.hidden = selectedMode() === platform?.credential_mode
       || !(platform?.shared_credentials_configured
         || platform?.destinations.some((item) => item.credentials_configured));
-    if (selected.browser_authorization) {
+    if (selected.browser_authorization || selected.device_link) {
       const savedSettings = () => sameScope && name.value.trim() === platform.name
         && enabled.checked === platform.enabled && accounts.every((account) =>
           (account.url.value.trim() || null) === account.destination.url
           && account.enabled.checked === account.destination.enabled);
       if (selectedMode() === "shared") {
         common.append(platformAccess(selected, platform, null, sameScope && platform.shared_credentials_configured,
-          sameScope && platform.destinations.some((item) => item.enabled), savedSettings));
+          sameScope && platform.destinations.some((item) => item.enabled), savedSettings, refresh));
       } else {
         for (const account of accounts) {
           account.access.append(platformAccess(selected, platform, account.language,
             sameScope && account.destination.credentials_configured, sameScope && account.destination.enabled,
-            savedSettings));
+            savedSettings, refresh));
         }
       }
       return;
