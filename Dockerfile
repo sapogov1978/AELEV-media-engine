@@ -6,6 +6,16 @@ COPY pyproject.toml uv.lock ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-editable --link-mode=copy
 
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS whatsapp-client
+
+WORKDIR /build
+COPY src/aelev_media_engine/adapters/whatsapp/client/go.mod src/aelev_media_engine/adapters/whatsapp/client/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY src/aelev_media_engine/adapters/whatsapp/client/ ./
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/media-engine-whatsapp . \
+    && CGO_ENABLED=1 sh ./collect-licenses.sh /out/licenses
+
 FROM postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35 AS postgres-client
 
 FROM python:3.12-slim-bookworm AS runtime-with-postgres
@@ -40,6 +50,8 @@ RUN ldconfig \
 FROM runtime-with-postgres
 
 COPY --from=builder /app/.venv ./.venv
+COPY --from=whatsapp-client /out/media-engine-whatsapp /usr/local/bin/media-engine-whatsapp
+COPY --from=whatsapp-client /out/licenses /usr/share/doc/media-engine-whatsapp
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY tools/backup.py tools/backup_common.py tools/restore.py ./tools/

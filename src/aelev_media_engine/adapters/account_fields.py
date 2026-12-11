@@ -40,6 +40,13 @@ class BrowserAuthorization:
 
 
 @dataclass(frozen=True, slots=True)
+class DeviceLink:
+    start_path: str
+    status_path: str
+    instructions: str
+
+
+@dataclass(frozen=True, slots=True)
 class AnalyticsCapability:
     label: str
     access: AnalyticsAccess

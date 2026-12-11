@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aelev_media_engine.adapters.account_fields import AnalyticsCapability as AnalyticsCapability
 from aelev_media_engine.adapters.account_fields import (
     BrowserAuthorization,
+    DeviceLink,
     PublicationTextLimit,
     PublishedTextFormat,
 )
@@ -56,6 +57,7 @@ class PublicationAccountSetup:
         | None
     ) = None
     browser_authorization: BrowserAuthorization | None = None
+    device_link: DeviceLink | None = None
     text_limits: tuple[PublicationTextLimit, ...] = ()
     preview_format: Callable[[AutomaticDeliveryRequest], PublishedTextFormat] | None = None
 
