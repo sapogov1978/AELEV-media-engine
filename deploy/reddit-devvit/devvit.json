@@ -1,0 +1,48 @@
+{
+  "$schema": "https://developers.reddit.com/schema/config-file.v1.json",
+  "name": "aelev-media-engine",
+  "server": {
+    "dir": "dist/server",
+    "entry": "index.cjs",
+    "externalEndpoints": {
+      "ready": {
+        "endpoint": "/external/media-engine/v1/ready",
+        "scopes": ["global"]
+      },
+      "publish": {
+        "endpoint": "/external/media-engine/v1/publish",
+        "scopes": ["global"]
+      },
+      "lookup": {
+        "endpoint": "/external/media-engine/v1/lookup",
+        "scopes": ["global"]
+      }
+    }
+  },
+  "permissions": {
+    "http": {
+      "enable": false
+    },
+    "redis": true,
+    "reddit": {
+      "enable": true
+    }
+  },
+  "menu": {
+    "items": [
+      {
+        "label": "Подключить Media Engine",
+        "description": "Показать адрес для подключения редакции",
+        "location": "subreddit",
+        "forUserType": "moderator",
+        "endpoint": "/internal/menu/media-engine"
+      }
+    ]
+  },
+  "forms": {
+    "mediaEngineAddress": "/internal/form/media-engine"
+  },
+  "scripts": {
+    "build": "vite build"
+  }
+}
