@@ -302,14 +302,18 @@ def _access_button(
     dialog: _Dialog, platform: PlatformView, index: int, fallback: str
 ) -> dict[str, JsonValue]:
     adapter = _access_fields(dialog, platform)
+    scope = (
+        "shared"
+        if index == _COMMON
+        else str(_destination(platform, _languages(platform)[index]).id)
+    )
+    if adapter and adapter.device_link:
+        fallback = "Подключить устройство"
+        if rows := dialog.form_rows(fallback, f"platforms?platform={platform.id}&access={scope}"):
+            return rows[0][0]
     if adapter and adapter.browser_authorization:
         label = f"Подключить через {adapter.display_name}"
         if dialog.public_origin:
-            scope = (
-                "shared"
-                if index == _COMMON
-                else str(_destination(platform, _languages(platform)[index]).id)
-            )
             page = f"{dialog.public_origin}/manage/settings/platforms"
             return {"text": label, "url": f"{page}#platform-{platform.id}/access-{scope}"}
         fallback = label
@@ -409,12 +413,19 @@ def _access_mode_card(dialog: _Dialog, platform: PlatformView) -> TelegramAnswer
 
 async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> TelegramAnswer:
     fields = _access_fields(dialog, platform)
-    if fields is None or not fields.fields:
+    if fields is None or (not fields.fields and fields.device_link is None):
         return _card(dialog, platform, "Сначала подключите подходящий адаптер.")
     if (index == _COMMON) != (platform.credential_mode == "shared"):
         return _card(dialog, platform, "Откройте текущий режим доступа.")
     if index != _COMMON and _destination(platform, _languages(platform)[index]).url is None:
         return _destination_card(dialog, platform, index, "Сначала задайте адрес аккаунта.")
+    if fields.device_link:
+        access = _access_button(dialog, platform, index, "Подключить устройство")
+        if "web_app" in access:
+            return dialog.message(
+                platform.name, [access], [dialog.button("К площадке", "mpcard", platform.id)]
+            )
+        return _card(dialog, platform, "Задайте публичный адрес редакции и настройте бота.")
     if fields.browser_authorization:
         if not dialog.public_origin:
             return dialog.message(
@@ -479,6 +490,9 @@ async def _save_access(
     dialog: _Dialog, platform: PlatformView, state: EditorialBotInput, text: str
 ) -> TelegramAnswer:
     fields = _access_fields(dialog, platform)
+    if fields and fields.device_link:
+        await dialog.clear()
+        return _card(dialog, platform, "Используйте кнопку «Подключить устройство».")
     if fields and fields.browser_authorization:
         await dialog.clear()
         return _card(dialog, platform, "Для подключения используйте кнопку авторизации площадки.")

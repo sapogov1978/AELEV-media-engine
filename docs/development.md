@@ -173,6 +173,16 @@ uv run --locked --with playwright==1.65.3 playwright install chromium
 uv run --locked --with playwright==1.65.3 --env-file .env pytest -q tests/test_web_own_release.py
 ```
 
+Чтобы проверить клиент WhatsApp отдельно, используйте Go 1.27.4 и компилятор C для SQLite. Выполните команды из каталога `src/aelev_media_engine/adapters/whatsapp/client`.
+
+```sh
+go mod verify
+CGO_ENABLED=1 go test ./...
+CGO_ENABLED=1 go vet ./...
+```
+
+Docker собирает клиент и добавляет его лицензии в `/usr/share/doc/media-engine-whatsapp`. Тесты клиента используют локальные данные. Для проверки на канале следуйте [условиям приёмки](whatsapp-channel.md).
+
 ### Результаты проверки DEV-01
 
 На Python 3.12.15 и временной PostgreSQL 16.16 прошли 14 тестов. Покрытие очереди и обработчика составило 92,66%. Проверены готовность до и после миграции, повтор миграции с данными, конкурентный захват, восстановление аренды, отмена транзакции при превышении времени, дубли и предельное число попыток. Отдельный прогон подтвердил, что поставленная задача переживает перезапуск PostgreSQL.

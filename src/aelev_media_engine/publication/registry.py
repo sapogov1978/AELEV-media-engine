@@ -136,11 +136,14 @@ def list_platform_adapters(principal: Principal) -> list[PlatformAdapterView]:
         PlatformAdapterView(
             key=key,
             display_name=setup.display_name or key,
-            fields=[AdapterFieldView.model_validate(field) for field in setup.fields],
+            fields=[AdapterFieldView.model_validate(field) for field in setup.fields]
+            if setup.device_link is None
+            else [],
             analytics=setup.analytics,
             browser_authorization=(
                 setup.browser_authorization.for_instance() if setup.browser_authorization else None
             ),
+            device_link=setup.device_link,
             text_limits=setup.text_limits,
         )
         for key, setup in sorted(_account_setups().items())
@@ -594,6 +597,7 @@ async def _configure_platform_accounts(
     data: PlatformInput,
     *,
     refresh_routes: bool,
+    device_linked: bool = False,
 ) -> None:
     from aelev_media_engine.publication.control_routes import propose_control_route
 
@@ -626,6 +630,8 @@ async def _configure_platform_accounts(
     if supplied or shared_targets:
         try:
             assert setup is not None
+            if setup.device_link is not None and supplied and not device_linked:
+                raise InvalidPlatformAccount("Подключите устройство через настройки площадки")
             vault = CredentialVault.from_environment()
             if data.credentials is not None or shared_targets:
                 updates = await _apply_shared_credentials(
@@ -719,7 +725,12 @@ async def create_platform(
 
 
 async def update_platform(
-    session: AsyncSession, principal: Principal, platform_id: UUID, data: PlatformUpdate
+    session: AsyncSession,
+    principal: Principal,
+    platform_id: UUID,
+    data: PlatformUpdate,
+    *,
+    device_linked: bool = False,
 ) -> Platform:
     authorize(principal, Action.MANAGE_DESTINATIONS)
     await read_language_settings(session, lock=True)
@@ -778,7 +789,7 @@ async def update_platform(
         != (requested[current.language].url, requested[current.language].enabled)
         for current in platform.destinations
     )
-    changed = destinations_changed or reset_access
+    changed = destinations_changed or reset_access or device_linked
     if changed:
         if not destinations_changed:
             platform.access_only_updates += 1
@@ -791,7 +802,9 @@ async def update_platform(
             desired = requested[current.language]
             current.url, current.enabled = desired.url, desired.enabled
         await _save_platform(session, principal, platform, "publication.platform_updated")
-    await _configure_platform_accounts(session, principal, platform, data, refresh_routes=changed)
+    await _configure_platform_accounts(
+        session, principal, platform, data, refresh_routes=changed, device_linked=device_linked
+    )
     if retired_shared is not None:
         try:
             await CredentialVault.from_environment().revoke(

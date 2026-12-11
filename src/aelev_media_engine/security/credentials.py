@@ -22,6 +22,8 @@ from aelev_media_engine.security.access import record_audit
 from aelev_media_engine.security.models import Credential
 
 _KEY_VERSION = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_DEFAULT_VALUE_BYTES = 65_536
+_MAX_VALUE_BYTES = 2 * 1024 * 1024
 
 
 class CredentialUnavailable(PermissionError):
@@ -89,6 +91,7 @@ class CredentialVault:
         actor_id: UUID | None = None,
         expires_at: datetime | None = None,
         now: datetime | None = None,
+        max_value_bytes: int = _DEFAULT_VALUE_BYTES,
     ) -> UUID:
         at = as_utc(now) if now is not None else utc_now()
         record = Credential(
@@ -98,7 +101,7 @@ class CredentialVault:
             operation=scope.operation,
             created_at=at,
         )
-        self._seal(record, value, at=at, expires_at=expires_at)
+        self._seal(record, value, at=at, expires_at=expires_at, max_value_bytes=max_value_bytes)
         session.add(record)
         record_audit(
             session, actor_id=actor_id, subject_id=record.id, action="credential.stored", now=at
@@ -177,6 +180,7 @@ class CredentialVault:
         expires_at: datetime | None = None,
         actor_id: UUID | None = None,
         now: datetime | None = None,
+        max_value_bytes: int = _DEFAULT_VALUE_BYTES,
     ) -> None:
         at = as_utc(now) if now is not None else utc_now()
         record = await self._read(session, credential_id, scope, lock=True)
@@ -187,7 +191,9 @@ class CredentialVault:
                 raise CredentialUnavailable()
             replacement = self._open(record)
             expires_at = record.expires_at
-        self._seal(record, replacement, at=at, expires_at=expires_at)
+        self._seal(
+            record, replacement, at=at, expires_at=expires_at, max_value_bytes=max_value_bytes
+        )
         record_audit(
             session, actor_id=actor_id, subject_id=record.id, action="credential.rotated", now=at
         )
@@ -247,12 +253,13 @@ class CredentialVault:
         *,
         at: datetime,
         expires_at: datetime | None,
+        max_value_bytes: int,
     ) -> None:
         try:
             plaintext = value.get_secret_value().encode("utf-8")
         except UnicodeError:
             raise ValueError("Некорректные учётные данные") from None
-        if not 0 < len(plaintext) <= 65_536:
+        if not 0 < len(plaintext) <= max_value_bytes <= _MAX_VALUE_BYTES:
             raise ValueError("Некорректный размер учётных данных")
         expiry = as_utc(expires_at) if expires_at is not None else None
         if expiry is not None and expiry <= at:
