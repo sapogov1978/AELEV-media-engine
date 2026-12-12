@@ -26,6 +26,16 @@
   "overrides": {
     "@devvit/protos": {
       "protobufjs": "7.6.6"
+    },
+    "@devvit/cli": {
+      "isomorphic-git": "1.38.8",
+      "ws": "8.23.2"
+    },
+    "dot-object": {
+      "glob": "14.0.9"
+    },
+    "external-editor": {
+      "tmp": "0.2.7"
     }
   }
 }

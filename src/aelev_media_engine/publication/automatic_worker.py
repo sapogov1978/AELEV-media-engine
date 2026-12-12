@@ -1,12 +1,13 @@
 import asyncio
-from collections.abc import Mapping, Set
+from collections.abc import AsyncIterator, Mapping, Set
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from sqlalchemy import ColumnElement, select
+from sqlalchemy import ColumnElement, String, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.editorial.models import Draft
@@ -488,6 +489,29 @@ async def _finish_excluded_channel(session: AsyncSession, lease: Lease) -> None:
         raise DeferJob(utc_now())
 
 
+@asynccontextmanager
+async def _operation_timeout(lease: Lease, *, publish: bool = False) -> AsyncIterator[None]:
+    remaining = (as_utc(lease.expires_at) - utc_now()).total_seconds()
+    if remaining <= 0:
+        raise LostLease
+    budget = min(lease.operation_seconds or _OPERATION_SECONDS, remaining)
+    seconds = budget
+    if not publish and lease.batch_deadline is not None:
+        # Оставить время на запись результата сверки и завершение аренды.
+        seconds = min(budget, 0.9 * (lease.batch_deadline - asyncio.get_running_loop().time()))
+        if seconds <= 0:
+            raise DeferJob(utc_now() + _RECONCILE_DELAY)
+    timer = asyncio.timeout(seconds)
+    try:
+        async with timer:
+            yield
+    except TimeoutError:
+        if seconds < budget and timer.expired():
+            # Конец порции не расходует попытку и не меняет ответ площадки.
+            raise DeferJob(utc_now() + _RECONCILE_DELAY) from None
+        raise
+
+
 async def _verify_evidence(
     sessions: async_sessionmaker[AsyncSession],
     lease: Lease,
@@ -512,11 +536,8 @@ async def _verify_evidence(
         expected = (attempt.id, attempt.send_number, attempt.state)
         reserved_at = as_utc(attempt.reserved_at)
 
-    remaining = (as_utc(lease.expires_at) - utc_now()).total_seconds()
-    if remaining <= 0:
-        raise LostLease
     try:
-        async with asyncio.timeout(min(20.0, remaining)):
+        async with _operation_timeout(lease):
             received = await adapter.verify_publication_url(request, url, reserved_at=reserved_at)
     except (OSError, TimeoutError):
         raise RetryJob(utc_now() + _RECONCILE_DELAY) from None
@@ -602,13 +623,8 @@ def build_automatic_delivery_handler(
         async with sessions.begin() as session:
             if not await lock_current_lease(session, lease, now=utc_now()):
                 raise LostLease
-        remaining = (as_utc(lease.expires_at) - utc_now()).total_seconds()
-        if remaining <= 0:
-            raise LostLease
         try:
-            async with asyncio.timeout(
-                min(lease.operation_seconds or _OPERATION_SECONDS, remaining)
-            ):
+            async with _operation_timeout(lease, publish=publish):
                 received = (
                     await adapter.publish(request)
                     if publish
@@ -649,4 +665,17 @@ def build_automatic_delivery_handler(
             raise RetryJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         return _noop
 
-    return PreparedHandler(prepare, operation_seconds=_OPERATION_SECONDS)
+    started = (
+        select(AutomaticDeliveryAttempt.id)
+        .where(
+            AutomaticDeliveryAttempt.intent_id.cast(String) == Job.payload["intent_id"].as_string(),
+            AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+        )
+        .correlate(Job)
+        .exists()
+    )
+    return PreparedHandler(
+        prepare,
+        operation_seconds=_OPERATION_SECONDS,
+        short_batch_filter=Job.payload["publication_url"].as_string().is_not(None) | started,
+    )

@@ -16,9 +16,12 @@
 
 ```sh
 npm ci
+npm audit
 npm test
 npm run check
 npm run build
 ```
 
 Сборка создаёт `dist/server/index.cjs`. Тесты используют управляемые ответы Reddit и Redis.
+
+Devvit использует библиотеку `dot-object` через `twirp-ts`. Отдельная команда `dot-object` несовместима с API `glob` 14. Сборка и запуск Devvit эту команду не вызывают.

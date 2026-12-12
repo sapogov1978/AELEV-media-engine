@@ -16,10 +16,8 @@ dependencies = [
     "pycld2>=0.42,<0.43",
     "pydantic>=2.10,<3",
     "python-multipart>=0.0.26,<1",
-    # twitter-text-parser 3 uses pkg_resources to load its bundled conformance data.
-    "setuptools>=80.9,<81",
     "sqlalchemy[asyncio]>=2.0.36,<2.1",
-    "twitter-text-parser>=3.0,<4",
+    "twitter-text-parser==3.0.0",
     "uvicorn>=0.32,<1",
 ]
 

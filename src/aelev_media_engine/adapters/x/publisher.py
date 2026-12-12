@@ -10,8 +10,8 @@ from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from twitter_text import extract_urls_with_indices  # type: ignore[import-untyped]
 
+from aelev_media_engine.adapters.x._twitter_urls import extract_urls_with_indices
 from aelev_media_engine.adapters.x.account import XAccount, access_reference
 from aelev_media_engine.adapters.x.formatting import render_x_text, validate_control_text
 from aelev_media_engine.adapters.x.transport import XTransport, rate_reset, valid_id

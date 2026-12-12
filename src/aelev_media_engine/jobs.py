@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, select
+from sqlalchemy import ColumnElement, case, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -112,6 +112,7 @@ async def claim_next(
     kinds: Collection[str],
     background_kinds: Collection[str] = (),
     job_ids: Collection[UUID] | None = None,
+    job_filters: Collection[ColumnElement[bool]] = (),
 ) -> Lease | ExhaustedJob | None:
     """Захватить одну задачу или завершить последнюю истёкшую попытку."""
     now = as_utc(now)
@@ -121,7 +122,7 @@ async def claim_next(
     expired = (Job.state == JobState.RUNNING) & (Job.lease_expires_at <= now)
     due_at = case((Job.state == JobState.RUNNING, Job.lease_expires_at), else_=Job.available_at)
     priority = case((Job.kind.in_(background_kinds), 1), else_=0)
-    statement = select(Job).where(Job.kind.in_(kinds), ready | expired)
+    statement = select(Job).where(Job.kind.in_(kinds), ready | expired, *job_filters)
     if job_ids is not None:
         statement = statement.where(Job.id.in_(job_ids))
     job = await session.scalar(
