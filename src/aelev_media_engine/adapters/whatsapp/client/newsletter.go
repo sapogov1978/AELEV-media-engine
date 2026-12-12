@@ -34,10 +34,14 @@ type runRequest struct {
 	Photo     []byte `json:"photo"`
 	MediaType string `json:"media_type"`
 	Reference string `json:"reference"`
+	PostID    string `json:"post_id"`
 }
 
 func (request runRequest) validate() bool {
 	if !invitePattern.MatchString(request.Code) || request.Session == "" || len(request.Session) > maxEncodedProfileBytes {
+		return false
+	}
+	if request.PostID != "" && (request.Operation != "lookup" || request.Reference != "" || parseServerID(request.PostID) == 0) {
 		return false
 	}
 	if request.Operation == "inspect" {
@@ -172,8 +176,15 @@ func reference(messageID types.MessageID, serverID int) string {
 
 func referenceServerID(value string, expectedMessageID types.MessageID) int {
 	id, decimal, ok := strings.Cut(value, ":")
+	if !ok || id != expectedMessageID {
+		return 0
+	}
+	return parseServerID(decimal)
+}
+
+func parseServerID(decimal string) int {
 	serverID, err := strconv.Atoi(decimal)
-	if !ok || id != expectedMessageID || err != nil || serverID <= 0 || serverID == math.MaxInt || strconv.Itoa(serverID) != decimal {
+	if err != nil || serverID <= 0 || serverID == math.MaxInt || strconv.Itoa(serverID) != decimal {
 		return 0
 	}
 	return serverID
@@ -203,6 +214,12 @@ func publish(ctx context.Context, client newsletterClient, target types.JID, req
 func lookup(ctx context.Context, client newsletterClient, target types.JID, request runRequest) frame {
 	id := messageID(request.AttemptID)
 	knownServerID := referenceServerID(request.Reference, id)
+	if request.PostID != "" {
+		knownServerID = parseServerID(request.PostID)
+		if knownServerID == 0 || request.Reference != "" {
+			return unavailable("lookup", "lookup_unconfirmed")
+		}
+	}
 	params := &whatsmeow.GetNewsletterMessagesParams{Count: 30}
 	if knownServerID > 0 {
 		params.Before = knownServerID + 1

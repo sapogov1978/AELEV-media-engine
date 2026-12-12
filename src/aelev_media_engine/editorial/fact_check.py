@@ -310,7 +310,9 @@ async def _input(
     else:
         # Связанные операции блокируют источник и учётную запись перед черновиком.
         try:
-            access = await get_editorial_source_for_model(session, source_revision_id)
+            access = await get_editorial_source_for_model(
+                session, source_revision_id, draft_id=job.draft_id
+            )
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
         policy = ((access.source.id, access.policy_version),)
@@ -333,7 +335,12 @@ async def _input(
         or (access is not None and access.source.kind.value != draft.kind.value)
     ):
         return None
-    deadlines = [external_expires_at(draft.kind, draft.published_at)]
+    from aelev_media_engine.publication.freshness import draft_requeue_time
+
+    returned_at = (
+        await draft_requeue_time(session, draft.id) if draft.kind is MaterialKind.EXTERNAL else None
+    )
+    deadlines = [external_expires_at(draft.kind, draft.published_at, requeued_at=returned_at)]
     if access is not None:
         deadlines.extend((access.source.expires_at, access.credential_expires_at))
     expires_at = min((deadline for deadline in deadlines if deadline is not None), default=None)

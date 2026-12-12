@@ -30,7 +30,7 @@ from aelev_media_engine.publication.automatic_worker import (
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.daily_slots import platform_slot_due
 from aelev_media_engine.publication.development_queue import platform_archive_head
-from aelev_media_engine.publication.freshness import publication_deadline
+from aelev_media_engine.publication.freshness import effective_requeue, publication_deadline
 from aelev_media_engine.publication.media_plan import book_day_slots
 from aelev_media_engine.publication.models import (
     Destination,
@@ -234,6 +234,7 @@ async def enqueue_due_automatic_deliveries(
         )
         .exists()
     )
+    returned_at = effective_requeue()
     has_delivery_for_window = (
         select(Job.id)
         .where(
@@ -241,14 +242,14 @@ async def enqueue_due_automatic_deliveries(
             Job.payload["intent_id"].as_string() == cast(AutomaticDeliveryIntent.id, String),
             Job.payload["publication_url"].as_string().is_(None),
             or_(
-                Job.created_at >= PublicationSchedule.requeued_at,
+                Job.created_at >= returned_at,
                 Job.state.in_((JobState.QUEUED, JobState.RUNNING)),
             ),
         )
-        .correlate(AutomaticDeliveryIntent, PublicationSchedule)
+        .correlate(AutomaticDeliveryIntent, PublicationSchedule, ExternalPublicationPlan)
         .exists()
     )
-    needs_requeue = PublicationSchedule.requeued_at.is_not(None) & ~has_delivery_for_window
+    needs_requeue = returned_at.is_not(None) & ~has_delivery_for_window
     statement = (
         select(
             PublicationSchedule.draft_id,
@@ -258,7 +259,7 @@ async def enqueue_due_automatic_deliveries(
             ControlRoute.id,
             ControlRoute.version,
             AutomaticDeliveryIntent.id,
-            needs_requeue.label("needs_requeue"),
+            case((needs_requeue, returned_at)).label("requeue_time"),
         )
         .select_from(PublicationSchedule)
         .join(
@@ -296,15 +297,15 @@ async def enqueue_due_automatic_deliveries(
                     ManualDeliveryAttempt.destination_url == Destination.url,
                     ManualDeliveryAttempt.state.in_(("started", "published")),
                 )
-                .exists()
-                & ~select(AutomaticDeliveryAttempt.id)
-                .where(
-                    AutomaticDeliveryAttempt.draft_id == Draft.id,
-                    AutomaticDeliveryAttempt.destination_url == Destination.url,
-                    AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
-                )
                 .exists(),
             ),
+            ~select(AutomaticDeliveryAttempt.id)
+            .where(
+                AutomaticDeliveryAttempt.draft_id == Draft.id,
+                AutomaticDeliveryAttempt.destination_url == Destination.url,
+                AutomaticDeliveryAttempt.state.in_(OCCUPIED_AUTOMATIC_STATES),
+            )
+            .exists(),
             or_(
                 Draft.kind != MaterialKind.DEVELOPMENT,
                 ~select(DevelopmentRelease.draft_id)
@@ -404,7 +405,7 @@ async def enqueue_due_automatic_deliveries(
         route_id,
         route_version,
         prior_intent_id,
-        requeue,
+        requeue_time,
     ) in rows:
         current = await session.get(PublicationSchedule, draft_id, populate_existing=True)
         if current is None or current.approval_id != approval_id:
@@ -436,9 +437,7 @@ async def enqueue_due_automatic_deliveries(
                 intent.id,
                 scheduled_at=current.scheduled_at or now,
                 route_id=route_id if prior_intent_id is not None else None,
-                requeued_at=current.requeued_at
-                if prior_intent_id is not None and requeue
-                else None,
+                requeued_at=requeue_time if prior_intent_id is not None else None,
             )
 
 
@@ -478,7 +477,7 @@ async def dispatch_publication_now(
                 {AUTOMATIC_DELIVERY_KIND: handler},
                 clock=utc_now,
                 max_jobs=len(job_ids),
-                max_seconds=20,
+                max_seconds=30,
                 job_ids=job_ids,
             )
     except (SQLAlchemyError, TimeoutError):

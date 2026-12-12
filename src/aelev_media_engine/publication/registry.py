@@ -51,6 +51,10 @@ class PublicationConflict(ValueError):
     pass
 
 
+class ApprovalReplaced(PublicationConflict):
+    """Задача относится к прежнему согласованию."""
+
+
 class ChannelExcluded(PublicationConflict):
     pass
 
@@ -317,7 +321,7 @@ async def platform_views(
                 id=platform.id,
                 name=platform.name,
                 enabled=platform.enabled,
-                version=platform.version,
+                version=platform.edit_version,
                 adapter=platform.adapter_key,
                 credential_mode=platform.credential_mode,
                 shared_credentials_configured=shared_configured,
@@ -354,7 +358,7 @@ async def list_adapter_requests(
         AdapterRequestView(
             platform_id=platform.id,
             name=platform.name,
-            version=platform.version,
+            version=platform.edit_version,
             destinations=[
                 AdapterRequestDestination(language=destination.language, url=destination.url)
                 for destination in platform.destinations
@@ -742,7 +746,7 @@ async def update_platform(
     )
     if platform is None:
         raise PlatformNotFound("Площадка не найдена")
-    if platform.version != data.expected_version:
+    if platform.edit_version != data.expected_version:
         raise PublicationConflict("Площадка изменилась. Перечитайте её настройки.")
 
     requested = {item.language: item for item in data.destinations}
@@ -790,6 +794,7 @@ async def update_platform(
         for current in platform.destinations
     )
     changed = destinations_changed or reset_access or device_linked
+    separate_edit = not changed and bool(_credential_updates(data))
     if changed:
         if not destinations_changed:
             platform.access_only_updates += 1
@@ -801,6 +806,9 @@ async def update_platform(
         for current in platform.destinations:
             desired = requested[current.language]
             current.url, current.enabled = desired.url, desired.enabled
+    elif separate_edit:
+        platform.credential_edits += 1
+    if changed or separate_edit:
         await _save_platform(session, principal, platform, "publication.platform_updated")
     await _configure_platform_accounts(
         session, principal, platform, data, refresh_routes=changed, device_linked=device_linked

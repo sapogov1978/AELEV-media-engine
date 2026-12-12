@@ -148,6 +148,7 @@ class RunRequest:
     photo: bytes | None = field(default=None, repr=False)
     media_type: str | None = None
     reference: str | None = field(default=None, repr=False)
+    post_id: str | None = None
 
 
 class RunResult(BaseModel):
@@ -396,6 +397,7 @@ class _RunPayload(BaseModel):
     text: str | None = Field(default=None, max_length=65_536)
     media_type: str | None = None
     reference: _Reference | None = None
+    post_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
 
 
 def _run_payload(snapshot: SecretStr, request: RunRequest) -> dict[str, object]:
@@ -409,9 +411,12 @@ def _run_payload(snapshot: SecretStr, request: RunRequest) -> dict[str, object]:
             text=request.text,
             media_type=request.media_type,
             reference=request.reference,
+            post_id=request.post_id,
         )
     except ValueError:
         raise WhatsAppClientError("invalid_request") from None
+    if request.post_id is not None and (request.operation != "lookup" or request.reference):
+        raise WhatsAppClientError("invalid_request")
     if request.operation != "inspect" and (
         request.channel_id is None or request.attempt_id is None or not request.text
     ):

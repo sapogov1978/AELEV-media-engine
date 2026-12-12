@@ -2,7 +2,7 @@ import asyncio
 from uuid import uuid4
 
 from conftest import run_cli
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from aelev_media_engine.config import Settings
@@ -46,18 +46,15 @@ async def test_upgrade_retires_old_access_only(postgres_schema: Settings) -> Non
                     )
                 )
             await session.flush()
-            session.add(
-                Platform(
-                    id=platform_id,
-                    name="Test",
-                    enabled=True,
-                    version=2,
-                    adapter_key="whatsapp",
-                    shared_credential_id=shared,
-                    shared_credential_fields=["token"],
-                )
+            await session.execute(
+                text(
+                    "INSERT INTO publication_platforms"
+                    " (id, name, enabled, version, adapter_key, shared_credential_id,"
+                    " shared_credential_fields)"
+                    " VALUES (:id, 'Test', true, 2, 'whatsapp', :shared, ARRAY['token'])"
+                ),
+                {"id": platform_id, "shared": shared},
             )
-            await session.flush()
             session.add(
                 Destination(
                     id=destination_id,
@@ -100,6 +97,7 @@ async def test_upgrade_retires_old_access_only(postgres_schema: Settings) -> Non
             assert platform and route
             assert platform.adapter_key is None
             assert (platform.version, platform.destination_version) == (4, 3)
+            assert platform.edit_version == platform.version and platform.credential_edits == 0
             assert platform.credential_generation == 2
             assert (
                 platform.shared_credential_id is None and platform.shared_credential_fields is None

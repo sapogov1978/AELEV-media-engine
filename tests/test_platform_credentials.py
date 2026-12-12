@@ -166,6 +166,17 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
             },
         )
         assert result.status_code == 200, result.text
+        assert result.json()["version"] == created["version"] + 1
+        stale = await client.put(
+            f"{channels_path}/{created['id']}",
+            headers=csrf(client),
+            json={
+                **platform,
+                "expected_version": created["version"],
+                "destinations": first_credentials,
+            },
+        )
+        assert stale.status_code == 409
         updated = {item["language"]: item for item in result.json()["destinations"]}
         assert all(token not in result.text for token in updated_tokens.values())
         for language in channels:

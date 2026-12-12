@@ -274,4 +274,17 @@ func TestUnknownSendCanBeRecoveredViaMessageIDWithoutResending(t *testing.T) {
 	if result := lookup(ctx, client, testChannel, request); result.State != "published" || result.PostID != "17" {
 		t.Fatal("could not reconcile text via deterministic message ID")
 	}
+	request.PostID = "17"
+	if result := lookup(ctx, client, testChannel, request); result.State != "published" || client.lastLookup.Before != 18 {
+		t.Fatal("the lookup must use the post ID from the link")
+	}
+	request.PostID = "19"
+	if result := lookup(ctx, client, testChannel, request); result.State != "unknown" || client.lastLookup.Before != 20 {
+		t.Fatal("the server ID must match the link")
+	}
+	request.PostID = "17"
+	client.messages[0].MessageID = "other"
+	if result := lookup(ctx, client, testChannel, request); result.State != "unknown" {
+		t.Fatal("the message ID must match the attempt")
+	}
 }

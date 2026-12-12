@@ -25,6 +25,9 @@ from aelev_media_engine.job_handlers import build_job_handlers
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Principal
+from aelev_media_engine.source_adapters.contracts import SourceBatch
+from aelev_media_engine.source_adapters.github.source import _changelog_records
+from aelev_media_engine.source_sync import _import_read, _snapshot
 from aelev_media_engine.sources.models import Source, SourceRevision
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -36,6 +39,7 @@ from aelev_media_engine.sources.schemas import (
     SourceUpdate,
 )
 from aelev_media_engine.sources.service import (
+    current_development_revisions,
     import_source_batch,
     register_source,
     revoke_source_access,
@@ -371,3 +375,36 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     assert len(provider.calls) == 2 and provider.calls[1].language == Language.RU
     assert (await client.get(response.headers["Location"])).json()["status"] == "draft_created"
     assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_changelog_rollback_creates_one_new_observation(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, _ = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 0)
+    for commit, body, expected in (
+        ("a", "A", 1),
+        ("b", "B", 2),
+        ("c", "A", 3),
+        ("d", "A", 3),
+        ("e", "B", 4),
+        ("f", "A", 5),
+    ):
+        async with database_sessions.begin() as session:
+            source = await session.get_one(Source, source.id)
+            records = _changelog_records(
+                "# Changelog\n\n## 2026-12-01 · Public API\n\n" + body + "\n",
+                source.url.replace("/main/", f"/{commit * 40}/"),
+                include_content=True,
+            )
+            snapshot = _snapshot(source)
+            batch = SourceBatch(records, commit * 40, advance_cursor=True, initial_complete=True)
+            await _import_read(session, snapshot, batch)
+            await _import_read(session, snapshot, batch)
+            [current] = await session.scalars(current_development_revisions([source]))
+            assert current.text and current.text.endswith(body)
+            assert current.observation_number == source.observation_number == expected
+            assert source.cursor == commit * 40

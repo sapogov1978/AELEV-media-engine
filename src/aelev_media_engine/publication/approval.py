@@ -87,6 +87,7 @@ from aelev_media_engine.publication.variants import (
     variant_formatters,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 from aelev_media_engine.sources.editorial import get_editorial_source_for_publication
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -123,6 +124,11 @@ async def _publication_source_policy(
     except (SourceConflict, SourceNotFound, SourcePermissionDenied):
         return _SourcePolicy(available=False)
     return _SourcePolicy(available=True, version=access.policy_version)
+
+
+def _reapproval_token(approval_id: UUID, token: str) -> str:
+    # Одинаковые тексты могут получить новое согласование после отзыва доступа.
+    return sha256(approval_id.bytes + token.encode()).hexdigest()
 
 
 def _approval_view(approval: PublicationApproval, *, current: bool) -> ApprovalView:
@@ -337,9 +343,7 @@ def _targets(
                 platform_name=platform.name,
                 platform_version=platform.version,
                 destination_version=(
-                    platform.destination_version
-                    if platform.access_only_updates
-                    else None
+                    platform.destination_version if platform.access_only_updates else None
                 ),
                 destination_id=destination.id,
                 language=destination.language,
@@ -584,14 +588,27 @@ async def _preview(
             json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
-    latest = await session.scalar(
-        select(PublicationApproval)
-        .where(PublicationApproval.draft_id == draft.id)
-        .order_by(PublicationApproval.created_at.desc(), PublicationApproval.id.desc())
-        .limit(1)
+    editor_active = (
+        select(Actor.id)
+        .join(ActorRole)
+        .where(
+            Actor.id == PublicationApproval.editor_id,
+            Actor.enabled,
+            ActorRole.role.in_(EDITOR_ROLES),
+        )
+        .exists()
     )
+    latest_row = (
+        await session.execute(
+            select(PublicationApproval, editor_active)
+            .where(PublicationApproval.draft_id == draft.id)
+            .order_by(PublicationApproval.created_at.desc(), PublicationApproval.id.desc())
+            .limit(1)
+        )
+    ).one_or_none()
     approval = None
-    if latest is not None:
+    if latest_row is not None:
+        latest, active = latest_row
         saved_targets = {
             item.destination_id: item for item in map(Target.model_validate, latest.targets)
         }
@@ -603,11 +620,13 @@ async def _preview(
             else target
             for target in targets
         ]
+        token = token_for(approved_snapshot)
         approval = _approval_view(
             latest,
             current=editorial_block is None
+            and active
             and (
-                latest.preview_token == token_for(approved_snapshot)
+                latest.preview_token in (token, _reapproval_token(latest.id, token))
                 or (
                     draft.kind is MaterialKind.DEVELOPMENT
                     and review.decision is not None
@@ -1255,15 +1274,24 @@ async def _save_approval(
             if preview.approval is not None
             else now
         )
+        approval_id = uuid4()
+        token = preview.preview_token
+        if preview.approval is not None and await session.scalar(
+            select(PublicationApproval.id).where(
+                PublicationApproval.draft_id == draft.id,
+                PublicationApproval.preview_token == token,
+            )
+        ):
+            token = _reapproval_token(approval_id, token)
         approval = PublicationApproval(
-            id=uuid4(),
+            id=approval_id,
             draft_id=draft.id,
             draft_version=draft.version,
             selection_version=preview.selection_version,
             review_id=review.decision.id,
             image_id=preview.image.id if preview.image is not None else None,
             editor_id=principal.actor_id,
-            preview_token=preview.preview_token,
+            preview_token=token,
             targets=[target.model_dump(mode="json") for target in preview.targets],
             created_at=created_at,
         )

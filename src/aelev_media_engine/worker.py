@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from math import isfinite
@@ -33,6 +33,7 @@ class PreparedHandler:
     """Подготовить действие вне транзакции завершения задачи."""
 
     prepare: Prepare
+    operation_seconds: float | None = None
 
 
 type JobHandler = Handler | PreparedHandler
@@ -95,18 +96,32 @@ async def run_batch(
         raise ValueError("Лимиты порции должны быть положительными")
 
     result = BatchResult()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max_seconds
+    # Оставить время на допуск, запись ответа и завершение аренды.
+    budgets = {
+        kind: min(handler.operation_seconds, 0.7 * max_seconds, 0.7 * lease_for.total_seconds())
+        for kind, handler in handlers.items()
+        if isinstance(handler, PreparedHandler) and handler.operation_seconds is not None
+    }
     try:
-        async with asyncio.timeout(max_seconds):
+        async with asyncio.timeout_at(deadline):
             if schedule_due is not None:
                 async with sessions.begin() as session:
                     await schedule_due(session, clock(), max_jobs)
             for _ in range(max_jobs):
+                remaining = deadline - loop.time()
+                eligible = tuple(
+                    kind
+                    for kind in handlers
+                    if kind not in budgets or remaining >= budgets[kind] * 1.1
+                )
                 async with sessions.begin() as session:
                     claimed = await claim_next(
                         session,
                         now=clock(),
                         lease_for=lease_for,
-                        kinds=tuple(handlers),
+                        kinds=eligible,
                         background_kinds=background_kinds,
                         job_ids=job_ids,
                     )
@@ -123,6 +138,10 @@ async def run_batch(
                     result.exhausted += 1
                     continue
 
+                if claimed.kind in budgets:
+                    claimed = replace(
+                        claimed, batch_deadline=deadline, operation_seconds=budgets[claimed.kind]
+                    )
                 result.claimed += 1
                 outcome = await _run_claim(
                     sessions, handlers[claimed.kind], claimed, clock, checkpoint=checkpoint

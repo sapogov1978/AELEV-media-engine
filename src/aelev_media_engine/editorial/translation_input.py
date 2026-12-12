@@ -75,7 +75,9 @@ async def translation_input(
     else:
         # Связанные операции блокируют источник и учётную запись перед черновиком.
         try:
-            access = await get_editorial_source_for_model(session, source_revision_id)
+            access = await get_editorial_source_for_model(
+                session, source_revision_id, draft_id=job.draft_id
+            )
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
         source_policy = ((access.source.id, access.policy_version),)

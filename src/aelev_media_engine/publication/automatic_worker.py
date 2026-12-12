@@ -30,7 +30,12 @@ from aelev_media_engine.publication.control_transport import (
     ControlRejection,
 )
 from aelev_media_engine.publication.delivery import require_delivery_active
-from aelev_media_engine.publication.registry import ChannelExcluded, PublicationConflict
+from aelev_media_engine.publication.registry import (
+    ApprovalReplaced,
+    ChannelExcluded,
+    PublicationConflict,
+    PublicationDeferred,
+)
 from aelev_media_engine.publication.schemas import AccountURL
 from aelev_media_engine.security.access import AuthorizationError, record_audit
 from aelev_media_engine.worker import (
@@ -45,6 +50,7 @@ from aelev_media_engine.worker import (
 AUTOMATIC_DELIVERY_KIND = "publication.automatic_delivery"
 _RECONCILE_DELAY = timedelta(seconds=30)
 _MAX_ATTEMPTS = 8
+_OPERATION_SECONDS = 20.0
 _REQUEST = TypeAdapter(AutomaticDeliveryRequest)
 _PUBLICATION_URL = TypeAdapter(cast(type[str], AccountURL))
 _UNFINISHED = {JobState.QUEUED, JobState.RUNNING}
@@ -565,6 +571,14 @@ def build_automatic_delivery_handler(
                     attempt, request, adapter = await _reserve(
                         session, intent, attempt, trusted, admit
                     )
+                    # Долгий допуск мог исчерпать время. Откатить резерв и квоту до отправки.
+                    if lease.batch_deadline is not None and lease.operation_seconds is not None:
+                        remaining = min(
+                            lease.batch_deadline - asyncio.get_running_loop().time(),
+                            (as_utc(lease.expires_at) - utc_now()).total_seconds(),
+                        )
+                        if remaining < lease.operation_seconds * 1.05:
+                            raise DeferJob(utc_now() + _RECONCILE_DELAY)
                 else:
                     intent = await _intent(session, intent_id, lock=True)
                     attempt = await _attempt(session, intent_id)
@@ -576,10 +590,12 @@ def build_automatic_delivery_handler(
                     adapter = _adapter(trusted, attempt.adapter_key, request, publish=False)
                 expected = (attempt.id, attempt.send_number, attempt.state)
                 reference = attempt.provider_reference
-        except _DeliveryCancelled:
+        except (_DeliveryCancelled, ApprovalReplaced):
             return _noop
         except ChannelExcluded:
             return _finish_excluded_channel
+        except PublicationDeferred:
+            raise DeferJob(utc_now() + _RECONCILE_DELAY) from None
         except (AuthorizationError, PublicationConflict):
             raise InvalidJobPayload("Автоматический выпуск не прошёл проверку допуска") from None
 
@@ -590,7 +606,9 @@ def build_automatic_delivery_handler(
         if remaining <= 0:
             raise LostLease
         try:
-            async with asyncio.timeout(min(20.0, remaining)):
+            async with asyncio.timeout(
+                min(lease.operation_seconds or _OPERATION_SECONDS, remaining)
+            ):
                 received = (
                     await adapter.publish(request)
                     if publish
@@ -631,4 +649,4 @@ def build_automatic_delivery_handler(
             raise RetryJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         return _noop
 
-    return PreparedHandler(prepare)
+    return PreparedHandler(prepare, operation_seconds=_OPERATION_SECONDS)

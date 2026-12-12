@@ -67,7 +67,9 @@ async def _current(
     policy: tuple[tuple[UUID, int], ...]
     if draft.source_revision_id:
         try:
-            access = await get_editorial_source_for_model(session, draft.source_revision_id)
+            access = await get_editorial_source_for_model(
+                session, draft.source_revision_id, draft_id=draft.id
+            )
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
         policy = ((access.source.id, access.policy_version),)

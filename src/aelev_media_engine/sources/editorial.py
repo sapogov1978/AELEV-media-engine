@@ -312,6 +312,7 @@ async def _locked_editorial_source(
     revision_id: UUID,
     *,
     operations: tuple[SourceOperation, ...] = (),
+    include_expired: bool = False,
 ) -> EditorialSourceAccess:
     source_id = await session.scalar(
         select(SourceRevision.source_id).where(SourceRevision.id == revision_id)
@@ -330,7 +331,13 @@ async def _locked_editorial_source(
     now = utc_now()
     await _require_available(session, source, now)
     metadata = (
-        (await session.execute(_eligible_metadata(now).where(SourceRevision.id == revision_id)))
+        (
+            await session.execute(
+                _eligible_metadata(now, include_expired=include_expired).where(
+                    SourceRevision.id == revision_id
+                )
+            )
+        )
         .tuples()
         .one_or_none()
     )
@@ -366,7 +373,8 @@ async def get_editorial_source_for_publication(
 ) -> EditorialSourceAccess:
     """Проверить происхождение. Для команд закрепить версию политики."""
     if lock:
-        return await _locked_editorial_source(session, revision_id)
+        # Для публикации срок проверяется по дате возврата конкретного поста.
+        return await _locked_editorial_source(session, revision_id, include_expired=True)
     now = utc_now()
     expires_at = (
         select(Credential.expires_at).where(Credential.id == Source.credential_id).scalar_subquery()
@@ -374,7 +382,7 @@ async def get_editorial_source_for_publication(
     row = (
         (
             await session.execute(
-                _eligible_metadata(now)
+                _eligible_metadata(now, include_expired=True)
                 .where(
                     SourceRevision.id == revision_id,
                     (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
@@ -395,10 +403,26 @@ async def get_editorial_source_for_publication(
 
 
 async def get_editorial_source_for_model(
-    session: AsyncSession, revision_id: UUID
+    session: AsyncSession, revision_id: UUID, *, draft_id: UUID | None = None
 ) -> EditorialSourceAccess:
-    """Проверить ревизию и закрепить версию политики с учётом срока учётной записи."""
-    return await _locked_editorial_source(session, revision_id, operations=(SourceOperation.MODEL,))
+    """Продлить срок только для возвращённого поста с этой ревизией."""
+    returned_at = None
+    if draft_id is not None:
+        from aelev_media_engine.publication.freshness import draft_requeue_time
+
+        returned_at = await draft_requeue_time(session, draft_id, revision_id=revision_id)
+    access = await _locked_editorial_source(
+        session,
+        revision_id,
+        operations=(SourceOperation.MODEL,),
+        include_expired=returned_at is not None,
+    )
+    if returned_at is None or access.source.kind != SourceKind.EXTERNAL:
+        return access
+    deadline = returned_at + _EXTERNAL_LIFETIME
+    if deadline <= utc_now():
+        raise SourceConflict("Срок актуальности поста истёк")
+    return replace(access, source=replace(access.source, expires_at=deadline))
 
 
 async def decide_external_candidate(

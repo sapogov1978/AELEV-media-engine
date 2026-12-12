@@ -114,7 +114,7 @@ async def _target(
     platform = await session.scalar(query)
     if platform is None:
         raise HTTPException(404, "Площадка не найдена.")
-    if platform.adapter_key != "x" or platform.version != version:
+    if platform.adapter_key != "x" or platform.edit_version != version:
         raise HTTPException(409, _CHANGED)
     if (platform.credential_mode == "shared") != (language is None):
         raise HTTPException(409, _CHANGED)
@@ -316,7 +316,7 @@ def build_account_router(
                     enabled=platform.enabled,
                     adapter="x",
                     credential_mode=platform.credential_mode,
-                    expected_version=platform.version,
+                    expected_version=platform.edit_version,
                     credentials=fields if pending.language is None else None,
                     destinations=tuple(
                         DestinationInput(

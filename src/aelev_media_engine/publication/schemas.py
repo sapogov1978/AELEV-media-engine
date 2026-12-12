@@ -30,6 +30,7 @@ from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.material_policy import ReleaseLanguagesInput
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.review import LanguageReviewState
+from aelev_media_engine.jobs import as_utc
 from aelev_media_engine.publication.models import CredentialMode, ManualDeliveryState
 from aelev_media_engine.sources.schemas import Label, WebURL
 
@@ -299,6 +300,11 @@ class ExternalPlanView(BaseModel):
     slot_until: datetime | None
     urgent: bool
     started: bool = False
+
+    @field_validator("slot_at", "slot_until")
+    @classmethod
+    def utc_slot(cls, value: datetime | None) -> datetime | None:
+        return as_utc(value) if value is not None else None
 
 
 class OwnReleaseView(BaseModel):

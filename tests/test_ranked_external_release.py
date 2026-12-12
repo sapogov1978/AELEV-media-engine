@@ -47,10 +47,12 @@ class ControlledRanker:
         )
 
 
+@pytest.mark.parametrize("finalized_before_expiry", [False, True])
 async def test_ranked_external_slots_translate_only_selected_posts_and_share_urgent_quota(
     migrated_schema: Settings,
     database_sessions: Sessions,
     monkeypatch: pytest.MonkeyPatch,
+    finalized_before_expiry: bool,
 ) -> None:
     now = datetime(2026, 12, 7, 21, tzinfo=UTC)
 
@@ -237,6 +239,8 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
         assert [entry["draft_id"] for entry in next_day["entries"]] == [ids[6], ids[4]]
         assert len(translator.requests) == 7
 
+        if finalized_before_expiry:
+            await approve_translations(ids[6])
         now += timedelta(days=14)
         expired = (await client.get(f"{_CONTENT}/expired")).json()
         assert {entry["id"] for entry in expired} == {ids[6], ids[4]}
@@ -254,3 +258,12 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
         ).json()["days"][0]
         assert [entry["draft_id"] for entry in next_day["entries"]] == [ids[6]]
         assert len(translator.requests) == 7
+        if finalized_before_expiry:
+            approved_posts = await client.get(
+                _CONTENT, params={"source_group": "external", "release_approved": "true"}
+            )
+            assert ids[6] in {entry["id"] for entry in approved_posts.json()}
+            now = datetime.fromisoformat(next_day["entries"][0]["scheduled_at"])
+            await tick(retrying=2)
+            assert len(publisher.sent) == 8
+            assert {post.language for post in publisher.sent[6:]} == {"ru", "en"}
