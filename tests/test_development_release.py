@@ -443,7 +443,7 @@ async def test_news_release_uses_each_ready_source_and_reserves_one_material_per
     await run_batch(database_sessions, handlers, schedule_due=schedule_for(handlers))
     proposals_url = "/api/v1/content/development-proposals"
     proposals = (await client.get(proposals_url)).json()
-    assert [proposal["status"] for proposal in proposals] == ["technical_only"]
+    assert [proposal["status"] for proposal in proposals] == ["skip"]
     assert len(provider.calls) == 1
     first_page = (await client.get(queue_url, params={"limit": 1})).json()
     assert [item["source_revision_id"] for item in first_page["items"]] == [str(revisions[0])]

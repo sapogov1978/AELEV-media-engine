@@ -1,5 +1,5 @@
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID, uuid4
@@ -156,6 +156,29 @@ async def claim_next(
         )
     )
     return Lease(job.id, job.kind, job.payload, token, expires_at)
+
+
+async def renew_lease(
+    session: AsyncSession, lease: Lease, *, now: datetime, lease_for: timedelta
+) -> Lease | None:
+    """Продлить только действующую попытку с прежним маркером владельца."""
+    now = as_utc(now)
+    if lease_for <= timedelta(0):
+        raise ValueError("Аренда должна иметь положительный срок")
+    job = await _find_leased_job(session, lease, now)
+    if job is None:
+        return None
+    attempt = await session.get(JobAttempt, (job.id, job.attempts))
+    if (
+        attempt is None
+        or attempt.lease_token != lease.token
+        or attempt.state != AttemptState.RUNNING
+    ):
+        raise RuntimeError("Не найдена активная попытка задачи")
+    expires_at = max(lease.expires_at, now + lease_for)
+    job.updated_at = now
+    job.lease_expires_at = attempt.lease_expires_at = expires_at
+    return replace(lease, expires_at=expires_at)
 
 
 async def succeed(session: AsyncSession, lease: Lease, *, now: datetime) -> bool:

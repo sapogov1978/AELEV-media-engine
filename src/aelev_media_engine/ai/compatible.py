@@ -15,6 +15,7 @@ from pydantic import SecretStr
 from aelev_media_engine.ai.responses import (
     _MAX_REQUEST_BYTES,
     OpenAIResponses,
+    ReasoningEffort,
     ResponsesError,
     ResponsesResult,
     _json_object,
@@ -48,7 +49,8 @@ class ChatCompletions(OpenAIResponses):
         max_output_tokens: int,
         web_search: bool = False,
         allowed_domains: tuple[str, ...] = (),
-        reasoning_effort: Literal["none", "low"] | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        wait_for_result: bool = False,
     ) -> ResponsesResult:
         if not _MODEL.fullmatch(model) or max_output_tokens <= 0 or web_search:
             raise ResponsesError("invalid_request", may_be_billed=False)
@@ -76,7 +78,7 @@ class ChatCompletions(OpenAIResponses):
         ).encode()
         if len(wire) > _MAX_REQUEST_BYTES:
             raise ResponsesError("invalid_request", may_be_billed=False)
-        raw = await self._post(wire)
+        raw = await self._post(wire, wait_for_result=wait_for_result)
         return _chat_result(raw, model)
 
 

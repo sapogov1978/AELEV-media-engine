@@ -1,5 +1,4 @@
 import json
-from typing import Literal
 
 import pytest
 from pydantic import SecretStr
@@ -8,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.ai.budget import AiBudget, AiUsage, AiUsageState
 from aelev_media_engine.ai.editorial import OpenAIEditorialProvider
-from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
+from aelev_media_engine.ai.responses import OpenAIResponses, ReasoningEffort, ResponsesResult
 from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial_bot.forward_preparation import ForwardCommentRequest
@@ -68,8 +67,10 @@ def controlled_comments(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, objec
         max_output_tokens: int,
         web_search: bool,
         allowed_domains: tuple[str, ...],
-        reasoning_effort: Literal["none", "low"] | None,
+        reasoning_effort: ReasoningEffort | None,
+        wait_for_result: bool,
     ) -> ResponsesResult:
+        assert not wait_for_result
         assert model == _MODEL and schema_name == "aelev_forward_comment_v1"
         assert not web_search and not allowed_domains and reasoning_effort is None
         assert max_output_tokens == 1_024

@@ -1,7 +1,6 @@
 import json
 from collections.abc import AsyncIterator
 from decimal import Decimal
-from typing import Literal
 from uuid import uuid4
 
 import pytest
@@ -15,7 +14,7 @@ from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, c
 
 from aelev_media_engine.ai import editorial
 from aelev_media_engine.ai.budget import AiBudget, AiUsage, AiUsageState
-from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
+from aelev_media_engine.ai.responses import OpenAIResponses, ReasoningEffort, ResponsesResult
 from aelev_media_engine.ai.settings import DEFAULT_MODEL, OpenAISettings, microusd
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
@@ -237,8 +236,10 @@ def openai_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         max_output_tokens: int,
         web_search: bool,
         allowed_domains: tuple[str, ...],
-        reasoning_effort: Literal["none", "low"] | None,
+        reasoning_effort: ReasoningEffort | None,
+        wait_for_result: bool,
     ) -> ResponsesResult:
+        assert not wait_for_result
         calls.append(schema_name)
         assert instructions and schema and max_output_tokens > 0
         assert model == DEFAULT_MODEL
@@ -480,3 +481,105 @@ async def test_report_budget_keeps_queue_running(
         assert len(list(await session.scalars(select(AiUsage)))) == 2
         job = await session.scalar(select(Job))
         assert job is not None and job.state == JobState.SUCCEEDED
+
+
+def test_custom_endpoint_keeps_its_model_for_changelog_selection() -> None:
+    settings = OpenAISettings(api_base="https://example.org/v1", development_news_model="local")
+    assert settings.development_editor_model == "local"
+    assert OpenAISettings(api_base="https://example.org/v1").development_news_model == DEFAULT_MODEL
+    luna = OpenAISettings(development_news_model=DEFAULT_MODEL)
+    assert luna.development.effort(editor=False) == "none"
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    ("editor_model", "writer_effort"),
+    [(DEFAULT_MODEL, None), ("gpt-6.2-sol", None), ("gpt-6.3-astra", "medium")],
+)
+async def test_development_editor_and_writer_use_separate_calls_and_accounting(
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    editor_model: str,
+    writer_effort: str | None,
+) -> None:
+    from aelev_media_engine.editorial.development_news import (
+        DevelopmentNewsRequest,
+        DevelopmentSelectionRequest,
+        PriorChange,
+    )
+
+    monkeypatch.delenv("AELEV_MEDIA_OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_MODEL", raising=False)
+    monkeypatch.delenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_EFFORT", raising=False)
+    monkeypatch.delenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_EFFORT", raising=False)
+    if writer_effort:
+        monkeypatch.setenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_EFFORT", writer_effort)
+        monkeypatch.setenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_EFFORT", "xhigh")
+    if editor_model != "gpt-6.2-sol":
+        monkeypatch.setenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_MODEL", editor_model)
+    else:
+        monkeypatch.delenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_MODEL", raising=False)
+    settings = OpenAISettings.from_environment()
+    client = OpenAIResponses(SecretStr("test-key"))
+    provider = editorial.OpenAIEditorialProvider(settings, client, AiBudget(database_sessions))
+    excerpt = (
+        "Обновление меняет только заводские настройки переводчика. "
+        "Операторские overrides и очередь сохраняются."
+    )
+    change = PriorChange("2026-11-05", "Старая запись", uuid4())
+    request = DevelopmentSelectionRequest(Language.RU, _LINK, NOW, excerpt, (change,))
+    calls = []
+
+    async def simulate(**values: object) -> ResponsesResult:
+        data = json.loads(str(values["input_text"]))
+        assert values["wait_for_result"] is True
+        assert not values["web_search"]
+        model = str(values["model"])
+        calls.append((model, values["reasoning_effort"]))
+        answer: dict[str, object]
+        if values["schema_name"] == "aelev_development_editor_v1":
+            assert values["max_output_tokens"] == (8192 if editor_model == "gpt-6.2-sol" else 2048)
+            assert data["previous"] == [
+                {"number": 1, "date": change.date, "excerpt": change.excerpt, "can_merge": True}
+            ]
+            assert str(change.draft_id) not in str(data)
+            answer = dict(
+                action="PUBLISH",
+                reason="Что сохранится при обновлении переводчика.",
+                evidence_excerpt=excerpt,
+                merge_with=None,
+            )
+        else:
+            assert data["selected_passage"] == excerpt and "previous" not in data
+            assert "по умолчанию" in str(values["instructions"])
+            assert "Keep evidence_excerpt verbatim" in str(values["instructions"])
+            answer = dict(
+                language="ru",
+                assessment="significant",
+                title="Обновление переводчика сохранит очередь",
+                text="Обновление изменит только значения по умолчанию.",
+                reader_impact="Настройки, которые вы выбрали вручную, сохранятся.",
+                evidence_excerpt=excerpt,
+            )
+        return ResponsesResult(model, answer, 100, 10, (), 0)
+
+    async def admit() -> bool:
+        return True
+
+    monkeypatch.setattr(client, "request_structured", simulate)
+    result = await provider.select_development_news(request, admit)
+    assert result and result.action == "PUBLISH"
+    writing = DevelopmentNewsRequest(Language.RU, _LINK, NOW, excerpt, result.reason, excerpt)
+    draft = await provider.propose_development_news(writing, admit)
+    assert draft and draft.evidence_excerpt == excerpt
+    assert draft.text == "Обновление изменит только значения по умолчанию."
+    effort = {"gpt-6.2-sol": "high", "gpt-6.3-astra": "xhigh", DEFAULT_MODEL: "low"}[editor_model]
+    assert calls == [(editor_model, effort), ("gpt-6.2-sol", writer_effort or "xhigh")]
+    async with database_sessions() as session:
+        usage = await session.scalars(select(AiUsage).where(AiUsage.task == "development_news"))
+        assert {item.prompt_version: item.actual_microusd for item in usage} == {
+            "editor-v1": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
+                editor_model
+            ],
+            "writer-v2": 350,
+        }

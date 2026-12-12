@@ -19,10 +19,11 @@ from aelev_media_engine.jobs import (
     claim_next,
     enqueue,
     fail,
+    renew_lease,
     retry_delay,
     succeed,
 )
-from aelev_media_engine.worker import InvalidJobPayload, run_batch
+from aelev_media_engine.worker import Handler, InvalidJobPayload, PreparedHandler, run_batch
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=UTC)
 LEASE_DURATION = timedelta(seconds=10)
@@ -129,10 +130,12 @@ async def test_expired_attempt_is_reclaimed_with_new_token(sessions: Sessions) -
 
     expires = NOW + LEASE_DURATION
     async with sessions.begin() as session:
+        assert await renew_lease(session, old, now=expires, lease_for=LEASE_DURATION) is None
         assert not await succeed(session, old, now=expires)
     new = await take_job(sessions, now=expires)
     assert isinstance(new, Lease) and new.job_id == job_id and new.token != old.token
     async with sessions.begin() as session:
+        assert await renew_lease(session, old, now=expires, lease_for=LEASE_DURATION) is None
         assert not await fail(session, old, now=expires, failure=Failure.HANDLER_ERROR)
         assert await succeed(session, new, now=expires)
     async with sessions() as session:
@@ -145,6 +148,37 @@ async def test_expired_attempt_is_reclaimed_with_new_token(sessions: Sessions) -
         ).all()
     assert states == [AttemptState.EXPIRED, AttemptState.SUCCEEDED]
     assert await job_state(sessions, job_id) == JobState.SUCCEEDED
+
+
+@pytest.mark.postgres
+async def test_lease_loss_cancels_pending_preparation_without_overwriting_a_new_attempt(
+    sessions: Sessions,
+) -> None:
+    job_id = await put_job(sessions, "reclaimed")
+    duration = timedelta(seconds=0.6)
+    stopped = asyncio.Event()
+
+    async def prepare(_sessions: Sessions, lease: Lease) -> Handler:
+        try:
+            reclaimed = await take_job(sessions, now=lease.expires_at)
+            assert isinstance(reclaimed, Lease) and reclaimed.token != lease.token
+            await asyncio.Future[None]()
+            raise AssertionError("Потерянная попытка не может сохранить ответ")
+        finally:
+            stopped.set()
+
+    async with asyncio.timeout(3):
+        result = await run_batch(
+            sessions,
+            {KIND: PreparedHandler(prepare, wait_for_result=True)},
+            max_jobs=1,
+            lease_for=duration,
+            clock=lambda: NOW,
+        )
+    assert result.lost_lease == 1 and stopped.is_set()
+    async with sessions() as session:
+        job = await session.get_one(Job, job_id)
+        assert job.state == JobState.RUNNING and job.attempts == 2
 
 
 @pytest.mark.postgres

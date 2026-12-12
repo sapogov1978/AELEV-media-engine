@@ -6,13 +6,34 @@ from typing import Any
 
 import httpcore
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from aelev_media_engine.ai.anthropic import AnthropicMessages
 from aelev_media_engine.ai.responses import ResponsesError
 from aelev_media_engine.setup_config import ModelConnection, ModelInput
 from aelev_media_engine.setup_db import InstallationError
-from aelev_media_engine.setup_web import check_model, model_options, with_saved_model_key
+from aelev_media_engine.setup_web import (
+    check_model,
+    model_options,
+    openai_settings,
+    with_saved_model_key,
+)
+
+
+def test_default_changelog_roles_are_independent_of_the_main_openai_model() -> None:
+    model = ModelInput.model_validate(
+        {
+            "provider": "openai",
+            "model": "gpt-6-luna",
+            "api_key": "fixture-key",
+        }
+    )
+    settings = openai_settings(model)
+    roles = settings.development
+    assert settings.translation_model == "gpt-6-luna"
+    assert roles.editor_model == roles.writer_model == "gpt-6.2-sol"
+    assert roles.effort(editor=True) == "high"
+    assert roles.effort(editor=False) == "xhigh"
 
 
 @pytest.mark.parametrize(
@@ -105,6 +126,8 @@ async def test_installer_checks_model_returned_for_key(
         await check_model(ModelInput.model_validate({**config, "model": "unlisted"}))
     result = await check_model(ModelInput.model_validate({**config, "model": model}))
     assert result.model == model
+    roles = openai_settings(result).development
+    assert roles.editor_model == roles.writer_model == model
     if provider == "xai":
         assert (result.input_price, result.output_price) == (Decimal(2), Decimal("7.5"))
     assert sum(url.endswith(("/messages", "/chat/completions")) for url in calls) == 1
@@ -127,7 +150,8 @@ async def test_installer_checks_model_returned_for_key(
 async def test_claude_rejects_incomplete_or_invalid_result(
     stop: str, name: str, usage: dict[str, object], code: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def post(_wire: bytes) -> bytes:
+    async def post(_wire: bytes, *, wait_for_result: bool) -> bytes:
+        assert not wait_for_result
         return json.dumps(
             {
                 "stop_reason": stop,
@@ -148,3 +172,31 @@ async def test_claude_rejects_incomplete_or_invalid_result(
             max_output_tokens=1024,
         )
     assert error.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("model", "allow_none"),
+    [
+        ("gpt-6-luna", True),
+        ("gpt-6.1-terra", True),
+        ("gpt-6-sol", True),
+        ("gpt-6.1-sol", False),
+        ("gpt-6.2-sol", False),
+        ("gpt-6-astra", False),
+        ("gpt-6.2-astra", False),
+        ("gpt-6.3-astra", False),
+    ],
+)
+def test_models_limit_effort_for_each_development_role(model: str, allow_none: bool) -> None:
+    cfg = {"provider": "openai", "model": "gpt-6-luna"}
+    roles = {"editor_model": model, "writer_model": "gpt-6.1-terra", "writer_effort": "none"}
+    for level in ["low", "medium", "high", "xhigh", "max", "none"]:
+        request = {**cfg, "development": {**roles, "editor_effort": level}}
+        if level == "none" and not allow_none:
+            with pytest.raises(ValidationError):
+                ModelInput.model_validate(request)
+        else:
+            saved = ModelInput.model_validate(request)
+            assert saved.development and saved.development.editor_effort == level
+    with pytest.raises(ValidationError):
+        ModelInput.model_validate({**cfg, "provider": "ollama", "development": roles})

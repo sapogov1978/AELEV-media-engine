@@ -24,6 +24,7 @@ from pydantic.json_schema import SkipJsonSchema
 from aelev_media_engine.ai.settings import (
     HOSTED_ENDPOINTS,
     USD,
+    DevelopmentModels,
     HostedProvider,
     ModelName,
     provider_url,
@@ -146,6 +147,7 @@ class ModelConnection(SetupInput):
 
 class ModelInput(ModelConnection):
     model: ModelName = "gpt-4.1-mini"
+    development: DevelopmentModels | None = None
     chat_format: Literal["json_object", "json_schema"] | None = None
     search_url: str | None = None
     monthly_budget_usd: USD = Decimal(0)
@@ -159,6 +161,10 @@ class ModelInput(ModelConnection):
 
     @model_validator(mode="after")
     def require_model(self) -> ModelInput:
+        if self.development is not None:
+            if self.provider == "disabled":
+                raise ValueError("Сначала подключите поставщика модели")
+            self.development.check_efforts(openai=self.provider == "openai")
         if self.provider != "disabled" and "model" not in self.model_fields_set:
             raise ValueError("Выберите модель.")
         return self

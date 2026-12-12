@@ -1,7 +1,6 @@
 """Получение структурированного результата через Claude Messages API."""
 
 import json
-from typing import Literal
 
 from pydantic import SecretStr
 
@@ -10,6 +9,7 @@ from aelev_media_engine.ai.responses import (
     _MODEL,
     _SCHEMA_NAME,
     OpenAIResponses,
+    ReasoningEffort,
     ResponsesError,
     ResponsesResult,
     _json_object,
@@ -41,7 +41,8 @@ class AnthropicMessages(OpenAIResponses):
         max_output_tokens: int,
         web_search: bool = False,
         allowed_domains: tuple[str, ...] = (),
-        reasoning_effort: Literal["none", "low"] | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        wait_for_result: bool = False,
     ) -> ResponsesResult:
         if (
             not _MODEL.fullmatch(model)
@@ -70,7 +71,7 @@ class AnthropicMessages(OpenAIResponses):
         ).encode()
         if len(wire) > _MAX_REQUEST_BYTES:
             raise ResponsesError("invalid_request", may_be_billed=False)
-        envelope = _json_object(await self._post(wire))
+        envelope = _json_object(await self._post(wire, wait_for_result=wait_for_result))
         stop = envelope.get("stop_reason")
         if stop == "refusal":
             raise ResponsesError("refused")

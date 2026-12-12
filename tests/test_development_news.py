@@ -1,14 +1,16 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
 from uuid import uuid4
 
 import pytest
-from conftest import editor_principal
+from conftest import editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from test_inbound import NOW, TICK_SECRET, _tick_headers
+from test_inbound import NOW, TICK_SECRET, _client, _tick_headers
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
@@ -17,13 +19,17 @@ from aelev_media_engine.editorial.development_news import (
     DEVELOPMENT_NEWS_KIND,
     DevelopmentNewsRequest,
     DevelopmentNewsResult,
+    DevelopmentSelection,
+    DevelopmentSelectionRequest,
+    EditorialAction,
+    PriorChange,
 )
 from aelev_media_engine.editorial.model_admission import ModelAdmission
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_handlers import build_job_handlers
-from aelev_media_engine.job_models import Job, JobState
-from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.job_models import Job, JobAttempt, JobState
+from aelev_media_engine.jobs import claim_next, utc_now
 from aelev_media_engine.security.access import Principal
 from aelev_media_engine.source_adapters.contracts import SourceBatch
 from aelev_media_engine.source_adapters.github.source import _changelog_records
@@ -58,15 +64,17 @@ _ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
 
 class _Provider:
     def __init__(self) -> None:
-        self.calls: list[DevelopmentNewsRequest] = []
+        self.calls: list[DevelopmentSelectionRequest] = []
+        self.writes: list[DevelopmentNewsRequest] = []
+        self.action: EditorialAction = "PUBLISH"
         self.before_admission: Callable[[], Awaitable[None]] | None = None
         self.before_reply: Callable[[], Awaitable[None]] | None = None
         self.quote = _EFFECT
         self.text = _NEWS_TEXT
 
-    async def propose_development_news(
-        self, request: DevelopmentNewsRequest, admit: ModelAdmission
-    ) -> DevelopmentNewsResult | None:
+    async def select_development_news(
+        self, request: DevelopmentSelectionRequest, admit: ModelAdmission
+    ) -> DevelopmentSelection | None:
         if self.before_admission is not None:
             await self.before_admission()
         if not await admit():
@@ -74,15 +82,23 @@ class _Provider:
         self.calls.append(request)
         if self.before_reply is not None:
             await self.before_reply()
-        if request.text == _TECHNICAL:
-            return DevelopmentNewsResult(
-                language=request.language,
-                assessment="technical_only",
-                title=None,
-                text=None,
-                reader_impact=None,
-                evidence_excerpt=None,
-            )
+        action: EditorialAction = "SKIP" if request.text == _TECHNICAL else self.action
+        excerpt = _EFFECT if request.text.endswith(_EFFECT) else request.text
+        return DevelopmentSelection(
+            action=action,
+            reason="Причина отбора записи.",
+            merge_with=1 if action == "MERGE" else None,
+            evidence_excerpt=None if action == "SKIP" else excerpt,
+        )
+
+    async def propose_development_news(
+        self, request: DevelopmentNewsRequest, admit: ModelAdmission
+    ) -> DevelopmentNewsResult | None:
+        if not await admit():
+            return None
+        self.writes.append(request)
+        if self.before_reply is not None:
+            await self.before_reply()
         return DevelopmentNewsResult(
             language=request.language,
             assessment="significant",
@@ -197,21 +213,26 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
             )
     await _tick(client)
     results = (await client.get(_PROPOSALS)).json()
-    assert [(item["status"], item["draft_id"]) for item in results] == [("technical_only", None)]
+    assert [(item["status"], item["draft_id"]) for item in results] == [("skip", None)]
     assert results[0]["source_url"] == old.url
     await _tick(client)
     await _tick(client)
     results = (await client.get(_PROPOSALS)).json()
-    assert [item["status"] for item in results] == ["technical_only", "draft_created"]
+    assert [item["status"] for item in results] == ["skip", "draft_created"]
     assert [request.url for request in provider.calls] == [old.url, new.url]
+    assert [request.url for request in provider.writes] == [new.url]
+    assert provider.writes[0].excerpt == _EFFECT
+    assert not provider.calls[1].previous
     created = results[1]
+    assert created["editor_action"] == "PUBLISH"
+    assert created["editor_reason"] == provider.writes[0].reason
     assert created["automatic"] and created["language"] == "ru"
     draft = await client.get(f"/api/v1/content/{created['draft_id']}")
     assert draft.json()["source_url"] == new.url and draft.json()["reader_impact"] == _IMPACT
     assert draft.status_code == 200
     assert draft.json()["revisions"][0]["title"] == "Выпуск выдерживает перезапуск"
     assert draft.json()["revisions"][0]["text"].count(_IMPACT) == 1
-    assert all(request.prompt_version == "v3" for request in provider.calls)
+    assert all(request.prompt_version == "editor-v1" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:
@@ -357,11 +378,19 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     provider.text = text
     handler = build_job_handlers(None, development_news_provider=provider)[DEVELOPMENT_NEWS_KIND]
     handlers = {DEVELOPMENT_NEWS_KIND: handler}
+    selected = await run_batch(database_sessions, handlers, max_jobs=1)
+    assert selected.succeeded == 1
+    queued = (await client.get(response.headers["Location"])).json()
+    assert queued["status"] == "queued" and queued["editor_action"] == "PUBLISH"
     rejected = await run_batch(database_sessions, handlers, max_jobs=1)
     assert rejected.failed == 1
     assert (await client.get("/api/v1/content")).json() == []
     async with database_sessions() as session:
-        [job] = list(await session.scalars(select(Job).where(Job.kind == DEVELOPMENT_NEWS_KIND)))
+        [job] = list(
+            await session.scalars(
+                select(Job).where(Job.kind == DEVELOPMENT_NEWS_KIND, Job.state == JobState.QUEUED)
+            )
+        )
         assert job.state == JobState.QUEUED and job.attempts == 1
         due_at = job.available_at
     provider.quote = changelog
@@ -372,7 +401,8 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
         clock=lambda: due_at,
     )
     assert recovered.succeeded == 1
-    assert len(provider.calls) == 2 and provider.calls[1].language == Language.RU
+    assert len(provider.calls) == 1
+    assert len(provider.writes) == 2 and provider.writes[1].language == Language.RU
     assert (await client.get(response.headers["Location"])).json()["status"] == "draft_created"
     assert len((await client.get("/api/v1/content")).json()) == 1
 
@@ -408,3 +438,253 @@ async def test_changelog_rollback_creates_one_new_observation(
             assert current.text and current.text.endswith(body)
             assert current.observation_number == source.observation_number == expected
             assert source.cursor == commit * 40
+
+
+@pytest.mark.postgres
+async def test_news_links_changes_without_rewriting_or_repeating_a_draft(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(
+                    _event(source, "Описание. " * 80 + _EFFECT, days_ago=4, name="recovery"),
+                    _event(
+                        source, "Проверено восстановление при остановке.", days_ago=3, name="stop"
+                    ),
+                    _event(source, "Проверен ещё один рабочий сценарий.", days_ago=2, name="case"),
+                    _event(source, _TECHNICAL, days_ago=1, name="docs"),
+                ),
+                next_cursor="done",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    await _tick(client)
+    actions: tuple[EditorialAction, ...] = ("PUBLISH", "MERGE", "DIGEST", "SKIP")
+    for action in actions:
+        provider.action = action
+        await _tick(client)
+    proposals = (await client.get(_PROPOSALS)).json()
+    assert [item["status"] for item in proposals] == ["draft_created", "merge", "digest", "skip"]
+    assert len(provider.writes) == 1
+    assert [len(item.previous) for item in provider.calls] == [0, 1, 2, 3]
+    assert provider.calls[1].previous[0].excerpt == _EFFECT
+    assert proposals[1]["merge_draft_id"] == proposals[0]["draft_id"]
+    assert all(item["draft_id"] is None for item in proposals[1:])
+    assert (await client.get(_PROPOSALS, params={"editor_action": "DIGEST"})).json() == [
+        proposals[2]
+    ]
+    [draft] = (await client.get("/api/v1/content")).json()
+    assert draft["source_revision_id"] == str(imported.records[0].revision_id)
+    assert draft["version"] == 1
+
+
+@pytest.mark.postgres
+async def test_news_response_outlives_batch_and_lease_without_a_duplicate(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+    migrated_schema: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id, records=(_event(source, _EFFECT, days_ago=2, name="slow"),)
+            ),
+        )
+    await _tick(client)
+    response = await client.post(
+        _PROPOSALS,
+        headers=csrf(client),
+        json={"source_revision_id": str(imported.records[0].revision_id)},
+    )
+    assert response.status_code == 202
+    handlers = build_job_handlers(None, development_news_provider=provider)
+    jobs = {DEVELOPMENT_NEWS_KIND: handlers[DEVELOPMENT_NEWS_KIND]}
+    duration = timedelta(seconds=1)
+    monkeypatch.setattr("aelev_media_engine.inbound._TICK_JOB_LEASE", duration)
+    monkeypatch.setattr("aelev_media_engine.inbound._TICK_LEASE_MARGIN", timedelta(0))
+    settings = InboundSettings(tick_secret=SecretStr(TICK_SECRET), tick_max_seconds=0.5)
+
+    async def slow_reply() -> None:
+        await asyncio.sleep(1.2)
+        async with database_sessions.begin() as session:
+            assert await claim_next(session, now=utc_now(), lease_for=duration, kinds=jobs) is None
+            job = (
+                await session.scalars(
+                    select(Job).where(
+                        Job.kind == DEVELOPMENT_NEWS_KIND, Job.state == JobState.RUNNING
+                    )
+                )
+            ).one()
+            attempt = await session.get_one(JobAttempt, (job.id, 1))
+            assert job.attempts == 1
+            assert attempt.lease_expires_at == job.lease_expires_at
+            assert attempt.lease_expires_at > attempt.started_at + duration
+
+    provider.before_reply = slow_reply
+    async with _client(settings, migrated_schema, clock=utc_now, job_handlers=jobs) as runner:
+        for status in ("queued", "draft_created"):
+            headers = _tick_headers(str(uuid4()), drift=int((utc_now() - NOW).total_seconds()))
+            tick = await runner.post("/internal/tick", headers=headers)
+            assert tick.status_code == 200, tick.text
+            assert tick.json()["succeeded"] == 1 and not tick.json()["timed_out"]
+            replay = await runner.post("/internal/tick", headers=headers)
+            assert replay.json()["status"] == "duplicate"
+            assert (await client.get(response.headers["Location"])).json()["status"] == status
+    assert len(provider.calls) == len(provider.writes) == 1
+    assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_revocation_between_selection_and_writing_blocks_the_second_call(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id, records=(_event(source, _EFFECT, days_ago=2, name="recovery"),)
+            ),
+        )
+    await _tick(client)
+    response = await client.post(
+        _PROPOSALS,
+        headers=csrf(client),
+        json={"source_revision_id": str(imported.records[0].revision_id)},
+    )
+    handlers = build_job_handlers(None, development_news_provider=provider)
+    jobs = {DEVELOPMENT_NEWS_KIND: handlers[DEVELOPMENT_NEWS_KIND]}
+    assert (await run_batch(database_sessions, jobs, max_jobs=1)).succeeded == 1
+    async with database_sessions.begin() as session:
+        await revoke_source_access(session, source.id)
+    await run_batch(database_sessions, jobs)
+    assert (await client.get(response.headers["Location"])).json()["status"] == "unavailable"
+    assert len(provider.calls) == 1 and not provider.writes
+
+
+def test_selection_rejects_a_borrowed_quote_and_invalid_link() -> None:
+    previous = PriorChange("2026-11-01", _TECHNICAL, None)
+    request = DevelopmentSelectionRequest(
+        Language.RU, "https://example.org", NOW, _EFFECT, (previous,)
+    )
+    for action, excerpt, index in (
+        ("PUBLISH", _TECHNICAL, None),
+        ("DIGEST", None, None),
+        ("MERGE", _EFFECT, 1),
+        ("MERGE", _EFFECT, 2),
+        ("SKIP", None, 1),
+    ):
+        with pytest.raises(ValueError):
+            DevelopmentSelection.model_validate(
+                dict(action=action, reason="Причина", evidence_excerpt=excerpt, merge_with=index)
+            ).check(request)
+
+
+@pytest.mark.postgres
+async def test_editor_migration_preserves_previous_results_and_protects_decisions(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+    migrated_schema: Settings,
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(
+                    _event(source, _TECHNICAL, days_ago=2, name="old"),
+                    _event(source, _EFFECT, days_ago=1, name="new"),
+                ),
+            ),
+        )
+    await _tick(client)
+    legacy, pending = [
+        await client.post(
+            _PROPOSALS, headers=csrf(client), json={"source_revision_id": str(item.revision_id)}
+        )
+        for item in imported.records
+    ]
+    previous = "0073_platform_credential_edits"
+    run_cli(migrated_schema, "alembic", "downgrade", previous)
+    async with database_sessions.begin() as session:
+        await session.execute(
+            sql_text(
+                "UPDATE editorial_development_proposals SET decision='technical_only' WHERE id=:id"
+            ),
+            {"id": legacy.json()["id"]},
+        )
+        await session.execute(
+            sql_text(
+                "UPDATE jobs SET state='succeeded', attempts=1 WHERE id IN "
+                "(SELECT job_id FROM editorial_development_proposals "
+                "WHERE decision='technical_only')"
+            )
+        )
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    await _tick(client)
+    before = (await client.get(legacy.headers["Location"])).json()
+    assert before["status"] == "technical_only" and before["editor_action"] is None
+    after = (await client.get(pending.headers["Location"])).json()
+    assert after["status"] == "draft_created" and len(provider.calls) == 1
+    with pytest.raises(AssertionError, match="Нельзя удалить решения редактора"):
+        run_cli(migrated_schema, "alembic", "downgrade", previous)
+    assert after == (await client.get(pending.headers["Location"])).json()
+
+
+@pytest.mark.postgres
+async def test_editor_uses_only_earlier_entries_authorized_at_collection(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1, model_allowed=False)
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(
+                    _event(source, "Эта запись закрыта для модели.", days_ago=4, name="closed"),
+                ),
+            ),
+        )
+        await update_source(session, source.id, SourceUpdate(permissions=_ANALYSIS), editor)
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(
+                    _event(source, _TECHNICAL, days_ago=3, name="permitted"),
+                    _event(source, _EFFECT, days_ago=2, name="story"),
+                    _event(
+                        source, "Другая запись с более поздней датой.", days_ago=1, name="later"
+                    ),
+                ),
+                advance_cursor=True,
+                next_cursor="done",
+                initial_complete=True,
+            ),
+        )
+    for _ in range(3):
+        await _tick(client)
+    assert [entry.text for entry in provider.calls] == [_TECHNICAL, _EFFECT]
+    assert not provider.calls[0].previous
+    assert [entry.excerpt for entry in provider.calls[1].previous] == [_TECHNICAL]
+    assert provider.calls[1].previous[0].draft_id is None
