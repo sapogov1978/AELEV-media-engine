@@ -682,6 +682,7 @@ async def list_drafts(
                 PublicationSchedule.draft_id == Draft.id,
                 PublicationApproval.draft_id == Draft.id,
                 PublicationApproval.draft_version == Draft.version,
+                PublicationApproval.editor_active(),
             )
             .correlate(Draft)
             .scalar_subquery()

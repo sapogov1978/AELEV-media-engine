@@ -62,6 +62,12 @@ def _response(
     )
 
 
+def test_url_weight_excludes_punctuation_and_email(request_data: AutomaticDeliveryRequest) -> None:
+    text = "🙂 https://example.org/path?q=1, example.org/path! info@sample.org"
+    preview = preview_format(replace(request_data, title=None, text=text, source_url=None, tags=()))
+    assert preview.used == 2 + 2 * 23 + len(" , ! info@sample.org")
+
+
 def test_limits_apply_to_rendered_payload_and_include_links_and_multicodepoint_emoji(
     request_data: AutomaticDeliveryRequest,
 ) -> None:

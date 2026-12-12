@@ -7,8 +7,10 @@ from enum import StrEnum
 from math import isfinite
 from uuid import UUID
 
+from sqlalchemy import ColumnElement
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import (
     ExhaustedJob,
     Failure,
@@ -34,6 +36,8 @@ class PreparedHandler:
 
     prepare: Prepare
     operation_seconds: float | None = None
+    # Выбрать только задачи, которые можно прервать без нового внешнего действия.
+    short_batch_filter: ColumnElement[bool] | None = None
 
 
 type JobHandler = Handler | PreparedHandler
@@ -111,11 +115,20 @@ async def run_batch(
                     await schedule_due(session, clock(), max_jobs)
             for _ in range(max_jobs):
                 remaining = deadline - loop.time()
-                eligible = tuple(
-                    kind
-                    for kind in handlers
-                    if kind not in budgets or remaining >= budgets[kind] * 1.1
-                )
+                eligible = set(handlers)
+                restrictions: list[ColumnElement[bool]] = []
+                for kind, budget in budgets.items():
+                    if remaining >= budget * 1.1:
+                        continue
+                    handler = handlers[kind]
+                    if (
+                        isinstance(handler, PreparedHandler)
+                        and handler.short_batch_filter is not None
+                        and remaining >= budget * 0.1
+                    ):
+                        restrictions.append((Job.kind != kind) | handler.short_batch_filter)
+                    else:
+                        eligible.remove(kind)
                 async with sessions.begin() as session:
                     claimed = await claim_next(
                         session,
@@ -124,6 +137,7 @@ async def run_batch(
                         kinds=eligible,
                         background_kinds=background_kinds,
                         job_ids=job_ids,
+                        job_filters=restrictions,
                     )
                     if checkpoint is not None:
                         if claimed is None:

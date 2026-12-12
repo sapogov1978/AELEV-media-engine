@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy import (
     CheckConstraint,
+    ColumnElement,
     DateTime,
     ForeignKey,
     Index,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -22,6 +24,7 @@ from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from aelev_media_engine.db import Base
 from aelev_media_engine.editorial.models import _LANGUAGE_TYPE, Language
+from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 
 DELIVERY_CONTROL_ID = UUID("b6cda75b-fad4-4680-9826-9cc4dce286cf")
 type CredentialMode = Literal["shared", "separate"]
@@ -180,6 +183,16 @@ class PublicationApproval(Base):
     preview_token: Mapped[str] = mapped_column(String(64))
     targets: Mapped[list[dict[str, object]]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    @classmethod
+    def editor_active(cls) -> ColumnElement[bool]:
+        return (
+            select(Actor.id)
+            .join(ActorRole)
+            .where(Actor.id == cls.editor_id, Actor.enabled, ActorRole.role.in_(EDITOR_ROLES))
+            .correlate(cls)
+            .exists()
+        )
 
 
 class PublicationSchedule(Base):

@@ -4,9 +4,9 @@ from string import punctuation
 from unicodedata import normalize
 
 import emoji
-from twitter_text import extract_urls_with_indices  # type: ignore[import-untyped]
 
 from aelev_media_engine.adapters.account_fields import PublicationTextLimit, PublishedTextFormat
+from aelev_media_engine.adapters.x._twitter_urls import extract_urls_with_indices
 from aelev_media_engine.publication.automatic_content import append_publication_tags
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 

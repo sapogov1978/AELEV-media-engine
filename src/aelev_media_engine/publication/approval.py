@@ -87,7 +87,6 @@ from aelev_media_engine.publication.variants import (
     variant_formatters,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
-from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 from aelev_media_engine.sources.editorial import get_editorial_source_for_publication
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -588,19 +587,9 @@ async def _preview(
             json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
 
-    editor_active = (
-        select(Actor.id)
-        .join(ActorRole)
-        .where(
-            Actor.id == PublicationApproval.editor_id,
-            Actor.enabled,
-            ActorRole.role.in_(EDITOR_ROLES),
-        )
-        .exists()
-    )
     latest_row = (
         await session.execute(
-            select(PublicationApproval, editor_active)
+            select(PublicationApproval, PublicationApproval.editor_active())
             .where(PublicationApproval.draft_id == draft.id)
             .order_by(PublicationApproval.created_at.desc(), PublicationApproval.id.desc())
             .limit(1)
