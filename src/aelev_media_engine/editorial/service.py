@@ -28,6 +28,7 @@ from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.publication.freshness import EXTERNAL_LIFETIME, expired_unpublished
 from aelev_media_engine.publication.models import (
+    ExternalPublicationPlan,
     OwnReleaseRequest,
     PublicationApproval,
     PublicationSchedule,
@@ -698,7 +699,14 @@ async def list_drafts(
             if source_group == "external":
                 expired_release = (
                     select(PublicationSchedule.draft_id)
-                    .where(PublicationSchedule.draft_id == Draft.id, expired_unpublished(utc_now()))
+                    .outerjoin(
+                        ExternalPublicationPlan,
+                        ExternalPublicationPlan.draft_id == PublicationSchedule.draft_id,
+                    )
+                    .where(
+                        PublicationSchedule.draft_id == Draft.id,
+                        expired_unpublished(utc_now(), ranked=True),
+                    )
                     .correlate(Draft)
                     .exists()
                 )
@@ -716,7 +724,9 @@ async def list_drafts(
             .correlate(Draft)
             .scalar_subquery()
         )
-        statement = statement.where(title.icontains(search, autoescape=True))
+        statement = statement.where(
+            title.collate("pg_unicode_fast").icontains(search, autoescape=True)
+        )
     statement = (
         statement.order_by(order, Draft.id.desc())
         .with_for_update(read=True, of=Draft)

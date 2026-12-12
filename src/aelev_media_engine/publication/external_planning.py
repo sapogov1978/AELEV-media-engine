@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Set
-from datetime import datetime, timedelta
+from datetime import datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,7 @@ from aelev_media_engine.publication.external_quota import (
     _quota,
     editorial_day_bounds,
 )
+from aelev_media_engine.publication.freshness import publication_deadline
 from aelev_media_engine.publication.models import (
     Destination,
     ExternalPublicationPlan,
@@ -45,7 +46,12 @@ def clear_slot(plan: ExternalPublicationPlan) -> None:
 
 
 async def queue_external(
-    session: AsyncSession, draft: Draft, original: EditorialReview, now: datetime
+    session: AsyncSession,
+    draft: Draft,
+    original: EditorialReview,
+    now: datetime,
+    *,
+    requeued_at: datetime | None = None,
 ) -> ExternalPublicationPlan | None:
     if await session.get(ExternalRelease, draft.id) is not None:
         return None
@@ -56,7 +62,10 @@ async def queue_external(
         return plan
     if plan is None:
         plan = ExternalPublicationPlan(
-            draft_id=draft.id, original_review_id=original.id, queued_at=now
+            draft_id=draft.id,
+            original_review_id=original.id,
+            queued_at=requeued_at or now,
+            requeued_at=requeued_at,
         )
         session.add(plan)
     else:
@@ -151,7 +160,7 @@ async def _import_waiting_approvals(session: AsyncSession, now: datetime, limit:
         .where(
             Draft.kind == MaterialKind.EXTERNAL,
             Draft.archived_at.is_(None),
-            Draft.published_at > now - timedelta(days=14),
+            publication_deadline() > now,
             ExternalPublicationPlan.draft_id.is_(None),
             ExternalRelease.draft_id.is_(None),
             EditorialReview.decision == ReviewDecision.ACCEPTED,
@@ -165,9 +174,13 @@ async def _import_waiting_approvals(session: AsyncSession, now: datetime, limit:
         .with_for_update(of=Draft, skip_locked=True)
     )
     for draft, original, schedule in rows:
-        plan = await queue_external(session, draft, original, original.created_at)
-        if plan is not None and schedule is not None:
-            plan.requeued_at = schedule.requeued_at
+        await queue_external(
+            session,
+            draft,
+            original,
+            original.created_at,
+            requeued_at=schedule.requeued_at if schedule else None,
+        )
 
 
 async def assign_external_slots(

@@ -33,6 +33,7 @@ from aelev_media_engine.publication.models import (
     PublicationSelection,
 )
 from aelev_media_engine.publication.registry import (
+    ApprovalReplaced,
     ChannelExcluded,
     PublicationConflict,
     PublicationDeferred,
@@ -59,13 +60,13 @@ async def _active_editor(session: AsyncSession, actor_id: UUID) -> Principal:
         .execution_options(populate_existing=True)
     )
     if actor is None:
-        raise PublicationConflict("Доступ согласовавшего редактора отозван")
+        raise PublicationDeferred("Доступ согласовавшего редактора отозван")
     principal = await principal_for_actor(session, actor)
     try:
         authorize(principal, Action.APPROVE_PUBLICATION)
         authorize(principal, Action.MANAGE_PUBLICATIONS)
     except AuthorizationError:
-        raise PublicationConflict("Доступ согласовавшего редактора отозван") from None
+        raise PublicationDeferred("Доступ согласовавшего редактора отозван") from None
     return principal
 
 
@@ -87,14 +88,18 @@ async def admit_automatic_delivery(
     approval = await session.get(PublicationApproval, intent.approval_id)
     if approval is None or approval.draft_id != intent.draft_id:
         raise PublicationConflict("Согласование запланированной публикации недействительно")
-    principal = await _active_editor(session, approval.editor_id)
     origin = (
         await session.execute(
-            select(Draft.kind, Draft.source_revision_id).where(Draft.id == intent.draft_id)
+            select(Draft.kind, Draft.source_revision_id, PublicationSchedule.approval_id)
+            .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+            .where(Draft.id == intent.draft_id)
         )
     ).one_or_none()
     if origin is None:
         raise PublicationConflict("Черновик автоматической отправки недоступен")
+    if origin.approval_id != approval.id:
+        raise ApprovalReplaced("Согласование заменено")
+    principal = await _active_editor(session, approval.editor_id)
     development_sources = (
         await lock_development_queue(session, origin.source_revision_id)
         if origin.kind is MaterialKind.DEVELOPMENT

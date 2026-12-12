@@ -130,5 +130,19 @@ async def test_publish_and_lookup_use_same_attempt_without_retrying_send(
             assert payload.channel_id == account.channel_id
             assert payload.text == preview_format(post).text
         assert payloads[1].reference == _REFERENCE
+        lookup = AsyncMock(
+            return_value=RunResult(
+                state="published", reference=_REFERENCE, post_id="101", published_at=timestamp
+            )
+        )
+        monkeypatch.setattr(publisher, "_commands", lookup)
+        for number, state in (("101", "published"), ("9999", "unknown")):
+            result = await publisher.verify_publication_url(
+                post, f"{_CHANNEL}/{number}", reserved_at=timestamp
+            )
+            assert result.state == state
+            payload = lookup.await_args_list[-1].args[0]
+            assert payload.post_id == number and payload.reference is None
+            assert payload.operation == "lookup" and payload.attempt_id == post.attempt_id
     finally:
         await engine.dispose()

@@ -860,7 +860,7 @@ async def test_development_channel_selection_controls_forecast_delivery_and_back
     channels = preview["development_channels"]
     assert len(channels) == 6 and all(item["included"] for item in channels)
 
-    async def select_channel(item: dict, included: bool) -> int:
+    async def select_channel(item: dict[str, Any], included: bool) -> int:
         return (
             await client.put(
                 f"{path}/channels/{item['destination_id']}",
@@ -869,12 +869,12 @@ async def test_development_channel_selection_controls_forecast_delivery_and_back
             )
         ).status_code
 
-    async def plan_for(platform: dict) -> dict:
+    async def plan_for(platform: dict[str, Any]) -> dict[str, Any]:
         response = await client.get(
             "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
         )
         assert response.status_code == 200, response.text
-        return response.json()
+        return cast(dict[str, Any], response.json())
 
     # Задачи уже созданы, но вызов адаптера пока не начался.
     async with database_sessions.begin() as session:

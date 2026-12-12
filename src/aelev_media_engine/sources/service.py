@@ -803,8 +803,16 @@ async def _store_revision(
     return revision
 
 
+def _return_revision(revision: str, observation_number: int) -> str:
+    return revision_digest("development-return", revision, str(observation_number))
+
+
 async def import_source_batch(
-    session: AsyncSession, batch: SourceImportBatch, *, now: datetime | None = None
+    session: AsyncSession,
+    batch: SourceImportBatch,
+    *,
+    now: datetime | None = None,
+    snapshot_checkpoint: tuple[str | None, str | None] | None = None,
 ) -> SourceImportResult:
     """Импорт и контрольная точка входят в транзакцию вызывающей команды."""
     async with session.begin_nested():
@@ -823,11 +831,47 @@ async def import_source_batch(
             or any((event.external_id, event.revision) not in existing for event in records)
         ):
             raise SourceConflict("Курсор источника изменился")
+        latest: dict[str, SourceRevision] = {}
+        if batch.advance_cursor:
+            snapshot_checkpoint = (batch.expected_cursor, batch.next_cursor)
+        if (
+            source.kind == SourceKind.DEVELOPMENT
+            and snapshot_checkpoint is not None
+            and snapshot_checkpoint[0] == source.cursor
+            and snapshot_checkpoint[1] != source.cursor
+            and existing
+            and not stale_checkpoint
+        ):
+            rows = await session.scalars(
+                select(SourceRevision)
+                .where(
+                    SourceRevision.source_id == source.id,
+                    SourceRevision.external_id.in_({item.external_id for item in records}),
+                )
+                .distinct(SourceRevision.external_id)
+                .order_by(SourceRevision.external_id, SourceRevision.observation_number.desc())
+            )
+            latest = {row.external_id: row for row in rows}
         may_store = SourceOperation.STORE.value in source.permissions
         results: list[ImportedSourceRevision] = []
         for event in records:
             key = (event.external_id, event.revision)
             revision = existing.get(key)
+            current = latest.get(event.external_id)
+            if revision is not None and current is not None and revision.id != current.id:
+                # Новый снимок может вернуть прежний текст. Сохраняем историю и ссылку на коммит.
+                _check_replay(revision, event, may_store)
+                if current.revision == _return_revision(event.revision, current.observation_number):
+                    revision = current
+                else:
+                    event = event.model_copy(
+                        update={
+                            "revision": _return_revision(
+                                event.revision, source.observation_number + 1
+                            )
+                        }
+                    )
+                    revision = None
             created = revision is None
             if revision is None:
                 revision = await _store_revision(

@@ -114,7 +114,7 @@ async def _target(session: AsyncSession, owner: _Owner) -> tuple[Platform, tuple
         raise HTTPException(404, "Площадка не найдена.")
     if (
         platform.adapter_key != WHATSAPP_ADAPTER_KEY
-        or platform.version != owner.version
+        or platform.edit_version != owner.version
         or (platform.credential_mode == "shared") != (owner.language is None)
     ):
         raise HTTPException(409, _CHANGED)

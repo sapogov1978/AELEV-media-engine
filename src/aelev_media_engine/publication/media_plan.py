@@ -39,7 +39,7 @@ from aelev_media_engine.publication.development_queue import (
     pending_development_news,
 )
 from aelev_media_engine.publication.external_quota import editorial_midnight
-from aelev_media_engine.publication.freshness import publication_deadline
+from aelev_media_engine.publication.freshness import effective_requeue, publication_deadline
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
     Destination,
@@ -481,11 +481,13 @@ async def _entries(
             select(
                 Draft,
                 PublicationSchedule,
+                effective_requeue(),
                 ExternalRelease.started_at,
                 (Draft.kind == MaterialKind.DEVELOPMENT)
                 & development_skipped_on_platform(platform.id),
             )
             .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+            .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
             .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
             .where(
                 or_(
@@ -513,11 +515,11 @@ async def _entries(
             .order_by(Draft.created_at, Draft.id)
         )
     ).all()
-    draft_ids = {draft.id for draft, _, _, _ in rows}
+    draft_ids = {draft.id for draft, _, _, _, _ in rows}
     if not draft_ids:
         return [], []
     results = await _delivery_results(session, draft_ids)
-    approval_ids = {schedule.approval_id for _, schedule, _, _ in rows}
+    approval_ids = {schedule.approval_id for _, schedule, _, _, _ in rows}
     approval_ids.update(key[0] for deliveries in results.values() for key in deliveries)
     approvals = {
         approval.id: approval
@@ -539,7 +541,7 @@ async def _entries(
         titles = dict(revisions.tuples().all())
     entries: list[tuple[PlanEntry, datetime | None]] = []
     waiting_for_routes: list[PlanEntry] = []
-    for draft, schedule, external_start, skipped in rows:
+    for draft, schedule, requeued_at, external_start, skipped in rows:
         deliveries = results[draft.id]
         approval = approvals[schedule.approval_id]
         if draft.kind is MaterialKind.DEVELOPMENT:
@@ -650,9 +652,7 @@ async def _entries(
             scheduled_at=_instant(schedule.scheduled_at),
             source_revision_id=draft.source_revision_id,
             source_published_at=_instant(draft.published_at),
-            expires_at=external_expires_at(
-                draft.kind, draft.published_at, requeued_at=schedule.requeued_at
-            ),
+            expires_at=external_expires_at(draft.kind, draft.published_at, requeued_at=requeued_at),
             blocker=blocker,
             destinations=targets,
         )
@@ -708,7 +708,7 @@ def _space_day(
         for key, slot in reservations.items()
     ):
         for key, slot in reservations.items():
-            flexible[key].scheduled_at = slot.slot_at
+            flexible[key].scheduled_at = as_utc(slot.slot_at)
         return
     internal = [key for key, item in flexible.items() if item.kind is MaterialKind.DEVELOPMENT]
     external = [key for key, item in flexible.items() if item.kind is MaterialKind.EXTERNAL]
@@ -1037,7 +1037,7 @@ async def read_media_plan(
                 if entry.expires_at is not None and entry.expires_at <= now:
                     continue
                 if reservation.slot_until is not None and reservation.slot_until > now:
-                    entry.scheduled_at = reservation.slot_at
+                    entry.scheduled_at = _instant(reservation.slot_at)
                     _place_scheduled(entry, days, calendar, unscheduled)
                     assert entry.scheduled_at is not None
                     scheduled_day = calendar.day_of(entry.scheduled_at)

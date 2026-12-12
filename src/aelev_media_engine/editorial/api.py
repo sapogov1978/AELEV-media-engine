@@ -275,7 +275,7 @@ def _revision_view(revision: DraftRevision, original_id: UUID) -> RevisionView:
         text=revision.text,
         original_revision_id=revision.original_revision_id,
         translation_provider=revision.translation_provider,
-        created_at=revision.created_at,
+        created_at=as_utc(revision.created_at),
         stale=revision.original_revision_id not in (None, original_id),
     )
 

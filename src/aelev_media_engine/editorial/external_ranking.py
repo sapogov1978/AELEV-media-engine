@@ -137,7 +137,9 @@ async def _input(session: AsyncSession, draft_id: UUID, review_id: UUID) -> _Inp
         policy = forwarded
     else:
         try:
-            access = await get_editorial_source_for_model(session, source_revision_id)
+            access = await get_editorial_source_for_model(
+                session, source_revision_id, draft_id=draft_id
+            )
         except (SourceConflict, SourceNotFound, SourcePermissionDenied):
             return None
         policy = ((access.source.id, access.policy_version),)

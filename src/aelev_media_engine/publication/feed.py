@@ -88,7 +88,10 @@ async def read_post_feed(
         statement = statement.where(local_date <= to_date)
     if search:
         statement = statement.where(
-            or_(title.icontains(search, autoescape=True), text.icontains(search, autoescape=True))
+            or_(
+                title.collate("pg_unicode_fast").icontains(search, autoescape=True),
+                text.collate("pg_unicode_fast").icontains(search, autoescape=True),
+            )
         )
     rows = (
         await session.execute(

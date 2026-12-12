@@ -65,6 +65,7 @@ class Platform(Base):
     enabled: Mapped[bool]
     version: Mapped[int] = mapped_column()
     access_only_updates: Mapped[int] = mapped_column(server_default="0")
+    credential_edits: Mapped[int] = mapped_column(server_default="0")
     destination_version: Mapped[int] = column_property(version - access_only_updates)
     adapter_key: Mapped[str | None] = mapped_column(String(64))
     credential_mode: Mapped[CredentialMode] = mapped_column(String(8), server_default="shared")
@@ -76,6 +77,11 @@ class Platform(Base):
     destinations: Mapped[list[Destination]] = relationship(
         lazy="selectin", order_by="Destination.language"
     )
+
+    @property
+    def edit_version(self) -> int:
+        # Замена доступа одного языка сохраняет версии маршрутов остальных языков.
+        return self.version + self.credential_edits
 
 
 class Destination(Base):

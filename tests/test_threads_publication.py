@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping
 from datetime import timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -47,7 +48,16 @@ class ThreadsAPI:
         self.calls: list[str] = []
         self.token = _TOKEN
 
-    async def __call__(self, path, *, token=None, params=None, form=None) -> ExternalResponse:
+    async def __call__(
+        self,
+        path: str,
+        *,
+        token: SecretStr | None = None,
+        params: Mapping[str, str] | None = None,
+        form: Mapping[str, str] | None = None,
+    ) -> ExternalResponse:
+        form = dict(form or {})
+        params = params or {}
         self.calls.append(path)
         if path == "/oauth/access_token":
             assert form["client_id"] == "12345"
@@ -64,7 +74,7 @@ class ThreadsAPI:
             self.token = "test-only-renewed-token"
             return self.response({"access_token": self.token, "expires_in": 5_000_000})
 
-        assert token.get_secret_value() == self.token
+        assert token is not None and token.get_secret_value() == self.token
         if path == "/v1.0/me":
             return self.response({"id": "1001", "username": "Test.News"})
         if path == "/v1.0/1001/threads_publishing_limit":
@@ -105,7 +115,7 @@ class ThreadsAPI:
         return self.response(next(post for post in self.posts if post["id"] == identifier))
 
     @staticmethod
-    def response(data: dict, status: int = 200) -> ExternalResponse:
+    def response(data: dict[str, object], status: int = 200) -> ExternalResponse:
         return ExternalResponse(
             status, "application/json", {}, json.dumps(data).encode(), transport.ORIGIN
         )

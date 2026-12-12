@@ -8,9 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.service import external_expires_at
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.freshness import effective_requeue
 from aelev_media_engine.publication.media_plan import _delivery_results, _destinations
 from aelev_media_engine.publication.models import (
     DELIVERY_CONTROL_ID,
+    ExternalPublicationPlan,
     PublicationApproval,
     PublicationDeliveryControl,
     PublicationSchedule,
@@ -32,11 +34,12 @@ async def queue_overview(session: AsyncSession) -> dict[str, object]:
             select(
                 Draft,
                 PublicationSchedule.approval_id,
-                PublicationSchedule.requeued_at,
+                effective_requeue(),
                 Source.id,
                 Source.display_name,
             )
             .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+            .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
             .outerjoin(SourceRevision, SourceRevision.id == Draft.source_revision_id)
             .outerjoin(Source, Source.id == SourceRevision.source_id)
         )

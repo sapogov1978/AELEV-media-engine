@@ -214,6 +214,8 @@ def _snapshot(source: Source) -> SourceSnapshot:
 
 async def _import_read(session: AsyncSession, snapshot: SourceSnapshot, batch: SourceBatch) -> None:
     records = tuple(SourceImportEvent.model_validate(record.as_event()) for record in batch.records)
+    # Все части снимка используют исходный курсор. Последняя часть меняет его.
+    checkpoint = (snapshot.cursor, batch.next_cursor) if batch.advance_cursor else None
     for offset in range(0, max(len(records), 1), 100):
         advance = (batch.advance_cursor or not records) and offset + 100 >= len(records)
         await import_source_batch(
@@ -229,6 +231,7 @@ async def _import_read(session: AsyncSession, snapshot: SourceSnapshot, batch: S
                 initial_complete=batch.initial_complete and advance,
                 expected_version=snapshot.policy_version,
             ),
+            snapshot_checkpoint=checkpoint,
         )
 
 

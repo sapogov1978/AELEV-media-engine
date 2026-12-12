@@ -111,7 +111,12 @@ class WhatsAppPublisher:
         return await read_image(self._image_storage, record)
 
     async def _payload(
-        self, request: DeliveryRequest, *, lookup: bool = False, reference: str | None = None
+        self,
+        request: DeliveryRequest,
+        *,
+        lookup: bool = False,
+        reference: str | None = None,
+        post_id: str | None = None,
     ) -> RunRequest:
         text = _text(request)
         image = request.image if isinstance(request, AutomaticDeliveryRequest) else None
@@ -124,6 +129,7 @@ class WhatsAppPublisher:
             photo=None if image is None else await self._photo(image),
             media_type=None if image is None else image.media_type,
             reference=reference,
+            post_id=post_id,
         )
 
     async def publish(self, request: DeliveryRequest) -> ControlObservation:
@@ -163,6 +169,15 @@ class WhatsAppPublisher:
     async def lookup(
         self, request: DeliveryRequest, provider_reference: str | None
     ) -> ControlObservation:
+        return await self._lookup(request, provider_reference)
+
+    async def _lookup(
+        self,
+        request: DeliveryRequest,
+        provider_reference: str | None,
+        *,
+        post_id: str | None = None,
+    ) -> ControlObservation:
         prefix = _reference_prefix(request)
         unknown = ControlObservation(
             attempt_id=request.attempt_id,
@@ -181,7 +196,7 @@ class WhatsAppPublisher:
                 return unknown
         try:
             result = await self._commands(
-                await self._payload(request, lookup=True, reference=reference)
+                await self._payload(request, lookup=True, reference=reference, post_id=post_id)
             )
         except (
             CredentialUnavailable,
@@ -220,7 +235,7 @@ class WhatsAppPublisher:
         update = channel_update(publication_url)
         if update is None or update[0] != self._account.code:
             return unknown
-        verified = await self.lookup(request, None)
+        verified = await self._lookup(request, None, post_id=update[1])
         if verified.provider_post_id == update[1]:
             return verified
         return unknown

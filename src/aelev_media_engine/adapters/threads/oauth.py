@@ -94,7 +94,7 @@ async def _target(
         raise HTTPException(404, "Площадка не найдена")
     if (
         platform.adapter_key != "threads"
-        or platform.version != data.expected_version
+        or platform.edit_version != data.expected_version
         or (platform.credential_mode == "shared") != (data.language is None)
     ):
         raise HTTPException(409, _CHANGED)
@@ -259,7 +259,7 @@ def build_account_router(
                         enabled=platform.enabled,
                         adapter="threads",
                         credential_mode=platform.credential_mode,
-                        expected_version=platform.version,
+                        expected_version=platform.edit_version,
                         credentials=credentials if pending.language is None else None,
                         destinations=tuple(
                             DestinationInput(

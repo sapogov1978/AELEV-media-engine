@@ -35,6 +35,9 @@ class Lease:
     payload: JobPayload
     token: UUID
     expires_at: datetime
+    # Эти поля действуют только внутри текущего запуска обработчика.
+    batch_deadline: float | None = None
+    operation_seconds: float | None = None
 
 
 @dataclass(frozen=True)
