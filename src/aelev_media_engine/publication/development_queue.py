@@ -8,7 +8,11 @@ from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, aliased
 
-from aelev_media_engine.editorial.development_news import Decision, DevelopmentProposal
+from aelev_media_engine.editorial.development_news import (
+    FILTERED_DECISIONS,
+    Decision,
+    DevelopmentProposal,
+)
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
@@ -115,7 +119,7 @@ async def pending_development_news(
             | (
                 (
                     DevelopmentProposal.decision.is_(None)
-                    | DevelopmentProposal.decision.not_in(("technical_only", "unconfirmed_impact"))
+                    | DevelopmentProposal.decision.not_in(FILTERED_DECISIONS)
                 )
                 & SourceRevision.text.is_not(None)
                 & Source.permissions.contains(operations)

@@ -1,15 +1,20 @@
+import asyncio
 import json
 import logging
 import ssl
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import Literal
 
 import httpcore
 import pytest
 from pydantic import SecretStr
 
-from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesError, ResponsesResult
+from aelev_media_engine.ai.responses import (
+    OpenAIResponses,
+    ReasoningEffort,
+    ResponsesError,
+    ResponsesResult,
+)
 
 _KEY = "fixture-openai-key"
 _MODEL = "gpt-fixture"
@@ -105,7 +110,8 @@ async def _call(
     domains: tuple[str, ...] = (),
     output_limit: int = 160,
     model: str = _MODEL,
-    reasoning_effort: Literal["none", "low"] | None = None,
+    reasoning_effort: ReasoningEffort | None = None,
+    wait_for_result: bool = False,
 ) -> ResponsesResult:
     async with httpcore.AsyncConnectionPool(network_backend=wire, retries=0) as pool:
         return await OpenAIResponses(SecretStr(_KEY), transport=pool).request_structured(
@@ -118,6 +124,7 @@ async def _call(
             web_search=web_search,
             allowed_domains=domains,
             reasoning_effort=reasoning_effort,
+            wait_for_result=wait_for_result,
         )
 
 
@@ -291,6 +298,25 @@ async def test_http_errors_have_safe_codes_and_one_attempt(
         assert 0 < (error.value.retry_at - datetime.now(UTC)).total_seconds() <= 30
 
 
+async def test_slow_generation_can_finish_without_changing_other_deadlines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read = _Stream.read
+
+    async def delayed(self: _Stream, max_bytes: int, timeout: float | None = None) -> bytes:
+        await asyncio.sleep(0.06)
+        return await read(self, max_bytes, timeout)
+
+    monkeypatch.setattr(_Stream, "read", delayed)
+    monkeypatch.setattr("aelev_media_engine.ai.responses._TIMEOUT_SECONDS", 0.02)
+    wire = _Wire(_http(200, json.dumps(_completed()).encode()))
+    with pytest.raises(ResponsesError, match="^timeout$"):
+        await _call(wire)
+    result = await _call(wire, wait_for_result=True)
+    assert result.data == {"text": "Заголовок"}
+    assert len(wire.dials) == 2
+
+
 async def test_quota_and_network_timeout_have_different_accounting() -> None:
     quota = _Wire(_http(429, b'{"error":{"code":"insufficient_quota","message":"private"}}'))
     with pytest.raises(ResponsesError, match="^quota_exhausted$") as error:
@@ -347,3 +373,11 @@ async def test_invalid_arguments_leave_network_unused() -> None:
     with pytest.raises(ResponsesError, match="^invalid_request$"):
         await _call(wire, domains=("example.org",))
     assert not wire.dials
+
+
+@pytest.mark.parametrize("level", ["none", "low", "medium", "high", "xhigh", "max"])
+async def test_serializes_requested_reasoning_effort(level: ReasoningEffort) -> None:
+    wire = _Wire(_http(200, json.dumps(_completed()).encode()))
+    await _call(wire, model="gpt-6-luna", reasoning_effort=level)
+    body = bytes(wire.streams[0].sent).partition(b"\r\n\r\n")[2]
+    assert json.loads(body)["reasoning"] == {"effort": level}

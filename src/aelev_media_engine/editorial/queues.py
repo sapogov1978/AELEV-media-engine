@@ -7,7 +7,11 @@ from uuid import UUID
 from sqlalchemy import ColumnElement, Select, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.development_news import Decision, DevelopmentProposal
+from aelev_media_engine.editorial.development_news import (
+    FILTERED_DECISIONS,
+    Decision,
+    DevelopmentProposal,
+)
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import get_review
 from aelev_media_engine.editorial.review_models import ReviewDecision
@@ -127,7 +131,7 @@ def _can_prepare() -> ColumnElement[bool]:
     return (
         (
             DevelopmentProposal.decision.is_(None)
-            | DevelopmentProposal.decision.not_in(("technical_only", "unconfirmed_impact"))
+            | DevelopmentProposal.decision.not_in(FILTERED_DECISIONS)
         )
         & SourceRevision.text.is_not(None)
         & Source.permissions.contains(operations)
@@ -197,7 +201,7 @@ async def _development_item(
                 break
         else:
             draft_id, state = draft_ids[0], QueueState.REJECTED
-    elif decision in {"technical_only", "unconfirmed_impact"}:
+    elif decision in FILTERED_DECISIONS:
         state = QueueState.FILTERED_OUT
     elif not can_prepare:
         state = QueueState.NOT_SELECTED

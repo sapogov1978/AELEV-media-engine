@@ -45,7 +45,10 @@
 | `AELEV_MEDIA_OPENAI_TRANSLATION_MODEL` | Локализация, `gpt-6-luna`. |
 | `AELEV_MEDIA_OPENAI_EVIDENCE_MODEL` | Поиск официальных ссылок, `gpt-6-luna`. |
 | `AELEV_MEDIA_OPENAI_FACT_CHECK_MODEL` | Сопоставление утверждений с доказательствами, `gpt-6-luna`. |
-| `AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_MODEL` | Оценка записи ченджлога и подготовка новости разработки, `gpt-6-luna`. |
+| `AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_MODEL` | Отбор новостей разработки. Для OpenAI по умолчанию используется `gpt-6.2-sol`. При заданном `AELEV_MEDIA_OPENAI_API_BASE` по умолчанию используется модель автора. |
+| `AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_MODEL` | Модель автора новостей разработки. Для OpenAI по умолчанию используется `gpt-6.2-sol`. При заданном `AELEV_MEDIA_OPENAI_API_BASE` переменная по умолчанию задаёт `gpt-6-luna`. |
+| `AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_EFFORT` | Уровень рассуждения редактора ченджлога. По умолчанию `high` для `gpt-6.2-sol` и `low` для Luna. |
+| `AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_EFFORT` | Уровень рассуждения автора черновика. По умолчанию `xhigh` для `gpt-6.2-sol` и `none` для Luna. |
 | `AELEV_MEDIA_OPENAI_SELECTION_MODEL` | Тематический отбор внешних материалов и оценка согласованных внешних постов, `gpt-6-luna`. Обе операции учитываются под задачей `selection`. |
 | `AELEV_MEDIA_OPENAI_FORWARD_COMMENT_MODEL` | Подготовка комментария к пересылке, `gpt-6-luna`. |
 | `AELEV_MEDIA_OPENAI_SELECTION_TOPICS` | Общий список от 1 до 25 тем в виде массива JSON. По умолчанию список включает рыночные исследования, рыночную теорию, сложные системы, разработку, ИИ и открытое ПО. |
@@ -53,6 +56,23 @@
 | `AELEV_MEDIA_OPENAI_TASK_LIMITS_USD` | Устаревший параметр. Приложение принимает его при чтении прежней конфигурации. |
 | `AELEV_MEDIA_OPENAI_EVIDENCE_DOMAINS` | Список от 1 до 50 официальных доменов через запятую. Начальный список включает государственные, финансовые и технические источники. |
 | `AELEV_MEDIA_OPENAI_MODEL_PRICES` | Необязательный JSON по ID модели. Укажите `input_usd_per_million`, `output_usd_per_million` и верхний объём поиска `search_input_tokens_per_call`. Для фиксированного объёма укажите `fixed_search_input_tokens_per_call`. Для доплаты за длинный контекст укажите `long_context_threshold`. |
+
+Для новостей разработки можно независимо выбрать модель редактора и модель автора. Обе роли используют подключение к одному поставщику. Настройки ролей не влияют на переводы, проверку фактов и отбор внешних материалов.
+
+[GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) и [GPT-6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol) поддерживают `none`, `low`, `medium`, `high`, `xhigh` и `max`. Для [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol) и [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) доступны те же уровни, кроме `none`. Такое же ограничение действует для [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra), [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra) и [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra). Для остальных моделей и других поставщиков оставьте уровень пустым. При отсутствии настройки приложение использует значения из таблицы. Для остальных сочетаний роли и модели приложение не передаёт `reasoning.effort`.
+
+В предел ответа входят рассуждения и итоговый текст. У автора предел составляет 4096 токенов. У редактора предел составляет 8192 токена для `gpt-6.2-sol` и 2048 токенов для других моделей. Если модель израсходует весь лимит до завершения ответа, очередь повторит задание в пределах числа попыток. Для оценки расходов приложение учитывает ставку за запись в кеш. [Тарифы OpenAI](https://developers.openai.com/api/docs/pricing)
+
+Пример настройки OpenAI через окружение
+
+```dotenv
+AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_MODEL=gpt-6.2-sol
+AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_EFFORT=high
+AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_MODEL=gpt-6.2-sol
+AELEV_MEDIA_OPENAI_DEVELOPMENT_NEWS_EFFORT=xhigh
+```
+
+При отборе и подготовке новостей приложение ждёт ответа модели без ограничения времени генерации. Ограничения на подключение и отправку запроса сохраняются. Для остальных запросов клиента действует общий предел в 18 секунд. При обрыве связи очередь обрабатывает ошибку поставщика. [Продление аренды](development.md#продление-аренды-задания)
 
 | Поставщик | Адрес для настройки из окружения | Как приложение получает результат |
 | --- | --- | --- |

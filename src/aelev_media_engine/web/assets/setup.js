@@ -29,12 +29,45 @@ const storageFields = ["endpoint", "region", "bucket", "access_key", "secret_key
 let modelOptions = new Map();
 let modelLoad = 0;
 
-function selectModels(options, selected = "") {
+const roles = ["editor", "writer"];
+let effortOptions = new Map();
+
+function defaultEffort(role, id) {
+  if (id === "gpt-6-luna") return role === "editor" ? "low" : "none";
+  if (id === "gpt-6.2-sol") return role === "editor" ? "high" : "xhigh";
+  return "";
+}
+
+function showEfforts(role, selected = "") {
+  const id = value(role + "_model");
+  const levels = effortOptions.get(id) || [];
+  const control = field(role + "_effort");
+  const fallback = levels.length ? defaultEffort(role, id) : "";
+  const label = fallback ? "По умолчанию (" + fallback + ")" : "Уровень выбирает поставщик";
+  control.replaceChildren(new Option(label, ""));
+  for (const level of levels) control.add(new Option(level, level));
+  control.value = levels.includes(selected) ? selected : "";
+  control.disabled = !levels.length;
+}
+
+function selectModels(options, selected = "", saved = null) {
   modelOptions = new Map(options.map(({ id, priced }) => [id, priced]));
-  const select = field("model_name");
-  select.replaceChildren(new Option("Выберите модель", ""));
-  for (const id of modelOptions.keys()) select.add(new Option(id, id));
-  select.value = modelOptions.has(selected) ? selected : "";
+  effortOptions = new Map(options.map(({ id, efforts }) => [id, efforts || []]));
+  for (const name of ["model_name", "editor_model", "writer_model"]) {
+    const select = field(name);
+    const current = name === "model_name" ? selected : saved?.[name] || select.value;
+    select.replaceChildren(new Option("Выберите модель", ""));
+    for (const id of modelOptions.keys()) select.add(new Option(id, id));
+    if (modelOptions.has(current)) select.value = current;
+    else if (name !== "model_name" && value("model_provider") === "openai" && modelOptions.has("gpt-6.2-sol")) {
+      select.value = "gpt-6.2-sol";
+    } else if (name !== "model_name") select.value = value("model_name");
+  }
+  for (const role of roles) {
+    const key = role + "_effort";
+    showEfforts(role, saved ? saved[key] : value(key));
+  }
+  updateVisibility();
 }
 
 function resetModels() {
@@ -106,6 +139,14 @@ function updateVisibility() {
     toggle(node, node.dataset.modelProvider === provider);
   }
   toggle(form.querySelector("[data-openai]"), provider !== "disabled");
+  for (const role of roles) {
+    const id = value(role + "_model");
+    field(role + "_model").required = provider !== "disabled";
+    field(role + "_effort").disabled = provider !== "openai" || !effortOptions.get(id)?.length;
+  }
+  form.querySelector("[data-reasoning-note]").hidden = !roles.some((role) =>
+    ["high", "xhigh", "max"].includes(value(role + "_effort") || defaultEffort(role, value(role + "_model")))
+  );
   toggle(form.querySelector("[data-model-endpoint]"), Boolean(modelAddresses[provider]));
   toggle(form.querySelector("[data-model-format]"), Boolean(modelAddresses[provider]));
   field("model_api_base").placeholder = modelAddresses[provider] || "";
@@ -219,6 +260,10 @@ function model() {
   if (value("model_provider") === "disabled") return { provider: "disabled" };
   return {
     ...modelConnection(), model: value("model_name"), search_url: text("model_search_url"),
+    development: {
+      editor_model: value("editor_model"), writer_model: value("writer_model"),
+      editor_effort: text("editor_effort"), writer_effort: text("writer_effort"),
+    },
     chat_format: text("model_chat_format"),
     monthly_budget_usd: text("model_budget") || "0",
   };
@@ -326,6 +371,13 @@ form.addEventListener("change", (event) => {
     resetModels();
     if (value("model_provider") === "ollama") loadAvailableModels();
   }
+  for (const role of roles) {
+    const name = role + "_model";
+    if (event.target.name === "model_name" && !value(name)) {
+      field(name).value = value("model_name");
+      showEfforts(role);
+    } else if (event.target.name === name) showEfforts(role);
+  }
   if (event.target.name === "model_name") {
     modelStatus.textContent = modelOptions.get(value("model_name")) === false
       ? "Поставщик не указал тариф. Расходы на эту модель будут без оценки."
@@ -423,7 +475,10 @@ function fillSettings(settings) {
   ]) field(control).value = settings.model[property] ?? "";
   if (Number(value("model_budget")) === 0) field("model_budget").value = "";
   const selected = settings.model.model;
-  selectModels(settings.model.provider === "disabled" ? [] : [{ id: selected, priced: true }], selected);
+  const savedRoles = settings.model.development;
+  const ids = new Set([selected, savedRoles?.editor_model, savedRoles?.writer_model].filter(Boolean));
+  const known = Array.from(ids, (id) => ({id, priced: true, efforts: settings.model.efforts?.[id]}));
+  selectModels(settings.model.provider === "disabled" ? [] : known, selected, savedRoles);
   modelStatus.textContent = "Чтобы сменить модель, загрузите список.";
   field("model_key").placeholder = settings.model.key_saved ? "Сохранён в настройках" : "";
   field("storage_provider").value = settings.storage_provider || "neon";

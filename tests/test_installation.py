@@ -21,6 +21,7 @@ from sqlalchemy import update
 from aelev_media_engine import setup_delivery, setup_model_catalog, setup_web
 from aelev_media_engine.ai.compatible import ChatCompletions
 from aelev_media_engine.ai.responses import OpenAIResponses
+from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.editorial.image_storage import ImageStorageUnavailable, S3ImageStorage
@@ -366,7 +367,10 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
     monkeypatch.setattr(OpenAIResponses, "request_structured", respond)
     chat_requests = []
 
-    async def chat_response(client: ChatCompletions, content: bytes) -> bytes:
+    async def chat_response(
+        client: ChatCompletions, content: bytes, *, wait_for_result: bool
+    ) -> bytes:
+        assert not wait_for_result
         assert client._endpoint == "http://ollama:11434/v1/chat/completions"
         assert client._key is None
         chat_requests.append(json.loads(content))
@@ -466,7 +470,11 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
         assert models.json() == {
             "models": [
                 {"id": "gpt-4.1-mini", "priced": True},
-                {"id": "gpt-6-luna", "priced": True},
+                {
+                    "id": "gpt-6-luna",
+                    "priced": True,
+                    "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+                },
                 {"id": "gpt-6-unpriced", "priced": False},
             ]
         }
@@ -554,6 +562,9 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
         assert runtime["AELEV_MEDIA_BACKUP_KEY_B64"] not in before.text
         settings_page = (await client.get("/manage/settings")).text
         assert "installation-form" in settings_page
+        for role in ("editor", "writer"):
+            for option in ("model", "effort"):
+                assert f'name="{role}_{option}"' in settings_page
         assert "data-skip-mail" not in settings_page
         assert "AELEV_MEDIA_BACKUP_" not in settings_page
         assert "<summary>Приём вебхуков</summary>" in settings_page
@@ -563,11 +574,22 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
             "AELEV_MEDIA_SMTP_HOST": "smtp.example.org",
             "AELEV_MEDIA_EMAIL_FROM": "news@example.org",
         }
+        roles = {
+            "editor_model": "gpt-6-luna",
+            "editor_effort": "high",
+            "writer_model": "gpt-6-luna",
+            "writer_effort": "medium",
+        }
         change = {
             "version": profile["version"],
             "deployment": {"kind": "self_hosted", "public_url": "https://news.example.org"},
             "worker": {"mode": "external", "tick_secret": "x" * 48},
-            "model": {"provider": "openai", "model": "gpt-6-luna", "monthly_budget_usd": "2"},
+            "model": {
+                "provider": "openai",
+                "model": "gpt-6-luna",
+                "monthly_budget_usd": "2",
+                "development": roles,
+            },
             "components": components | runtime_limits,
         }
         assert (await client.put(settings, json=change)).status_code == 403
@@ -605,6 +627,16 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
         monkeypatch.setattr(setup_web, "prepare_bot", checked_bot)
         monkeypatch.setattr(setup_web, "register_editorial_bot", registered_bot)
         monkeypatch.setattr(InvitationMailer, "check_connection", smtp_connection)
+        for bad_role in (
+            {"editor_model": "unlisted", "editor_effort": None},
+            {"writer_model": "gpt-6.2-sol", "writer_effort": "none"},
+        ):
+            invalid_roles = {
+                **change,
+                "model": {**change["model"], "development": {**roles, **bad_role}},
+            }
+            rejected = await client.put(settings, json=invalid_roles, headers=csrf)
+            assert rejected.status_code == 422
         saved = await client.put(settings, json=change, headers=csrf)
         assert registered == ["https://news.example.org"]
         assert saved.status_code == 200, saved.text
@@ -614,6 +646,10 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
         assert (await client.put(settings, json=change, headers=csrf)).status_code == 409
         profile = (await client.get(settings)).json()
         assert profile["version"] == 2 and profile["worker"]["mode"] == "external"
+        assert profile["model"]["development"] == roles
+        updated = store.load()
+        assert updated is not None
+        assert setup_web.installation_ai_settings(updated).development.model_dump() == roles
         assert profile["components"]["AELEV_MEDIA_GITHUB_WEBHOOK_SECRET"] == {"saved": True}
         assert runtime_limits.keys().isdisjoint(profile["components"])
         assert profile["components"]["AELEV_MEDIA_SMTP_HOST"] == {"value": "smtp.example.org"}
@@ -940,6 +976,7 @@ async def test_environment_installation_can_be_reconfigured_after_restart(
     monkeypatch.setenv("AELEV_MEDIA_BACKUP_KEY_B64", Fernet.generate_key().decode())
     monkeypatch.setenv("AELEV_MEDIA_OPENAI_API_KEY", _MODEL_KEY)
     monkeypatch.setenv("AELEV_MEDIA_OPENAI_FACT_CHECK_MODEL", "fixture-fact-model")
+    monkeypatch.setenv("AELEV_MEDIA_OPENAI_DEVELOPMENT_EDITOR_MODEL", "gpt-6.2-sol")
     monkeypatch.setenv("AELEV_MEDIA_PUBLIC_URL", "https://news.example.org")
     monkeypatch.setenv("AELEV_MEDIA_TICK_SECRET", "fixture-tick-" * 4)
     endpoint = "/api/v1/settings/installation"
@@ -972,7 +1009,20 @@ async def test_environment_installation_can_be_reconfigured_after_restart(
     assert store is not None
     try:
         record = await store.read()
-        assert setup_web.installation_ai_settings(record).fact_check_model == "fixture-fact-model"
+        settings = setup_web.installation_ai_settings(record)
+        assert settings.fact_check_model == "fixture-fact-model"
+        assert settings.development_editor_model == "gpt-6.2-sol"
+        assert settings.development_news_model == "gpt-6.2-sol"
+        assert settings.development.effort(editor=True) == "high"
+        assert settings.development.effort(editor=False) == "xhigh"
+        record.model.development = OpenAISettings(
+            development_editor_model="gpt-6.3-astra",
+            development_editor_effort="low",
+            development_news_effort="medium",
+        ).development
+        changed = setup_web.installation_ai_settings(record)
+        assert changed.development == record.model.development
+        assert changed.fact_check_model == "fixture-fact-model"
         async with store.engine.connect() as connection:
             payload = await connection.scalar(select(InstallationBinding.configuration))
         assert payload and _MODEL_KEY.encode() not in payload

@@ -23,7 +23,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from aelev_media_engine.ai.compatible import SearchUnavailable, search_urls
 from aelev_media_engine.ai.responses import ResponsesError
 from aelev_media_engine.ai.runtime import model_client
-from aelev_media_engine.ai.settings import HOSTED_ENDPOINTS, ModelPrice, OpenAISettings
+from aelev_media_engine.ai.settings import (
+    HOSTED_ENDPOINTS,
+    SOL_MODEL,
+    ModelPrice,
+    OpenAISettings,
+    reasoning_options,
+)
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
@@ -108,7 +114,7 @@ def openai_settings(data: ModelInput) -> OpenAISettings:
         prices[data.model] = ModelPrice(
             input_usd_per_million=Decimal(0), output_usd_per_million=Decimal(0)
         )
-    return OpenAISettings(
+    settings = OpenAISettings(
         api_key=data.api_key,
         api_base=endpoint,
         chat_format=data.chat_format
@@ -118,11 +124,21 @@ def openai_settings(data: ModelInput) -> OpenAISettings:
         translation_model=data.model,
         fact_check_model=data.model,
         evidence_model=data.model,
-        development_news_model=data.model,
+        development_news_model=data.model if endpoint else SOL_MODEL,
         selection_model=data.model,
         forward_comment_model=data.model,
         model_prices=prices,
     )
+    if roles := data.development:
+        return settings.model_copy(
+            update={
+                "development_editor_model": roles.editor_model,
+                "development_news_model": roles.writer_model,
+                "development_editor_effort": roles.editor_effort,
+                "development_news_effort": roles.writer_effort,
+            }
+        )
+    return settings
 
 
 def installation_ai_settings(config: InstalledConfiguration) -> OpenAISettings:
@@ -140,7 +156,9 @@ def installation_ai_settings(config: InstalledConfiguration) -> OpenAISettings:
             {
                 name: getattr(previous, name)
                 for name in OpenAISettings.model_fields
-                if name.endswith("_model") and name != "translation_model"
+                if name.endswith(("_model", "_effort"))
+                and name != "translation_model"
+                and not (config.model.development and name.startswith("development_"))
             }
         )
         overrides["model_prices"] = previous.model_prices
@@ -153,6 +171,11 @@ async def check_model(data: ModelInput) -> ModelInput:
     catalog = await available_models(data)
     if data.model not in catalog:
         raise InstallationError("Выбранная модель недоступна. Загрузите список моделей снова.")
+    if data.development is not None and any(
+        name not in catalog
+        for name in (data.development.editor_model, data.development.writer_model)
+    ):
+        raise InstallationError("Проверьте доступ к моделям редактора и автора.")
     if price := catalog[data.model]:
         data = data.model_copy(
             update={
@@ -192,10 +215,18 @@ async def check_model(data: ModelInput) -> ModelInput:
     return data
 
 
-async def model_options(data: ModelConnection) -> dict[str, list[dict[str, str | bool]]]:
+async def model_options(data: ModelConnection) -> dict[str, list[dict[str, object]]]:
     return {
         "models": [
-            {"id": name, "priced": price is not None}
+            {
+                "id": name,
+                "priced": price is not None,
+                **(
+                    {"efforts": reasoning_options(name)}
+                    if data.provider == "openai" and reasoning_options(name)
+                    else {}
+                ),
+            }
             for name, price in (await available_models(data)).items()
         ]
     }
@@ -504,7 +535,7 @@ def build_installer(
         return {"ok": True}
 
     @app.post("/setup/models")
-    async def models(request: Request) -> dict[str, list[dict[str, str | bool]]]:
+    async def models(request: Request) -> dict[str, list[dict[str, object]]]:
         authorize_start(request)
         data = await read_json_request(
             request, ModelConnection, invalid_detail="Проверьте подключение к поставщику модели."
@@ -723,6 +754,7 @@ def _view(settings: Settings, config: InstalledConfiguration | None) -> dict[str
     editable = config is not None
     config = config or configuration_from_environment(settings, UUID(int=0))
     url = make_url(config.database_url.get_secret_value())
+    roles = installation_ai_settings(config).development
     return {
         "editable": editable,
         "version": config.version if editable else None,
@@ -745,6 +777,12 @@ def _view(settings: Settings, config: InstalledConfiguration | None) -> dict[str
         "model": {
             "provider": config.model.provider,
             "model": config.model.model,
+            "development": roles.model_dump() if config.model.provider != "disabled" else None,
+            "efforts": {
+                name: reasoning_options(name)
+                for name in (config.model.model, roles.editor_model, roles.writer_model)
+                if config.model.provider == "openai" and reasoning_options(name)
+            },
             "api_base": config.model.api_base,
             "chat_format": config.model.chat_format,
             "search_url": config.model.search_url,
@@ -783,7 +821,7 @@ def build_settings_router(
     )
     async def models(
         request: Request, bearer: BearerCredentials
-    ) -> dict[str, list[dict[str, str | bool]]]:
+    ) -> dict[str, list[dict[str, object]]]:
         async with sessions.begin() as session:
             _, principal = await require_api_session(
                 session, request, bearer, mutation=True, now=utc_now()
@@ -827,6 +865,13 @@ def build_settings_router(
                 update={"tick_secret": worker.tick_secret or current.worker.tick_secret}
             )
             model = with_saved_model_key(data.model or current.model, current.model)
+            if (
+                "development" not in model.model_fields_set
+                and model.provider == current.model.provider
+                and model.endpoint() == current.model.endpoint()
+                and current.model.development is not None
+            ):
+                model = model.model_copy(update={"development": current.model.development})
             if (
                 model.provider == current.model.provider
                 and model.endpoint() == current.model.endpoint()

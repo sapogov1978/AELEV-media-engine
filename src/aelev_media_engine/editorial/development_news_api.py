@@ -6,13 +6,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.api_docs import json_request_body, read_json_request
 from aelev_media_engine.editorial.development_news import (
     Decision,
     DevelopmentProposal,
+    EditorialAction,
     queue_development_proposal,
 )
 from aelev_media_engine.editorial.models import Language
@@ -48,6 +49,9 @@ class ProposalView(BaseModel):
     language: Language
     automatic: bool
     status: Literal["queued", "running", "failed"] | Decision
+    editor_action: EditorialAction | None
+    editor_reason: str | None
+    merge_draft_id: UUID | None
     draft_id: UUID | None
     url: str
 
@@ -70,6 +74,9 @@ def _view(proposal: DevelopmentProposal, job: Job) -> ProposalView:
         language=Language(proposal.language),
         automatic=proposal.automatic,
         status=state,
+        editor_action=proposal.editor_action,
+        editor_reason=proposal.editor_reason,
+        merge_draft_id=proposal.merge_draft_id,
         draft_id=proposal.draft_id,
         url=f"{_PATH}/{proposal.id}",
     )
@@ -100,6 +107,7 @@ def build_development_news_router(sessions: async_sessionmaker[AsyncSession]) ->
     async def proposals(
         request: Request,
         bearer: BearerCredentials,
+        editor_action: EditorialAction | None = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 30,
         offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     ) -> list[ProposalView]:
@@ -107,6 +115,9 @@ def build_development_news_router(sessions: async_sessionmaker[AsyncSession]) ->
             rows = await session.execute(
                 select(DevelopmentProposal, Job)
                 .join(Job, Job.id == DevelopmentProposal.job_id)
+                .where(
+                    DevelopmentProposal.editor_action == editor_action if editor_action else true()
+                )
                 .order_by(DevelopmentProposal.source_date, DevelopmentProposal.id)
                 .limit(limit)
                 .offset(offset)

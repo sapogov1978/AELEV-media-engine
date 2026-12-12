@@ -1,4 +1,3 @@
-import asyncio
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -6,8 +5,25 @@ from hashlib import sha256
 from typing import Annotated, Literal, Protocol, Self
 from uuid import UUID, uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, model_validator
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, select, text
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    String,
+    func,
+    literal,
+    select,
+    text,
+    tuple_,
+)
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
@@ -17,6 +33,7 @@ from aelev_media_engine.editorial.language_settings import read_language_setting
 from aelev_media_engine.editorial.language_tags import LANGUAGE_LENGTH
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
+from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.editorial.service import DraftOrigin, create_draft
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import Lease, enqueue, utc_now
@@ -32,7 +49,7 @@ from aelev_media_engine.sources.editorial import (
     EditorialSourceAccess,
     get_editorial_source_for_model,
 )
-from aelev_media_engine.sources.models import SourceHistory, SourceRevision
+from aelev_media_engine.sources.models import Source, SourceHistory, SourceRevision
 from aelev_media_engine.sources.schemas import SourceKind, SourceOperation
 from aelev_media_engine.sources.service import (
     SourceConflict,
@@ -52,11 +69,21 @@ from aelev_media_engine.worker import (
 
 DEVELOPMENT_NEWS_KIND = "editorial.development_news"
 _MODEL_ADMISSION_ACTION = "development_news.model_admitted"
-_MODEL_TIMEOUT = 20.0
 _SENTENCE_BREAK = re.compile(r"""[.!?…]+[»”'"]?(?=\s|$)|\n+""")
-type Assessment = Literal["significant", "technical_only", "unconfirmed_impact"]
+type EditorialAction = Literal["PUBLISH", "MERGE", "DIGEST", "SKIP"]
+FILTERED_DECISIONS = ("technical_only", "unconfirmed_impact", "merge", "digest", "skip")
+CONTEXT_SIZE = 8
+CONTEXT_LENGTH = 480
+type Assessment = Literal["significant", "unconfirmed_impact"]
 type Decision = Literal[
-    "draft_created", "technical_only", "unconfirmed_impact", "unavailable", "already_prepared"
+    "draft_created",
+    "merge",
+    "digest",
+    "skip",
+    "technical_only",
+    "unconfirmed_impact",
+    "unavailable",
+    "already_prepared",
 ]
 
 
@@ -65,8 +92,22 @@ class DevelopmentProposal(Base):
     __table_args__ = (
         CheckConstraint(
             "decision IN ('draft_created', 'technical_only', 'unconfirmed_impact', "
-            "'unavailable', 'already_prepared')",
+            "'unavailable', 'already_prepared', 'merge', 'digest', 'skip')",
             name="ck_development_proposals_decision",
+        ),
+        CheckConstraint(
+            "(editor_action IS NULL AND editor_reason IS NULL AND merge_draft_id IS NULL "
+            "AND quote_start IS NULL AND quote_length IS NULL "
+            "AND (decision IS NULL OR decision NOT IN ('merge', 'digest', 'skip'))) OR "
+            "(editor_action IS NOT NULL AND editor_reason IS NOT NULL AND "
+            "((editor_action = 'PUBLISH' AND merge_draft_id IS NULL AND "
+            "quote_start IS NOT NULL AND quote_start >= 0 AND quote_length IS NOT NULL "
+            "AND quote_length BETWEEN 12 AND 2000 AND "
+            "(decision IS NULL OR decision NOT IN ('merge', 'digest', 'skip'))) OR "
+            "(editor_action IN ('MERGE', 'DIGEST', 'SKIP') AND decision IS NOT NULL AND "
+            "decision = lower(editor_action) AND quote_start IS NULL AND quote_length IS NULL "
+            "AND (editor_action = 'MERGE') = (merge_draft_id IS NOT NULL))))",
+            name="ck_development_proposals_editor",
         ),
         CheckConstraint(
             "COALESCE(decision IN ('draft_created', 'already_prepared'), FALSE) = "
@@ -88,9 +129,31 @@ class DevelopmentProposal(Base):
     )
     automatic: Mapped[bool]
     decision: Mapped[Decision | None] = mapped_column(String(20))
+    editor_action: Mapped[EditorialAction | None] = mapped_column(String(7))
+    editor_reason: Mapped[str | None] = mapped_column(String(600))
+    merge_draft_id: Mapped[UUID | None] = mapped_column(ForeignKey("editorial_drafts.id"))
+    quote_start: Mapped[int | None]
+    quote_length: Mapped[int | None]
     policy_version: Mapped[int | None]
     evidence_digest: Mapped[str | None] = mapped_column(String(64))
     draft_id: Mapped[UUID | None] = mapped_column(ForeignKey("editorial_drafts.id"))
+
+
+@dataclass(frozen=True, slots=True)
+class PriorChange:
+    date: str
+    excerpt: str = field(repr=False)
+    draft_id: UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class DevelopmentSelectionRequest:
+    language: Language
+    url: str
+    source_date: datetime
+    text: str = field(repr=False)
+    previous: tuple[PriorChange, ...] = field(repr=False)
+    prompt_version: Literal["editor-v1"] = "editor-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +162,10 @@ class DevelopmentNewsRequest:
     url: str
     source_date: datetime
     text: str = field(repr=False)
-    schema_version: Literal[1] = 1
-    prompt_version: Literal["v3"] = "v3"
+    reason: str = field(repr=False)
+    excerpt: str = field(repr=False)
+    schema_version: Literal[2] = 2
+    prompt_version: Literal["writer-v2"] = "writer-v2"
 
 
 def _valid_text(value: str) -> str:
@@ -125,6 +190,40 @@ type NewsImpact = Annotated[
 type ChangelogQuote = Annotated[
     str, StringConstraints(min_length=12, max_length=2000), AfterValidator(_valid_text)
 ]
+
+
+class DevelopmentSelection(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        hide_input_in_errors=True,
+        revalidate_instances="always",
+    )
+
+    action: EditorialAction
+    reason: Annotated[
+        str, StringConstraints(min_length=1, max_length=600), AfterValidator(_valid_text)
+    ]
+    evidence_excerpt: ChangelogQuote | None
+    merge_with: Annotated[int, Field(ge=1, le=CONTEXT_SIZE)] | None
+
+    def check(self, request: DevelopmentSelectionRequest) -> UUID | None:
+        if self.action == "SKIP":
+            if self.evidence_excerpt is not None:
+                raise ValueError("Для пропуска цитата не нужна")
+        elif self.evidence_excerpt is None or self.evidence_excerpt not in request.text:
+            raise ValueError("Нужна точная цитата из текущей записи")
+        if self.action == "MERGE":
+            if self.merge_with is None or self.merge_with > len(request.previous):
+                raise ValueError("Укажите материал из истории")
+            draft_id = request.previous[self.merge_with - 1].draft_id
+            if draft_id is None:
+                raise ValueError("У этой записи нет доступного черновика")
+            return draft_id
+        if self.merge_with is not None:
+            raise ValueError("Связь с черновиком допустима только для MERGE")
+        return None
 
 
 class DevelopmentNewsResult(BaseModel):
@@ -164,6 +263,10 @@ class DevelopmentNewsResult(BaseModel):
 
 
 class DevelopmentNewsProvider(Protocol):
+    async def select_development_news(
+        self, request: DevelopmentSelectionRequest, admit: ModelAdmission
+    ) -> DevelopmentSelection | None: ...
+
     async def propose_development_news(
         self, request: DevelopmentNewsRequest, admit: ModelAdmission
     ) -> DevelopmentNewsResult | None: ...
@@ -195,6 +298,57 @@ async def _model_input(session: AsyncSession, revision_id: UUID) -> _ModelInput:
     if not body:
         raise SourceConflict("Текст этой ревизии не сохранён")
     return _ModelInput(access, body)
+
+
+async def _previous_changes(session: AsyncSession, revision_id: UUID) -> tuple[PriorChange, ...]:
+    revision = await session.get_one(SourceRevision, revision_id)
+    source = await session.get_one(Source, revision.source_id)
+    # Разрешения действующего источника уже проверены в _model_input.
+    draft = (
+        select(Draft.id)
+        .where(
+            Draft.source_revision_id == SourceRevision.id,
+            Draft.kind == MaterialKind.DEVELOPMENT,
+            Draft.archived_at.is_(None),
+            Draft.deleted_at.is_(None),
+            ~select(EditorialReview.id).where(EditorialReview.draft_id == Draft.id).exists(),
+        )
+        .order_by(Draft.created_at, Draft.id)
+        .limit(1)
+        .scalar_subquery()
+    )
+    order = (SourceRevision.published_at, SourceRevision.external_id, SourceRevision.id)
+    changes = await session.execute(
+        current_development_revisions([source])
+        .outerjoin(DevelopmentProposal, DevelopmentProposal.source_revision_id == SourceRevision.id)
+        .with_only_columns(
+            SourceRevision.published_at,
+            func.substr(
+                SourceRevision.text,
+                func.coalesce(DevelopmentProposal.quote_start, 0) + 1,
+                CONTEXT_LENGTH,
+            ),
+            draft,
+        )
+        .where(
+            SourceRevision.source_external_id == source.external_id,
+            SourceRevision.prepared_at.is_not(None),
+            SourceRevision.text.is_not(None),
+            SourceHistory.settings["permissions"].contains(
+                [SourceOperation.MODEL.value, SourceOperation.STORE.value]
+            ),
+            tuple_(*order)
+            < tuple_(
+                literal(revision.published_at), literal(revision.external_id), literal(revision.id)
+            ),
+        )
+        .order_by(None)
+        .order_by(*(column.desc() for column in order))
+        .limit(CONTEXT_SIZE)
+    )
+    return tuple(
+        PriorChange(date.date().isoformat(), body, target) for date, body, target in changes
+    )
 
 
 async def _current_editor(session: AsyncSession, actor_id: UUID) -> Principal:
@@ -369,12 +523,45 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                         current.draft_id = existing
 
                 return use_existing
-            request = DevelopmentNewsRequest(
-                Language(proposal.language),
-                proposal.source_url,
-                proposal.source_date,
-                evidence.text,
-            )
+            selection_request = None
+            writing_request = None
+            language = Language(proposal.language)
+            if proposal.editor_action is None:
+                selection_request = DevelopmentSelectionRequest(
+                    language,
+                    proposal.source_url,
+                    proposal.source_date,
+                    evidence.text,
+                    await _previous_changes(session, revision_id),
+                )
+            else:
+                start, length = proposal.quote_start, proposal.quote_length
+                if (
+                    proposal.editor_action != "PUBLISH"
+                    or proposal.editor_reason is None
+                    or start is None
+                    or length is None
+                    or start + length > len(evidence.text)
+                ):
+                    raise InvalidJobPayload("Нет решения для подготовки черновика")
+                writing_request = DevelopmentNewsRequest(
+                    language,
+                    proposal.source_url,
+                    proposal.source_date,
+                    evidence.text,
+                    proposal.editor_reason,
+                    evidence.text[start : start + length],
+                )
+
+        async def verify(session: AsyncSession) -> Principal:
+            current = await _model_input(session, revision_id)
+            editor = await _current_editor(session, proposal.actor_id)
+            if current != evidence or (
+                selection_request is not None
+                and await _previous_changes(session, revision_id) != selection_request.previous
+            ):
+                raise RetryJob(utc_now())
+            return editor
 
         admitted = False
 
@@ -382,58 +569,85 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
             nonlocal admitted
             async with sessions.begin() as session:
                 try:
-                    current = await _model_input(session, revision_id)
-                    await _current_editor(session, proposal.actor_id)
+                    await verify(session)
                 except (SourceConflict, SourceNotFound, SourcePermissionDenied, AuthorizationError):
                     return False
-                if current != evidence:
-                    raise RetryJob(utc_now())
                 admitted = await record_model_admission(
                     session, lease, action=_MODEL_ADMISSION_ACTION, expires_at=None
                 )
                 return admitted
 
-        remaining = (lease.expires_at - utc_now()).total_seconds()
-        if remaining <= 0:
+        if lease.expires_at <= utc_now():
             raise LostLease
+        selection = None
+        result = None
+        merge_draft_id = None
         try:
-            async with asyncio.timeout(min(remaining, _MODEL_TIMEOUT)):
-                received = await provider.propose_development_news(request, admit)
+            if selection_request is not None:
+                selected = await provider.select_development_news(selection_request, admit)
+                if selected is None or not admitted:
+                    return _set_unavailable
+                selection = DevelopmentSelection.model_validate(selected)
+                merge_draft_id = selection.check(selection_request)
+            else:
+                assert writing_request is not None
+                received = await provider.propose_development_news(writing_request, admit)
+                if received is None or not admitted:
+                    return _set_unavailable
+                result = DevelopmentNewsResult.model_validate(received)
+                if result.language != language or (
+                    result.evidence_excerpt is not None
+                    and result.evidence_excerpt != writing_request.excerpt
+                ):
+                    raise ValueError("Автор изменил цитату редактора")
         except (LostLease, RetryJob):
             raise
         except Exception:
             raise RuntimeError("Ответ модели для новости разработки недоступен") from None
 
-        if received is None or not admitted:
-            return _set_unavailable
-        result = DevelopmentNewsResult.model_validate(received)
-        if result.language != request.language or (
-            result.evidence_excerpt is not None and result.evidence_excerpt not in evidence.text
-        ):
-            raise ValueError("Ответ модели не соответствует точной ревизии ченджлога")
-
         async def apply(session: AsyncSession, lease: Lease) -> None:
             try:
-                current = await _model_input(session, revision_id)
-                editor = await _current_editor(session, proposal.actor_id)
+                editor = await verify(session)
             except (SourceConflict, SourceNotFound, SourcePermissionDenied, AuthorizationError):
                 await _set_unavailable(session, lease)
                 return
-            if current != evidence:
-                raise RetryJob(utc_now())
             row = await session.get(DevelopmentProposal, proposal.id)
             if row is None:
                 raise InvalidJobPayload("Задача потеряла запись подготовки новости")
             if row.decision is not None:
                 return
-            row.policy_version = current.access.policy_version
-            if result.assessment != "significant":
-                row.decision = result.assessment
-                return
+            row.policy_version = evidence.access.policy_version
             existing_id = await _existing_draft(session, revision_id)
             if existing_id is not None:
                 row.draft_id = existing_id
                 row.decision = "already_prepared"
+                return
+            if selection is not None:
+                row.editor_action = selection.action
+                row.editor_reason = selection.reason
+                row.merge_draft_id = merge_draft_id
+                if selection.action == "PUBLISH":
+                    assert selection.evidence_excerpt is not None
+                    row.quote_start = evidence.text.index(selection.evidence_excerpt)
+                    row.quote_length = len(selection.evidence_excerpt)
+                    writer = await enqueue(
+                        session,
+                        kind=DEVELOPMENT_NEWS_KIND,
+                        idempotency_key=f"write:{row.id}",
+                        payload=lease.payload,
+                        now=utc_now(),
+                    )
+                    row.job_id = writer.id
+                elif selection.action == "MERGE":
+                    row.decision = "merge"
+                elif selection.action == "DIGEST":
+                    row.decision = "digest"
+                else:
+                    row.decision = "skip"
+                return
+            assert result is not None
+            if result.assessment != "significant":
+                row.decision = result.assessment
                 return
             if (
                 result.text is None
@@ -444,7 +658,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
             draft = await create_draft(
                 session,
                 editor,
-                language=request.language,
+                language=language,
                 text=result.text,
                 title=result.title,
                 origin=DraftOrigin(
@@ -461,4 +675,4 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
 
         return apply
 
-    return PreparedHandler(prepare)
+    return PreparedHandler(prepare, wait_for_result=True)

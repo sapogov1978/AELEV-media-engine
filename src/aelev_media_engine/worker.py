@@ -17,6 +17,7 @@ from aelev_media_engine.jobs import (
     Lease,
     claim_next,
     fail,
+    renew_lease,
     succeed,
     utc_now,
 )
@@ -38,6 +39,8 @@ class PreparedHandler:
     operation_seconds: float | None = None
     # Выбрать только задачи, которые можно прервать без нового внешнего действия.
     short_batch_filter: ColumnElement[bool] | None = None
+    # Дождаться ответа на начатый запрос и продлевать аренду во время ожидания.
+    wait_for_result: bool = False
 
 
 type JobHandler = Handler | PreparedHandler
@@ -109,7 +112,7 @@ async def run_batch(
         if isinstance(handler, PreparedHandler) and handler.operation_seconds is not None
     }
     try:
-        async with asyncio.timeout_at(deadline):
+        async with asyncio.timeout_at(deadline) as batch_timer:
             if schedule_due is not None:
                 async with sessions.begin() as session:
                     await schedule_due(session, clock(), max_jobs)
@@ -157,8 +160,12 @@ async def run_batch(
                         claimed, batch_deadline=deadline, operation_seconds=budgets[claimed.kind]
                     )
                 result.claimed += 1
+                handler = handlers[claimed.kind]
+                wait = isinstance(handler, PreparedHandler) and handler.wait_for_result
+                if wait:
+                    batch_timer.reschedule(None)
                 outcome = await _run_claim(
-                    sessions, handlers[claimed.kind], claimed, clock, checkpoint=checkpoint
+                    sessions, handler, claimed, clock, lease_for=lease_for, checkpoint=checkpoint
                 )
                 match outcome:
                     case Outcome.SUCCEEDED:
@@ -170,6 +177,13 @@ async def run_batch(
                             async with sessions.begin() as session:
                                 await checkpoint(session, BatchProgress.STEP)
                         result.lost_lease += 1
+                if wait:
+                    if loop.time() >= deadline:
+                        if checkpoint is not None and result.claimed + result.exhausted < max_jobs:
+                            async with sessions.begin() as session:
+                                await checkpoint(session, BatchProgress.DRAINED)
+                        break
+                    batch_timer.reschedule(deadline)
     except TimeoutError:
         result.timed_out = True
 
@@ -182,16 +196,39 @@ async def _run_claim(
     lease: Lease,
     clock: Clock,
     *,
+    lease_for: timedelta,
     checkpoint: Checkpoint | None,
 ) -> Outcome:
     retry_at = None
     settling_progress = False
     try:
-        apply = (
-            await handler.prepare(sessions, lease)
-            if isinstance(handler, PreparedHandler)
-            else handler
-        )
+        if isinstance(handler, PreparedHandler) and handler.wait_for_result:
+            pending = asyncio.ensure_future(handler.prepare(sessions, lease))
+            try:
+                while not pending.done():
+                    done, _ = await asyncio.wait({pending}, timeout=lease_for.total_seconds() / 3)
+                    if done:
+                        break
+                    settling_progress = True
+                    async with sessions.begin() as session:
+                        renewed = await renew_lease(
+                            session, lease, now=clock(), lease_for=lease_for
+                        )
+                        if renewed is None:
+                            raise LostLease
+                        if checkpoint is not None:
+                            await checkpoint(session, renewed)
+                    lease = renewed
+                    settling_progress = False
+                apply = pending.result()
+            finally:
+                if not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+        elif isinstance(handler, PreparedHandler):
+            apply = await handler.prepare(sessions, lease)
+        else:
+            apply = handler
         async with sessions.begin() as session:
             await apply(session, lease)
             if not await succeed(session, lease, now=clock()):

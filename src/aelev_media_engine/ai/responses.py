@@ -24,6 +24,9 @@ _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
 _SCHEMA_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
+type ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh", "max"]
+REASONING_EFFORTS: tuple[ReasoningEffort, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+
 type ErrorCode = Literal[
     "invalid_request",
     "request_rejected",
@@ -102,7 +105,8 @@ class OpenAIResponses:
         max_output_tokens: int,
         web_search: bool = False,
         allowed_domains: tuple[str, ...] = (),
-        reasoning_effort: Literal["none", "low"] | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
+        wait_for_result: bool = False,
     ) -> ResponsesResult:
         """Отправить один запрос и вернуть проверенный конверт со счётчиками OpenAI."""
         domains = tuple(dict.fromkeys(domain.lower() for domain in allowed_domains))
@@ -111,7 +115,7 @@ class OpenAIResponses:
             or not _SCHEMA_NAME.fullmatch(schema_name)
             or type(max_output_tokens) is not int
             or max_output_tokens <= 0
-            or reasoning_effort not in (None, "none", "low")
+            or (reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS)
             or (domains and not web_search)
             or len(domains) > 100
             or any(not _valid_domain(domain) for domain in domains)
@@ -147,13 +151,13 @@ class OpenAIResponses:
             raise ResponsesError("invalid_request", may_be_billed=False) from None
         if len(wire) > _MAX_REQUEST_BYTES:
             raise ResponsesError("invalid_request", may_be_billed=False)
-        body = await self._post(wire)
+        body = await self._post(wire, wait_for_result=wait_for_result)
         return _parse_response(body, web_search=web_search, domains=domains)
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._key.get_secret_value()}"} if self._key else {}
 
-    async def _post(self, content: bytes) -> bytes:
+    async def _post(self, content: bytes, *, wait_for_result: bool) -> bytes:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -174,14 +178,14 @@ class OpenAIResponses:
         log_context = _EXTERNAL_REQUEST.set(True)
         try:
             async with (
-                asyncio.timeout(_TIMEOUT_SECONDS),
+                asyncio.timeout(None if wait_for_result else _TIMEOUT_SECONDS),
                 connection as client,
                 client.stream(
                     "POST",
                     self._endpoint,
                     headers=list(headers.items()),
                     content=content,
-                    extensions={"timeout": {"connect": 4.0}},
+                    extensions={"timeout": {"connect": 4.0, "write": _TIMEOUT_SECONDS}},
                 ) as response,
             ):
                 if response.status != 200:

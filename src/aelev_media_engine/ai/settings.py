@@ -15,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from aelev_media_engine.ai.responses import REASONING_EFFORTS, ReasoningEffort
 from aelev_media_engine.editorial.selection import SelectionTopic
 
 type AiTask = Literal[
@@ -66,6 +67,49 @@ def provider_url(value: str) -> str:
 
 
 DEFAULT_MODEL = "gpt-6-luna"
+SOL_MODEL = "gpt-6.2-sol"
+ASTRA_MODEL = "gpt-6.3-astra"
+TERRA_MODEL = "gpt-6.1-terra"
+
+
+def reasoning_options(model: str) -> tuple[ReasoningEffort, ...]:
+    if model in (DEFAULT_MODEL, TERRA_MODEL, "gpt-6-sol"):
+        return REASONING_EFFORTS
+    if model in (SOL_MODEL, ASTRA_MODEL, "gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra"):
+        return REASONING_EFFORTS[1:]
+    return ()
+
+
+class DevelopmentModels(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    editor_model: ModelName
+    writer_model: ModelName
+    editor_effort: ReasoningEffort | None = None
+    writer_effort: ReasoningEffort | None = None
+
+    def check_efforts(self, *, openai: bool) -> None:
+        for model, effort in (
+            (self.editor_model, self.editor_effort),
+            (self.writer_model, self.writer_effort),
+        ):
+            if effort is not None and (not openai or effort not in reasoning_options(model)):
+                raise ValueError("Уровень рассуждения недоступен для выбранной модели")
+
+    def effort(self, *, editor: bool) -> ReasoningEffort | None:
+        if editor:
+            if self.editor_effort is not None:
+                return self.editor_effort
+            if self.editor_model == SOL_MODEL:
+                return "high"
+            return "low" if self.editor_model == DEFAULT_MODEL else None
+        if self.writer_effort is not None:
+            return self.writer_effort
+        if self.writer_model == SOL_MODEL:
+            return "xhigh"
+        return "none" if self.writer_model == DEFAULT_MODEL else None
+
+
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
 _DEFAULT_SELECTION_TOPICS = (
     "Рыночные исследования и торговая практика",
@@ -136,6 +180,24 @@ _NANO_PRICE = ModelPrice(
 )
 _DEFAULT_PRICES = {
     DEFAULT_MODEL: _DEFAULT_PRICE,
+    TERRA_MODEL: ModelPrice(
+        input_usd_per_million=Decimal("1.25"),
+        output_usd_per_million=Decimal("5"),
+        search_input_tokens_per_call=922_000,
+        long_context_threshold=272_000,
+    ),
+    ASTRA_MODEL: ModelPrice(
+        input_usd_per_million=Decimal("10"),
+        output_usd_per_million=Decimal("40"),
+        search_input_tokens_per_call=922_000,
+        long_context_threshold=272_000,
+    ),
+    SOL_MODEL: ModelPrice(
+        input_usd_per_million=Decimal("2.5"),
+        output_usd_per_million=Decimal("10"),
+        search_input_tokens_per_call=922_000,
+        long_context_threshold=272_000,
+    ),
     "gpt-4.1-mini": _MINI_PRICE,
     "gpt-4.1-mini-2025-04-14": _MINI_PRICE,
     "gpt-5.4-nano": _NANO_PRICE,
@@ -153,7 +215,16 @@ class OpenAISettings(BaseModel):
     translation_model: ModelName = DEFAULT_MODEL
     fact_check_model: ModelName = DEFAULT_MODEL
     evidence_model: ModelName = DEFAULT_MODEL
-    development_news_model: ModelName = DEFAULT_MODEL
+    development_news_model: ModelName = Field(
+        default_factory=lambda fields: DEFAULT_MODEL if fields["api_base"] else SOL_MODEL
+    )
+    development_editor_effort: ReasoningEffort | None = None
+    development_news_effort: ReasoningEffort | None = None
+    development_editor_model: ModelName = Field(
+        default_factory=lambda fields: (
+            fields["development_news_model"] if fields["api_base"] else SOL_MODEL
+        )
+    )
     selection_model: ModelName = DEFAULT_MODEL
     forward_comment_model: ModelName = DEFAULT_MODEL
     selection_topics: Annotated[tuple[SelectionTopic, ...], Field(min_length=1, max_length=25)] = (
@@ -169,8 +240,18 @@ class OpenAISettings(BaseModel):
     def validate_provider_url(cls, value: str | None) -> str | None:
         return provider_url(value) if value else None
 
+    @property
+    def development(self) -> DevelopmentModels:
+        return DevelopmentModels(
+            editor_model=self.development_editor_model,
+            writer_model=self.development_news_model,
+            editor_effort=self.development_editor_effort,
+            writer_effort=self.development_news_effort,
+        )
+
     @model_validator(mode="after")
     def protect_key(self) -> Self:
+        self.development.check_efforts(openai=self.api_base is None)
         if self.api_key and self.api_base and not self.api_base.startswith("https://"):
             raise ValueError("Для передачи ключа API требуется HTTPS")
         return self

@@ -185,12 +185,26 @@
     </label>
     <label>Ключ API <input name="model_key" type="password" autocomplete="new-password"></label>
     <div class="actions"><button type="button" data-load-models>Обновить список моделей</button></div>
-    <label>Модель
+    <label>Основная модель
       <select name="model_name" aria-describedby="model-list-status">
         <option value="">Выберите модель</option>
       </select>
     </label>
     <p id="model-list-status" class="status" role="status">Введите данные для подключения к поставщику.</p>
+    <p><strong>Новости разработки</strong><br>Редактор отбирает записи ченджлога. Автор пишет текст по выбранной цитате.</p>
+    {% for role, title in [("editor", "Редактор"), ("writer", "Автор")] %}
+    <label>{{ title }}
+      <select name="{{ role }}_model" aria-describedby="model-list-status">
+        <option value="">Выберите модель</option>
+      </select>
+    </label>
+    <label>Уровень рассуждения {{ "редактора" if role == "editor" else "автора" }}
+      <select name="{{ role }}_effort">
+        <option value="">По умолчанию</option>
+      </select>
+    </label>
+    {% endfor %}
+    <p data-reasoning-note hidden>При высоком уровне рассуждения ответ может занять больше времени. В лимит токенов входят рассуждения и текст ответа.</p>
     <label>Месячный бюджет для отчёта, USD
       <input name="model_budget" type="number" min="0" step="any" placeholder="Необязательно">
     </label>
