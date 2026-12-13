@@ -25,6 +25,12 @@ _HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
 }
+_POST_HEADERS = {
+    **_HEADERS,
+    "Content-Security-Policy": _HEADERS["Content-Security-Policy"].replace(
+        "img-src 'self'", "img-src 'self' blob:"
+    ),
+}
 _SECTION_PATHS = {name: f"/manage/{name}" for group in MENU for name, _, _ in group}
 _SECTION_PATHS.update({name: f"/manage/settings/{name}" for name in SETTINGS_TABS})
 _SECTION_PATHS["adapter-requests"] = _SECTION_PATHS["platforms"]
@@ -159,7 +165,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 "csrf_header": CSRF_HEADER,
             },
             status_code=200 if allowed else 403,
-            headers=_HEADERS,
+            headers=_POST_HEADERS if allowed and page == "posts" else _HEADERS,
         )
 
     return router
