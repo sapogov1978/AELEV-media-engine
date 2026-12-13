@@ -161,11 +161,13 @@ async def test_platform_credentials_prepare_routes_and_survive_restart(
             headers=csrf(client),
             json={
                 **platform,
+                "name": "Каналы Telegram",
                 "expected_version": created["version"],
                 "destinations": replacement_destinations,
             },
         )
         assert result.status_code == 200, result.text
+        assert result.json()["name"] == "Каналы Telegram"
         assert result.json()["version"] == created["version"] + 1
         stale = await client.put(
             f"{channels_path}/{created['id']}",

@@ -957,27 +957,26 @@ async def update_platform(
         platform.shared_credential_id = None
         platform.shared_credential_fields = None
         platform.credential_generation += 1
-    platform_changed = (platform.name, platform.enabled) != (data.name, data.enabled)
+    enabled_changed = platform.enabled != data.enabled
     changed_destinations = {
         current.id
         for current in platform.destinations
         if (current.url, current.enabled)
         != (requested[current.language].url, requested[current.language].enabled)
     }
-    destinations_changed = platform_changed or bool(changed_destinations)
-    changed = destinations_changed or reset_access
+    destinations_changed = enabled_changed or bool(changed_destinations)
+    refresh_routes = destinations_changed or reset_access
     unchanged_destinations = []
-    if changed_destinations and not platform_changed and not reset_access:
+    if changed_destinations and not enabled_changed and not reset_access:
         unchanged_destinations = [
             item.id
             for item in platform.destinations
             if item.enabled and item.id not in changed_destinations
         ]
-    separate_edit = not changed and bool(_credential_updates(data))
-    if changed:
+    edited = refresh_routes or platform.name != data.name or bool(_credential_updates(data))
+    if refresh_routes:
         if not destinations_changed:
             platform.access_only_updates += 1
-        platform.name = data.name
         platform.enabled = data.enabled
         platform.adapter_key = adapter_key
         platform.credential_mode = credential_mode
@@ -985,16 +984,17 @@ async def update_platform(
         for current in platform.destinations:
             desired = requested[current.language]
             current.url, current.enabled = desired.url, desired.enabled
-    elif separate_edit:
+    elif edited:
         platform.credential_edits += 1
-    if changed or separate_edit:
+    if edited:
+        platform.name = data.name
         await _save_platform(session, principal, platform, "publication.platform_updated")
     await _configure_platform_accounts(
         session,
         principal,
         platform,
         data,
-        refresh_routes=changed,
+        refresh_routes=refresh_routes,
         unchanged_destinations=unchanged_destinations,
         device_linked=device_linked,
     )
