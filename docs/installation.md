@@ -4,7 +4,7 @@
 
 ## Подготовка
 
-[Скачайте мастер 1.2.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.2.0/aelev-media-engine-installer-1.2.0.zip) и распакуйте архив целиком. [Получение исходников](../README.md#установка)
+[Скачайте мастер 1.3.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.3.0/aelev-media-engine-installer-1.3.0.zip) и распакуйте архив целиком. [Получение исходников](../README.md#установка)
 
 Откройте [`install.html`](../install.html) из корня проекта в браузере. В этой вкладке доступны все шаги. На шагах с переключателями мастер показывает инструкцию и поля сразу под выбранным вариантом. Приложение выполняет проверки и настройку на выбранном хостинге.
 
@@ -39,7 +39,7 @@
 
 ## Развёртывание на Render Free
 
-1. На первом экране мастера нажмите **Скопировать адрес образа**. В Render выберите **New → Web Service → Existing Image**. Вставьте `ghcr.io/sapogov1978/aelev-media-engine:1.2.0` в **Image URL**. Нажмите **Connect** и выберите тариф **Free**. [Создать веб-сервис](https://dashboard.render.com/web/new)
+1. На первом экране мастера нажмите **Скопировать адрес образа**. В Render выберите **New → Web Service → Existing Image**. Вставьте `ghcr.io/sapogov1978/aelev-media-engine:1.3.0` в **Image URL**. Нажмите **Connect** и выберите тариф **Free**. [Создать веб-сервис](https://dashboard.render.com/web/new)
 2. На первом экране `install.html` скопируйте параметры запуска и вставьте их в **Environment → Import from .env**. Нажмите **Save and deploy**. Введите HTTPS-адрес сервиса в мастер и нажмите **Далее**. Настройте базу и создайте администратора.
 3. На экране **Завершение установки** нажмите **Скопировать подключение к базе**. Мастер копирует заполненную строку `AELEV_MEDIA_DATABASE_URL`.
 4. Откройте свой сервис в панели Render. Выберите **Environment**. В меню рядом с **Add variable** нажмите **Import from .env**. Вставьте строку в текстовое поле окна и нажмите **Add variables**. Нажмите **Save and deploy**. [Параметры Render](https://render.com/docs/configure-environment-variables)

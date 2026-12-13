@@ -2,7 +2,7 @@ name: aelevmediaengine
 
 services:
   web:
-    image: ghcr.io/sapogov1978/aelev-media-engine:1.2.0
+    image: ghcr.io/sapogov1978/aelev-media-engine:1.3.0
     network_mode: ${AELEV_MEDIA_INSTALL_NETWORK:-bridge}
     environment:
       - AELEV_MEDIA_INSTALLATION_KEY
