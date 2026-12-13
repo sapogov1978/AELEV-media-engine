@@ -25,7 +25,7 @@ AELEV Media Engine помогает редакции вести нескольк
 | Площадка | Статус адаптера | Возможности и условия выпуска |
 | --- | --- | --- |
 | Telegram | Доступен | Публикует текст, ссылки и фотографии в канал. Собирает просмотры публичных постов. |
-| Viber | Частично доступен | Отправляет контрольный текст в канал. Редактор подтверждает его появление. Автоматический выпуск из медиаплана в разработке. [Проверка Viber](docs/integration-qualification.md#канал-viber-для-int-04) |
+| Viber | Контрольная отправка | В версии `1.3.0` редактор проверяет канал по контрольному посту. При отсутствии webhook приложение подключает его автоматически. Автоматический выпуск из медиаплана в разработке. [Проверка Viber](docs/integration-qualification.md#канал-viber-для-int-04) |
 | X | Запланирован | Профиль подключён через OAuth. Для выпуска нужна проверка публикации на реальном аккаунте. Дальнейшую работу финансируют целевые пожертвования. [Подключение X](docs/x-account.md) |
 | WhatsApp Channels | Доступен | С версии `1.2.0` публикует текст и фотографии с подписью. Проверяет появление поста в канале. [Подключение по QR-коду](docs/whatsapp-channel.md) |
 | Threads | На проверке | Подключение профиля, текст, фото и статистика проверяются на стенде. Для выпуска нужна публикация в реальном профиле. [Подключение Threads](docs/threads-account.md) |
@@ -41,15 +41,15 @@ Our target is 120 posts per language each month. X charges $0.20 to publish a po
 
 ## Установка
 
-Чтобы запустить редакцию, [скачайте мастер 1.2.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.2.0/aelev-media-engine-installer-1.2.0.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
+Чтобы запустить редакцию, [скачайте мастер 1.3.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.3.0/aelev-media-engine-installer-1.3.0.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
 
-Если вам также нужны исходники версии 1.2.0, клонируйте репозиторий через Git.
+Если вам также нужны исходники версии 1.3.0, клонируйте репозиторий через Git.
 
 ```sh
-git clone --branch v1.2.0 https://github.com/sapogov1978/AELEV-media-engine.git
+git clone --branch v1.3.0 https://github.com/sapogov1978/AELEV-media-engine.git
 ```
 
-Или [скачайте ZIP-архив исходников 1.2.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.2.0.zip) и распакуйте его.
+Или [скачайте ZIP-архив исходников 1.3.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.3.0.zip) и распакуйте его.
 
 Откройте в браузере файл `install.html` в распакованной папке мастера. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
 

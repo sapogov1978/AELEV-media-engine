@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from pydantic import JsonValue, SecretStr, TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.account_fields import DestinationField
 from aelev_media_engine.adapters.publication import (
     AnalyticsCapability,
     CredentialField,
@@ -71,9 +72,30 @@ PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=VIBER_ADAPTER_KEY,
     display_name="Viber",
     text_limits=(TEXT_LIMIT,),
+    destination_field=DestinationField(
+        label="Ссылка-приглашение Viber",
+        placeholder="https://invite.viber.com/?g2=…",
+        description=(
+            "В сведениях о канале выберите «Ссылка на канал» → «Копировать ссылку». "
+            "Адрес webhook приложение задаёт автоматически."
+        ),
+    ),
     fields=(
-        CredentialField("token", "Токен канала Viber", placeholder="Вставьте API токен"),
-        CredentialField("channel_name", "Название канала Viber", secret=False),
+        CredentialField(
+            "token",
+            "Токен канала Viber",
+            placeholder="Вставьте токен API",
+            description=(
+                "В сведениях о канале откройте «Инструменты разработчика» (Developer Tools) "
+                "и скопируйте токен. Он доступен только суперадминистратору канала."
+            ),
+        ),
+        CredentialField(
+            "channel_name",
+            "Название канала Viber",
+            secret=False,
+            description="Введите название из заголовка канала в Viber.",
+        ),
     ),
     prepare=_prepare_account,
     replace_legacy=_prepare_account,

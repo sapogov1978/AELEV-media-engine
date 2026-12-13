@@ -25,6 +25,32 @@ from aelev_media_engine.security.models import Credential
 pytestmark = pytest.mark.postgres
 
 
+async def test_viber_prompts_explain_invitation_link_and_credentials(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    chat = EditorChat(client)
+    await chat.press(await chat.type("/platforms"), "Добавить площадку")
+    card = await chat.press(await chat.type("Редакция"), "Добавить")
+    adapters = await chat.press(card, "Выбрать адаптер")
+    if "viber" not in _bot_buttons(adapters):
+        adapters = await chat.press(adapters, "Далее")
+    card = await chat.press(adapters, "viber")
+    language = await chat.press(card, "Русский · без адреса")
+    prompt = await chat.press(language, "Задать адрес")
+    assert "Ссылка-приглашение Viber" in prompt["text"]
+    assert "«Ссылка на канал» → «Копировать ссылку»" in prompt["text"]
+    language = await chat.type("https://invite.viber.com/?g2=fixture1234")
+    card = await chat.press(language, "К площадке")
+    access = await chat.press(card, "Задать общий доступ")
+    assert "Инструменты разработчика" in access["text"]
+    assert "суперадминистратору" in access["text"]
+    assert "название из заголовка" in access["text"]
+
+
 async def test_private_platform_menu_picks_adapter_from_account_address(
     editorial_bot_client: AsyncClient,
 ) -> None:

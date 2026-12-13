@@ -465,6 +465,9 @@ async def _ask_access(dialog: _Dialog, platform: PlatformView, index: int) -> Te
     if any(field.purpose == "analytics" for field in fields.fields):
         description += "\nЕсли статистика не нужна, оставьте её поля пустыми."
     text = description + "\n\n" + "\n".join(labels)
+    for field in fields.fields:
+        if field.description:
+            text += f"\n\n{field.label}. {field.description}"
     return dialog.message(text, [dialog.button("Отмена", "mpcard", platform.id)])
 
 
@@ -948,8 +951,15 @@ async def _destination_action(
         await dialog.begin(
             "mp_url", platform=str(platform.id), version=_version(platform), index=index
         )
+        adapter = _access_fields(dialog, platform)
+        field = adapter.destination_field if adapter else None
+        if field:
+            prompt = f"{field.label} · {language_name(item.language)}\n\n{field.description}"
+            prompt += "\n\nОтправьте ссылку целиком."
+        else:
+            prompt = f"Отправьте HTTPS-адрес аккаунта. Язык — {language_name(item.language)}."
         return dialog.message(
-            f"Отправьте HTTPS-адрес аккаунта. Язык — {language_name(item.language)}.",
+            prompt,
             [dialog.button("Отмена", "mpdest", platform.id, index, version=_version(platform))],
         )
     if operation == "mpclear":

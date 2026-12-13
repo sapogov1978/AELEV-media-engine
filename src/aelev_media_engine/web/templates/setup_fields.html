@@ -86,7 +86,7 @@
       </ol>
       <p>Дождитесь статуса Live и нажмите «Далее». Мастер проверит, что приложение отвечает по указанному адресу.</p>
       {% else %}
-      <p>Укажите HTTPS-адрес веб-сервиса из панели Render.</p>
+      <p>В панели Render откройте веб-сервис Media Engine и скопируйте его HTTPS-адрес.</p>
       {% endif %}
     </div>
     {% if title == "Установка" %}
@@ -95,7 +95,8 @@
       {{ provider_panel("deployment_panel", "Ссылка на панель своего хостинга (если есть)") }}
     </div>
     {% endif %}
-    <label>Публичный HTTPS-адрес приложения <input name="public_url" data-public-url type="url" maxlength="1024" placeholder="https://news.example.org"></label>
+    <label>Публичный HTTPS-адрес приложения <input name="public_url" data-public-url type="url" maxlength="1024" placeholder="https://news.example.org" aria-describedby="public-url-help"></label>
+    <p id="public-url-help">Укажите адрес Media Engine без пути и параметров. Приложение само добавит путь к webhook.</p>
     {% if title == "Установка" %}
     <p>По этому адресу Telegram будет передавать сообщения боту редакции.</p>
     {% endif %}

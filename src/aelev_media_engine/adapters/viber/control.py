@@ -16,6 +16,7 @@ from aelev_media_engine.adapters.viber.transport import (
     TEXT_LIMIT,
     VIBER_CHANNEL_ORIGIN,
     request_viber_control_post,
+    request_viber_webhook,
 )
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
@@ -27,7 +28,11 @@ from aelev_media_engine.security.credentials import (
     CredentialUnavailable,
     CredentialVault,
 )
-from aelev_media_engine.security.egress import CredentialReference, ExternalRequestError
+from aelev_media_engine.security.egress import (
+    CredentialReference,
+    ExternalRequestError,
+    ExternalResponse,
+)
 
 VIBER_ADAPTER_KEY = "viber"
 _INVITATION = re.compile(r"[A-Za-z0-9+/=]{8,512}")
@@ -36,12 +41,22 @@ _REJECTIONS: dict[int, ControlRejection] = {
     3: "invalid_post",
     4: "invalid_post",
     7: "permission",
-    8: "credential_unavailable",
+    8: "account_not_found",
     9: "permission",
-    10: "credential_unavailable",
+    10: "webhook_not_set",
     12: "rate_limited",
 }
 _CHANNEL_ID = re.compile(r"pa:[0-9]{1,40}")
+
+
+def _viber_reply(response: ExternalResponse) -> tuple[int, object]:
+    reply = json.loads(response.body) if response.status_code == 200 else None
+    if not isinstance(reply, dict) or type(status := reply.get("status")) is not int:
+        raise ValueError("Viber вернул некорректный ответ")
+    message_token = reply.get("message_token")
+    if status != 0 and message_token is not None:
+        raise ValueError("Viber вернул отказ вместе с идентификатором поста")
+    return status, message_token
 
 
 def viber_channel_url(value: str) -> str:
@@ -149,30 +164,49 @@ class ViberControlPublisher:
             )
         except (ExternalRequestError, SQLAlchemyError, ValueError):
             return outcome.model_copy(update={"state": "absent", "rejection": "temporary_failure"})
-        try:
+        reference = CredentialReference(
+            account.credential_id, account.scope, VIBER_CHANNEL_ORIGIN, revision
+        )
+
+        async def post() -> tuple[int, object]:
             response = await request_viber_control_post(
-                CredentialReference(
-                    account.credential_id, account.scope, VIBER_CHANNEL_ORIGIN, revision
-                ),
+                reference,
                 vault=self._vault,
                 credential_sessions=self._sessions,
                 sender_id=channel.sender_ids[0],
                 text=text,
             )
-            reply = json.loads(response.body) if response.status_code == 200 else None
+            return _viber_reply(response)
+
+        try:
+            status, message_token = await post()
+            # Только webhookNotSet без квитанции подтверждает отсутствие поста и webhook.
+            if status == 10:
+                if not await self._connect_webhook(reference):
+                    return outcome.model_copy(
+                        update={"state": "absent", "rejection": "webhook_not_set"}
+                    )
+                status, message_token = await post()
         except (ExternalRequestError, CredentialUnavailable, SQLAlchemyError, ValueError):
-            return outcome
-        if not isinstance(reply, dict) or type(status := reply.get("status")) is not int:
             return outcome
         if reason := _REJECTIONS.get(status):
             return outcome.model_copy(update={"state": "absent", "rejection": reason})
         if status != 0:
             return outcome
-        reference = f"viber:v1:{request.attempt_id}"
-        message_token = reply.get("message_token")
+        receipt = f"viber:v1:{request.attempt_id}"
         if type(message_token) is int and 0 < message_token < 2**64:
-            reference += f":{message_token}"
-        return outcome.model_copy(update={"state": "accepted", "provider_reference": reference})
+            receipt += f":{message_token}"
+        return outcome.model_copy(update={"state": "accepted", "provider_reference": receipt})
+
+    async def _connect_webhook(self, reference: CredentialReference) -> bool:
+        try:
+            response = await request_viber_webhook(
+                reference, vault=self._vault, credential_sessions=self._sessions
+            )
+            status, _ = _viber_reply(response)
+            return status == 0
+        except (ExternalRequestError, CredentialUnavailable, SQLAlchemyError, ValueError):
+            return False
 
     async def lookup(
         self, request: ControlDeliveryRequest, provider_reference: str | None
