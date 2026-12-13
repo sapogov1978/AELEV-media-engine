@@ -3,7 +3,7 @@ from collections.abc import Collection, Sequence
 from uuid import UUID, uuid4
 
 from pydantic import SecretStr, TypeAdapter
-from sqlalchemy import ColumnElement, and_, or_, select
+from sqlalchemy import ColumnElement, String, and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
@@ -16,10 +16,19 @@ from aelev_media_engine.adapters.publication import (
 from aelev_media_engine.editorial.language_settings import read_language_settings
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.publication.control_route_models import ControlRoute
+from aelev_media_engine.publication.automatic_models import (
+    AutomaticDeliveryAttempt,
+    AutomaticDeliveryIntent,
+)
+from aelev_media_engine.publication.control_route_models import (
+    ControlApproval,
+    ControlAttempt,
+    ControlRoute,
+)
 from aelev_media_engine.publication.models import (
     CredentialMode,
     Destination,
+    ManualDeliveryAttempt,
     Platform,
     PublicationAccountBinding,
 )
@@ -336,7 +345,13 @@ async def platform_views(
 
 async def list_platforms(session: AsyncSession, principal: Principal) -> list[Platform]:
     authorize(principal, Action.MANAGE_DESTINATIONS)
-    return list(await session.scalars(select(Platform).order_by(Platform.name, Platform.id)))
+    return list(
+        await session.scalars(
+            select(Platform)
+            .where(Platform.deleted_at.is_(None))
+            .order_by(Platform.name, Platform.id)
+        )
+    )
 
 
 async def list_adapter_requests(
@@ -387,7 +402,9 @@ async def selected_platforms(
 async def platforms_by_name(session: AsyncSession, names: Collection[str]) -> list[Platform]:
     if not names:
         return []
-    return await _locked_platforms(session, Platform.name.in_(names))
+    return await _locked_platforms(
+        session, and_(Platform.deleted_at.is_(None), Platform.name.in_(names))
+    )
 
 
 async def available_platform_names(
@@ -744,6 +761,152 @@ async def create_platform(
     return platform
 
 
+async def _platform_for_change(
+    session: AsyncSession, principal: Principal, platform_id: UUID, expected_version: int
+) -> Platform:
+    authorize(principal, Action.MANAGE_DESTINATIONS)
+    await read_language_settings(session, lock=True)
+    platform = await session.scalar(
+        select(Platform)
+        .where(Platform.id == platform_id, Platform.deleted_at.is_(None))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if platform is None:
+        raise PlatformNotFound("Площадка не найдена")
+    if platform.edit_version != expected_version:
+        raise PublicationConflict("Площадка изменилась. Перечитайте её настройки.")
+    return platform
+
+
+async def _require_finished_attempts(session: AsyncSession, destinations: list[UUID]) -> None:
+    pending = ("reserved", "accepted", "unknown")
+    automatic = select(AutomaticDeliveryAttempt.id).where(
+        AutomaticDeliveryAttempt.destination_id.in_(destinations),
+        AutomaticDeliveryAttempt.state.in_(pending),
+    )
+    control = (
+        select(ControlAttempt.id)
+        .join(ControlApproval, ControlApproval.id == ControlAttempt.approval_id)
+        .join(ControlRoute, ControlRoute.id == ControlApproval.route_id)
+        .where(ControlRoute.destination_id.in_(destinations), ControlAttempt.state.in_(pending))
+    )
+    manual = select(ManualDeliveryAttempt.id).where(
+        ManualDeliveryAttempt.destination_id.in_(destinations),
+        ManualDeliveryAttempt.state == "started",
+    )
+    if await session.scalar(select(or_(automatic.exists(), control.exists(), manual.exists()))):
+        raise PublicationConflict(
+            "Отправка ещё не завершена. Проверьте её результат и повторите удаление."
+        )
+
+
+async def _cancel_pending_deliveries(
+    session: AsyncSession, principal: Principal, destinations: list[UUID]
+) -> None:
+    now = utc_now()
+    # Блокировка площадки исключает новый резерв до конца транзакции.
+    automatic = await session.scalars(
+        update(AutomaticDeliveryIntent)
+        .where(
+            AutomaticDeliveryIntent.destination_id.in_(destinations),
+            AutomaticDeliveryIntent.cancelled_at.is_(None),
+            ~select(AutomaticDeliveryAttempt.id)
+            .where(
+                AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
+                AutomaticDeliveryAttempt.state != "absent",
+            )
+            .exists(),
+        )
+        .values(cancelled_at=now)
+        .returning(AutomaticDeliveryIntent.id)
+    )
+    controls = await session.scalars(
+        update(ControlApproval)
+        .where(
+            ControlApproval.route_id.in_(
+                select(ControlRoute.id).where(ControlRoute.destination_id.in_(destinations))
+            ),
+            ControlApproval.revoked_at.is_(None),
+            ~select(ControlAttempt.id)
+            .where(ControlAttempt.approval_id == ControlApproval.id)
+            .exists(),
+        )
+        .values(revoked_at=now)
+        .returning(ControlApproval.id)
+    )
+    for identifiers, action in (
+        (automatic, "publication.automatic_cancelled"),
+        (controls, "publication.control_revoked"),
+    ):
+        for identifier in identifiers:
+            record_audit(
+                session, actor_id=principal.actor_id, subject_id=identifier, action=action, now=now
+            )
+
+
+async def _revoke_platform_access(
+    session: AsyncSession, principal: Principal, platform: Platform, destinations: list[UUID]
+) -> None:
+    references = {
+        ref
+        for row in await session.execute(
+            select(
+                PublicationAccountBinding.credential_id,
+                PublicationAccountBinding.setup_credential_id,
+            ).where(PublicationAccountBinding.destination_id.in_(destinations))
+        )
+        for ref in row
+        if ref is not None
+    }
+    if platform.shared_credential_id is not None:
+        references.add(platform.shared_credential_id)
+    if not references:
+        return
+    # Старый маршрут другой площадки может использовать тот же доступ к публикации.
+    other_routes = select(ControlRoute.credential_ref).where(
+        ControlRoute.destination_id.not_in(destinations)
+    )
+    rows = await session.execute(
+        select(Credential.id, Credential.provider, Credential.account, Credential.operation)
+        .where(
+            Credential.id.in_(references),
+            Credential.revoked_at.is_(None),
+            Credential.id.cast(String).not_in(other_routes),
+        )
+        .order_by(Credential.id)
+    )
+    try:
+        vault = CredentialVault.from_environment()
+        for reference, provider, account, operation in rows:
+            await vault.revoke(
+                session,
+                reference,
+                CredentialScope(provider, account, operation),
+                actor_id=principal.actor_id,
+            )
+    except (CredentialConfigurationError, CredentialUnavailable):
+        raise PlatformAccountUnavailable("Не удалось отозвать доступ к площадке") from None
+
+
+async def delete_platform(
+    session: AsyncSession, principal: Principal, platform_id: UUID, expected_version: int
+) -> None:
+    platform = await _platform_for_change(session, principal, platform_id, expected_version)
+    destinations = [item.id for item in platform.destinations]
+    await _require_finished_attempts(session, destinations)
+    await _cancel_pending_deliveries(session, principal, destinations)
+    await _revoke_platform_access(session, principal, platform, destinations)
+    platform.deleted_at = utc_now()
+    platform.enabled = False
+    platform.version += 1
+    platform.shared_credential_id = None
+    platform.shared_credential_fields = None
+    for item in platform.destinations:
+        item.enabled = False
+    await _save_platform(session, principal, platform, "publication.platform_deleted")
+
+
 async def update_platform(
     session: AsyncSession,
     principal: Principal,
@@ -752,18 +915,7 @@ async def update_platform(
     *,
     device_linked: bool = False,
 ) -> Platform:
-    authorize(principal, Action.MANAGE_DESTINATIONS)
-    await read_language_settings(session, lock=True)
-    platform = await session.scalar(
-        select(Platform)
-        .where(Platform.id == platform_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if platform is None:
-        raise PlatformNotFound("Площадка не найдена")
-    if platform.edit_version != data.expected_version:
-        raise PublicationConflict("Площадка изменилась. Перечитайте её настройки.")
+    platform = await _platform_for_change(session, principal, platform_id, data.expected_version)
 
     requested = {item.language: item for item in data.destinations}
     if requested.keys() != {item.language for item in platform.destinations}:

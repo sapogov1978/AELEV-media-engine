@@ -33,7 +33,7 @@ from aelev_media_engine.publication.control_worker import (
     CONTROL_DELIVERY_KIND,
     build_control_delivery_handler,
 )
-from aelev_media_engine.publication.models import PublicationAccountBinding
+from aelev_media_engine.publication.models import Destination, Platform, PublicationAccountBinding
 from aelev_media_engine.publication.registry import attach_available_adapters
 from aelev_media_engine.worker import JobHandler
 
@@ -185,7 +185,12 @@ def configure_publication_runtime(
                 stored: dict[str, list[_StoredAccount]] = defaultdict(list)
                 async with sessions.begin() as session:
                     await attach_available_adapters(session)
-                    rows = await session.scalars(select(PublicationAccountBinding))
+                    rows = await session.scalars(
+                        select(PublicationAccountBinding)
+                        .join(Destination)
+                        .join(Platform)
+                        .where(Platform.deleted_at.is_(None))
+                    )
                     for binding in rows:
                         stored[binding.adapter_key].append(
                             {**binding.options, "credential_id": str(binding.credential_id)}

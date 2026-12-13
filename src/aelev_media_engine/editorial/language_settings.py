@@ -83,7 +83,7 @@ async def set_language_settings(
         return _view(settings)
     added = set(languages) - set(settings.languages)
     if added:
-        platforms = await session.scalars(select(Platform.id))
+        platforms = await session.scalars(select(Platform.id).where(Platform.deleted_at.is_(None)))
         destinations = [
             {"id": uuid4(), "platform_id": identifier, "language": language, "enabled": False}
             for identifier in platforms

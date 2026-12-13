@@ -90,7 +90,7 @@ async def _target(
         await read_language_settings(session, lock=True)
         query = query.with_for_update()
     platform = await session.scalar(query)
-    if platform is None:
+    if platform is None or platform.deleted_at is not None:
         raise HTTPException(404, "Площадка не найдена")
     if (
         platform.adapter_key != "threads"

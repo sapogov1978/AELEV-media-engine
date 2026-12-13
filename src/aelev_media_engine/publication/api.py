@@ -78,6 +78,7 @@ from aelev_media_engine.publication.registry import (
     PublicationConflict,
     PublicationDeferred,
     create_platform,
+    delete_platform,
     list_adapter_requests,
     list_platform_adapters,
     list_platforms,
@@ -370,6 +371,34 @@ def build_publication_router(
         if refresh_adapters is not None:
             await refresh_adapters()
         return result
+
+    @router.delete(
+        "/channels/{platform_id:uuid}",
+        tags=["channels"],
+        status_code=204,
+        summary="Удалить площадку из реестра",
+        description=(
+            "Приложение отменяет запланированные отправки и сохраняет историю публикаций. "
+            "Если версия изменилась или отправка ещё не "
+            "завершена, сервер возвращает HTTP 409."
+        ),
+    )
+    async def remove_channel(
+        request: Request,
+        bearer: BearerCredentials,
+        platform_id: UUID,
+        version: Annotated[
+            int, Query(ge=1, description="Версия площадки из GET /api/v1/channels.")
+        ],
+    ) -> Response:
+        async with editor(request, bearer, Action.MANAGE_DESTINATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            await delete_platform(session, principal, platform_id, version)
+        if refresh_adapters is not None:
+            await refresh_adapters()
+        return Response(status_code=204)
 
     @router.get(
         "/channels/control-routes/{route_id:uuid}",

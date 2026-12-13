@@ -52,7 +52,15 @@ class PublicationDeliveryControl(Base):
 class Platform(Base):
     __tablename__ = "publication_platforms"
     __table_args__ = (
-        UniqueConstraint("name", name="uq_publication_platform_name"),
+        Index(
+            "uq_publication_platform_name",
+            "name",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        CheckConstraint(
+            "deleted_at IS NULL OR NOT enabled", name="ck_publication_deleted_platform_disabled"
+        ),
         CheckConstraint("version > 0", name="ck_publication_platform_version"),
         CheckConstraint(
             "access_only_updates >= 0 AND access_only_updates < version",
@@ -67,6 +75,7 @@ class Platform(Base):
     name: Mapped[str] = mapped_column(String(300))
     enabled: Mapped[bool]
     version: Mapped[int] = mapped_column()
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     access_only_updates: Mapped[int] = mapped_column(server_default="0")
     credential_edits: Mapped[int] = mapped_column(server_default="0")
     destination_version: Mapped[int] = column_property(version - access_only_updates)

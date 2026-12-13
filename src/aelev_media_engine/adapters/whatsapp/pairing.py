@@ -110,7 +110,7 @@ async def _owner(
 
 async def _target(session: AsyncSession, owner: _Owner) -> tuple[Platform, tuple[str, ...]]:
     platform = await session.get(Platform, owner.platform_id)
-    if platform is None:
+    if platform is None or platform.deleted_at is not None:
         raise HTTPException(404, "Площадка не найдена.")
     if (
         platform.adapter_key != WHATSAPP_ADAPTER_KEY

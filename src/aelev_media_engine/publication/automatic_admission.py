@@ -116,6 +116,16 @@ async def admit_automatic_delivery(
         or not preview.approval.current
         or preview.approval.id != approval.id
     ):
+        # Удаление площадки могло отменить задачу во время ожидания блокировки.
+        if (
+            await session.scalar(
+                select(AutomaticDeliveryIntent.cancelled_at).where(
+                    AutomaticDeliveryIntent.id == intent.id
+                )
+            )
+            is not None
+        ):
+            raise ApprovalReplaced("Отправка отменена")
         raise PublicationConflict("Автоматический выпуск требует действующего согласования")
 
     schedule = await session.get(PublicationSchedule, intent.draft_id, populate_existing=True)

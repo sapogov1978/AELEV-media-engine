@@ -45,6 +45,7 @@ from aelev_media_engine.publication.registry import (
     PlatformAccountUnavailable,
     PlatformNotFound,
     create_platform,
+    delete_platform,
     list_adapter_requests,
     list_platform_adapters,
     list_platforms,
@@ -155,7 +156,7 @@ async def _request_card(dialog: _Dialog, target: UUID) -> TelegramAnswer:
 
 async def _read_platform(dialog: _Dialog, target: UUID) -> PlatformView:
     platform = await dialog.session.get(Platform, target, populate_existing=True)
-    if platform is None:
+    if platform is None or platform.deleted_at is not None:
         raise PlatformNotFound("Площадка не найдена")
     return (await platform_views(dialog.session, [platform]))[0]
 
@@ -241,6 +242,9 @@ def _card(
         )
         if platform.credential_mode == "shared":
             rows.append([_access_button(dialog, platform, _COMMON, "Задать общий доступ")])
+    rows.append(
+        [dialog.button("Удалить площадку", "mpdelete", platform.id, version=_version(platform))]
+    )
     rows.append([dialog.button("К площадкам", "mplist")])
     text = "\n".join((platform.name, state, adapter))
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
@@ -901,6 +905,21 @@ async def callback(dialog: _Dialog, action: DialogAction, supplied: str) -> Tele
     if operation == "mpsetmode" and 0 <= action.position < len(_ACCESS_MODES):
         changed = await _update(dialog, platform, credential_mode=_ACCESS_MODES[action.position])
         return _card(dialog, changed, "Режим доступа сохранён.")
+    if operation == "mpdelete":
+        return dialog.message(
+            f"Удалить площадку «{platform.name}» из редакции? "
+            "Приложение отменит запланированные отправки на эту площадку на всех языках. "
+            "Каналы и опубликованные посты сохранятся.",
+            [
+                dialog.button(
+                    "Подтвердить удаление", "mpremove", platform.id, version=_version(platform)
+                )
+            ],
+            [dialog.button("Отмена", "mpcard", platform.id)],
+        )
+    if operation == "mpremove":
+        await delete_platform(dialog.session, dialog.principal, platform.id, platform.version)
+        return await open_section(dialog, "platforms")
     if operation == "mptoggle":
         return _card(dialog, await _update(dialog, platform, enabled=not platform.enabled))
     if operation == "mprename":
