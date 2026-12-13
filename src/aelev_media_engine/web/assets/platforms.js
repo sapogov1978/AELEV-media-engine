@@ -391,6 +391,32 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
   const actions = element("div", undefined, { className: "actions" });
   actions.append(submitButton(platform ? "Сохранить площадку" : "Добавить"));
   node.append(metadata, label("Площадка включена", enabled), analytics, mode, common, destinations, actions);
+  if (platform) {
+    const error = element("p", "", { className: "status", role: "alert", hidden: true });
+    error.dataset.error = "true";
+    node.append(error);
+    actions.append(button("Удалить площадку", async () => {
+      if (!window.confirm(
+        `Удалить площадку «${platform.name}» из редакции?\n\n`
+        + "Приложение отменит запланированные отправки на эту площадку на всех языках. "
+        + "Каналы и опубликованные посты сохранятся.",
+      )) return;
+      error.hidden = true;
+      try {
+        await api(`/channels/${encodeURIComponent(platform.id)}?version=${platform.version}`, "DELETE");
+      } catch (reason) {
+        error.textContent = reason.message;
+        error.hidden = false;
+        return;
+      }
+      const url = new URL(location.href);
+      if (url.hash.split("/")[0] === `#platform-${platform.id}`) url.hash = "";
+      if (url.searchParams.get("platform") === platform.id) url.searchParams.delete("platform");
+      history.replaceState(history.state, "", url);
+      await refresh();
+      showStatus(`Площадка «${platform.name}» удалена.`);
+    }, "quiet danger"));
+  }
   bindForm(node, async () => {
     const payload = {
       name: name.value.trim(),

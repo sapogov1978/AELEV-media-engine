@@ -227,6 +227,9 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
     now = datetime(2026, 12, 8, 13, tzinfo=UTC)
     await _deliver(database_sessions, publisher, clock)
     assert len(publisher.sent) == 3
+    delete_path = f"/api/v1/channels/{platform['id']}?version={platform['version']}"
+    blocked = await client.delete(delete_path, headers=csrf(client))
+    assert blocked.status_code == 409 and "Отправка ещё не завершена" in blocked.text
     assert (await client.get(feed)).json()["posts"] == []
     now += timedelta(minutes=1)
     await _deliver(database_sessions, publisher, clock)
@@ -252,6 +255,10 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
     now += timedelta(days=15)
     assert (await client.get(archives)).json() == []
     assert (await client.post(requeue_path, headers=csrf(client), json=payload)).status_code == 409
+    assert (await client.delete(delete_path, headers=csrf(client))).status_code == 204
+    history = (await client.get(feed, params={"platform_id": platform["id"]})).json()
+    assert history["posts"] == posts
+    assert any(p["name"] == "Площадка ленты (удалена)" for p in history["platforms"])
 
 
 @asynccontextmanager

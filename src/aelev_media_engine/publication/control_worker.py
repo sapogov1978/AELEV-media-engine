@@ -21,7 +21,7 @@ from aelev_media_engine.publication.control_transport import (
     ControlObservation,
 )
 from aelev_media_engine.publication.delivery import require_delivery_active
-from aelev_media_engine.publication.registry import PublicationConflict
+from aelev_media_engine.publication.registry import ApprovalReplaced, PublicationConflict
 from aelev_media_engine.security.access import AuthorizationError
 from aelev_media_engine.worker import (
     DeferJob,
@@ -178,6 +178,8 @@ def build_control_delivery_handler(
                 lookup_supported = operation.adapter_key not in without_lookup
                 if not publish and not lookup_supported and operation.state != "reserved":
                     return _noop
+        except ApprovalReplaced:
+            return _noop
         except (AuthorizationError, PublicationConflict):
             raise InvalidJobPayload("Согласование контрольной отправки недоступно") from None
 

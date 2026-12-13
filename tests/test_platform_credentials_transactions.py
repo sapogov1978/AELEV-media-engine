@@ -78,3 +78,58 @@ async def test_failed_language_setup_rolls_back_entire_platform_update(
     async with database_sessions() as session:
         for model in (Credential, PublicationAccountBinding, ControlRoute):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
+
+
+@pytest.mark.parametrize("mode", ["shared", "separate"])
+async def test_delete_revokes_only_the_removed_platform_credentials(
+    editorial_client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.setenv(
+        "AELEV_MEDIA_CREDENTIAL_KEYS_JSON",
+        json.dumps({"test": b64encode(b"f" * 32).decode()}),
+    )
+    monkeypatch.setenv("AELEV_MEDIA_CREDENTIAL_ACTIVE_KEY", "test")
+
+    async def prepare(
+        session: AsyncSession,
+        vault: CredentialVault,
+        actor_id: UUID,
+        url: str,
+        fields: Mapping[str, SecretStr],
+    ) -> PreparedAccount:
+        ref = await vault.store(
+            session, CredentialScope("fixture", url, "publish"), fields["token"], actor_id=actor_id
+        )
+        return PreparedAccount(ref, {"url": url})
+
+    setup = PublicationAccountSetup("fixture", (CredentialField("token", "Токен"),), prepare)
+    monkeypatch.setattr(registry, "account_setups", lambda: {setup.key: setup})
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    payload = _platform("Тест", "fixture")
+    payload.update(adapter=setup.key, credential_mode=mode)
+    if mode == "shared":
+        payload["credentials"] = {"token": "shared-access"}
+    else:
+        for item in payload["destinations"]:
+            item["credentials"] = {"token": item["language"] + "-access"}
+    target = await _register(client, payload)
+    async with database_sessions() as session:
+        original = set(await session.scalars(select(Credential.id)))
+    assert len(original) == (4 if mode == "shared" else 6)
+    other = await _register(client, {**payload, "name": "Рабочая"})
+    result = await client.delete(
+        f"/api/v1/channels/{target['id']}?version={target['version']}", headers=csrf(client)
+    )
+    assert result.status_code == 204, result.text
+    assert (await client.get("/api/v1/channels")).json() == [other]
+    async with database_sessions() as session:
+        revoked = list(
+            await session.scalars(select(Credential).where(Credential.revoked_at.is_not(None)))
+        )
+        assert {c.id for c in revoked} == original
+        assert all(c.nonce is None and c.ciphertext is None for c in revoked)

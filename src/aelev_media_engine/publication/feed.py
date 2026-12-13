@@ -56,10 +56,19 @@ async def read_post_feed(
     authorize(principal, Action.VIEW_REPORTS)
     control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
     timezone = control.editorial_timezone
+    history = (
+        select(AutomaticDeliveryAttempt.id)
+        .join(Destination, Destination.id == AutomaticDeliveryAttempt.destination_id)
+        .where(
+            Destination.platform_id == Platform.id, AutomaticDeliveryAttempt.state == "published"
+        )
+    )
     platforms = [
-        FeedPlatform(platform_id, name)
-        for platform_id, name in await session.execute(
-            select(Platform.id, Platform.name).order_by(func.lower(Platform.name), Platform.id)
+        FeedPlatform(platform_id, name if deleted_at is None else f"{name} (удалена)")
+        for platform_id, name, deleted_at in await session.execute(
+            select(Platform.id, Platform.name, Platform.deleted_at)
+            .where(or_(Platform.deleted_at.is_(None), history.exists()))
+            .order_by(func.lower(Platform.name), Platform.id)
         )
     ]
     snapshot = AutomaticDeliveryAttempt.request_snapshot

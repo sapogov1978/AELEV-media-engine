@@ -233,3 +233,27 @@ async def test_bot_opens_the_selected_x_account_in_the_secure_panel(
         locked.status_code == 303
         and locked.headers["location"] == "/manage/login?section=platforms"
     )
+
+
+async def test_bot_deletion_requires_confirmation_for_current_platform_version(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    chat = EditorChat(client)
+    await chat.press(await chat.type("/platforms"), "Добавить площадку")
+    card = await chat.press(await chat.type("Стенд"), "Добавить")
+    prompt = await chat.press(card, "Удалить площадку")
+    assert "«Стенд»" in prompt["text"]
+    stale = chat.button_event(prompt, "Подтвердить удаление")
+    card = await chat.press(prompt, "Отмена")
+    assert len((await client.get("/api/v1/channels")).json()) == 1
+    await chat.press(card, "Переименовать")
+    card = await chat.type("Новый стенд")
+    assert "Кнопка устарела" in (await chat.deliver(stale))["text"]
+    prompt = await chat.press(card, "Удалить площадку")
+    menu = await chat.press(prompt, "Подтвердить удаление")
+    assert "Пока нет площадок" in menu["text"]
+    assert (await client.get("/api/v1/channels")).json() == []

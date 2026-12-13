@@ -686,7 +686,7 @@ async def _preview(
         selected_platform_names=(
             sorted({target.platform_name for target in targets})
             if draft.kind is MaterialKind.DEVELOPMENT
-            else sorted(platform.name for platform in platforms)
+            else sorted(platform.name for platform in platforms if platform.deleted_at is None)
         ),
         unavailable_platform_names=unavailable_names,
         languages=languages,

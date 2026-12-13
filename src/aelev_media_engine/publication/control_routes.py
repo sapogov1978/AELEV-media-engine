@@ -28,7 +28,11 @@ from aelev_media_engine.publication.control_transport import (
 )
 from aelev_media_engine.publication.delivery import require_delivery_active
 from aelev_media_engine.publication.models import Destination, Platform
-from aelev_media_engine.publication.registry import PlatformNotFound, PublicationConflict
+from aelev_media_engine.publication.registry import (
+    ApprovalReplaced,
+    PlatformNotFound,
+    PublicationConflict,
+)
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -436,6 +440,8 @@ async def reserve_control_attempt(
     approval = await _approval(session, approval_id)
     route = await _route(session, approval.route_id)
     platform, target = await _lock_target(session, route.destination_id)
+    if platform.deleted_at is not None:
+        raise ApprovalReplaced("Площадка удалена")
     approval = await _approval(session, approval_id)
     if await _attempt(session, approval_id) is not None:
         raise PublicationConflict("Контрольный выпуск уже начат и требует сверки")

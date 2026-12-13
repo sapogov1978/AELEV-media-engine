@@ -719,3 +719,52 @@ async def test_development_channel_checkbox_saves_one_platform_only(
         await page.get_by_role("button", name="Открыть черновик", exact=True).click()
         await pw.expect(first).not_to_be_checked()
         await pw.expect(second).to_be_checked()
+
+
+async def test_remove_platform_in_settings_requires_confirmation_and_handles_stale_card(
+    editorial_client: AsyncClient,
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    payload = _platform("Тестовая площадка", "staging")
+    target = await _register(client, payload)
+    other = await _register(client, _platform("Рабочая площадка", "live"))
+    async with _editor_page(client) as page:
+        url = f"/manage/settings/platforms#platform-{target['id']}"
+        await page.goto(urljoin(str(client.base_url), url))
+        card = page.locator(f"#platform-{target['id']}")
+        remove = card.get_by_role("button", name="Удалить площадку")
+        await remove.wait_for()
+        prompts = []
+
+        async def cancel(dialog: Any) -> None:
+            prompts.append(dialog.message)
+            await dialog.dismiss()
+
+        async def confirm(dialog: Any) -> None:
+            await dialog.accept()
+
+        page.once("dialog", cancel)
+        await remove.click()
+        await pw.expect(remove).to_be_enabled()
+        assert "«Тестовая площадка»" in prompts[0]
+        assert len((await client.get("/api/v1/channels")).json()) == 2
+        edit = await client.put(
+            f"/api/v1/channels/{target['id']}",
+            json={**payload, "name": "Переименованная", "expected_version": target["version"]},
+            headers=csrf(client),
+        )
+        assert edit.status_code == 200
+        page.once("dialog", confirm)
+        await remove.click()
+        await pw.expect(card.get_by_role("alert")).to_contain_text("Площадка изменилась")
+        await page.reload()
+        page.once("dialog", confirm)
+        await remove.click()
+        await pw.expect(card).to_have_count(0)
+        await pw.expect(page.locator(f"#platform-{other['id']}")).to_be_visible()
+        assert "#platform-" not in page.url
+        await page.reload()
+        await pw.expect(page.locator(f"#platform-{other['id']}")).to_be_visible()
+        assert (await client.get("/api/v1/channels")).json() == [other]
