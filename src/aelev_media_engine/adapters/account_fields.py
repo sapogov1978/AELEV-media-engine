@@ -17,6 +17,14 @@ class CredentialField:
     secret: bool = True
     purpose: CredentialPurpose = "publication"
     placeholder: str | None = None
+    description: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DestinationField:
+    label: str
+    description: str
+    placeholder: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

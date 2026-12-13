@@ -149,6 +149,7 @@ def list_platform_adapters(principal: Principal) -> list[PlatformAdapterView]:
         PlatformAdapterView(
             key=key,
             display_name=setup.display_name or key,
+            destination_field=setup.destination_field,
             fields=[AdapterFieldView.model_validate(field) for field in setup.fields]
             if setup.device_link is None
             else [],

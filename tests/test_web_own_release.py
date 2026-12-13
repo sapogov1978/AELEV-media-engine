@@ -721,6 +721,50 @@ async def test_development_channel_checkbox_saves_one_platform_only(
         await pw.expect(second).to_be_checked()
 
 
+async def test_viber_form_explains_where_to_copy_the_invite_and_token(
+    editorial_client: AsyncClient,
+) -> None:
+    await create_owner(editorial_client)
+    await login(editorial_client, "owner", _OWNER_PASSWORD)
+    async with _editor_page(editorial_client) as page:
+        await page.goto(urljoin(str(editorial_client.base_url), "/manage/settings/platforms"))
+        form = page.locator("#add-platform")
+        await form.locator("summary").first.click()
+        adapter = form.get_by_role("combobox", name="Адаптер")
+        await pw.expect(adapter).to_be_visible()
+        await adapter.select_option("viber")
+        addresses = form.get_by_label("Ссылка-приглашение Viber", exact=True)
+        await pw.expect(addresses).to_have_count(3)
+        invite = "https://invite.viber.com/?g2=fixture1234"
+        await addresses.first.fill(invite)
+        await pw.expect(addresses.first).to_have_attribute(
+            "placeholder", "https://invite.viber.com/?g2=…"
+        )
+        await pw.expect(addresses.first).to_have_accessible_description(
+            "В сведениях о канале выберите «Ссылка на канал» → «Копировать ссылку». "
+            "Адрес webhook приложение задаёт автоматически."
+        )
+        await form.get_by_text("Общие данные доступа", exact=True).click()
+        token = form.get_by_label("Токен канала Viber", exact=True)
+        await pw.expect(token).to_have_attribute("type", "password")
+        await token.fill("fixture-token")
+        await pw.expect(form.get_by_text("Инструменты разработчика", exact=False)).to_be_visible()
+        await pw.expect(
+            form.get_by_text("Введите название из заголовка", exact=False)
+        ).to_be_visible()
+        await form.get_by_label("Отдельный доступ для каждого языка").check()
+        await form.get_by_text("Данные доступа для этого назначения", exact=True).first.click()
+        await pw.expect(token.first).to_be_visible()
+        await pw.expect(
+            form.get_by_text("Инструменты разработчика", exact=False).first
+        ).to_be_visible()
+        await adapter.select_option("telegram")
+        generic = form.get_by_label("Адрес аккаунта", exact=True).first
+        await pw.expect(generic).to_have_value(invite)
+        await pw.expect(generic).to_have_accessible_description("")
+        await pw.expect(form.get_by_text("Копировать ссылку", exact=False)).to_have_count(0)
+
+
 async def test_remove_platform_in_settings_requires_confirmation_and_handles_stale_card(
     editorial_client: AsyncClient,
 ) -> None:

@@ -10,6 +10,20 @@ const analyticsAccess = {
   unavailable: "Адаптер пока не собирает эти данные.",
 };
 const savedCredentialHint = "Сохранен в базе, не отображается по соображениям безопасности";
+let fieldHintId = 0;
+
+function renderField(container, input, field) {
+  input.placeholder = field.placeholder ?? "";
+  input.removeAttribute("aria-describedby");
+  container.replaceChildren(label(field.label, input));
+  if (field.description) {
+    const hint = element("small", field.description, {
+      id: `platform-hint-${++fieldHintId}`, className: "field-hint",
+    });
+    input.setAttribute("aria-describedby", hint.id);
+    container.append(hint);
+  }
+}
 
 function adapterAnalytics(adapter) {
   const panel = element("details", undefined, { className: "access" });
@@ -39,7 +53,9 @@ function accessInputs(title, schema) {
     });
     fields.set(field.name, { ...field, input, saved: false });
     const group = field.purpose === "analytics" ? analytics : panel;
-    group.append(label(field.label, input));
+    const row = element("div");
+    renderField(row, input, field);
+    group.append(row);
   }
   if (analytics.childElementCount > 1) panel.append(analytics);
   return { panel, fields };
@@ -81,6 +97,7 @@ function controlBadge(routeId, confirmed) {
 
 function destinationFields(language, destination, openRoute) {
   const group = element("fieldset", undefined, { className: "destination stack" });
+  const address = element("div");
   const url = element("input", undefined, {
     type: "url", value: destination?.url ?? "", maxLength: 2048,
   });
@@ -91,7 +108,7 @@ function destinationFields(language, destination, openRoute) {
   enabled.addEventListener("change", () => { url.required = enabled.checked; });
   group.append(
     element("legend", languageName(language)),
-    label("Адрес аккаунта", url),
+    address,
     label("Назначение включено", enabled),
   );
   if (destination) {
@@ -106,7 +123,7 @@ function destinationFields(language, destination, openRoute) {
   }
   const access = element("div");
   group.append(access);
-  return { group, url, enabled, access, language, destination, fields: new Map(), saved: [] };
+  return { group, address, url, enabled, access, language, destination, fields: new Map(), saved: [] };
 }
 
 function browserAccess(adapter, platform, language, configured, canConnect, savedSettings) {
@@ -327,6 +344,7 @@ function platformForm(platform, adapters, refresh, workingLanguages, openRoute) 
     common.replaceChildren();
     commonFields = new Map();
     for (const account of accounts) {
+      renderField(account.address, account.url, selected?.destination_field ?? { label: "Адрес аккаунта" });
       account.access.replaceChildren();
       account.fields = new Map();
       account.saved = [];

@@ -22,6 +22,7 @@ from aelev_media_engine.adapters.account_fields import (
     AnalyticsCapability,
     BrowserAuthorization,
     CredentialPurpose,
+    DestinationField,
     DeviceLink,
     PublicationTextLimit,
 )
@@ -141,12 +142,14 @@ class AdapterFieldView(BaseModel):
     secret: bool
     purpose: CredentialPurpose = "publication"
     placeholder: str | None = None
+    description: str | None = None
 
 
 class PlatformAdapterView(BaseModel):
     key: str
     display_name: str
     fields: list[AdapterFieldView]
+    destination_field: DestinationField | None = None
     analytics: tuple[AnalyticsCapability, ...] = ()
     text_limits: tuple[PublicationTextLimit, ...] = ()
     browser_authorization: BrowserAuthorization | None = None
