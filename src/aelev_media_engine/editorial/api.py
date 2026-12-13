@@ -12,6 +12,7 @@ from pydantic import (
     Field,
     StrictBool,
     StringConstraints,
+    ValidationError,
     field_validator,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -68,7 +69,7 @@ from aelev_media_engine.editorial.service import (
     replay_sourced_draft,
     request_editor_review,
 )
-from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
+from aelev_media_engine.editorial.tags import MAX_DRAFT_TAGS, TagSelection, set_draft_tags
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.security.access import (
     Action,
@@ -103,6 +104,13 @@ type ReaderImpact = Annotated[
 ]
 type Attribution = Literal["link", "forward"]
 _INVALID_REQUEST = "Некорректный запрос к редакционному материалу"
+
+
+def _tag_selection_error(error: ValidationError) -> str:
+    for issue in error.errors(include_input=False, include_context=False, include_url=False):
+        if issue["loc"] == ("tags",) and issue["type"] == "too_long":
+            return f"Можно выбрать не более {MAX_DRAFT_TAGS} хештегов. Снимите лишние отметки."
+    return _INVALID_REQUEST
 
 
 class DraftTextInput(BaseModel):
@@ -689,7 +697,9 @@ def build_editorial_router(
     )
     async def select_tags(draft_id: UUID, request: Request, bearer: BearerCredentials) -> DraftView:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            choice = await read_json_request(request, TagSelection, invalid_detail=_INVALID_REQUEST)
+            choice = await read_json_request(
+                request, TagSelection, invalid_detail=_tag_selection_error
+            )
             draft = await set_draft_tags(session, principal, draft_id, choice)
             return await _draft_view(session, draft, principal)
 

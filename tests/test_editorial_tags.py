@@ -118,12 +118,16 @@ async def test_draft_tag_choice_checks_version_and_keeps_names_after_catalog_edi
         ["#AI"],
         ["#AI", "#ai"],
         ["#AI", "#UnavailableTag"],
-        ["#AI", "#ML", "#Research", "#Validation"],
+        ["#AI", "#ML", "#Research", "#Validation", "#Engineering", "#Economics"],
     ):
         response = await client.put(
             choice_url, headers=author, json={"version": 1, "tags": invalid_tags}
         )
         assert response.status_code == 422, response.text
+        if len(invalid_tags) > 5:
+            assert response.json()["detail"] == (
+                "Можно выбрать не более 5 хештегов. Снимите лишние отметки."
+            )
     assert (await client.get(url, headers=author)).json() == initial
 
     selection = {"version": 1, "tags": ["validation", "#signalDetection", "ai"]}
@@ -152,6 +156,39 @@ async def test_draft_tag_choice_checks_version_and_keeps_names_after_catalog_edi
     cleared = await client.put(choice_url, headers=author, json={"version": 2, "tags": []})
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["version"] == 3 and cleared.json()["tags"] == []
+
+
+async def test_four_and_five_tags_survive_reload_and_block_lossy_downgrade(
+    editorial_client: AsyncClient, migrated_schema: Settings
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    headers = csrf(client)
+    draft = await client.post(
+        _CONTENT, headers=headers, json={"language": "ru", "text": "Проверка выбора тегов."}
+    )
+    url = f"{_CONTENT}/{draft.json()['id']}"
+    tags = ["#AI", "#ML", "#Research", "#Validation", "#Engineering"]
+    previous = "0075_control_route_versions"
+
+    async def save(count: int, version: int) -> None:
+        response = await client.put(
+            f"{url}/tags", headers=headers, json={"version": version, "tags": tags[:count]}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["tags"] == tags[:count]
+
+    await save(3, 1)
+    run_cli(migrated_schema, "alembic", "downgrade", previous)
+    run_cli(migrated_schema, "alembic", "upgrade", "head")
+    assert (await client.get(url)).json()["tags"] == tags[:3]
+    await save(4, 2)
+    assert (await client.get(url)).json()["tags"] == tags[:4]
+    await save(5, 3)
+    with pytest.raises(AssertionError, match="Нельзя откатить схему"):
+        run_cli(migrated_schema, "alembic", "downgrade", previous)
+    assert (await client.get(url)).json()["tags"] == tags
 
 
 async def test_tag_migration_preserves_existing_draft_and_refuses_to_drop_selected_tags(

@@ -842,17 +842,16 @@ async def set_selection(
     version = selection.version if selection is not None else 0
     if data.expected_version != version:
         raise PublicationConflict("Выбор площадок изменился. Перечитайте предпросмотр.")
-    if data.own_languages is not None:
-        if draft.kind is not MaterialKind.OWN:
-            raise PublicationConflict(
-                "Совместный выбор языков и площадок доступен для своего поста"
-            )
+    if data.own_languages is not None and draft.kind is not MaterialKind.OWN:
+        raise PublicationConflict("Поле own_languages доступно только для собственного поста")
+    language_choice = data.release_languages or data.own_languages
+    if language_choice is not None:
         await set_release_languages(
             session,
             principal,
             draft.id,
-            version=data.own_languages.version,
-            selected=data.own_languages.languages,
+            version=language_choice.version,
+            selected=language_choice.languages,
         )
     selected_languages = release_languages(draft)
     platforms = await platforms_by_name(session, data.platform_names)

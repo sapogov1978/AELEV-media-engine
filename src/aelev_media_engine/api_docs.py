@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from html import escape
 from importlib.resources import files
 from typing import Any
@@ -15,7 +16,11 @@ _SWAGGER_INIT = files(__package__).joinpath("swagger.js").read_text(encoding="ut
 
 
 async def read_json_request[T: BaseModel](
-    request: Request, schema: type[T], *, invalid_detail: str, allow_empty: bool = False
+    request: Request,
+    schema: type[T],
+    *,
+    invalid_detail: str | Callable[[ValidationError], str],
+    allow_empty: bool = False,
 ) -> T:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json" and not allow_empty:
@@ -35,8 +40,9 @@ async def read_json_request[T: BaseModel](
         return schema.model_validate_json(
             b"{}" if allow_empty and not buffer else buffer, strict=True
         )
-    except ValidationError:
-        raise HTTPException(422, invalid_detail) from None
+    except ValidationError as exc:
+        detail = invalid_detail(exc) if callable(invalid_detail) else invalid_detail
+        raise HTTPException(422, detail) from None
 
 
 def json_request_body(

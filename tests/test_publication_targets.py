@@ -394,7 +394,7 @@ async def test_replacing_publication_link_blocks_release_until_approved_again(
     )
     assert created.status_code == 201, created.text
     draft_id = created.json()["id"]
-    tags = ["#SignalDetection", "#Validation"]
+    tags = ["#SignalDetection", "#Validation", "#AI", "#ML", "#Research"]
     selected = await client.put(
         f"{_CONTENT}/{draft_id}/tags",
         headers=csrf(client),

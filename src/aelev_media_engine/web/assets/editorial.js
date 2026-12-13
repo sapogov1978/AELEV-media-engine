@@ -26,6 +26,7 @@ const blockers = {
   source_unavailable: "Источник недоступен.", automatic_route_unavailable: "Ждёт автоматического маршрута.",
 };
 const PAGE = 12;
+const MAX_DRAFT_TAGS = 5;
 const field = (node, name) => String(new FormData(node).get(name) ?? "").trim();
 const fieldInput = (name, value = "", settings = {}) => element("input", undefined, { name, value, ...settings });
 
@@ -73,6 +74,60 @@ function choiceForm(title, controls, submit, change) {
   node.append(...controls, actions(submitButton(submit)));
   bindForm(node, change);
   return title ? disclosure(title, node) : node;
+}
+
+function tagForm(items, selected, save) {
+  const node = form();
+  const section = disclosure("Хештеги", node);
+  const counter = element("span", "", { className: "chip" });
+  section.querySelector("summary").append(counter);
+  const error = element("p", "", { className: "status", role: "alert", hidden: true });
+  error.dataset.error = "true";
+  node.append(error);
+  for (const { name } of items) {
+    node.append(label(name, fieldInput("tag", name, {
+      type: "checkbox", checked: selected.includes(name),
+    })));
+  }
+  node.append(actions(submitButton("Сохранить теги")));
+
+  function showError(message) {
+    section.open = true;
+    error.textContent = message;
+    error.hidden = false;
+    error.scrollIntoView({ block: "center" });
+  }
+
+  function updateSelection() {
+    const boxes = [...node.querySelectorAll('input[name="tag"]')];
+    const chosen = boxes.filter((box) => box.checked);
+    for (const box of boxes) box.disabled = !box.checked && chosen.length >= MAX_DRAFT_TAGS;
+    counter.textContent = `${chosen.length} из ${MAX_DRAFT_TAGS}`;
+    if (chosen.length > MAX_DRAFT_TAGS) {
+      showError(`Можно выбрать не более ${MAX_DRAFT_TAGS} хештегов. Снимите лишние отметки.`);
+      return null;
+    }
+    error.hidden = true;
+    error.textContent = "";
+    return chosen.map((box) => box.value);
+  }
+
+  node.addEventListener("change", updateSelection);
+  updateSelection();
+  bindForm(node, async () => {
+    const tags = updateSelection();
+    if (!tags) return;
+    if (tags.length === 1) {
+      showError("Выберите ещё один хештег или снимите отметку.");
+      return;
+    }
+    try {
+      await save(tags);
+    } catch (cause) {
+      showError(cause.message || "Не удалось сохранить хештеги.");
+    }
+  });
+  return section;
 }
 
 function textForm(title, submit, profile, onSave, original = {}, extra = []) {
@@ -532,29 +587,56 @@ function previewPanel(draft, review, preview, canDecide, refresh, requireSaved) 
   return { area, photo, citationMode };
 }
 
+function updateAll(group) {
+  const all = group.querySelector('input[name=""]');
+  if (!all) return;
+  const enabled = [...group.querySelectorAll('input:not([name=""])')].filter((box) => !box.disabled);
+  all.disabled = !enabled.length;
+  all.checked = enabled.length > 0 && enabled.every((box) => box.checked);
+  all.indeterminate = !all.checked && enabled.some((box) => box.checked);
+}
+
 function checkboxGroup(caption, values, selected, name, allLabel) {
   const group = element("fieldset", undefined, { className: "roles" });
   group.append(element("legend", caption));
-  const inputs = values.map(([value, title]) => {
-    const input = fieldInput(name, value, { type: "checkbox", checked: selected.includes(value) });
-    return { input, row: label(title, input) };
-  });
-  if (inputs.length > 1) {
+  if (values.length > 1) {
     const all = fieldInput("", "", { type: "checkbox" });
-    const update = () => {
-      all.checked = inputs.every(({ input }) => input.checked);
-      all.indeterminate = !all.checked && inputs.some(({ input }) => input.checked);
-    };
     all.addEventListener("change", () => {
-      for (const { input } of inputs) input.checked = all.checked;
-      update();
+      for (const box of group.querySelectorAll('input:not([name=""])')) {
+        if (!box.disabled) box.checked = all.checked;
+      }
     });
-    for (const { input } of inputs) input.addEventListener("change", update);
-    update();
     group.append(label(allLabel, all));
   }
-  group.append(...inputs.map(({ row }) => row));
+  for (const [value, title] of values) {
+    group.append(label(title, fieldInput(name, value, {
+      type: "checkbox", checked: selected.includes(value),
+    })));
+  }
+  group.addEventListener("change", () => updateAll(group));
+  updateAll(group);
   return group;
+}
+
+function platformChannels(channels, allowed, routes = {}) {
+  const result = new Map();
+  for (const platform of channels) {
+    if (!platform.enabled) continue;
+    // Явный выбор маршрутов в API ограничивает только соответствующую площадку.
+    const pinned = platform.destinations.some((item) => Object.hasOwn(routes, item.id));
+    const destinations = platform.destinations.filter((item) =>
+      item.enabled && item.url && allowed.includes(item.language)
+      && (!pinned || Object.hasOwn(routes, item.id)));
+    if (destinations.length) result.set(platform.name, destinations);
+  }
+  return result;
+}
+
+function enabledLanguages(byPlatform, names, allowed) {
+  if (!names.length) return allowed;
+  const enabled = new Set(names.flatMap((name) =>
+    (byPlatform.get(name) || []).map((item) => item.language)));
+  return allowed.filter((language) => enabled.has(language));
 }
 
 function accountSetupNotes(preview, channels) {
@@ -599,6 +681,11 @@ function accountSetupNotes(preview, channels) {
 function publicationPanel(draft, review, preview, { photo, citationMode }, refresh, afterApproval, timeZone,
     canChange, requireSaved, sourceDetails, profile, channels) {
   const area = card("Публикация");
+  if (!channels) {
+    area.append(copy("Не удалось загрузить площадки. Обновите карточку перед выпуском."),
+      actions(button("Обновить карточку", () => { requireSaved(); return refresh(true); })));
+    return area;
+  }
   const own = draft.kind === "own";
   const autoSave = own && canChange && review.stage === "localized"
     && !preview.own_release && !preview.approval?.current;
@@ -607,7 +694,8 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     platform_names: preview.selected_platform_names, automatic_routes: preview.selected_automatic_routes,
   });
   const chosenLanguages = () => languageForm
-    ? new FormData(languageForm).getAll("language") : draft.release_languages;
+    ? Array.from(languageForm.querySelectorAll('input[name="language"]:checked'), (box) => box.value)
+    : draft.release_languages;
   const selections = new Map();
   function addSelectionForm(node) {
     selections.set(node, new URLSearchParams(new FormData(node)).toString());
@@ -618,6 +706,10 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
   const path = `/approvals/${encodeURIComponent(draft.id)}`;
   const draftPath = `/content/${encodeURIComponent(draft.id)}`;
   const allowed = draft.available_release_languages || draft.release_languages;
+  const selected = preview.selected_platform_names;
+  const byPlatform = platformChannels(channels, allowed, preview.selected_automatic_routes);
+  const platforms = [...new Set([...byPlatform.keys(), ...selected])];
+  const jointSelection = draft.kind !== "development" && platforms.length > 0;
   if (canChange && allowed.length > 1) {
     const node = form();
     const languages = checkboxGroup("Языки публикации", allowed.map((lang) => [lang, languageName(lang)]),
@@ -625,7 +717,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     languages.disabled = own && review.stage === "original";
     languageForm = node;
     node.append(languages);
-    if (!autoSave) {
+    if (!autoSave && !jointSelection) {
       const save = submitButton("Сохранить языки");
       save.disabled = languages.disabled;
       node.append(actions(save));
@@ -640,6 +732,9 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     addSelectionForm(node);
   } else if (allowed.length === 1) {
     area.append(copy(`Язык публикации · ${languageName(allowed[0])}`));
+  } else if (draft.release_languages.length) {
+    const names = draft.release_languages.map((language) => languageName(language));
+    area.append(copy(`Языки публикации · ${names.join(", ")}`));
   } else if (draft.material_language) {
     area.append(copy("Для языка исходной статьи нет подходящего языка публикации."));
   } else if (canChange && !preview.approval) {
@@ -657,8 +752,6 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       await refresh();
     }));
   }
-  const selected = new Set(preview.selected_platform_names);
-  const platforms = [...new Set([...preview.available_platform_names, ...selected])];
   if (draft.kind === "development") {
     const scope = element("fieldset", undefined, { className: "roles" });
     scope.append(element("legend", "Каналы для этой новости"));
@@ -685,44 +778,48 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     }
     area.append(scope);
   } else if (canChange && platforms.length) {
-    const controls = [checkboxGroup("Площадки", platforms.map((name) => [name, name]),
-      [...selected], "platform", "Все площадки")];
-    const scope = element("fieldset", undefined, { className: "roles" });
-    scope.append(element("legend", "Языковые аккаунты"));
-    const byAccount = new Map();
-    for (const route of preview.available_automatic_routes) {
-      byAccount.set(route.destination_id, route);
-      scope.append(label(`${route.platform_name} · ${languageName(route.language)}`,
-        fieldInput("account", route.destination_id, {
-          type: "checkbox", checked: preview.selected_automatic_routes[route.destination_id] === route.route_id,
-        })));
-    }
-    if (byAccount.size) controls.push(scope);
     const node = form();
-    node.append(...controls);
+    const group = checkboxGroup("Площадки", platforms.map((name) => [name, name]),
+      selected, "platform", "Все площадки");
+    node.append(group);
+    const names = () => new FormData(node).getAll("platform");
+    if (languageForm) {
+      const languages = languageForm.querySelector("fieldset");
+      const boxes = [...languages.querySelectorAll('input[name="language"]')];
+      function syncLanguages() {
+        const checked = names();
+        const enabled = enabledLanguages(byPlatform, checked, allowed);
+        const allSelected = checked.length > 0 && languages.querySelector('input[name=""]').checked;
+        for (const box of boxes) {
+          box.disabled = !enabled.includes(box.value);
+          box.checked = !box.disabled && (box.checked || allSelected);
+        }
+        updateAll(languages);
+      }
+      group.addEventListener("change", syncLanguages);
+      syncLanguages();
+    }
     readDestinations = (languages) => {
-      const values = new FormData(node);
-      const names = values.getAll("platform");
-      const included = (target) => names.includes(target.platform_name) && (!languages || languages.includes(target.language));
-      const preserved = Object.entries(preview.selected_automatic_routes).filter(([destination]) =>
-        !byAccount.has(destination)
-        && preview.targets.some((target) => target.destination_id === destination && included(target))
-      );
+      const chosen = names().filter((name) => byPlatform.get(name)?.some(
+        (item) => languages.includes(item.language)));
+      const retained = channels.filter((channel) => chosen.includes(channel.name))
+        .flatMap((channel) => channel.destinations)
+        .filter((item) => Object.hasOwn(preview.selected_automatic_routes, item.id));
       return {
-        platform_names: names,
-        automatic_routes: Object.fromEntries([
-          ...preserved,
-          ...values.getAll("account").map((id) => byAccount.get(id)).filter(included)
-            .map((route) => [route.destination_id, route.route_id]),
-        ]),
+        platform_names: chosen,
+        automatic_routes: Object.fromEntries(retained.map((item) =>
+          [item.id, preview.selected_automatic_routes[item.id]])),
       };
     };
     if (!autoSave) {
       node.append(actions(submitButton("Сохранить выбор")));
       bindForm(node, async () => {
         requireSaved();
+        const languages = chosenLanguages();
+        if (!languages.length) throw new Error("Выберите хотя бы один язык публикации.");
         await api(`${path}/destinations`, "PUT", {
-          expected_version: preview.selection_version, ...readDestinations(),
+          expected_version: preview.selection_version, ...readDestinations(languages),
+          release_languages: { version: draft.version, languages },
         });
         await refresh();
       });
@@ -755,12 +852,16 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       area.append(copy(plan.score === null ? "Пост ждёт оценки." : "Пост ждёт отбора на выпуск."));
     }
     if (canChange && !plan.started && preview.targets.length && !(active && plan.urgent)) {
-      area.append(actions(button("Опубликовать сейчас", async () => {
+      const urgent = button("Опубликовать сейчас", async () => {
         requireSaved();
         await api(`${path}/urgent`, "POST", { expected_preview_token: preview.preview_token });
         await refresh();
         showStatus("Место для срочного выпуска выделено.");
-      }, "primary")));
+      }, "primary");
+      const syncUrgent = () => { urgent.disabled = selectionChanged(); };
+      for (const node of selections.keys()) node.addEventListener("change", syncUrgent);
+      syncUrgent();
+      area.append(actions(urgent));
     }
     return area;
   }
@@ -788,10 +889,12 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     let publishError = "";
     let receipt = "";
     let saveTimer;
+    let confirmLanguages = autoSave && selectionChanged();
     let saveError = "";
     let reloadNeeded = false;
     async function saveSelection() {
       if (!area.isConnected || !selectionChanged() || !chosenLanguages().length) return;
+      confirmLanguages = false;
       const workspace = area.parentElement;
       const focused = area.contains(document.activeElement) ? document.activeElement : null;
       try {
@@ -870,15 +973,18 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
       queue.disabled = !ready || publishing || !queueAllowed || Boolean(changed || photoMissing || unsavedSelection);
       immediate.disabled = queue.disabled || (own ? !preview.own_immediate_available : Boolean(preview.blocker));
       const missingRoute = own && ready && !preview.own_immediate_available;
-      retry.hidden = !autoSave || !saveError;
-      retry.textContent = reloadNeeded ? "Обновить карточку" : "Повторить сохранение";
+      retry.hidden = !autoSave || !(saveError || (confirmLanguages && chosenLanguages().length));
+      retry.textContent = confirmLanguages ? "Сохранить выбор"
+        : reloadNeeded ? "Обновить карточку" : "Повторить сохранение";
       setup.hidden = !missingRoute || unsavedSelection;
       queue.classList.toggle("primary", own && !queue.disabled && immediate.disabled);
       immediate.classList.toggle("primary", !own || !immediate.disabled);
       state.hidden = !publishError && ready && !(changed || photoMissing || unsavedSelection || missingRoute);
       if (publishError) state.textContent = publishError;
       else if (autoSave && unsavedSelection) state.textContent = !chosenLanguages().length
-        ? "Выберите хотя бы один язык публикации." : saveError || "Сохраняем выбор…";
+        ? "Выберите хотя бы один язык публикации."
+        : confirmLanguages ? "Состав каналов изменился. Проверьте языки и сохраните выбор."
+          : saveError || "Сохраняем выбор…";
       else if (unsavedSelection) state.textContent = "Сохраните выбор площадок и языков перед выпуском.";
       else if (!ready) {
         state.textContent = review.stage === "original" && draft.kind === "own"
@@ -895,6 +1001,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
         : "Можно поставить пост в очередь. Для отправки выберите площадку с готовым каналом на выбранном языке.";
     };
     for (const node of selections.keys()) node.addEventListener("change", () => {
+      confirmLanguages = false;
       saveError = "";
       publishError = "";
       reloadNeeded = false;
@@ -1043,9 +1150,7 @@ export async function mountEditorial(initialPost) {
       api(`${draftPath}/review`),
       editable ? api("/tags") : [],
       canApprove ? api("/distribution/external-quota") : null,
-      draft.kind === "own" && canDecide && preview?.own_release_ready
-        && !preview.own_immediate_available && preview.targets.length
-        ? api("/channels").catch(() => []) : [],
+      canDecide && draft.kind !== "development" ? api("/channels").catch(() => null) : [],
     ]);
     if (current !== generation) return;
     if (draft.kind !== "own") {
@@ -1071,6 +1176,9 @@ export async function mountEditorial(initialPost) {
           fields[0].dispatchEvent(new Event("change"));
         }
       }
+      if (keepReleaseInputs === true) {
+        area.querySelector('input[name="tag"]')?.form.dispatchEvent(new Event("change"));
+      }
     };
     const info = element("section", undefined, { className: "card stack" });
     const badge = element("p", undefined, { className: "editorial-review-badge" });
@@ -1094,13 +1202,9 @@ export async function mountEditorial(initialPost) {
     };
     info.append(editor.node);
     if (editable && draft.kind === "own") info.append(...ownPhotoControls(draft, refresh, requireSaved));
-    if (tagItems.length) info.append(choiceForm("Хештеги", tagItems.map((tag) => label(
-      tag.name, fieldInput("tag", tag.name, { type: "checkbox", checked: draft.tags.includes(tag.name) }),
-    )), "Сохранить теги", async (node) => {
+    if (tagItems.length) info.append(tagForm(tagItems, draft.tags, async (tags) => {
       requireSaved();
-      await api(`/content/${encoded}/tags`, "PUT", {
-        version: draft.version, tags: new FormData(node).getAll("tag"),
-      });
+      await api(`/content/${encoded}/tags`, "PUT", { version: draft.version, tags });
       await refresh();
     }));
     const visibleVersions = reviewVersions(draft, review);
@@ -1178,12 +1282,10 @@ export async function mountEditorial(initialPost) {
     if (current !== generation) return;
     const photo = fieldInput("image", "", { type: "file", accept: "image/png,image/jpeg" });
     const extra = [label("Изображение (PNG или JPEG, до 5 МиБ)", photo)];
+    const byPlatform = platformChannels(channels || [], profile.languages);
     if (canPublish) {
-      const available = (channels || []).filter((platform) => platform.enabled && platform.destinations.some(
-        (account) => account.enabled && account.url && profile.languages.includes(account.language),
-      ));
-      if (available.length) {
-        extra.push(checkboxGroup("Площадки публикации", available.map(({ name }) => [name, name]),
+      if (byPlatform.size) {
+        extra.push(checkboxGroup("Площадки публикации", Array.from(byPlatform.keys(), (name) => [name, name]),
           [], "platform", "Все площадки"));
       } else {
         extra.push(copy(channels ? "Нет включённых площадок с аккаунтом на рабочих языках редакции."
@@ -1202,9 +1304,12 @@ export async function mountEditorial(initialPost) {
       const problems = [];
       if (platformNames.length) {
         try {
-          await api(`/approvals/${encodeURIComponent(draft.id)}/destinations`, "PUT", {
+          const languages = enabledLanguages(byPlatform, platformNames, draft.release_languages);
+          const saved = await api(`/approvals/${encodeURIComponent(draft.id)}/destinations`, "PUT", {
             expected_version: 0, platform_names: platformNames,
+            own_languages: { version: draft.version, languages },
           });
+          draft.version = saved.draft_version;
         } catch (error) {
           problems.push(`Проверьте выбор площадок. ${error.message}`);
         }
