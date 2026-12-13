@@ -10,7 +10,7 @@ import pytest
 from conftest import run_cli
 from httpx import AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import editorial_client as editorial_client
 from test_publication_targets import Sessions, _register
@@ -192,6 +192,8 @@ async def test_platform_credential_modes_inherit_shared_access_and_reject_a_mix(
     proof = enabled.json()
     assert checked == [(_CHANNEL, shared), (second, shared)]
     assert all(item["credentials_configured"] for item in proof["destinations"] if item["enabled"])
+    first_route = created["destinations"][0]["control_route_id"]
+    assert first_route and proof["destinations"][0]["control_route_id"] == first_route
     replacement = token_urlsafe(24)
     rotated_common = await editorial_client.put(
         path,
@@ -200,6 +202,7 @@ async def test_platform_credential_modes_inherit_shared_access_and_reject_a_mix(
     )
     assert rotated_common.status_code == 200, rotated_common.text
     proof = rotated_common.json()
+    assert proof["destinations"][0]["control_route_id"] != first_route
     assert replacement not in rotated_common.text
     assert checked[-2:] == [(_CHANNEL, replacement), (second, replacement)]
 
@@ -300,8 +303,8 @@ async def test_access_mode_migration_preserves_existing_account_binding(
                 ),
                 {"credential": credential_id, "destination": destination_id, "url": _CHANNEL},
             )
-            session.add(
-                ControlRoute(
+            await session.execute(
+                insert(ControlRoute).values(
                     id=uuid4(),
                     destination_id=legacy_target,
                     version=1,

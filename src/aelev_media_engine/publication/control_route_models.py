@@ -16,12 +16,20 @@ class ControlRoute(Base):
     __table_args__ = (
         UniqueConstraint("destination_id", "version", name="uq_control_route_destination_version"),
         CheckConstraint("version > 0 AND platform_version > 0", name="ck_control_route_versions"),
+        CheckConstraint(
+            "(proposed_platform_version > 0 AND proposed_platform_version < platform_version)"
+            " AND (proposed_version IS NULL OR (proposed_platform_version IS NOT NULL"
+            " AND proposed_version > 0 AND proposed_version < version))",
+            name="ck_control_route_proposed_version",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     destination_id: Mapped[UUID] = mapped_column(ForeignKey("publication_destinations.id"))
     version: Mapped[int]
     platform_version: Mapped[int]
+    proposed_version: Mapped[int | None]
+    proposed_platform_version: Mapped[int | None]
     destination_url: Mapped[str] = mapped_column(String(2048))
     language: Mapped[Language] = mapped_column(_LANGUAGE_TYPE)
     adapter_key: Mapped[str] = mapped_column(String(64))

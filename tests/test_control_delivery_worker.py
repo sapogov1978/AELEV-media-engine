@@ -197,5 +197,14 @@ async def test_signed_tick_activates_only_after_matching_lookup_without_resendin
                 )
         await _tick(client, database_sessions)
         assert (await client.get(result_path)).json()["attempt_state"] == "published"
-        assert (await client.get(route_path)).json()["qualified_at"] is not None
+        qualified_at = (await client.get(route_path)).json()["qualified_at"]
+        assert qualified_at is not None
+        assert len(adapter.sent) == 1 and len(adapter.lookups) == 2
+
+        await _pause(client, False)
+        assert (await client.post(recover_path, headers=csrf(client))).status_code == 409
+        await _tick(client, database_sessions)
+        panel = (await client.get(f"{route_path}/panel")).json()
+        assert panel["route"]["current"] and panel["route"]["qualified_at"] == qualified_at
+        assert panel["approval"]["attempt_state"] == "published"
         assert len(adapter.sent) == 1 and len(adapter.lookups) == 2

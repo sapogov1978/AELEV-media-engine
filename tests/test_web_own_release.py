@@ -401,6 +401,7 @@ async def test_connected_x_links_to_control_post_before_first_send(
         panel["approval"]["attempt_state"] = "accepted"
         await page.clock.fast_forward(15001)
         await pw.expect(page.get_by_text("Площадка приняла пост.", exact=False)).to_be_visible()
+        await pw.expect(page.get_by_text("Не удаляйте пост до подтверждения.")).to_be_visible()
         panel["approval"].update(attempt_state="published", job_state="succeeded")
         panel["route"]["qualified_at"] = panel["approval"]["scheduled_at"]
         await page.clock.fast_forward(15001)

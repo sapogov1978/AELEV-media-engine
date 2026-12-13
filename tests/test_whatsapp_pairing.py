@@ -3,9 +3,10 @@ import gzip
 from base64 import b64encode
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from conftest import editor_principal
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -22,6 +23,15 @@ from aelev_media_engine.adapters.whatsapp import pairing, transport
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial_bot.menu import PrivateMenus
+from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.control_route_schemas import ControlApprovalInput
+from aelev_media_engine.publication.control_routes import (
+    approve_control_route,
+    read_control_route,
+    record_control_observation,
+    reserve_control_attempt,
+)
+from aelev_media_engine.publication.control_transport import ControlObservation
 from aelev_media_engine.security.models import Credential
 
 pytestmark = pytest.mark.postgres
@@ -30,6 +40,7 @@ _START = "/api/v1" + pairing.START_PATH
 _STATUS = "/api/v1" + pairing.STATUS_PATH
 _EN_CODE = "0029VsEnglishNews555555"
 _RU_CODE = "0029VsRussianNews444444"
+_SR_CODE = "0029VsSerbianNews333333"
 _QR = "data:image/png;base64,iVBORw0KGgo="
 _SNAPSHOT = b64encode(gzip.compress(b"test-only-whatsapp-snapshot")).decode()
 
@@ -175,6 +186,126 @@ async def test_pairing_saves_only_authorized_device_scope(
         ).one()
         assert saved.provider == "whatsapp" and saved.ciphertext is not None
         assert _SNAPSHOT.encode() not in saved.ciphertext
+
+
+@pytest.mark.parametrize(("pending", "change"), [(False, "address"), (True, "disable")])
+async def test_connecting_more_languages_keeps_russian_control(
+    vault_settings: None,
+    client: AsyncClient,
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+    pending: bool,
+    change: str,
+) -> None:
+    monkeypatch.setattr(transport, "available", lambda: True)
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(client, database_sessions)
+    data = _platform_data("separate")
+    data["destinations"][0] = {"language": "en", "enabled": False}
+    platform = await _register(client, data)
+    path = f"{_CHANNELS}/{platform['id']}"
+
+    async def link(language: str, code: str) -> dict[str, Any]:
+        process = FixtureProcess()
+        start = AsyncMock(return_value=process)
+        monkeypatch.setattr(transport, "start_pairing", start)
+        request = {
+            "platform_id": platform["id"],
+            "expected_version": platform["version"],
+            "language": language,
+        }
+        started = await client.post(_START, headers=csrf(client), json=request)
+        assert started.status_code == 200, started.text
+        process.frames.put_nowait(
+            transport.PairingFrame(
+                event="linked",
+                session=SecretStr(_SNAPSHOT),
+                channels=(transport.Channel(code=code, jid="123@newsletter", name="Test"),),
+            )
+        )
+        await asyncio.wait_for(process.closed.wait(), timeout=2)
+        start.assert_awaited_once_with((code,))
+        linked = await client.post(
+            _STATUS, headers=csrf(client), json={**request, "attempt": started.json()["attempt"]}
+        )
+        assert linked.json()["status"] == "linked", linked.text
+        [result] = (await client.get(_CHANNELS)).json()
+        assert result["version"] == platform["version"] + 1
+        return dict(result)
+
+    async def save() -> dict[str, Any]:
+        result = await client.put(
+            path, headers=csrf(client), json={**data, "expected_version": platform["version"]}
+        )
+        assert result.status_code == 200, result.text
+        return dict(result.json())
+
+    platform = await link("ru", _RU_CODE)
+    ru = platform["destinations"][1]
+    assert ru["language"] == "ru"
+    now = utc_now()
+    async with database_sessions.begin() as session:
+        route = await read_control_route(session, editor, UUID(ru["control_route_id"]))
+        approval = await approve_control_route(
+            session,
+            editor,
+            route.id,
+            ControlApprovalInput(
+                expected_route_token=route.route_token, scheduled_at=now, text="Проверка"
+            ),
+        )
+        attempt = await reserve_control_attempt(session, approval.id, now=now)
+        receipt = ControlObservation(
+            attempt_id=attempt.request.attempt_id,
+            destination_url=attempt.request.destination_url,
+            state="published",
+            provider_reference="test-post",
+        )
+        await record_control_observation(
+            session,
+            approval.id,
+            receipt.model_copy(update={"state": "accepted"}) if pending else receipt,
+            now=now,
+        )
+
+    data = _platform_data("separate")
+    platform = await save()
+    assert platform["destinations"][1]["control_route_id"] == str(route.id)
+    assert platform["destinations"][0]["control_route_id"] is None
+    platform = await link("en", _EN_CODE)
+    en, ru, _ = platform["destinations"]
+    assert en["control_route_id"] and en["qualified_at"] is None
+    assert ru["control_route_id"] == str(route.id)
+    assert (ru["qualified_at"] is None) == pending
+
+    data["destinations"][2] = {
+        "language": "sr-Latn",
+        "url": f"https://whatsapp.com/channel/{_SR_CODE}",
+    }
+    platform = await save()
+    platform = await link("sr-Latn", _SR_CODE)
+    assert platform["destinations"][:2] == [en, ru]
+    assert platform["destinations"][2]["control_route_id"]
+    async with database_sessions.begin() as session:
+        if pending:
+            await record_control_observation(session, approval.id, receipt, now=now)
+        current = await read_control_route(session, editor, route.id)
+        assert current.current and current.qualified_at == now
+        assert current.route_token == route.route_token
+
+    if change == "disable":
+        data["destinations"][1]["enabled"] = False
+    else:
+        data["destinations"][1]["url"] = "https://whatsapp.com/channel/0029VsAnotherNews888888"
+    platform = await save()
+    assert platform["destinations"][1]["control_route_id"] is None
+    data["destinations"][1] = _platform_data("separate")["destinations"][1]
+    platform = await save()
+    assert platform["destinations"][0]["control_route_id"] == en["control_route_id"]
+    new_ru = platform["destinations"][1]
+    assert new_ru["control_route_id"] and new_ru["control_route_id"] != str(route.id)
+    assert new_ru["qualified_at"] is None
 
 
 async def test_editor_opens_pairing_in_telegram_form(
