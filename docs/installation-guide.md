@@ -6,17 +6,17 @@
 
 ## Откройте мастер
 
-Для установки версии 1.0.0 [скачайте архив мастера](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.0.0/aelev-media-engine-installer-1.0.0.zip) и распакуйте его целиком. В архив входят первый экран, его стили и файл Compose для своего сервера. Первый экран в исходном теге 1.0.0 описывает прежний способ установки.
+Для установки версии 1.2.0 [скачайте архив мастера](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.2.0/aelev-media-engine-installer-1.2.0.zip) и распакуйте его целиком. В архив входят первый экран, его стили и файл Compose для своего сервера.
 
 Если нужны исходники, выберите один из вариантов.
 
 - **Git.** Клонируйте репозиторий командой в терминале.
 
   ```sh
-  git clone --branch v1.0.0 https://github.com/sapogov1978/AELEV-media-engine.git
+  git clone --branch v1.2.0 https://github.com/sapogov1978/AELEV-media-engine.git
   ```
 
-- **ZIP.** На странице выпуска 1.0.0 выберите **Source code (zip)**. Распакуйте архив целиком. [Выпуск 1.0.0 на GitHub](https://github.com/sapogov1978/AELEV-media-engine/releases/tag/v1.0.0)
+- **ZIP.** На странице выпуска 1.2.0 выберите **Source code (zip)**. Распакуйте архив целиком. [Выпуск 1.2.0 на GitHub](https://github.com/sapogov1978/AELEV-media-engine/releases/tag/v1.2.0)
 
 1. Откройте папку распакованного мастера. Рядом с `install.html` находятся папки `installer` и `src`.
 2. Дважды щёлкните по `install.html`. В браузере появится экран **Развёртывание**. Оставьте эту вкладку открытой. Ссылки мастера открывают панели поставщиков в других вкладках.
@@ -30,7 +30,7 @@
 ![Первый экран. Выбран Render. Ниже находятся кнопка копирования и поле публичного адреса.](images/installation/01-render.png)
 
 1. Оставьте **Render**. Откройте создание веб-сервиса и выберите **Existing Image**. [Открыть Render](https://dashboard.render.com/web/new)
-2. В мастере нажмите **Скопировать адрес образа**. Вставьте `ghcr.io/sapogov1978/aelev-media-engine:1.0.0` в **Image URL**. Нажмите **Connect**, задайте имя сервиса и выберите тариф **Free**. [Развёртывание образа на Render](https://render.com/docs/deploying-an-image)
+2. В мастере нажмите **Скопировать адрес образа**. Вставьте `ghcr.io/sapogov1978/aelev-media-engine:1.2.0` в **Image URL**. Нажмите **Connect**, задайте имя сервиса и выберите тариф **Free**. [Развёртывание образа на Render](https://render.com/docs/deploying-an-image)
 3. В мастере нажмите **Скопировать параметры запуска**. В Render откройте **Environment → Import from .env**. Вставьте скопированную строку и сохраните переменную. Запустите развёртывание. [Переменные окружения в Render](https://render.com/docs/configure-environment-variables)
 4. Дождитесь статуса **Live**. Скопируйте адрес самого сервиса, например `https://newsroom-example.onrender.com`. Вставьте его в поле **Публичный HTTPS-адрес приложения**. Нажмите **Далее**.
 
