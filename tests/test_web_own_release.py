@@ -8,10 +8,13 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
+import test_editorial_images
 import test_own_release_translations
 from httpx import AsyncClient
 from pydantic import SecretStr
 from test_editorial_api import editorial_client as editorial_client
+from test_editorial_images import _png
+from test_editorial_images import image_storage as image_storage
 from test_editorial_translation import _approve_original, _jobs_for
 from test_own_release_translations import ReleaseFixture
 from test_publication_targets import Sessions, _choose, _platform, _register
@@ -24,6 +27,7 @@ from aelev_media_engine.security.egress import ExternalRequestError, ExternalRes
 from aelev_media_engine.security.sessions import CSRF_COOKIE, SESSION_COOKIE
 
 release_client = test_own_release_translations.release_client
+image_editor = test_editorial_images.editor
 pw = pytest.importorskip("playwright.async_api")
 pytestmark = pytest.mark.postgres
 
@@ -417,6 +421,108 @@ async def test_english_post_can_queue_for_x_without_credentials(
         assert [job.payload["target_language"] for job in jobs] == (["ru"] if translate else [])
 
 
+@pytest.mark.parametrize("button", ["Сохранить черновик", "К согласованию и публикации"])
+async def test_own_post_keeps_workflow_and_previews_saved_photo(
+    image_editor: AsyncClient, button: str
+) -> None:
+    client = image_editor
+    platform = _platform("Только английский", "english")
+    for account in platform["destinations"]:
+        if account["language"] != "en":
+            account.update(enabled=False, url=None)
+    await _register(client, platform)
+    async with _editor_page(client) as page:
+        await page.set_viewport_size({"width": 390, "height": 780})
+        await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+        await page.get_by_label("Заголовок", exact=True).fill("Готовим выпуск")
+        await page.get_by_label("Текст", exact=True).fill("Оригинал для проверки фото.")
+        await page.get_by_role("checkbox", name=platform["name"], exact=True).check()
+        photo = {
+            "name": "photo.png",
+            "mimeType": "image/png",
+            "buffer": _png("navy", size=(640, 320)),
+        }
+        await page.locator('input[type="file"]').set_input_files(photo)
+        chosen = page.get_by_role("img", name="Выбранное фото", exact=True)
+        await pw.expect(chosen).to_have_js_property("naturalWidth", 640)
+        async with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/api/v1/content")
+        ) as creating:
+            await page.get_by_role("button", name=button, exact=True).click()
+        draft_id = (await (await creating.value).json())["id"]
+        heading = page.get_by_role("heading", name="Предпросмотр выпуска", exact=True)
+        preview = heading.locator("..")
+        image = preview.get_by_role("img", name="Фото публикации", exact=True)
+        await pw.expect(heading).to_be_visible()
+        if button == "Сохранить черновик":
+            await pw.expect(page.get_by_role("heading", name="Текст поста")).to_be_in_viewport()
+            to_preview = page.get_by_role("button", name="К предпросмотру", exact=True)
+            title = page.get_by_label("Заголовок", exact=True)
+            await title.fill("Несохранённая правка")
+            await pw.expect(to_preview).to_be_disabled()
+            await title.fill("Готовим выпуск")
+            await to_preview.click()
+        await pw.expect(heading).to_be_in_viewport()
+        await pw.expect(page.get_by_label("Площадка предпросмотра")).to_be_hidden()
+        await pw.expect(page.get_by_text("Черновики своих постов", exact=True)).to_have_count(0)
+        await pw.expect(preview.get_by_text("Готовим выпуск", exact=True)).to_be_visible()
+        await pw.expect(image).to_have_js_property("naturalWidth", 640)
+        await pw.expect(
+            page.get_by_role("checkbox", name=platform["name"], exact=True)
+        ).to_be_checked()
+        await page.get_by_role("button", name="Сохранить и перейти к согласованию").click()
+        await pw.expect(heading).to_be_in_viewport()
+        await page.get_by_role("button", name="Согласовать оригинал", exact=True).click()
+        await pw.expect(page.get_by_role("button", name="Опубликовать в очередь")).to_be_enabled()
+        await pw.expect(
+            page.get_by_role("heading", name="Публикация", exact=True)
+        ).to_be_in_viewport()
+        await page.get_by_role("button", name="Назад к списку").click()
+        await page.get_by_role("button", name="Открыть черновик", exact=True).click()
+        await pw.expect(heading).to_be_in_viewport()
+        await pw.expect(image).to_have_js_property("naturalWidth", 640)
+        await pw.expect(image).to_be_in_viewport()
+        await pw.expect(
+            preview.get_by_text("Оригинал для проверки фото.", exact=True)
+        ).to_be_visible()
+        language = page.get_by_label("Язык предпросмотра")
+        await pw.expect(language).to_have_value("ru")
+        await language.select_option("en")
+        await pw.expect(preview).to_contain_text("Перевод для этого языка ещё не запрошен.")
+        await pw.expect(image).to_be_visible()
+        await preview.get_by_text("Заменить фото", exact=True).click()
+        await page.locator('input[type="file"]').set_input_files(
+            {**photo, "buffer": _png("red", size=(320, 240))}
+        )
+        await pw.expect(chosen).to_have_js_property("naturalWidth", 320)
+        await pw.expect(image).to_have_js_property("naturalWidth", 640)
+        await page.get_by_role("button", name="Сохранить фото").click()
+        await pw.expect(image).to_have_js_property("naturalWidth", 320)
+        draft = (await client.get(f"/api/v1/content/{draft_id}")).json()
+        assert draft["release_languages"] == ["en"]
+        assert not draft["has_release_approval"]
+
+
+async def test_own_photo_retry_preserves_the_draft(image_editor: AsyncClient) -> None:
+    async with _editor_page(image_editor) as page:
+        await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+        await page.get_by_label("Текст", exact=True).fill("Проверка загрузки фото.")
+        await page.locator('input[type="file"]').set_input_files(
+            {"name": "photo.png", "mimeType": "image/png", "buffer": _png("green", size=(80, 60))}
+        )
+        await page.route(
+            "**/api/v1/content/*/image?image_id=*", lambda route: route.fulfill(status=503), times=1
+        )
+        await page.get_by_role("button", name="К согласованию и публикации").click()
+        preview = page.get_by_role("heading", name="Предпросмотр выпуска").locator("..")
+        await pw.expect(preview.get_by_role("alert")).to_contain_text("Не удалось загрузить фото")
+        await pw.expect(preview.get_by_text("Проверка загрузки фото.")).to_be_visible()
+        await preview.get_by_role("button", name="Загрузить фото ещё раз").click()
+        await pw.expect(preview.get_by_role("img")).to_have_js_property("naturalWidth", 80)
+        await pw.expect(preview.get_by_role("alert")).to_be_hidden()
+        await pw.expect(preview.get_by_role("button", name="Согласовать оригинал")).to_be_enabled()
+
+
 async def test_delete_own_draft_from_list(editor_page: Any, release_client: ReleaseFixture) -> None:
     page = editor_page
     client = release_client[0]
@@ -428,6 +534,7 @@ async def test_delete_own_draft_from_list(editor_page: Any, release_client: Rele
     ) as creating:
         await page.get_by_role("button", name="Сохранить черновик", exact=True).click()
     draft = await (await creating.value).json()
+    await page.get_by_role("button", name="Назад к списку").click()
     delete_button = page.get_by_role("button", name="Удалить", exact=True)
     page.once("dialog", lambda dialog: dialog.dismiss())
     await delete_button.click()
