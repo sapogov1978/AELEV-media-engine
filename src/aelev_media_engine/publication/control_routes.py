@@ -59,8 +59,8 @@ def _route_token(route: ControlRoute) -> str:
     return _digest(
         str(route.id),
         str(route.destination_id),
-        route.version,
-        route.platform_version,
+        route.proposed_version or route.version,
+        route.proposed_platform_version or route.platform_version,
         route.destination_url,
         route.language,
         route.adapter_key,
@@ -96,6 +96,7 @@ async def _latest(session: AsyncSession, destination_id: UUID) -> ControlRoute |
         .where(ControlRoute.destination_id == destination_id)
         .order_by(ControlRoute.version.desc())
         .limit(1)
+        .execution_options(populate_existing=True)
     )
     return routes.one_or_none()
 

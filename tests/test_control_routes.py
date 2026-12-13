@@ -74,8 +74,11 @@ async def test_refused_control_post_requires_new_control(
         )
 
 
+@pytest.mark.parametrize(
+    "deleted", [False, True], ids=["still-visible", "deleted-after-confirmation"]
+)
 async def test_control_route_activates_only_once_with_exact_confirmed_result(
-    editorial_client: AsyncClient, database_sessions: Sessions
+    editorial_client: AsyncClient, database_sessions: Sessions, deleted: bool
 ) -> None:
     await create_owner(editorial_client)
     await login(editorial_client, "owner", _OWNER_PASSWORD)
@@ -188,10 +191,19 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
         )
         published = await record_control_observation(session, approval.id, receipt, now=scheduled)
         assert published.state == "published"
-        await record_control_observation(
-            session, approval.id, receipt, now=scheduled + timedelta(minutes=1)
-        )
-        assert (await read_control_route(session, editor, route.id)).qualified_at == scheduled
+
+    async with database_sessions.begin() as session:
+        later = scheduled + timedelta(minutes=1)
+        if deleted:
+            missing = receipt.model_copy(update={"state": "absent"})
+            with pytest.raises(PublicationConflict, match="уже зафиксирован"):
+                await record_control_observation(session, approval.id, missing, now=later)
+        else:
+            await record_control_observation(session, approval.id, receipt, now=later)
+
+    async with database_sessions() as session:
+        current = await read_control_route(session, editor, route.id)
+        assert current.current and current.qualified_at == scheduled
         assert (
             await read_control_approval(session, editor, route.id, approval.id)
         ).attempt_state == ("published")

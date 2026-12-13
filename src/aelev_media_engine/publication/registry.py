@@ -601,6 +601,7 @@ async def _configure_platform_accounts(
     data: PlatformInput,
     *,
     refresh_routes: bool,
+    unchanged_destinations: Collection[UUID] = (),
     device_linked: bool = False,
 ) -> None:
     from aelev_media_engine.publication.control_routes import propose_control_route
@@ -688,11 +689,26 @@ async def _configure_platform_accounts(
 
     if not platform.enabled:
         return
+    previous_routes = await _latest_control_routes(session, unchanged_destinations)
     for destination in platform.destinations:
         if not destination.enabled or (not refresh_routes and destination.language not in updates):
             continue
         binding = _current_binding(bindings.get(destination.id), platform, destination)
         if binding is not None:
+            route = previous_routes.get(destination.id)
+            if (
+                route is not None
+                and route.platform_version == platform.version - 1
+                and route.language == destination.language
+                and route.destination_url == binding.destination_url
+                and route.adapter_key == binding.adapter_key
+                and route.credential_ref == str(binding.credential_id)
+            ):
+                # В контрольную сумму согласования входит версия при создании маршрута.
+                if route.proposed_platform_version is None:
+                    route.proposed_platform_version = route.platform_version
+                route.platform_version = platform.version
+                continue
             await propose_control_route(
                 session,
                 destination.id,
@@ -788,12 +804,22 @@ async def update_platform(
         platform.shared_credential_id = None
         platform.shared_credential_fields = None
         platform.credential_generation += 1
-    destinations_changed = (platform.name, platform.enabled) != (data.name, data.enabled) or any(
-        (current.url, current.enabled)
-        != (requested[current.language].url, requested[current.language].enabled)
+    platform_changed = (platform.name, platform.enabled) != (data.name, data.enabled)
+    changed_destinations = {
+        current.id
         for current in platform.destinations
-    )
-    changed = destinations_changed or reset_access or device_linked
+        if (current.url, current.enabled)
+        != (requested[current.language].url, requested[current.language].enabled)
+    }
+    destinations_changed = platform_changed or bool(changed_destinations)
+    changed = destinations_changed or reset_access
+    unchanged_destinations = []
+    if changed_destinations and not platform_changed and not reset_access:
+        unchanged_destinations = [
+            item.id
+            for item in platform.destinations
+            if item.enabled and item.id not in changed_destinations
+        ]
     separate_edit = not changed and bool(_credential_updates(data))
     if changed:
         if not destinations_changed:
@@ -811,7 +837,13 @@ async def update_platform(
     if changed or separate_edit:
         await _save_platform(session, principal, platform, "publication.platform_updated")
     await _configure_platform_accounts(
-        session, principal, platform, data, refresh_routes=changed, device_linked=device_linked
+        session,
+        principal,
+        platform,
+        data,
+        refresh_routes=changed,
+        unchanged_destinations=unchanged_destinations,
+        device_linked=device_linked,
     )
     if retired_shared is not None:
         try:
