@@ -1,9 +1,11 @@
 import re
+from typing import Literal
 
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.account_fields import PublicationTextLimit
+from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.credentials import CredentialVault
 from aelev_media_engine.security.egress import (
@@ -29,20 +31,20 @@ async def request_viber_channel_info(token: SecretStr) -> ExternalResponse:
     )
 
 
-async def request_viber_control_post(
+async def _channel_request(
     credential_ref: CredentialReference,
+    path: Literal["/pa/post", "/pa/set_webhook"],
+    fields: dict[str, str],
     *,
     vault: CredentialVault,
     credential_sessions: async_sessionmaker[AsyncSession],
-    sender_id: str,
-    text: str,
 ) -> ExternalResponse:
     scope = credential_ref.scope
     if scope.provider != "viber" or scope.operation != "publish":
         raise ExternalRequestError("credential_scope")
     if credential_ref.origin != VIBER_CHANNEL_ORIGIN:
         raise ExternalRequestError("credential_origin")
-    if credential_ref.revision is None or not sender_id or not 0 < len(text) <= TEXT_LIMIT.maximum:
+    if credential_ref.revision is None:
         raise ExternalRequestError("invalid_publication_request")
 
     async def resolve() -> SecretStr:
@@ -51,9 +53,48 @@ async def request_viber_control_post(
 
     return await request_secret_json(
         VIBER_CHANNEL_ORIGIN,
-        "/pa/post",
-        {"from": sender_id, "type": "text", "text": text},
+        path,
+        fields,
         resolve,
         credential_field="auth_token",
         token_pattern=_VIBER_TOKEN,
+    )
+
+
+async def request_viber_control_post(
+    credential_ref: CredentialReference,
+    *,
+    vault: CredentialVault,
+    credential_sessions: async_sessionmaker[AsyncSession],
+    sender_id: str,
+    text: str,
+) -> ExternalResponse:
+    if not sender_id or not 0 < len(text) <= TEXT_LIMIT.maximum:
+        raise ExternalRequestError("invalid_publication_request")
+    return await _channel_request(
+        credential_ref,
+        "/pa/post",
+        {"from": sender_id, "type": "text", "text": text},
+        vault=vault,
+        credential_sessions=credential_sessions,
+    )
+
+
+async def request_viber_webhook(
+    credential_ref: CredentialReference,
+    *,
+    vault: CredentialVault,
+    credential_sessions: async_sessionmaker[AsyncSession],
+) -> ExternalResponse:
+    env = runtime_environment()
+    origin = env.get("AELEV_MEDIA_PUBLIC_URL") or env.get("RENDER_EXTERNAL_URL") or ""
+    endpoint = egress._parse_endpoint(origin, origin_only=True)
+    if endpoint.port != 443:
+        raise ExternalRequestError("invalid_url")
+    return await _channel_request(
+        credential_ref,
+        "/pa/set_webhook",
+        {"url": f"{endpoint.origin}/webhooks/viber/{credential_ref.id}"},
+        vault=vault,
+        credential_sessions=credential_sessions,
     )

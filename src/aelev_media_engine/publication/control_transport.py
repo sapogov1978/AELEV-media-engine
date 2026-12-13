@@ -16,6 +16,8 @@ type ControlRejection = Literal[
     "authentication",
     "payment_required",
     "permission",
+    "account_not_found",
+    "webhook_not_set",
     "credential_unavailable",
     "temporary_failure",
     "rate_limited",
@@ -27,6 +29,11 @@ REJECTION_MESSAGES = {
     "authentication": "Площадка отклонила данные входа. Подключите аккаунт заново.",
     "payment_required": "Недостаточно средств. Пополните баланс площадки.",
     "permission": "Площадка запретила отправку. Проверьте права на публикацию.",
+    "account_not_found": "Площадка не нашла аккаунт. Проверьте, к какому каналу относится токен.",
+    "webhook_not_set": (
+        "Площадка отклонила пост, потому что у канала нет webhook. "
+        "Проверьте публичный HTTPS-адрес приложения и подключение webhook для этого канала."
+    ),
     "credential_unavailable": "Проверьте данные доступа к аккаунту.",
     "temporary_failure": "Отправка временно недоступна. Версия ожидает повтора.",
     "rate_limited": "Площадка ограничила частоту запросов. Версия ожидает повтора.",
