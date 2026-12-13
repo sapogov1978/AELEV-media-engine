@@ -27,7 +27,7 @@ AELEV Media Engine помогает редакции вести нескольк
 | Telegram | Доступен | Публикует текст, ссылки и фотографии в канал. Собирает просмотры публичных постов. |
 | Viber | Частично доступен | Отправляет контрольный текст в канал. Редактор подтверждает его появление. Автоматический выпуск из медиаплана в разработке. [Проверка Viber](docs/integration-qualification.md#канал-viber-для-int-04) |
 | X | Запланирован | Профиль подключён через OAuth. Для выпуска нужна проверка публикации на реальном аккаунте. Дальнейшую работу финансируют целевые пожертвования. [Подключение X](docs/x-account.md) |
-| WhatsApp Channels | Запланирован | Адаптер подключает номер по QR-коду и отправляет текст и фото. Живая приёмка предстоит. [Подключение и приёмка](docs/whatsapp-channel.md) |
+| WhatsApp Channels | Доступен | С версии `1.2.0` публикует текст и фотографии с подписью. Проверяет появление поста в канале. [Подключение по QR-коду](docs/whatsapp-channel.md) |
 | Threads | На проверке | Подключение профиля, текст, фото и статистика проверяются на стенде. Для выпуска нужна публикация в реальном профиле. [Подключение Threads](docs/threads-account.md) |
 | Facebook | На проверке | Текст, ссылки и фото на странице редакции. Для выпуска нужна проверка на реальной странице. [Подключение Facebook](docs/facebook-page.md) |
 | Reddit | Запланирован | Текстовые посты со ссылками в сообществе с установленным приложением Devvit. Живая приёмка предстоит. [Подключение Reddit](docs/reddit-community.md) |
@@ -41,17 +41,17 @@ Our target is 120 posts per language each month. X charges $0.20 to publish a po
 
 ## Установка
 
-Чтобы запустить редакцию, [скачайте мастер 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.0.0/aelev-media-engine-installer-1.0.0.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
+Чтобы запустить редакцию, [скачайте мастер 1.2.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.2.0/aelev-media-engine-installer-1.2.0.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
 
-Если вам также нужны исходники версии 1.0.0, клонируйте репозиторий через Git.
+Если вам также нужны исходники версии 1.2.0, клонируйте репозиторий через Git.
 
 ```sh
-git clone --branch v1.0.0 https://github.com/sapogov1978/AELEV-media-engine.git
+git clone --branch v1.2.0 https://github.com/sapogov1978/AELEV-media-engine.git
 ```
 
-Или [скачайте ZIP-архив исходников 1.0.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.0.0.zip) и распакуйте его.
+Или [скачайте ZIP-архив исходников 1.2.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.2.0.zip) и распакуйте его.
 
-Откройте в браузере файл `install.html` в распакованной папке мастера. Для 1.0.0 обновлённый первый экран поставляется в архиве мастера. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
+Откройте в браузере файл `install.html` в распакованной папке мастера. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
 
 Мастер предлагает Render для приложения, Neon для PostgreSQL 18 и хранилища S3, Cloudflare Worker для фоновых задач. Можно подключить свой сервер, PostgreSQL, совместимое хранилище S3 и другой планировщик. Для работы с текстом выберите OpenAI, Gemini, Claude, DeepSeek, Kimi, Grok, Ollama или совместимый API.
 
