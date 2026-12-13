@@ -51,6 +51,26 @@ async def test_tag_buttons_preserve_choices_across_pages_and_reject_stale_button
     assert saved["version"] == initial["version"] + 1
 
 
+async def test_tag_buttons_limit_selection_to_five_and_allow_replacement(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    chat, draft_id, card = await _open_draft(client)
+    view = await chat.press(card, "Теги")
+    choices = [name for name in _bot_buttons(view) if name.startswith("#")]
+    assert len(choices) == 6
+    for name in choices[:5]:
+        view = await chat.press(view, name)
+    assert choices[5] not in _bot_buttons(view)
+    assert "Сохранить теги" in _bot_buttons(view)
+    view = await chat.press(view, f"✓ {choices[0]}")
+    assert "Сохранить теги" in _bot_buttons(view)
+    view = await chat.press(view, choices[5])
+    saved = await chat.press(view, "Сохранить теги")
+    assert "Теги сохранены" in saved["text"]
+    assert (await client.get(f"/api/v1/content/{draft_id}")).json()["tags"] == choices[1:]
+
+
 async def test_platform_buttons_toggle_current_selection_and_allow_an_empty_queue(
     editorial_bot_client: AsyncClient, database_sessions: Sessions
 ) -> None:

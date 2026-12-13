@@ -23,6 +23,8 @@ from aelev_media_engine.security.access import (
 )
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 
+MAX_DRAFT_TAGS = 5
+
 
 def _canonical_name(value: str) -> str:
     name = normalize("NFC", value.strip().removeprefix("#"))
@@ -62,8 +64,9 @@ class TagSelection(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     version: Annotated[int, Field(ge=1, description="Текущая версия черновика.")]
-    tags: Annotated[list[TagName], Field(max_length=3)] = Field(
-        description="Два или три разных хештега из реестра. Пустой список убирает хештеги.",
+    tags: list[TagName] = Field(
+        max_length=MAX_DRAFT_TAGS,
+        description="От 2 до 5 разных хештегов из реестра. Пустой список убирает хештеги.",
         examples=[["#SignalDetection", "#Experimentation", "#Validation"]],
     )
 
@@ -72,8 +75,8 @@ async def resolve_tags(session: AsyncSession, names: list[str]) -> list[str]:
     if not names:
         return []
     keys = [name.casefold() for name in names]
-    if len(keys) < 2 or len(set(keys)) != len(keys):
-        raise HTTPException(422, "Выберите два или три разных хештега из реестра")
+    if not 2 <= len(keys) <= MAX_DRAFT_TAGS or len(set(keys)) != len(keys):
+        raise HTTPException(422, f"Выберите от 2 до {MAX_DRAFT_TAGS} разных хештегов из реестра")
     rows = await session.scalars(
         select(EditorialTag)
         .where(EditorialTag.name_key.in_(keys))

@@ -26,6 +26,7 @@ const blockers = {
   source_unavailable: "Источник недоступен.", automatic_route_unavailable: "Ждёт автоматического маршрута.",
 };
 const PAGE = 12;
+const MAX_DRAFT_TAGS = 5;
 const field = (node, name) => String(new FormData(node).get(name) ?? "").trim();
 const fieldInput = (name, value = "", settings = {}) => element("input", undefined, { name, value, ...settings });
 
@@ -73,6 +74,60 @@ function choiceForm(title, controls, submit, change) {
   node.append(...controls, actions(submitButton(submit)));
   bindForm(node, change);
   return title ? disclosure(title, node) : node;
+}
+
+function tagForm(items, selected, save) {
+  const node = form();
+  const section = disclosure("Хештеги", node);
+  const counter = element("span", "", { className: "chip" });
+  section.querySelector("summary").append(counter);
+  const error = element("p", "", { className: "status", role: "alert", hidden: true });
+  error.dataset.error = "true";
+  node.append(error);
+  for (const { name } of items) {
+    node.append(label(name, fieldInput("tag", name, {
+      type: "checkbox", checked: selected.includes(name),
+    })));
+  }
+  node.append(actions(submitButton("Сохранить теги")));
+
+  function showError(message) {
+    section.open = true;
+    error.textContent = message;
+    error.hidden = false;
+    error.scrollIntoView({ block: "center" });
+  }
+
+  function updateSelection() {
+    const boxes = [...node.querySelectorAll('input[name="tag"]')];
+    const chosen = boxes.filter((box) => box.checked);
+    for (const box of boxes) box.disabled = !box.checked && chosen.length >= MAX_DRAFT_TAGS;
+    counter.textContent = `${chosen.length} из ${MAX_DRAFT_TAGS}`;
+    if (chosen.length > MAX_DRAFT_TAGS) {
+      showError(`Можно выбрать не более ${MAX_DRAFT_TAGS} хештегов. Снимите лишние отметки.`);
+      return null;
+    }
+    error.hidden = true;
+    error.textContent = "";
+    return chosen.map((box) => box.value);
+  }
+
+  node.addEventListener("change", updateSelection);
+  updateSelection();
+  bindForm(node, async () => {
+    const tags = updateSelection();
+    if (!tags) return;
+    if (tags.length === 1) {
+      showError("Выберите ещё один хештег или снимите отметку.");
+      return;
+    }
+    try {
+      await save(tags);
+    } catch (cause) {
+      showError(cause.message || "Не удалось сохранить хештеги.");
+    }
+  });
+  return section;
 }
 
 function textForm(title, submit, profile, onSave, original = {}, extra = []) {
@@ -1071,6 +1126,9 @@ export async function mountEditorial(initialPost) {
           fields[0].dispatchEvent(new Event("change"));
         }
       }
+      if (keepReleaseInputs === true) {
+        area.querySelector('input[name="tag"]')?.form.dispatchEvent(new Event("change"));
+      }
     };
     const info = element("section", undefined, { className: "card stack" });
     const badge = element("p", undefined, { className: "editorial-review-badge" });
@@ -1094,13 +1152,9 @@ export async function mountEditorial(initialPost) {
     };
     info.append(editor.node);
     if (editable && draft.kind === "own") info.append(...ownPhotoControls(draft, refresh, requireSaved));
-    if (tagItems.length) info.append(choiceForm("Хештеги", tagItems.map((tag) => label(
-      tag.name, fieldInput("tag", tag.name, { type: "checkbox", checked: draft.tags.includes(tag.name) }),
-    )), "Сохранить теги", async (node) => {
+    if (tagItems.length) info.append(tagForm(tagItems, draft.tags, async (tags) => {
       requireSaved();
-      await api(`/content/${encoded}/tags`, "PUT", {
-        version: draft.version, tags: new FormData(node).getAll("tag"),
-      });
+      await api(`/content/${encoded}/tags`, "PUT", { version: draft.version, tags });
       await refresh();
     }));
     const visibleVersions = reviewVersions(draft, review);

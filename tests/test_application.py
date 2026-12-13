@@ -60,6 +60,9 @@ async def test_openapi_groups_routes_by_responsibility() -> None:
     post_body = operation["requestBody"]["content"]["application/json"]
     assert post_body["examples"]["post"]["value"]["title"] == "Методы исследования рынка"
     assert post_body["schema"]["properties"]["title"]["title"] == "Заголовок"
+    tag_request = paths["/api/v1/content/{draft_id}/tags"]["put"]["requestBody"]
+    tag_schema = tag_request["content"]["application/json"]["schema"]["properties"]["tags"]
+    assert tag_schema["maxItems"] == 5
     assert paths["/healthz"]["get"]["tags"] == ["default"]
     assert paths["/readyz"]["get"]["tags"] == ["default"]
     assert paths["/webhooks/github"]["post"]["tags"] == ["webhooks"]

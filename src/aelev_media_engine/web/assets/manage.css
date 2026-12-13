@@ -82,6 +82,7 @@ details > form { margin-top: 1rem; }
 
 label { display: flex; flex-direction: column; gap: .3rem; font-size: .92rem; font-weight: 600; }
 label:has(input:is([type="checkbox"], [type="radio"])) { flex-direction: row; align-items: center; gap: .48rem; }
+label.check:has(input[name="tag"]:disabled) { color: #687486; cursor: not-allowed; }
 input:not([type="checkbox"], [type="radio"]), select {
   width: 100%;
   min-width: 0;

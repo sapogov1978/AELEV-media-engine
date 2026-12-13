@@ -57,7 +57,7 @@ from aelev_media_engine.editorial.service import (
     get_draft_for_edit,
     request_editor_review,
 )
-from aelev_media_engine.editorial.tags import TagSelection, set_draft_tags
+from aelev_media_engine.editorial.tags import MAX_DRAFT_TAGS, TagSelection, set_draft_tags
 from aelev_media_engine.editorial.translation_jobs import TRANSLATION_KIND
 from aelev_media_engine.editorial_bot import (
     native_accounts,
@@ -1091,19 +1091,20 @@ class _Dialog:
         tags = list(
             await self.session.scalars(select(EditorialTag).order_by(EditorialTag.name_key))
         )
-        visible = tags[page * 6 : page * 6 + 6]
+        full = len(selected) >= MAX_DRAFT_TAGS
+        visible = list(selected) if full else [tag.name for tag in tags[page * 6 : page * 6 + 6]]
         flow = await self.begin(
             "tag_selection",
             draft=str(draft.id),
             version=draft.version,
             page=page,
             chosen=list(selected),
-            options=[tag.name for tag in visible],
+            options=list(visible),
         )
         buttons = [
             [
                 self.button(
-                    ("✓ " if tag.name in selected else "") + tag.name,
+                    ("✓ " if tag in selected else "") + tag,
                     "tagpick",
                     flow,
                     index,
@@ -1113,16 +1114,17 @@ class _Dialog:
             for index, tag in enumerate(visible)
         ]
         nav = []
-        if page:
+        if page and not full:
             nav.append(self.button("Назад", "tagpage", flow, page - 1, version=str(flow)))
-        if (page + 1) * 6 < len(tags):
+        if not full and (page + 1) * 6 < len(tags):
             nav.append(self.button("Далее", "tagpage", flow, page + 1, version=str(flow)))
         if nav:
             buttons.append(nav)
-        if len(selected) in (0, 2, 3):
+        if not selected or 2 <= len(selected) <= MAX_DRAFT_TAGS:
             buttons.append([self.button("Сохранить теги", "tagsave", flow, version=str(flow))])
         return self.message(
-            "Теги поста\nВыберите два или три тега. Нажмите выбранный тег, чтобы снять его.\n"
+            f"Теги поста\nВыберите от 2 до {MAX_DRAFT_TAGS} тегов. "
+            "Нажмите выбранный тег, чтобы снять его.\n"
             + ("Выбрано · " + " ".join(selected) if selected else "Теги пока не выбраны."),
             *buttons,
             draft=draft_id,
@@ -1810,7 +1812,7 @@ class _Dialog:
                 tag = options[action.position]
                 if tag in chosen:
                     chosen.remove(tag)
-                elif len(chosen) < 3:
+                elif len(chosen) < MAX_DRAFT_TAGS:
                     chosen.append(tag)
                 return await self.tags(draft_id, page, chosen)
             if name == "tagpage":

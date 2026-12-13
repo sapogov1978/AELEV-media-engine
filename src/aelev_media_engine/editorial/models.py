@@ -72,7 +72,7 @@ class Draft(Base):
             "kind = 'own' OR NOT author_approved", name="ck_editorial_drafts_author_approved"
         ),
         CheckConstraint(
-            "jsonb_array_length(tags) IN (0, 2, 3)", name="ck_editorial_drafts_tag_count"
+            "jsonb_array_length(tags) IN (0, 2, 3, 4, 5)", name="ck_editorial_drafts_tag_count"
         ),
         CheckConstraint(
             "octet_length(request_fingerprint) = 32", name="ck_editorial_drafts_fingerprint"

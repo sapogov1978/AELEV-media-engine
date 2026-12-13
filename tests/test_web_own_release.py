@@ -86,6 +86,60 @@ async def editor_page(release_client: ReleaseFixture) -> AsyncIterator[Any]:
         yield page
 
 
+async def test_draft_tag_limit_and_errors_stay_in_the_tag_section(editor_page: Any) -> None:
+    page = editor_page
+    await page.set_viewport_size({"width": 390, "height": 710})
+    await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+    await page.get_by_label("Заголовок", exact=True).fill("Выбор хештегов")
+    await page.get_by_label("Текст", exact=True).fill("Проверка пяти хештегов.")
+    await page.get_by_role("button", name="К согласованию и публикации").click()
+    title = page.locator("summary").filter(has_text="Хештеги")
+    section = title.locator("..")
+    boxes = section.get_by_role("checkbox")
+    save = section.get_by_role("button", name="Сохранить теги")
+    alert = section.get_by_role("alert")
+    await title.click()
+    for index in range(5):
+        await boxes.nth(index).check()
+    await pw.expect(title).to_contain_text("5 из 5")
+    await pw.expect(section.locator("input:enabled")).to_have_count(5)
+    await pw.expect(section.locator("input:checked:disabled")).to_have_count(0)
+    await boxes.first.uncheck()
+    await pw.expect(section.locator("input:disabled")).to_have_count(0)
+    await boxes.nth(5).check()
+    await pw.expect(boxes.first).to_be_disabled()
+
+    # Имитировать восстановление браузером лишней отметки без события change.
+    await boxes.first.evaluate("box => { box.checked = true; }")
+    await save.click()
+    await pw.expect(alert).to_contain_text("Можно выбрать не более 5 хештегов")
+    await pw.expect(alert).to_be_in_viewport()
+    await pw.expect(title).to_be_in_viewport()
+    await pw.expect(page.locator("#status")).to_be_hidden()
+    await boxes.first.uncheck()
+    await pw.expect(alert).to_be_hidden()
+
+    async def reject(route: Any) -> None:
+        await route.fulfill(status=422, json={"detail": "Можно выбрать не более 5 хештегов."})
+
+    await page.route("**/api/v1/content/*/tags", reject, times=1)
+    await save.click()
+    await pw.expect(alert).to_have_text("Можно выбрать не более 5 хештегов.")
+    await pw.expect(alert).to_be_in_viewport()
+    await pw.expect(page.locator("#status")).to_be_hidden()
+    async with page.expect_response(
+        lambda response: response.request.method == "PUT" and response.url.endswith("/tags")
+    ) as saving:
+        await save.click()
+    response = await saving.value
+    assert response.ok and len((await response.json())["tags"]) == 5
+    await pw.expect(save).to_be_hidden()
+    await title.click()
+    await pw.expect(section.locator("input:checked")).to_have_count(5)
+    await pw.expect(section.locator("input:enabled")).to_have_count(5)
+    await pw.expect(alert).to_be_hidden()
+
+
 @pytest.mark.parametrize("now", [True, False], ids=["now", "scheduled"])
 async def test_own_buttons_after_choosing_language_and_platform(
     editor_page: Any, release_client: ReleaseFixture, database_sessions: Sessions, now: bool
