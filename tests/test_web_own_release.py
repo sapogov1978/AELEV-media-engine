@@ -14,7 +14,7 @@ from pydantic import SecretStr
 from test_editorial_api import editorial_client as editorial_client
 from test_editorial_translation import _approve_original, _jobs_for
 from test_own_release_translations import ReleaseFixture
-from test_publication_targets import Sessions, _choose, _register
+from test_publication_targets import Sessions, _choose, _platform, _register
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 from test_telegram_publication_runtime import vault_settings as vault_settings
 
@@ -178,6 +178,7 @@ async def test_own_buttons_after_choosing_language_and_platform(
     await page.get_by_role("checkbox", name="Площадка", exact=True).check()
     await pw.expect(immediate).to_be_enabled()
     await pw.expect(queue).to_be_enabled()
+    await pw.expect(page.get_by_text("Языковые аккаунты", exact=True)).to_have_count(0)
     assert await _jobs_for(database_sessions, post_id) == []
     draft = (await client.get(f"/api/v1/content/{post_id}")).json()
     assert draft["release_languages"] == ["en"]
@@ -197,6 +198,110 @@ async def test_own_buttons_after_choosing_language_and_platform(
     assert [job.payload["target_language"] for job in jobs] == ["en"]
 
 
+async def test_publication_languages_follow_selected_platforms(
+    editorial_client: AsyncClient,
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    for name, slug, language in (("Первая", "first", "en"), ("Вторая", "second", "ru")):
+        platform = _platform(name, slug)
+        for account in platform["destinations"]:
+            if account["language"] != language:
+                account.update(enabled=False, url=None)
+        await _register(client, platform)
+
+    async with _editor_page(client) as page:
+        await page.get_by_role("button", name="Написать свой пост", exact=True).click()
+        await page.get_by_label("Заголовок", exact=True).fill("Две площадки")
+        await page.get_by_label("Текст", exact=True).fill("Проверка языков выпуска.")
+        await page.get_by_role("button", name="К согласованию и публикации").click()
+        async with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith("/review")
+        ) as reviewing:
+            await page.get_by_role("button", name="Согласовать оригинал").click()
+        draft_id = (await (await reviewing.value).json())["draft_id"]
+        queue = page.get_by_role("button", name="Опубликовать в очередь", exact=True)
+        await pw.expect(queue).to_be_enabled()
+        english = page.get_by_role("checkbox", name="Английский", exact=True)
+        russian = page.get_by_role("checkbox", name="Русский", exact=True)
+        serbian = page.get_by_role("checkbox", name="Сербский латиницей", exact=True)
+        all_languages = page.get_by_role("checkbox", name="Все языки", exact=True)
+        await page.get_by_role("checkbox", name="Первая", exact=True).check()
+        await pw.expect(queue).to_be_enabled()
+        await pw.expect(english).to_be_checked()
+        await pw.expect(russian).to_be_disabled()
+        await pw.expect(russian).not_to_be_checked()
+        await pw.expect(all_languages).to_be_checked()
+
+        await page.get_by_role("checkbox", name="Все площадки", exact=True).check()
+        await pw.expect(queue).to_be_enabled()
+        await pw.expect(russian).to_be_enabled()
+        await all_languages.uncheck()
+        await all_languages.check()
+        await pw.expect(serbian).to_be_disabled()
+        await pw.expect(serbian).not_to_be_checked()
+        await pw.expect(queue).to_be_enabled()
+        path = f"/api/v1/approvals/{draft_id}"
+        preview = (await client.get(path)).json()
+        assert set(preview["release_languages"]) == {"ru", "en"}
+        assert {(t["platform_name"], t["language"]) for t in preview["targets"]} == {
+            ("Первая", "en"),
+            ("Вторая", "ru"),
+        }
+        await page.get_by_role("checkbox", name="Первая", exact=True).uncheck()
+        await pw.expect(queue).to_be_enabled()
+        await pw.expect(english).to_be_disabled()
+        await pw.expect(english).not_to_be_checked()
+        await pw.expect(russian).to_be_checked()
+        preview = (await client.get(path)).json()
+        assert preview["release_languages"] == ["ru"]
+        assert preview["selected_platform_names"] == ["Вторая"]
+
+
+async def test_saved_draft_confirms_narrower_languages_after_channels_reload(
+    editorial_client: AsyncClient,
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _register(
+        client,
+        {
+            "name": "X",
+            "destinations": [
+                {"language": "en", "url": "https://x.com/editorial_test"},
+                {"language": "ru", "enabled": False},
+                {"language": "sr-Latn", "enabled": False},
+            ],
+        },
+    )
+    created = await client.post(
+        "/api/v1/content",
+        headers=csrf(client),
+        json={"language": "ru", "text": "Старый черновик.", "author_approved": True},
+    )
+    draft = created.json()
+    path = f"/api/v1/content/{draft['id']}"
+    await _approve_original(client, path)
+    await _choose(client, draft["id"], 0, ["X"])
+    async with _editor_page(client) as page:
+        await page.route("**/api/v1/channels", lambda route: route.fulfill(status=503), times=1)
+        await page.goto(str(client.base_url).rstrip("/") + "/manage/posts?post=" + draft["id"])
+        await pw.expect(
+            page.get_by_text("Не удалось загрузить площадки.", exact=False)
+        ).to_be_visible()
+        await page.get_by_role("button", name="Обновить карточку", exact=True).click()
+        queue = page.get_by_role("button", name="Опубликовать в очередь", exact=True)
+        await pw.expect(queue).to_be_disabled()
+        await pw.expect(page.get_by_role("checkbox", name="Русский", exact=True)).to_be_disabled()
+        await pw.expect(page.get_by_role("checkbox", name="Английский", exact=True)).to_be_checked()
+        assert len((await client.get(path)).json()["release_languages"]) == 3
+        await page.get_by_role("button", name="Сохранить выбор", exact=True).click()
+        await pw.expect(queue).to_be_enabled()
+        assert (await client.get(path)).json()["release_languages"] == ["en"]
+
+
 @pytest.mark.parametrize("translate", [False, True], ids=["english-only", "awaiting-translation"])
 async def test_english_post_can_queue_for_x_without_credentials(
     editorial_client: AsyncClient, database_sessions: Sessions, translate: bool
@@ -211,7 +316,9 @@ async def test_english_post_can_queue_for_x_without_credentials(
             "name": "X",
             "destinations": [
                 {"language": "en", "url": profile_url, "enabled": True},
-                {"language": "ru", "enabled": False},
+                {"language": "ru", "url": "https://x.com/editorial_ru", "enabled": True}
+                if translate
+                else {"language": "ru", "enabled": False},
                 {"language": "sr-Latn", "enabled": False},
             ],
         },
@@ -236,10 +343,20 @@ async def test_english_post_can_queue_for_x_without_credentials(
         assert response.ok, await response.text()
         draft_id = (await response.json())["draft_id"]
         await pw.expect(page.get_by_role("checkbox", name="X", exact=True)).to_be_checked()
-        await page.get_by_role("checkbox", name="Все языки", exact=True).uncheck()
+        all_languages = page.get_by_role("checkbox", name="Все языки", exact=True)
+        serbian = page.get_by_role("checkbox", name="Сербский латиницей", exact=True)
+        await pw.expect(serbian).to_be_disabled()
+        await pw.expect(serbian).not_to_be_checked()
+        await pw.expect(all_languages).to_be_checked()
+        await all_languages.uncheck()
         await page.get_by_role("checkbox", name="Английский", exact=True).check()
         if translate:
             await page.get_by_role("checkbox", name="Русский", exact=True).check()
+        else:
+            await pw.expect(
+                page.get_by_role("checkbox", name="Русский", exact=True)
+            ).to_be_disabled()
+        await pw.expect(all_languages).to_be_checked()
         queue = page.get_by_role("button", name="Опубликовать в очередь", exact=True)
         await pw.expect(queue).to_be_enabled()
         await pw.expect(
@@ -253,10 +370,9 @@ async def test_english_post_can_queue_for_x_without_credentials(
         release = page.locator("section").filter(
             has=page.get_by_role("heading", name="Публикация", exact=True)
         )
-        await pw.expect(
-            release.get_by_text("X · Английский. Подключите аккаунт для отправки.")
-        ).to_be_visible()
-        settings = release.get_by_role("link", name="Подключить X", exact=True)
+        english_note = release.get_by_text("X · Английский. Подключите аккаунт для отправки.")
+        await pw.expect(english_note).to_be_visible()
+        settings = english_note.get_by_role("link", name="Подключить X", exact=True)
         await pw.expect(settings).to_be_visible()
         settings_url = urljoin(page.url, await settings.get_attribute("href"))
         assert urlsplit(settings_url).path == "/manage/settings/platforms"

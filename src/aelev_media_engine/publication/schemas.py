@@ -184,8 +184,11 @@ class SelectionInput(Input):
     own_languages: ReleaseLanguagesInput | None = Field(
         default=None, description="Сохранить языки собственного поста вместе с площадками."
     )
+    release_languages: ReleaseLanguagesInput | None = Field(
+        default=None, description="Сохранить языки выпуска и площадки в одной операции."
+    )
     platform_names: Annotated[
-        frozenset[Label], Field(description="Названия площадок из available_platform_names")
+        frozenset[Label], Field(description="Названия площадок с каналами на выбранных языках")
     ]
     automatic_routes: dict[UUID, UUID] = Field(
         default_factory=dict,
@@ -194,6 +197,12 @@ class SelectionInput(Input):
             "Без явного выбора площадка использует активные назначения на языках выпуска."
         ),
     )
+
+    @model_validator(mode="after")
+    def single_language_selection(self) -> Self:
+        if self.own_languages is not None and self.release_languages is not None:
+            raise ValueError("Передайте один список языков выпуска")
+        return self
 
 
 class ApproveInput(Input):

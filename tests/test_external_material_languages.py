@@ -43,6 +43,51 @@ _CONTENT = "/api/v1/content"
 
 
 @pytest.mark.postgres
+async def test_external_languages_and_platforms_saved_together(
+    editorial_client: AsyncClient,
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    platform = _platform("Редакция", "editorial")
+    for account in platform["destinations"]:
+        if account["language"] != "en":
+            account.update(enabled=False, url=None)
+    await _register(client, platform)
+    created = await client.post(
+        f"{_CONTENT}/external",
+        headers=csrf(client),
+        json={
+            "url": "https://publisher.test/article",
+            "language": "ru",
+            "text": "Рекомендация редакции.",
+            "published_at": utc_now().isoformat(),
+            "material_language": "en",
+            "release_languages": ["ru"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    draft = created.json()
+    path = f"/api/v1/approvals/{draft['id']}/destinations"
+    payload = {
+        "expected_version": 0,
+        "platform_names": ["Редакция"],
+        "release_languages": {"version": draft["version"], "languages": ["en"]},
+    }
+    rejected = await client.put(
+        path, headers=csrf(client), json=payload | {"platform_names": ["Неизвестная"]}
+    )
+    assert rejected.status_code == 409, rejected.text
+    assert (await client.get(f"{_CONTENT}/{draft['id']}")).json()["release_languages"] == ["ru"]
+    saved = await client.put(path, headers=csrf(client), json=payload)
+    assert saved.status_code == 200, saved.text
+    preview = saved.json()
+    assert preview["selected_platform_names"] == ["Редакция"]
+    assert preview["release_languages"] == ["en"]
+    assert [target["language"] for target in preview["targets"]] == ["en"]
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     ("language", "selected", "expected"),
     [

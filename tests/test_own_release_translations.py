@@ -294,6 +294,12 @@ async def test_own_languages_and_platforms_saved_together(
         "own_languages": {"version": draft["version"], "languages": ["ru"]},
         "platform_names": ["Площадка"],
     }
+    duplicate = await client.put(
+        path + "/destinations",
+        headers=csrf(client),
+        json=request | {"release_languages": request["own_languages"]},
+    )
+    assert duplicate.status_code == 422, duplicate.text
     for invalid in (
         {"platform_names": ["Нет такой площадки"]},
         {"own_languages": {"version": draft["version"] + 1, "languages": ["ru"]}},
