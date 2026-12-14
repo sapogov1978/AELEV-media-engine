@@ -23,6 +23,7 @@ from aelev_media_engine.publication.automatic_operator import (
     AutomaticDeliveryEntry,
     automatic_attempt_adapters,
     cancel_scheduled_automatic_destination,
+    confirm_automatic_delivery,
     list_automatic_deliveries,
     reconcile_automatic_delivery,
     retry_rejected_deliveries,
@@ -31,6 +32,7 @@ from aelev_media_engine.publication.automatic_schedule import dispatch_publicati
 from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdapter,
     PublicationURLVerifier,
+    editor_confirms_delivery,
 )
 from aelev_media_engine.publication.automatic_worker import AUTOMATIC_DELIVERY_KIND
 from aelev_media_engine.publication.control_route_schemas import (
@@ -139,6 +141,12 @@ class ControlRoutePanelView(BaseModel):
 class AutomaticDeliveryPanelEntry(AutomaticDeliveryEntry):
     can_reconcile: bool
     can_verify_link: bool
+    can_confirm: bool
+
+
+class ConfirmAutomaticInput(Input):
+    attempt_id: UUID
+    send_number: int = Field(ge=1, strict=True)
 
 
 class ReconcileAutomaticInput(Input):
@@ -925,18 +933,51 @@ def build_publication_router(
                 key = adapters.get(entry.attempt_id) if entry.attempt_id is not None else None
                 available = key is not None and key in automatic_adapter_keys
                 adapter = (automatic_adapters or {}).get(key) if key is not None else None
+                confirm = (
+                    available
+                    and entry.attempt_state in {"accepted", "unknown"}
+                    and editor_confirms_delivery(adapter)
+                )
                 result.append(
                     AutomaticDeliveryPanelEntry(
                         **entry.model_dump(),
-                        can_reconcile=available and entry.awaits_reconciliation,
+                        can_confirm=confirm,
+                        can_reconcile=available and entry.awaits_reconciliation and not confirm,
                         can_verify_link=(
                             available
+                            and not confirm
                             and entry.accepts_publication_link
                             and isinstance(adapter, PublicationURLVerifier)
                         ),
                     )
                 )
             return result
+
+    @router.post(
+        "/distribution/{draft_id:uuid}/automatic/{intent_id:uuid}/confirm",
+        tags=["distribution"],
+        summary="Подтвердить появление поста в канале после автоматической отправки",
+        openapi_extra=json_request_body(ConfirmAutomaticInput),
+    )
+    async def confirm_automatic(
+        request: Request, bearer: BearerCredentials, draft_id: UUID, intent_id: UUID
+    ) -> AutomaticDeliveryEntry:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, ConfirmAutomaticInput, invalid_detail="Укажите попытку и номер отправки"
+            )
+            return await confirm_automatic_delivery(
+                session,
+                principal,
+                draft_id,
+                intent_id,
+                attempt_id=data.attempt_id,
+                send_number=data.send_number,
+                adapters=automatic_adapters or {},
+            )
 
     @router.post(
         "/distribution/{draft_id:uuid}/automatic/{intent_id:uuid}/reconcile",

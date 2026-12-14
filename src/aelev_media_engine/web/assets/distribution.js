@@ -57,7 +57,7 @@ function checkedInput(name, value, props) {
   return element("input", undefined, { name, value, ...props });
 }
 
-function planEntry(item, timeZone) {
+function planEntry(item, timeZone, refresh) {
   const card = element("article", undefined, { className: "stack" });
   const title = item.title || item.destinations.find((target) => target.title)?.title || kinds[item.kind];
   const status = blockers[item.blocker] || timing[item.timing];
@@ -72,6 +72,17 @@ function planEntry(item, timeZone) {
   for (const account of item.destinations) {
     card.append(element("p", `${account.platform} · ${languageName(account.language)} · ${account.rejection_message ? "Не опубликовано · " + account.rejection_message : labels[account.state] || ""}`));
     if (account.publication_url) card.append(externalLink(account.publication_url));
+    if (account.confirmation) {
+      const target = `${account.platform} · ${languageName(account.language)}`;
+      card.append(element("p", "Откройте канал и проверьте, появился ли пост."), externalLink(account.url),
+        button(`Подтвердить публикацию · ${languageName(account.language)}`, async () => {
+          if (!window.confirm(`Пост «${account.title || title}» виден в канале «${target}»?`)) return;
+          await api(`/distribution/${item.draft_id}/automatic/${account.confirmation.intent_id}/confirm`, "POST",
+            { attempt_id: account.attempt_id, send_number: account.confirmation.send_number });
+          await refresh();
+          showStatus(`Публикация подтверждена. ${target}`);
+        }));
+    }
   }
   if (document.body.dataset.telegramForm) {
     card.append(button("Открыть пост", async () => {
@@ -181,13 +192,13 @@ function planSections(plan, refresh) {
     const group = element("section", undefined, { className: "stack" });
     group.append(element("h3", new Intl.DateTimeFormat("ru", { dateStyle: "long", timeZone: "UTC" }).format(date)));
     if (!day.entries.length) group.append(element("p", "Публикаций нет."));
-    for (const item of day.entries) group.append(planEntry(item, plan.timezone));
+    for (const item of day.entries) group.append(planEntry(item, plan.timezone, refresh));
     dates.append(group);
   }
   sections.push(dates);
   if (plan.unscheduled.length) {
     const waiting = card("Ожидают даты выпуска");
-    for (const item of plan.unscheduled) waiting.append(planEntry(item, plan.timezone));
+    for (const item of plan.unscheduled) waiting.append(planEntry(item, plan.timezone, refresh));
     sections.push(waiting);
   }
   return sections;

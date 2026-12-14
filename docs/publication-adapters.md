@@ -31,7 +31,9 @@
 
 При временном сбое следующая попытка доступна через пять минут. При отказе из-за доступа или оплаты очередь ждёт шесть часов. Редактор может ускорить повтор в медиаплане выбранной площадки. Указанный площадкой срок сохраняет силу. При отказе по содержанию обработчик завершает попытку и показывает редактору причину.
 
-Telegram сообщает об отказе в ответе Bot API. Поле `retry_after` содержит число секунд до разрешённого повтора. Для контрольного поста Viber адаптер проверяет код `status` в ответе Channels Post API. [Telegram Bot API](https://core.telegram.org/bots/api#responseparameters), [Viber Channels Post API](https://developers.viber.com/docs/tools/channels-post-api/#error-codes)
+Telegram сообщает об отказе в ответе Bot API. Поле `retry_after` содержит число секунд до разрешённого повтора. Для контрольного и обычного поста Viber адаптер проверяет код `status` в ответе Channels Post API. [Telegram Bot API](https://core.telegram.org/bots/api#responseparameters), [Viber Channels Post API](https://developers.viber.com/docs/tools/channels-post-api/#error-codes)
+
+Если API не позволяет прочитать пост, адаптер может задать `editor_confirms_delivery=True`. Для состояний `accepted` и `unknown` редактор проверяет канал и подтверждает видимый пост. Движок сохраняет исходную попытку. Права на сверку и состояние отправки определяет [контракт приложения](application-contracts.md).
 
 ## Требования к площадкам
 

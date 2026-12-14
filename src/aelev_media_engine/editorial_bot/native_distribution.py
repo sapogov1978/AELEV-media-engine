@@ -14,11 +14,15 @@ from aelev_media_engine.publication.automatic_operator import (
     AutomaticDeliveryEntry,
     automatic_attempt_adapters,
     cancel_scheduled_automatic_destination,
+    confirm_automatic_delivery,
     list_automatic_deliveries,
     reconcile_automatic_delivery,
     retry_rejected_deliveries,
 )
-from aelev_media_engine.publication.automatic_transport import PublicationURLVerifier
+from aelev_media_engine.publication.automatic_transport import (
+    PublicationURLVerifier,
+    editor_confirms_delivery,
+)
 from aelev_media_engine.publication.control_transport import REJECTION_MESSAGES
 from aelev_media_engine.publication.delivery import get_pause, set_pause
 from aelev_media_engine.publication.external_quota import (
@@ -240,14 +244,27 @@ async def _show_destination(
         adapters = await automatic_attempt_adapters(dialog.session, [item.entry])
         key = adapters.get(item.entry.attempt_id) if item.entry.attempt_id is not None else None
         if key is not None and key in dialog.adapters["automatic_adapter_keys"]:
+            adapter = dialog.adapters["automatic_adapters"].get(key)
+            confirm = item.entry.attempt_state in {
+                "accepted",
+                "unknown",
+            } and editor_confirms_delivery(adapter)
             rows.append(
                 [
                     dialog.button(
-                        "Сверить результат", "mdrecon", draft_id, position, version=item.snapshot
+                        "Подтвердить публикацию" if confirm else "Сверить результат",
+                        "mdcheck" if confirm else "mdrecon",
+                        draft_id,
+                        position,
+                        version=item.snapshot,
                     )
                 ]
             )
-            if item.entry.accepts_publication_link and key in _evidence_adapters(dialog):
+            if (
+                not confirm
+                and item.entry.accepts_publication_link
+                and key in _evidence_adapters(dialog)
+            ):
                 rows.append(
                     [
                         dialog.button(
@@ -321,6 +338,42 @@ async def _delivery_action(
                 expected_approval_id=item.approval_id,
             )
             return await _delivery_list(dialog, draft_id, action.position // _PAGE_SIZE)
+        case "mdcheck" if item.can_reconcile:
+            return dialog.message(
+                f"Откройте канал. Этот пост виден в канале?\n\n{item.label}\n{item.url}",
+                [
+                    dialog.button(
+                        "Да, пост виден",
+                        "mdvisible",
+                        draft_id,
+                        action.position,
+                        version=item.snapshot,
+                    ),
+                    dialog.button(
+                        "Назад", "mdtarget", draft_id, action.position, version=item.snapshot
+                    ),
+                ],
+                draft=draft_id,
+            )
+        case "mdvisible" if item.can_reconcile and item.entry is not None:
+            if item.entry.attempt_id is None or item.entry.send_number is None:
+                return dialog.stale(draft_id)
+            entry = await confirm_automatic_delivery(
+                dialog.session,
+                dialog.principal,
+                draft_id,
+                item.entry.intent_id,
+                attempt_id=item.entry.attempt_id,
+                send_number=item.entry.send_number,
+                adapters=dialog.adapters["automatic_adapters"],
+            )
+            return await _show_destination(
+                dialog,
+                draft_id,
+                action.position,
+                replace(item, entry=entry),
+                notice="Публикация подтверждена.",
+            )
         case "mdrecon" if item.can_reconcile:
             item = await _queue_reconciliation(dialog, draft_id, item)
             return await _show_destination(

@@ -44,6 +44,8 @@ pytestmark = pytest.mark.postgres
 
 
 class _Publisher(PublicationFixturePublisher):
+    editor_confirms_delivery = False
+
     async def publish(self, request: AutomaticDeliveryRequest) -> ControlObservation:
         self.sent.append(request)
         return ControlObservation(
@@ -225,11 +227,19 @@ async def test_distribution_settings_are_shared_with_web(
     assert saved.status_code == 200
 
 
-@pytest.mark.parametrize("future", [True, False], ids=["cancel-scheduled", "submit-evidence"])
+@pytest.mark.parametrize(
+    ("future", "editor_confirms"),
+    [(True, False), (False, False), (False, True)],
+    ids=["cancel-scheduled", "submit-evidence", "confirm-visible"],
+)
 async def test_distribution_controls_bind_the_exact_destination(
-    operator: tuple[EditorChat, _Publisher], database_sessions: Sessions, future: bool
+    operator: tuple[EditorChat, _Publisher],
+    database_sessions: Sessions,
+    future: bool,
+    editor_confirms: bool,
 ) -> None:
     chat, publisher = operator
+    publisher.editor_confirms_delivery = editor_confirms
     platform = _platform("Редакционная площадка", "editorial")
     for destination in platform["destinations"]:
         destination["enabled"] = destination["language"] == "en"
@@ -283,6 +293,16 @@ async def test_distribution_controls_bind_the_exact_destination(
         [entry] = (await chat.client.get(f"{api}/automatic")).json()
         assert entry["cancelled_at"] is not None and entry["attempt_id"] is None
         assert not publisher.sent
+    elif editor_confirms:
+        assert "Сверить результат" not in _bot_buttons(details)
+        prompt = await chat.press(details, "Подтвердить публикацию")
+        assert "https://editorial.test/en" in prompt["text"]
+        confirmed = await chat.press(prompt, "Да, пост виден")
+        assert "Публикация подтверждена" in confirmed["text"]
+        assert "Подтвердить публикацию" not in _bot_buttons(confirmed)
+        assert "устарела" in (await chat.press(prompt, "Да, пост виден"))["text"]
+        [done] = (await chat.client.get(f"{api}/automatic")).json()
+        assert done["attempt_state"] == "published" and len(publisher.sent) == 1
     else:
         assert "Отменить отправку" not in _bot_buttons(details)
         queued = await chat.press(details, "Сверить результат")
@@ -293,6 +313,13 @@ async def test_distribution_controls_bind_the_exact_destination(
         assert "Ссылка поставлена на сверку" in (await chat.type(url))["text"]
         [entry] = (await chat.client.get(f"{api}/automatic")).json()
         assert entry["attempt_state"] == "unknown"
+        assert not entry["can_confirm"]
+        forbidden = await chat.client.post(
+            f"{api}/automatic/{entry['intent_id']}/confirm",
+            json={"attempt_id": entry["attempt_id"], "send_number": entry["send_number"]},
+            headers=csrf(chat.client),
+        )
+        assert forbidden.status_code == 409
         assert entry["can_reconcile"] is True and entry["can_verify_link"] is True
         async with database_sessions() as session:
             payload = await session.scalar(

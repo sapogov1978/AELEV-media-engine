@@ -52,6 +52,11 @@ class AutomaticDeliveryAdapter(Protocol):
         """Сверить итог этой попытки в согласованном аккаунте."""
 
 
+def editor_confirms_delivery(adapter: AutomaticDeliveryAdapter | None) -> bool:
+    """Пакет явно указывает, что видимость поста может проверить только редактор."""
+    return getattr(adapter, "editor_confirms_delivery", False) is True
+
+
 @runtime_checkable
 class PublicationURLVerifier(Protocol):
     async def verify_publication_url(
