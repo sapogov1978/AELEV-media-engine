@@ -14,7 +14,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.api_docs import (
+    PAGE_RESPONSES,
+    RequestedTotal,
+    json_request_body,
+    read_json_request,
+)
 from aelev_media_engine.editorial.api import DraftView, MaterialInput, TextInput, _draft_view
 from aelev_media_engine.editorial.forward_model_policy import forwarded_source_policy
 from aelev_media_engine.editorial.image_storage import ImageStorage
@@ -34,6 +39,7 @@ from aelev_media_engine.editorial.service import (
 )
 from aelev_media_engine.editorial_bot.models import ForwardedPost
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.publication.models import ExternalRelease, PublicationSchedule
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
@@ -243,6 +249,7 @@ async def list_forwarded_posts(
     limit: int = 20,
     offset: int = 0,
     without_draft: bool = False,
+    report_total: ReportTotal | None = None,
 ) -> list[ForwardedPost]:
     authorize(principal, Action.PROCESS_INBOX)
     statement = select(ForwardedPost)
@@ -258,6 +265,8 @@ async def list_forwarded_posts(
             .exists()
         )
         statement = statement.where(~has_draft)
+    if report_total:
+        report_total(await count_rows(session, statement))
     posts = await session.scalars(
         statement.order_by(ForwardedPost.received_at.desc(), ForwardedPost.id.desc())
         .limit(limit)
@@ -405,10 +414,11 @@ def build_intake_router(
         except DraftConflict as error:
             raise HTTPException(409, str(error)) from None
 
-    @router.get("", summary="Посмотреть пересылки редакторов из Telegram")
+    @router.get("", summary="Посмотреть пересылки редакторов из Telegram", responses=PAGE_RESPONSES)
     async def forwards(
         request: Request,
         bearer: BearerCredentials,
+        report_total: RequestedTotal,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
         without_draft: Annotated[
@@ -419,7 +429,12 @@ def build_intake_router(
 
         async with editor(request, bearer) as (session, principal):
             posts = await list_forwarded_posts(
-                session, principal, limit=limit, offset=offset, without_draft=without_draft
+                session,
+                principal,
+                limit=limit,
+                offset=offset,
+                report_total=report_total,
+                without_draft=without_draft,
             )
             now = as_utc(clock())
             states = await read_forward_preparations(session, posts)

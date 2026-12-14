@@ -52,7 +52,7 @@ function cookieValue(name) {
     .find((entry) => entry.startsWith(key)) || "").slice(key.length);
 }
 
-export async function api(path, method = "GET", body, extraHeaders = {}, { keepalive = false } = {}) {
+export async function api(path, method = "GET", body, extraHeaders = {}, { keepalive = false, withTotal = false } = {}) {
   const headers = { Accept: "application/json", ...extraHeaders, ...telegramHeaders() };
   if (method !== "GET" && document.body.dataset.csrfHeader) {
     headers[document.body.dataset.csrfHeader] = cookieValue(document.body.dataset.csrfCookie);
@@ -81,6 +81,13 @@ export async function api(path, method = "GET", body, extraHeaders = {}, { keepa
     const error = new Error(typeof explanation === "string" ? explanation : "Не удалось выполнить запрос.");
     error.status = response.status;
     throw error;
+  }
+  if (withTotal) {
+    const count = response.headers.get("X-Total-Count");
+    if (!count || !Number.isSafeInteger(Number(count)) || Number(count) < 0) {
+      throw new Error("Не удалось определить число страниц. Обновите список.");
+    }
+    return { result, total: Number(count) };
   }
   return result;
 }

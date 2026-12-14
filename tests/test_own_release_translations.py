@@ -221,6 +221,9 @@ async def test_changing_languages_after_request_requires_new_publication_command
         path, headers=csrf(client), json={"expected_preview_token": preview["preview_token"]}
     )
     assert response.is_success, response.text
+    listing = "/api/v1/content?source_group=own&release_approved=false&include_total=true"
+    pending = await client.get(listing)
+    assert pending.headers["X-Total-Count"] == "0" and pending.json() == []
     draft_path = f"/api/v1/content/{draft_id}"
     draft = (await client.get(draft_path)).json()
     changed = await client.put(
@@ -229,6 +232,9 @@ async def test_changing_languages_after_request_requires_new_publication_command
         json={"version": draft["version"], "languages": ["sr-Latn"]},
     )
     assert changed.is_success, changed.text
+    outdated = await client.get(listing)
+    assert outdated.headers["X-Total-Count"] == "1"
+    assert [row["id"] for row in outdated.json()] == [draft_id]
     await _process(client)
     assert not translator.requests and not publisher.sent
     preview = (await client.get(path)).json()

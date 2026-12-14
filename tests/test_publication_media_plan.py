@@ -199,7 +199,9 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
         assert list(states) == []
     assert not publisher.sent
     assert (await client.get(approved_posts)).json() == []
-    [item] = (await client.get(archives)).json()
+    expired_page = await client.get(archives, params={"include_total": True})
+    assert expired_page.headers["X-Total-Count"] == "1"
+    [item] = expired_page.json()
     assert item["id"] == draft_id
     assert datetime.fromisoformat(item["expires_at"]) == original + timedelta(days=14)
     assert (await client.get(archives, headers=read_only)).json() == [item]
@@ -244,7 +246,11 @@ async def test_expired_post_rejoins_the_approved_queue_and_reaches_the_feed(
         "to_date": "2026-12-08",
         "search": "РАЗБОР",
     }
-    [published] = (await client.get(feed, params=filters)).json()["posts"]
+    filtered = await client.get(feed, params={**filters, "include_total": True})
+    assert filtered.headers["X-Total-Count"] == "1"
+    [published] = filtered.json()["posts"]
+    past_end = await client.get(feed, params={"include_total": True, "offset": 3})
+    assert past_end.headers["X-Total-Count"] == "3" and past_end.json()["posts"] == []
     assert published["language"] == "ru" and "истёкший" in published["text"]
     [previous_day] = (await client.get(feed, params={"to_date": "2026-12-07"})).json()["posts"]
     assert previous_day == posts[-1]

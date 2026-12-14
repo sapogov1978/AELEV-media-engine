@@ -288,7 +288,8 @@ async def test_signed_invitation_links_once_and_preserves_forward_origin(
     assert repeated.status_code == 201 and repeated.json()["id"] == draft.json()["id"]
     assert draft.json()["source_url"] == post["url"]
     assert draft.json()["published_at"] == post["published_at"]
-    assert (await client.get(_INBOX, params={"without_draft": True})).json() == []
+    unlinked = await client.get(_INBOX, params={"without_draft": True, "include_total": True})
+    assert unlinked.json() == [] and unlinked.headers["X-Total-Count"] == "0"
     board = await client.get(
         "/api/v1/content", params={"source_group": "external", "release_approved": False}
     )

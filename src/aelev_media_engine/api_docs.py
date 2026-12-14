@@ -2,11 +2,42 @@ import asyncio
 from collections.abc import Callable
 from html import escape
 from importlib.resources import files
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, JsonValue, ValidationError
+
+from aelev_media_engine.pagination import ReportTotal
+
+
+async def _requested_total(
+    response: Response,
+    include_total: Annotated[
+        bool, Query(description="Вернуть число записей после фильтрации в заголовке X-Total-Count.")
+    ] = False,
+) -> ReportTotal | None:
+    if not include_total:
+        return None
+
+    def report(total: int) -> None:
+        response.headers["X-Total-Count"] = str(total)
+
+    return report
+
+
+RequestedTotal = Annotated[ReportTotal | None, Depends(_requested_total)]
+PAGE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    200: {
+        "headers": {
+            "X-Total-Count": {
+                "description": "Число записей до применения limit и offset при include_total=true.",
+                "schema": {"type": "integer", "minimum": 0},
+            }
+        }
+    }
+}
+
 
 _ASSETS = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0"
 _SCRIPT_HASH = "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+"
