@@ -209,6 +209,42 @@ async def test_control_route_activates_only_once_with_exact_confirmed_result(
         ).attempt_state == ("published")
 
 
+async def test_rename_preserves_manually_proposed_route_until_platform_disabled(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    await create_owner(editorial_client)
+    await login(editorial_client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(editorial_client, database_sessions)
+    data = _platform("Контроль", "stand")
+    platform = await _register(editorial_client, data)
+    async with database_sessions.begin() as session:
+        route = await propose_control_route(
+            session,
+            UUID(platform["destinations"][0]["id"]),
+            adapter_key="stand",
+            credential_ref="media/control/en",
+            now=utc_now(),
+        )
+
+    for name, enabled in [("Новое название", True), ("Архив", False)]:
+        response = await editorial_client.put(
+            f"/api/v1/channels/{platform['id']}",
+            json={
+                **data,
+                "name": name,
+                "enabled": enabled,
+                "expected_version": platform["version"],
+            },
+            headers=csrf(editorial_client),
+        )
+        assert response.status_code == 200, response.text
+        platform = response.json()
+        async with database_sessions() as session:
+            current = await read_control_route(session, editor, route.id)
+            assert current.current is enabled
+            assert current.route_token == route.route_token
+
+
 async def test_stale_route_cannot_activate_and_cancelled_approval_cannot_reserve(
     editorial_client: AsyncClient, database_sessions: Sessions
 ) -> None:

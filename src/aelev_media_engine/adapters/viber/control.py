@@ -8,16 +8,28 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.adapters.account_fields import PublishedTextFormat
 from aelev_media_engine.adapters.viber.channel import (
     discover_viber_channel,
     viber_channel_scope,
 )
 from aelev_media_engine.adapters.viber.transport import (
+    CAPTION_LIMIT,
     TEXT_LIMIT,
     VIBER_CHANNEL_ORIGIN,
-    request_viber_control_post,
+    request_viber_post,
     request_viber_webhook,
 )
+from aelev_media_engine.editorial.image_api import DraftImageView, image_view
+from aelev_media_engine.editorial.image_storage import (
+    ImageStorage,
+    ImageStorageUnavailable,
+    TemporaryImageAccess,
+)
+from aelev_media_engine.editorial.images import read_image
+from aelev_media_engine.editorial.models import DraftImage
+from aelev_media_engine.publication.automatic_content import append_publication_tags
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryRequest
 from aelev_media_engine.publication.control_transport import (
     ControlDeliveryRequest,
     ControlObservation,
@@ -35,6 +47,7 @@ from aelev_media_engine.security.egress import (
 )
 
 VIBER_ADAPTER_KEY = "viber"
+type ViberRequest = ControlDeliveryRequest | AutomaticDeliveryRequest
 _INVITATION = re.compile(r"[A-Za-z0-9+/=]{8,512}")
 _REJECTIONS: dict[int, ControlRejection] = {
     2: "authentication",
@@ -97,24 +110,48 @@ class ViberControlAccount:
         return viber_channel_scope(self.channel_id)
 
 
-def viber_control_text(title: str | None, text: str) -> str:
+def _message(title: str | None, text: str) -> str:
+    if not text.strip():
+        raise ValueError("Введите текст поста для Viber")
     if title is not None:
         if "*" in title or "\n" in title or "\r" in title:
             raise ValueError("Укажите заголовок Viber в одной строке без звёздочек")
         text = f"*{title}*\n\n{text}"
-    if not text.strip() or len(text) > TEXT_LIMIT.maximum:
+    return text
+
+
+def viber_control_text(title: str | None, text: str) -> str:
+    text = _message(title, text)
+    if len(text) > TEXT_LIMIT.maximum:
         raise ValueError(
             f"Контрольный пост Viber должен содержать от 1 до {TEXT_LIMIT.maximum} символов"
         )
     return text
 
 
-class ViberControlPublisher:
+def preview_format(request: AutomaticDeliveryRequest) -> PublishedTextFormat:
+    if request.source_attribution == "forward":
+        raise ValueError("Для поста Viber укажите ссылку на источник")
+    parts = (_message(request.title, request.text), request.source_url, request.editorial_tag)
+    text = append_publication_tags("\n\n".join(part for part in parts if part), request.tags)
+    limit = TEXT_LIMIT
+    if request.image is not None:
+        if request.image.media_type != "image/jpeg" or not 0 < request.image.size <= 1_000_000:
+            raise ValueError("Для Viber выберите фото JPEG размером до 1 МБ")
+        limit = CAPTION_LIMIT
+    return PublishedTextFormat(text, len(text), limit.maximum, limit.unit)
+
+
+class ViberPublisher:
+    # Channels Post API не предоставляет операцию чтения опубликованного поста.
+    editor_confirms_delivery = True
+
     def __init__(
         self,
         accounts: Iterable[ViberControlAccount],
         vault: CredentialVault,
         sessions: async_sessionmaker[AsyncSession],
+        image_storage: ImageStorage | None,
     ) -> None:
         configured = list(accounts)
         self._accounts = {str(account.credential_id): account for account in configured}
@@ -122,10 +159,33 @@ class ViberControlPublisher:
             raise ValueError("Обнаружены повторные привязки каналов Viber")
         self._vault = vault
         self._sessions = sessions
+        self._storage = image_storage
 
-    def permits_target(self, request: ControlDeliveryRequest) -> bool:
+    def permits_target(self, request: ViberRequest) -> bool:
         account = self._accounts.get(request.credential_ref)
         return account is not None and account.channel_url == request.destination_url
+
+    def supports_content(self, request: AutomaticDeliveryRequest) -> bool:
+        try:
+            formatted = preview_format(request)
+        except ValueError:
+            return False
+        return formatted.used <= formatted.maximum and (
+            request.image is None or isinstance(self._storage, TemporaryImageAccess)
+        )
+
+    async def _photo_url(self, expected: DraftImageView) -> str:
+        if not isinstance(self._storage, TemporaryImageAccess):
+            raise ValueError("Хранилище не поддерживает временные ссылки")
+        async with self._sessions() as session:
+            image = await session.get(DraftImage, expected.id)
+        if image is None or image_view(image) != expected:
+            raise ValueError("Фото не соответствует согласованному посту")
+        content = await read_image(self._storage, image)
+        # Viber требует расширение .jpeg. Ключ оригинала заканчивается контрольной суммой.
+        key = f"{image.object_key}.jpeg"
+        await self._storage.put(key, content, image.media_type)
+        return await self._storage.signed_read_url(key)
 
     async def read_subscribers(self, account: ViberControlAccount) -> int | None:
         try:
@@ -139,7 +199,7 @@ class ViberControlPublisher:
             return None
         return channel.subscribers if channel.id == account.channel_id else None
 
-    async def publish(self, request: ControlDeliveryRequest) -> ControlObservation:
+    async def publish(self, request: ViberRequest) -> ControlObservation:
         outcome = ControlObservation(
             attempt_id=request.attempt_id, destination_url=request.destination_url, state="unknown"
         )
@@ -147,7 +207,16 @@ class ViberControlPublisher:
             return outcome
         account = self._accounts[request.credential_ref]
         try:
-            text = viber_control_text(request.title, request.text)
+            if isinstance(request, AutomaticDeliveryRequest):
+                formatted = preview_format(request)
+                if formatted.used > formatted.maximum:
+                    raise ValueError("Пост превышает ограничение Viber")
+                text = formatted.text
+            else:
+                text = viber_control_text(request.title, request.text)
+        except ValueError:
+            return outcome.model_copy(update={"state": "absent", "rejection": "invalid_post"})
+        try:
             async with self._sessions() as session:
                 revision = await self._vault.revision(session, account.credential_id, account.scope)
                 token = await self._vault.resolve(
@@ -164,17 +233,28 @@ class ViberControlPublisher:
             )
         except (ExternalRequestError, SQLAlchemyError, ValueError):
             return outcome.model_copy(update={"state": "absent", "rejection": "temporary_failure"})
+        media = None
+        if isinstance(request, AutomaticDeliveryRequest) and request.image is not None:
+            try:
+                media = await self._photo_url(request.image)
+            except ValueError:
+                return outcome.model_copy(update={"state": "absent", "rejection": "invalid_post"})
+            except (ImageStorageUnavailable, SQLAlchemyError):
+                return outcome.model_copy(
+                    update={"state": "absent", "rejection": "temporary_failure"}
+                )
         reference = CredentialReference(
             account.credential_id, account.scope, VIBER_CHANNEL_ORIGIN, revision
         )
 
         async def post() -> tuple[int, object]:
-            response = await request_viber_control_post(
+            response = await request_viber_post(
                 reference,
                 vault=self._vault,
                 credential_sessions=self._sessions,
                 sender_id=channel.sender_ids[0],
                 text=text,
+                media=media,
             )
             return _viber_reply(response)
 
@@ -209,7 +289,7 @@ class ViberControlPublisher:
             return False
 
     async def lookup(
-        self, request: ControlDeliveryRequest, provider_reference: str | None
+        self, request: ViberRequest, provider_reference: str | None
     ) -> ControlObservation:
         prefix = f"viber:v1:{request.attempt_id}"
         accepted = (

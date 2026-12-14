@@ -25,6 +25,7 @@ from aelev_media_engine.publication.automatic_transport import (
     AutomaticDeliveryAdmission,
     AutomaticDeliveryRequest,
     PublicationURLVerifier,
+    editor_confirms_delivery,
 )
 from aelev_media_engine.publication.control_transport import (
     ControlObservation,
@@ -420,6 +421,8 @@ async def _observe(
     intent_id: UUID,
     expected: tuple[UUID, int, str],
     observation: ControlObservation,
+    *,
+    actor_id: UUID | None = None,
 ) -> None:
     await _intent(session, intent_id, lock=True)
     attempt = await _attempt(session, intent_id)
@@ -464,11 +467,59 @@ async def _observe(
     attempt.provider_post_id = observation.provider_post_id
     record_audit(
         session,
-        actor_id=None,
+        actor_id=actor_id,
         subject_id=attempt.id,
-        action=f"publication.automatic_{observation.state}",
+        action="publication.automatic_confirmed_by_editor"
+        if actor_id is not None
+        else f"publication.automatic_{observation.state}",
         now=now,
     )
+
+
+async def record_editor_confirmation(
+    session: AsyncSession,
+    intent_id: UUID,
+    *,
+    attempt_id: UUID,
+    send_number: int,
+    adapters: Mapping[str, AutomaticDeliveryAdapter],
+    actor_id: UUID,
+) -> None:
+    intent = await _intent(session, intent_id, lock=True)
+    attempt = await _attempt(session, intent_id)
+    if (
+        intent.cancelled_at is not None
+        or attempt is None
+        or attempt.id != attempt_id
+        or attempt.send_number != send_number
+    ):
+        raise PublicationConflict("Отправка изменилась. Обновите список отправок.")
+    adapter = adapters.get(attempt.adapter_key)
+    if adapter is None or not editor_confirms_delivery(adapter):
+        raise PublicationConflict("Адаптер не поддерживает подтверждение редактором")
+    if attempt.state == "published":
+        return
+    if attempt.state not in {"accepted", "unknown"}:
+        raise PublicationConflict("Отправка не ожидает подтверждения редактора")
+    try:
+        request = _stored_request(intent, attempt)
+    except InvalidJobPayload as error:
+        raise PublicationConflict(str(error)) from None
+    if not adapter.permits_target(request):
+        raise PublicationConflict("Проверьте привязку аккаунта для этой отправки")
+    await _observe(
+        session,
+        intent.id,
+        (attempt.id, send_number, attempt.state),
+        ControlObservation(
+            attempt_id=attempt.id,
+            destination_url=intent.destination_url,
+            state="published",
+            provider_reference=attempt.provider_reference or f"editor:{attempt.id}:{send_number}",
+        ),
+        actor_id=actor_id,
+    )
+    await session.flush()
 
 
 async def _noop(_session: AsyncSession, _lease: Lease) -> None:
@@ -659,6 +710,8 @@ def build_automatic_delivery_handler(
             return _noop
         if observation.rejection is not None:
             raise DeferJob(observation.retry_after_refusal(utc_now()))
+        if observation.state in {"accepted", "unknown"} and editor_confirms_delivery(adapter):
+            return _noop
         if observation.retry_at is not None and observation.state == "unknown":
             raise DeferJob(observation.next_check_at(utc_now() + _RECONCILE_DELAY))
         if observation.state != "published":

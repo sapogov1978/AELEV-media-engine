@@ -19,11 +19,12 @@ from aelev_media_engine.adapters.viber.channel import discover_viber_channel
 from aelev_media_engine.adapters.viber.control import (
     VIBER_ADAPTER_KEY,
     ViberControlAccount,
-    ViberControlPublisher,
+    ViberPublisher,
+    preview_format,
     viber_channel_url,
     viber_control_text,
 )
-from aelev_media_engine.adapters.viber.transport import TEXT_LIMIT
+from aelev_media_engine.adapters.viber.transport import CAPTION_LIMIT, TEXT_LIMIT
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.security.credentials import CredentialScope, CredentialVault
 
@@ -71,7 +72,8 @@ async def _prepare_account(
 PUBLICATION_ACCOUNT_SETUP = PublicationAccountSetup(
     key=VIBER_ADAPTER_KEY,
     display_name="Viber",
-    text_limits=(TEXT_LIMIT,),
+    text_limits=(TEXT_LIMIT, CAPTION_LIMIT),
+    preview_format=preview_format,
     destination_field=DestinationField(
         label="Ссылка-приглашение Viber",
         placeholder="https://invite.viber.com/?g2=…",
@@ -127,10 +129,13 @@ def load_publication(
     channels = merge_stored_accounts(_CONFIGURATION, _CHANNELS, channels, stored_accounts)
     if not channels:
         return None
-    publisher = ViberControlPublisher(channels, CredentialVault.from_environment(), sessions)
+    publisher = ViberPublisher(
+        channels, CredentialVault.from_environment(), sessions, image_storage
+    )
     return PublicationIntegration(
         VIBER_ADAPTER_KEY,
         control=publisher,
+        automatic=publisher,
         validate_control=viber_control_text,
         control_lookup=False,
         audience={

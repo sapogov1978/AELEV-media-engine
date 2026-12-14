@@ -490,7 +490,7 @@ async def test_viber_post_uses_the_pinned_channel_credential(
     engine = create_engine(Settings(database_url=SecretStr("postgresql://test@localhost/media")))
     vault = CredentialVault({"test": bytes(32)}, "test")
     try:
-        result = await viber_transport.request_viber_control_post(
+        result = await viber_transport.request_viber_post(
             reference,
             vault=vault,
             credential_sessions=create_sessions(engine),

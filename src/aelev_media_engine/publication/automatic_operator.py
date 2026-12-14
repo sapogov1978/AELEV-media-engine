@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -15,12 +15,14 @@ from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
 )
+from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.automatic_worker import (
     AUTOMATIC_DELIVERY_KIND,
     AutomaticDeliveryStatus,
     cancel_automatic_delivery,
     enqueue_automatic_reconciliation,
     get_automatic_delivery_status,
+    record_editor_confirmation,
 )
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.models import (
@@ -208,6 +210,28 @@ async def load_automatic_intent(
     if intent is None:
         raise PublicationConflict("Автоматическая отправка этого поста не найдена")
     return intent
+
+
+async def confirm_automatic_delivery(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    intent_id: UUID,
+    *,
+    attempt_id: UUID,
+    send_number: int,
+    adapters: Mapping[str, AutomaticDeliveryAdapter],
+) -> AutomaticDeliveryEntry:
+    intent = await load_automatic_intent(session, principal, draft_id, intent_id)
+    await record_editor_confirmation(
+        session,
+        intent.id,
+        attempt_id=attempt_id,
+        send_number=send_number,
+        adapters=adapters,
+        actor_id=principal.actor_id,
+    )
+    return await _entry(session, intent)
 
 
 async def reconcile_automatic_delivery(

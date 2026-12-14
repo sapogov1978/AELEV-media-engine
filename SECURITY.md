@@ -6,6 +6,7 @@ The maintainers prepare each security fix in a separate `fix/*` branch. They mer
 
 | Version | Supported |
 | --- | --- |
+| `1.3.1` | :white_check_mark: |
 | `1.3.0` | :white_check_mark: |
 | `1.2.0` | :white_check_mark: |
 | `1.0.0` | :white_check_mark: |

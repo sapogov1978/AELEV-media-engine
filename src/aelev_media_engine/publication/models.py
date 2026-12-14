@@ -92,7 +92,8 @@ class Platform(Base):
 
     @property
     def edit_version(self) -> int:
-        # Замена доступа одного языка сохраняет версии маршрутов остальных языков.
+        # Счётчик credential_edits учитывает переименование и замену доступа одного языка.
+        # Такие правки меняют версию карточки и сохраняют общую версию маршрутов.
         return self.version + self.credential_edits
 
 

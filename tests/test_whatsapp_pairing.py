@@ -189,7 +189,7 @@ async def test_pairing_saves_only_authorized_device_scope(
 
 
 @pytest.mark.parametrize(("pending", "change"), [(False, "address"), (True, "disable")])
-async def test_connecting_more_languages_keeps_russian_control(
+async def test_rename_and_other_language_changes_keep_whatsapp_control(
     vault_settings: None,
     client: AsyncClient,
     database_sessions: Sessions,
@@ -287,6 +287,19 @@ async def test_connecting_more_languages_keeps_russian_control(
     platform = await link("sr-Latn", _SR_CODE)
     assert platform["destinations"][:2] == [en, ru]
     assert platform["destinations"][2]["control_route_id"]
+
+    previous = platform
+    data["name"] = "Каналы WhatsApp"
+    platform = await save()
+    assert platform["name"] == data["name"]
+    assert platform["version"] == previous["version"] + 1
+    assert platform["destinations"] == previous["destinations"]
+    assert (await save())["version"] == platform["version"]
+    stale = await client.put(
+        path, headers=csrf(client), json={**data, "expected_version": previous["version"]}
+    )
+    assert stale.status_code == 409
+    assert (await client.get(_CHANNELS)).json() == [platform]
     async with database_sessions.begin() as session:
         if pending:
             await record_control_observation(session, approval.id, receipt, now=now)
@@ -294,6 +307,7 @@ async def test_connecting_more_languages_keeps_russian_control(
         assert current.current and current.qualified_at == now
         assert current.route_token == route.route_token
 
+    data["name"] = "Обновлённые каналы WhatsApp"
     if change == "disable":
         data["destinations"][1]["enabled"] = False
     else:
