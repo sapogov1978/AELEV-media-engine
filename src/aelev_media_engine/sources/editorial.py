@@ -213,7 +213,6 @@ async def list_editorial_sources(
     *,
     limit: int,
     offset: int = 0,
-    view: Literal["editorial", "manual"] = "editorial",
     kind: SourceKind | None = None,
     revision_id: UUID | None = None,
     report_total: ReportTotal | None = None,
@@ -250,23 +249,20 @@ async def list_editorial_sources(
         .where((Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now))
         .add_columns(case((automatic, reason)), status)
     )
-    if view == "manual":
-        query = query.where(Source.kind == SourceKind.EXTERNAL, ~_screenable_observation())
-    else:
-        query = query.where(
-            (Source.kind == SourceKind.DEVELOPMENT)
-            | (
-                automatic
-                & EditorialSelection.topic.is_not(None)
-                & EditorialCandidateDecision.decision.is_distinct_from("rejected")
-            )
+    query = query.where(
+        (Source.kind == SourceKind.DEVELOPMENT)
+        | (
+            automatic
+            & EditorialSelection.topic.is_not(None)
+            & EditorialCandidateDecision.decision.is_distinct_from("rejected")
         )
+    )
     if kind is not None:
         query = query.where(Source.kind == kind)
     if revision_id is not None:
         query = query.where(SourceRevision.id == revision_id)
     # Только для внутренних источников _view дополнительно проверяет доказательство.
-    if kind == SourceKind.EXTERNAL or view == "manual":
+    if kind == SourceKind.EXTERNAL:
         if report_total:
             report_total(await count_rows(session, query))
             report_total = None
@@ -479,16 +475,11 @@ async def get_editorial_source_for_draft(
 ) -> EditorialSource:
     access = await _locked_editorial_source(session, revision_id)
     if access.source.kind is SourceKind.EXTERNAL:
-        screenable = await session.scalar(
-            _eligible_metadata(utc_now())
-            .with_only_columns(_screenable_observation())
-            .where(SourceRevision.id == revision_id)
+        candidates = await list_editorial_sources(
+            session, limit=1, kind=SourceKind.EXTERNAL, revision_id=revision_id
         )
-        if screenable is None:
-            raise SourceConflict("Ревизия источника недоступна для редакционной работы")
-        if screenable:
-            key = (revision_id, access.policy_version)
-            decision = await session.get(EditorialCandidateDecision, key)
-            if decision is None or decision.decision != "accepted":
-                raise SourceConflict("Сначала утвердите отобранный внешний материал")
+        if not candidates:
+            raise SourceConflict("Материал недоступен в рекомендациях.")
+        if candidates[0].candidate_status != "accepted":
+            raise SourceConflict("Сначала возьмите материал в работу.")
     return access.source

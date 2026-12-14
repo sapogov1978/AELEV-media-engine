@@ -5,7 +5,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import editor_principal, run_cli
+from conftest import accept_screened_candidate, editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select, text
@@ -260,7 +260,9 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
                 source.id,
                 SourceUpdate(
                     access=SourceAccess.PUBLIC,
-                    permissions=frozenset({SourceOperation.STORE, SourceOperation.VIEW}),
+                    permissions=frozenset(
+                        {SourceOperation.STORE, SourceOperation.VIEW, SourceOperation.MODEL}
+                    ),
                 ),
                 editor,
             )
@@ -306,12 +308,15 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     development_id = str(dev_event.records[0].revision_id)
     external_id = str(external_events.records[0].revision_id)
     assert [row["id"] for row in listed.json()] == [development_id]
-    manual = await client.get(_CONTENT + "/inbox", params={"view": "manual"})
-    assert [row["id"] for row in manual.json()] == [external_id]
+    retired = await client.get(_CONTENT + "/inbox", params={"view": "manual"})
+    assert retired.status_code == 422
+    assert (await client.get(_CONTENT + "/inbox?view=editorial")).json() == listed.json()
     assert "Тело источника" not in listed.text
 
     endpoints = _CONTENT + "/from-source"
     openapi = (await client.get("/openapi.json")).json()
+    parameters = openapi["paths"][_CONTENT + "/inbox"]["get"]["parameters"]
+    assert "view" not in {p["name"] for p in parameters}
     content = openapi["paths"][endpoints]["post"]["requestBody"]["content"]
     attribution = content["application/json"]["schema"]["properties"]["attribution"]
     assert attribution["const"] == attribution["default"] == "link"
@@ -346,6 +351,9 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     assert wrong_delivery.status_code == 422
     assert "Допустимое значение поля attribution — link" in wrong_delivery.json()["detail"]
     retry_headers = {**csrf(client), "Idempotency-Key": str(uuid4())}
+    await accept_screened_candidate(
+        client, database_sessions, external_events.records[0].revision_id, external.policy_version
+    )
     from_external = await client.post(endpoints, headers=retry_headers, json=editorial)
     assert from_external.status_code == 201, from_external.text
     assert from_external.json()["source_revision_id"] == external_id

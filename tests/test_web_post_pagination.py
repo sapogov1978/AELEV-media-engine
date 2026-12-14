@@ -84,7 +84,9 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         if "include_total" not in query:
             await route.fallback()
             return
-        key = query.get("view", url.path.rsplit("/", 1)[-1])
+        key = url.path.rsplit("/", 1)[-1]
+        if key == "inbox":
+            assert query["kind"] == "external" and "view" not in query
         if "source_group" in query:
             key = query["source_group"] + query["release_approved"]
         offset = int(query["offset"])
@@ -97,6 +99,7 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
                 "id": str(UUID(int=i + 1)),
                 "title": f"{key} {i}",
                 "language": "ru",
+                "candidate_status": "pending",
                 "source_name": f"Источник {i}",
                 "url": "https://example.com/post",
                 "status": "awaiting_comment",
@@ -140,9 +143,8 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         await pw.expect(pager(drafts)).to_contain_text("Страница 1 из 10")
         await page.get_by_text("Материалы из источников", exact=True).click()
         await turn("Отобранные материалы", "2", 2)
-        await click("Ручной разбор")
-        await turn("Ручной разбор", "3", 3)
-        await click("Отобранные материалы")
+        await pw.expect(page.get_by_text("Ручной разбор", exact=True)).to_have_count(0)
+        await pw.expect(page.locator(".source-materials-list .card")).to_have_count(12)
         await turn(drafts, "10", 10)
         await pw.expect(pager("Отобранные материалы")).to_contain_text("Страница 2 из 10")
         await pw.expect(pager(forwards)).to_contain_text("Страница 3 из 10")
@@ -171,8 +173,6 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         await pw.expect(pager(approved)).to_contain_text("Страница 2 из 3")
         await pw.expect(page.get_by_label("Поиск по заголовку")).to_have_value("поиск")
         await pw.expect(pager("Отобранные материалы")).to_contain_text("Страница 2 из 10")
-        await click("Ручной разбор")
-        await pw.expect(pager("Ручной разбор")).to_contain_text("Страница 3 из 10")
         await page.get_by_label("Поиск по заголовку").fill("редкая тема")
         await click("Найти")
         await _expect_single_page(pager(drafts), "2 записи")

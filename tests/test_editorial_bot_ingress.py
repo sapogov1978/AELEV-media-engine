@@ -28,6 +28,7 @@ from test_security_api import (
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
+from aelev_media_engine.editorial_bot.dialog_keys import DialogAction
 from aelev_media_engine.editorial_bot.ingress import (
     TelegramAnswer,
     TelegramUpdate,
@@ -390,7 +391,7 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
     await login(client, "owner", _OWNER_PASSWORD)
     await _actor(client, "first-editor", "editor", _EDITOR)
     colleague = _EDITOR + 1
-    await _actor(client, "second-editor", "editor", colleague)
+    colleague_id = await _actor(client, "second-editor", "editor", colleague)
 
     async def deliver(event: dict[str, object]) -> dict[str, Any]:
         response = await client.post(_WEBHOOK, headers=_TELEGRAM, json=event)
@@ -404,7 +405,9 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
     inbox = await deliver(
         _callback(33, _button_payload(posts, "Посты из внешних источников"), user=colleague)
     )
+    assert "Ручной разбор" not in _bot_buttons(inbox)
     forwards = await deliver(_callback(34, _button_payload(inbox, "Пересылки"), user=colleague))
+    assert "Ручной разбор" not in _bot_buttons(forwards)
     [shared] = [label for label in _bot_buttons(forwards) if label.startswith("Рынки ·")]
     callback = _button_payload(forwards, shared)
 
@@ -416,6 +419,10 @@ async def test_editors_share_forwarded_cards_but_cannot_share_callbacks(
     assert "Рынки" in card["text"]
     assert _bot_buttons(card)["Открыть оригинал"]["url"] == "https://t.me/markets/187"
     assert "Написать свой комментарий" in _bot_buttons(card)
+
+    retired = DialogAction("manual", None).sign(_SECRET.encode(), colleague_id)
+    stale = await deliver(_callback(37, retired, user=colleague))
+    assert "устарела" in stale["text"]
 
 
 async def test_telegram_and_web_share_the_draft_review_session(

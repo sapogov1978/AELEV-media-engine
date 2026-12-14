@@ -218,7 +218,7 @@ button.danger { color: #96343b; }
 .post-pagination [role="status"] { width: 100%; text-align: center; font-size: .875rem; color: #455875; }
 .post-pagination button { padding: .4rem .55rem; min-width: 2.25rem; min-height: 2.25rem; }
 .post-pagination button:disabled { cursor: default; }
-.post-pagination [aria-current="page"], .source-materials-list [aria-pressed="true"] {
+.post-pagination [aria-current="page"] {
   color: white;
   background: var(--accent);
   border-color: var(--accent);

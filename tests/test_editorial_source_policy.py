@@ -172,9 +172,8 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
         _event("deleted", revision="v2", deleted=True),
     )
     async with sessions.begin() as session:
-        assert [
-            item.id for item in await list_editorial_sources(session, limit=20, view="manual")
-        ] == [undated]
+        assert await list_editorial_sources(session, limit=20) == []
+        assert (await get_editorial_source(session, undated)).published_at is None
         for ineligible in (original, current, expired, deleted):
             with pytest.raises(SourceConflict):
                 await get_editorial_source(session, ineligible)
@@ -182,18 +181,15 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
             await get_editorial_source(session, uuid4())
     await _prepare(sessions)
     async with sessions.begin() as session:
-        listed = await list_editorial_sources(session, limit=20, view="manual")
-        assert [item.id for item in listed] == [current, undated]
-        assert [
-            item.id
-            for item in await list_editorial_sources(session, limit=1, offset=1, view="manual")
-        ] == [undated]
+        assert await list_editorial_sources(session, limit=20) == []
+        for revision in (current, undated):
+            with pytest.raises(SourceConflict):
+                await editorial.get_editorial_source_for_draft(session, revision)
         selected = await get_editorial_source(session, current)
-        assert selected == listed[0]
         assert selected.kind == SourceKind.EXTERNAL and not selected.can_forward
         assert selected.published_at == original_date
         assert selected.expires_at == original_date + timedelta(days=14)
-        assert listed[1].expires_at is None and listed[1].published_at is None
+        assert (await get_editorial_source(session, undated)).expires_at is None
         assert selected.source_name == "Publisher"
         assert not hasattr(selected, "title") and not hasattr(selected, "text")
 
@@ -208,7 +204,7 @@ async def test_selects_prepared_latest_and_keeps_the_original_publication_date(
     event.listen(engine.sync_engine, "before_cursor_execute", capture)
     try:
         async with create_sessions(engine).begin() as session:
-            await list_editorial_sources(session, limit=2, view="manual")
+            await list_editorial_sources(session, limit=2)
             await get_editorial_source(session, current)
         assert queries
         for query in queries:
@@ -291,9 +287,8 @@ async def test_native_forward_requires_known_unprotected_message_and_observed_id
     )
     await _prepare(sessions)
     async with sessions.begin() as session:
-        listed = {
-            item.id: item for item in await list_editorial_sources(session, limit=20, view="manual")
-        }
+        revisions = {legacy, valid, wrong_channel, wrong_post}
+        listed = await editorial.editorial_sources_by_id(session, revisions, now=NOW)
         assert set(listed) == {legacy, valid, wrong_channel, wrong_post}
         assert listed[valid].can_forward
         assert all(not listed[key].can_forward for key in (legacy, wrong_channel, wrong_post))
@@ -306,7 +301,7 @@ async def test_native_forward_requires_known_unprotected_message_and_observed_id
         await session.execute(
             update(Source).where(Source.id == source_id).values(external_id="-1008888888888")
         )
-        assert await list_editorial_sources(session, limit=20, view="manual") == []
+        assert await list_editorial_sources(session, limit=20) == []
         with pytest.raises(SourceConflict):
             await get_editorial_source(session, valid)
 
@@ -344,13 +339,14 @@ async def test_current_credential_and_locked_source_gate_final_selection(
     await _prepare(sessions)
     async with sessions.begin() as session:
         called = await get_editorial_source(session, revision)
-        assert called.can_forward and [called] == await list_editorial_sources(
-            session, limit=20, view="manual"
-        )
+        assert called.can_forward
+        assert await editorial.editorial_sources_by_id(session, {revision}, now=NOW) == {
+            revision: called
+        }
     async with sessions.begin() as session:
         await vault.revoke(session, credential_id, scope, now=NOW)
     async with sessions.begin() as session:
-        assert await list_editorial_sources(session, limit=20, view="manual") == []
+        assert await editorial.editorial_sources_by_id(session, {revision}, now=NOW) == {}
         with pytest.raises(SourcePermissionDenied):
             await get_editorial_source(session, revision)
 

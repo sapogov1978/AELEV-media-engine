@@ -1220,19 +1220,12 @@ class _Dialog:
                 kind=SourceKind.EXTERNAL,
                 revision_id=target,
             )
-            if not candidates and not await list_editorial_sources(
-                self.session,
-                limit=1,
-                kind=SourceKind.EXTERNAL,
-                revision_id=target,
-                view="manual",
-            ):
+            if not candidates:
                 return self.message("Материал больше недоступен во входящих.")
-            back = "incoming" if candidates else "manual"
-            candidate = candidates[0] if candidates else None
-            if candidate is not None and candidate.selection_reason:
+            candidate = candidates[0]
+            if candidate.selection_reason:
                 label += "\n\n" + candidate.selection_reason
-            if candidate is not None and candidate.candidate_status == "pending":
+            if candidate.candidate_status == "pending":
                 rows = [
                     [
                         self.button("Взять в работу", "take", target),
@@ -1243,7 +1236,7 @@ class _Dialog:
                 rows = [[self.button("Написать комментарий", "comments", target)]]
         if url:
             rows.insert(0, [{"text": "Открыть оригинал", "url": url}])
-        rows.append([self.button("К входящим", back)])
+        rows.append([self.button("К входящим", "incoming")])
         return self.message(label, *rows)
 
     async def decide(
@@ -1467,7 +1460,7 @@ class _Dialog:
                 button=self.button,
                 **self.adapters,
             )
-        if name in {"incoming", "forwards", "manual"}:
+        if name in {"incoming", "forwards"}:
             return await incoming(
                 self.session,
                 self.principal,

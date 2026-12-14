@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import pytest
-from conftest import editor_principal, github_repository_html, run_cli
+from conftest import accept_screened_candidate, editor_principal, github_repository_html, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
@@ -28,6 +28,7 @@ from aelev_media_engine.security.egress import ExternalResponse
 from aelev_media_engine.source_adapters.contracts import SourceRateLimited
 from aelev_media_engine.source_adapters.runtime import RepositoryLocation, source_adapters
 from aelev_media_engine.sources import api as source_api
+from aelev_media_engine.sources.editorial import EditorialSource, editorial_sources_by_id
 from aelev_media_engine.sources.models import SourceHistory
 from aelev_media_engine.sources.schemas import (
     SourceAccess,
@@ -471,22 +472,38 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     await receive(401, post)
     await tick(1)
     content_url = "/api/v1/content"
-    inbox_url = f"{content_url}/inbox?view=manual"
-    initial = (await source_client.get(inbox_url)).json()
-    assert len(initial) == 1 and initial[0]["can_forward"] is True
+
+    async def observed() -> dict[str, EditorialSource]:
+        revisions = await _source_revisions(database_sessions, str(source_id))
+        async with database_sessions.begin() as session:
+            records = await editorial_sources_by_id(
+                session, {r.id for r in revisions}, now=datetime.now(UTC)
+            )
+            return {record.url: record for record in records.values()}
+
+    [initial] = (await observed()).values()
+    assert initial.can_forward
 
     run_cli(migrated_schema, "alembic", "downgrade", "0011_int05_tick_batches")
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     run_cli(migrated_schema, "alembic", "check")
-    assert (await source_client.get(inbox_url)).json() == [{**initial[0], "can_forward": False}]
+    [legacy_post] = (await observed()).values()
+    assert legacy_post.id == initial.id and not legacy_post.can_forward
+
+    principal = await editor_principal(source_client, database_sessions)
+    async with database_sessions.begin() as session:
+        permissions = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
+        await update_source(session, source_id, SourceUpdate(permissions=permissions), principal)
+        policy = (await get_source(session, source_id)).policy_version
 
     await receive(402, {**post, "message_id": 26, "has_protected_content": True})
     await receive(403, {**post, "message_id": 27})
     protected_chat = {**chat, "has_protected_content": True}
     await receive(404, {**post, "message_id": 28, "chat": protected_chat})
     await tick(3)
-    inbox = {item["url"]: item for item in (await source_client.get(inbox_url)).json()}
-    assert {url: item["can_forward"] for url, item in inbox.items()} == {
+    assert (await source_client.get(f"{content_url}/inbox")).json() == []
+    inbox = await observed()
+    assert {url: item.can_forward for url, item in inbox.items()} == {
         f"{source_url}/25": False,
         f"{source_url}/26": False,
         f"{source_url}/27": True,
@@ -495,7 +512,7 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
 
     protected = inbox[f"{source_url}/26"]
     request = {
-        "source_revision_id": protected["id"],
+        "source_revision_id": str(protected.id),
         "language": "ru",
         "title": "Проверка метода",
         "text": "Комментарий редактора",
@@ -505,13 +522,14 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     denied = await source_client.post(draft_url, headers=headers, json=request)
     assert denied.status_code == 422
     assert "Допустимое значение поля attribution — link" in denied.json()["detail"]
+    await accept_screened_candidate(source_client, database_sessions, protected.id, policy)
     accepted = await source_client.post(
         draft_url, headers=headers, json={**request, "attribution": "link"}
     )
-    assert accepted.status_code == 201 and accepted.json()["source_url"] == protected["url"]
+    assert accepted.status_code == 201 and accepted.json()["source_url"] == protected.url
     unprotected = inbox[f"{source_url}/27"]
     forward = await source_client.post(
-        draft_url, headers=headers, json={**request, "source_revision_id": unprotected["id"]}
+        draft_url, headers=headers, json={**request, "source_revision_id": str(unprotected.id)}
     )
     assert forward.status_code == 422, forward.text
 
@@ -524,18 +542,17 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     [item] = response.json()["items"]
     assert item["draft_id"] == draft_id
     assert item["state"] != "source_unavailable"
-    assert item["title"] == request["title"] and item["url"] == protected["url"]
+    assert item["title"] == request["title"] and item["url"] == protected.url
     detail = await source_client.get(f"{content_url}/{draft_id}")
     assert detail.status_code == 200, detail.text
     assert detail.json()["attribution"] == "forward"
 
     await receive(405, {**post, "edit_date": date + 1}, kind="edited_channel_post")
     await tick(1)
-    new_inbox = {item["url"]: item for item in (await source_client.get(inbox_url)).json()}
-    restored = new_inbox[f"{source_url}/25"]
-    assert restored["can_forward"] is True
-    assert restored["id"] != initial[0]["id"]
-    assert restored["published_at"] == initial[0]["published_at"]
+    restored = (await observed())[f"{source_url}/25"]
+    assert restored.can_forward
+    assert restored.id != initial.id
+    assert restored.published_at == initial.published_at
 
 
 @pytest.mark.postgres

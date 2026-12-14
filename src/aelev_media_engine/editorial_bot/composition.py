@@ -30,7 +30,10 @@ from aelev_media_engine.editorial_bot.intake import make_forwarded_draft
 from aelev_media_engine.editorial_bot.models import EditorialBotInput
 from aelev_media_engine.editorial_bot.photo_transport import read_telegram_photo
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
-from aelev_media_engine.sources.editorial import get_editorial_source
+from aelev_media_engine.sources.editorial import (
+    get_editorial_source,
+    get_editorial_source_for_draft,
+)
 from aelev_media_engine.sources.schemas import SourceKind
 
 type CompositionKind = Literal["own", "external", "forward", "edit"]
@@ -137,7 +140,7 @@ class Composition:
         elif kind == "forward":
             return await self._keep("compose_body", data)
         elif kind == "external":
-            _subject(target)
+            await get_editorial_source_for_draft(self.session, _subject(target))
         return await self._keep("compose_title", data)
 
     async def receive(

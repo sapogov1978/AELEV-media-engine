@@ -12,6 +12,7 @@ from test_editorial_api import editorial_client as editorial_client
 from test_editorial_translation import _accept_original
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.translation import (
     TranslationRequest,
     TranslationResult,
@@ -154,20 +155,27 @@ async def _sourced_draft(
         source_policy = source.policy_version
     prepared = await run_batch(sessions, build_job_handlers(None))
     assert prepared.succeeded == 1
+    data = {"language": "ru", "text": _COMMENT, "material_language": "en"}
     if observed_model:
         await accept_screened_candidate(client, sessions, revision_id, source_policy)
-
-    created = await client.post(
-        _CONTENT + "/from-source",
-        headers=csrf(client),
-        json={
-            "language": "ru",
-            "text": _COMMENT,
-            "source_revision_id": str(revision_id),
-            "material_language": "en",
-        },
-    )
+        created = await client.post(
+            _CONTENT + "/from-source",
+            headers=csrf(client),
+            json={**data, "source_revision_id": str(revision_id)},
+        )
+    else:
+        # Воспроизводим черновик, сохранённый до отмены ручного разбора.
+        created = await client.post(
+            _CONTENT + "/external",
+            headers=csrf(client),
+            json={**data, "url": _SOURCE_URL, "source_name": "News Feed"},
+        )
     assert created.status_code == 201, created.text
+    if not observed_model:
+        async with sessions.begin() as session:
+            old = await session.get_one(Draft, UUID(created.json()["id"]))
+            old.source_revision_id = revision_id
+            old.published_at = (await session.get_one(SourceRevision, revision_id)).published_at
     url = f"{_CONTENT}/{created.json()['id']}"
     await _set_permissions(sessions, source_id, editor, model=current_model)
     await _accept_original(client, sessions, url)

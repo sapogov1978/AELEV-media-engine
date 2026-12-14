@@ -530,15 +530,12 @@ def build_editorial_router(
         limit: PageSize = 30,
         offset: PageOffset = 0,
         kind: SourceKind | None = None,
-        view: Annotated[
-            Literal["editorial", "manual"],
-            Query(description="manual — отдельный список внешних материалов без автоотбора."),
-        ] = "editorial",
+        view: Annotated[Literal["editorial"], Query(include_in_schema=False)] = "editorial",
     ) -> list[InboxItem]:
         async with actor(request, bearer) as (session, principal):
             authorize(principal, Action.PROCESS_INBOX)
             rows = await list_editorial_sources(
-                session, limit=limit, offset=offset, report_total=report_total, view=view, kind=kind
+                session, limit=limit, offset=offset, report_total=report_total, kind=kind
             )
             return [InboxItem.model_validate(item) for item in rows]
 

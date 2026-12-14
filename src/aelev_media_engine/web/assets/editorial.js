@@ -1150,7 +1150,7 @@ export async function mountEditorial(initialPost) {
   let source = "internal";
   const pages = new Map();
   const searches = { internal: "", external: "" };
-  const intakeState = { open: false, view: "editorial" };
+  const intakeState = { open: false };
   let reviewSession;
   let timer;
   const sourceLookups = new Map();
@@ -1702,49 +1702,38 @@ function externalSourceIntake(openDraft, profile, pages, state, active) {
   const area = element("div", undefined, { className: "source-materials-list stack" });
   area.setAttribute("aria-live", "polite");
   const panel = disclosure("Материалы из источников", area);
-  const views = { editorial: "Отобранные материалы", manual: "Ручной разбор" };
-  let generation = 0;
-
-  async function load(view) {
-    const current = ++generation;
-    const visible = () => active() && current === generation && panel.isConnected;
-    const items = pageList({
-      title: views[view], key: view, pages, path: "/content/inbox", params: { view, kind: "external" },
-      active: visible, empty: "Материалов пока нет.",
-      render: (rows) => rows.map((item) => {
-        const row = card(item.source_name);
-        row.append(externalLink(item.url));
-        if (item.selection_reason) row.append(copy(item.selection_reason));
-        if (item.candidate_status === "pending") {
-          const decide = async (decision) => {
-            await api(`/content/inbox/${encodeURIComponent(item.id)}/decision`, "PUT", { decision });
-            if (visible()) await items.load();
-          };
-          row.append(actions(button("Взять в работу", () => decide("accepted")), button("Отклонить", () => decide("rejected"))));
-        } else {
-          row.append(textForm("Написать комментарий", "Сохранить и проверить", profile, async (body, _node, key) => {
-            const draft = await api("/content/from-source", "POST", { ...body, source_revision_id: item.id },
-              { "Idempotency-Key": key });
-            if (visible()) await openDraft(draft.id);
-          }));
-        }
-        return row;
-      }),
-    });
-    await items.load();
-    if (!visible()) return;
-    state.view = view;
-    area.replaceChildren(actions(...Object.entries(views).map(([id, label]) => {
-      const tab = button(label, () => load(id));
-      tab.setAttribute("aria-pressed", String(id === view));
-      return tab;
-    })), items.root);
-  }
+  const visible = () => active() && panel.isConnected;
+  const items = pageList({
+    title: "Отобранные материалы", key: "editorial", pages, path: "/content/inbox",
+    params: { kind: "external" }, active: visible, empty: "Отобранных материалов пока нет.",
+    render: (rows) => rows.map((item) => {
+      const row = card(item.source_name);
+      row.append(externalLink(item.url));
+      if (item.selection_reason) row.append(copy(item.selection_reason));
+      if (item.candidate_status === "pending") {
+        const decide = async (decision) => {
+          await api(`/content/inbox/${encodeURIComponent(item.id)}/decision`, "PUT", { decision });
+          if (visible()) await items.load();
+        };
+        row.append(actions(button("Взять в работу", () => decide("accepted")), button("Отклонить", () => decide("rejected"))));
+      } else if (item.candidate_status === "accepted") {
+        row.append(textForm("Написать комментарий", "Сохранить и проверить", profile, async (body, _node, key) => {
+          const draft = await api("/content/from-source", "POST", { ...body, source_revision_id: item.id },
+            { "Idempotency-Key": key });
+          if (visible()) await openDraft(draft.id);
+        }));
+      }
+      return row;
+    }),
+  });
 
   panel.addEventListener("toggle", () => {
     if (!active()) return;
     state.open = panel.open;
-    if (panel.open && !area.childElementCount) void action(null, () => load(state.view));
+    if (panel.open && !area.childElementCount) void action(null, async () => {
+      await items.load();
+      if (visible()) area.replaceChildren(items.root);
+    });
   });
   panel.open = state.open;
   return panel;

@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from conftest import editor_principal, run_cli
+from conftest import accept_screened_candidate, editor_principal, run_cli
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import func, select
@@ -46,6 +46,7 @@ from aelev_media_engine.sources.schemas import (
     SourceImportBatch,
     SourceImportEvent,
     SourceKind,
+    SourceOperation,
     SourceUpdate,
 )
 from aelev_media_engine.sources.service import (
@@ -831,7 +832,10 @@ async def _external_draft_for_publication(
     *,
     telegram: bool,
 ) -> tuple[str, UUID, UUID, str]:
-    access = SourceUpdate(access=SourceAccess.PUBLIC)
+    access = SourceUpdate(
+        access=SourceAccess.PUBLIC,
+        permissions=frozenset({SourceOperation.STORE, SourceOperation.MODEL}),
+    )
     channel = "https://t.me/testmarket"
     channel_id = "-1001234567890"
     async with database_sessions.begin() as session:
@@ -854,6 +858,7 @@ async def _external_draft_for_publication(
                 records=(
                     SourceImportEvent(
                         external_id=f"{channel_id}:8" if telegram else "publication",
+                        text="Материал для исследования.",
                         revision="one",
                         url=f"{channel}/8"
                         if telegram
@@ -866,6 +871,9 @@ async def _external_draft_for_publication(
         )
     prepared = await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
     assert prepared.succeeded == 1
+    await accept_screened_candidate(
+        client, database_sessions, result.records[0].revision_id, source.policy_version
+    )
     created = await client.post(
         _CONTENT + "/from-source",
         headers=csrf(client),

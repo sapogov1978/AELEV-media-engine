@@ -123,7 +123,7 @@ def _result(*, model: str, topic: str | None) -> ResponsesResult:
 
 
 @pytest.mark.usefixtures("daily_backup_done")
-async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
+async def test_signed_tick_only_admits_screened_external_sources(
     selection_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
     migrated_schema: Settings,
@@ -215,22 +215,15 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     collected = (await selection_client.get(queue_url)).json()
     assert collected["candidates"] == visible.json()
     assert collected["items"] == []
-    manual = (await selection_client.get(_INBOX, params={"view": "manual"})).json()
-    assert {item["id"] for item in manual} == {inbox[2], metadata[0], previous[0]}
-    assert all(item["candidate_status"] is None for item in manual)
-    for view, expected in (("editorial", visible.json()), ("manual", manual)):
-        page = await selection_client.get(
-            _INBOX,
-            params={
-                "view": view,
-                "kind": "external",
-                "include_total": True,
-                "offset": 1,
-                "limit": 1,
-            },
-        )
-        assert page.headers["X-Total-Count"] == str(len(expected))
-        assert page.json() == expected[1:2]
+    page = await selection_client.get(
+        _INBOX, params={"kind": "external", "include_total": True, "offset": 1, "limit": 1}
+    )
+    assert page.headers["X-Total-Count"] == "2"
+    assert page.json() == visible.json()[1:2]
+    for unavailable in (inbox[2], metadata[0], previous[0]):
+        denied = await selection_client.post(from_source, headers=headers, json=draft(unavailable))
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["detail"] == "Материал недоступен в рекомендациях."
     assert (await _tick(selection_client))["claimed"] == 0
     assert len(calls) == 3
 
@@ -294,8 +287,6 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     async with database_sessions.begin() as session:
         await update_source(session, source_id, SourceUpdate(permissions=_STORE), editor)
     assert (await selection_client.get(_INBOX)).json() == []
-    manual = (await selection_client.get(_INBOX, params={"view": "manual"})).json()
-    assert inbox[0] not in {item["id"] for item in manual}
     assert (
         await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
     ).status_code == 409
@@ -374,8 +365,6 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
         assert calls == 0 and visible.json() == []
     else:
         assert calls == 1 and visible.json() == []
-        manual = await selection_client.get(_INBOX, params={"view": "manual"})
-        assert manual.json() == []
     async with database_sessions() as session:
         assert await session.scalar(select(EditorialSelection)) is None
         audit = await session.scalar(

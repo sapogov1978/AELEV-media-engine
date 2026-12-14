@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 type ButtonFactory = Callable[[str, str, UUID | None, int], dict[str, JsonValue]]
 type ButtonRows = list[list[dict[str, JsonValue]]]
 LANGUAGE_PAGE_SIZE = 8
-type IncomingSection = Literal["incoming", "forwards", "manual"]
+type IncomingSection = Literal["incoming", "forwards"]
 type QueueSection = Literal["dev", "ext"]
 
 _PAGE_SIZE = 5
@@ -324,7 +324,6 @@ async def incoming(
             session,
             limit=limit,
             offset=offset,
-            view="manual" if section == "manual" else "editorial",
             kind=SourceKind.EXTERNAL,
         )
         for source in sources:
@@ -334,7 +333,7 @@ async def incoming(
                 filter(None, ("В работе" if source.candidate_status == "accepted" else "", reason))
             )
             cards.append((name, detail, source.id))
-        title, action = ("Ручной разбор" if section == "manual" else "Рекомендации"), "candidate"
+        title, action = "Рекомендации", "candidate"
     lines = [f"{name}\n{detail}".rstrip() for name, detail, _ in cards[:_PAGE_SIZE]]
     rows = [[button(name, action, target, 0)] for name, _, target in cards[:_PAGE_SIZE]]
     rows.append(
@@ -343,7 +342,6 @@ async def incoming(
             for label, operation in (
                 ("Рекомендации", "incoming"),
                 ("Пересылки", "forwards"),
-                ("Ручной разбор", "manual"),
             )
             if operation != section
         ]
