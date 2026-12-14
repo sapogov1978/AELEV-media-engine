@@ -24,32 +24,32 @@ AELEV Media Engine помогает редакции вести нескольк
 
 | Площадка | Статус адаптера | Возможности и условия выпуска |
 | --- | --- | --- |
-| Telegram | Доступен | Публикует текст, ссылки и фотографии в канал. Собирает просмотры публичных постов. |
-| Viber | Контрольная отправка | В версии `1.3.0` редактор проверяет канал по контрольному посту. При отсутствии webhook приложение подключает его автоматически. Автоматический выпуск из медиаплана в разработке. [Проверка Viber](docs/integration-qualification.md#канал-viber-для-int-04) |
-| X | Запланирован | Профиль подключён через OAuth. Для выпуска нужна проверка публикации на реальном аккаунте. Дальнейшую работу финансируют целевые пожертвования. [Подключение X](docs/x-account.md) |
-| WhatsApp Channels | Доступен | С версии `1.2.0` публикует текст и фотографии с подписью. Проверяет появление поста в канале. [Подключение по QR-коду](docs/whatsapp-channel.md) |
+| Telegram | Выпущен | Публикует текст, ссылки и фотографии в канал. Собирает просмотры публичных постов. |
+| Viber | Выпущен | С версии `1.3.1` медиаплан отправляет текст или фото с подписью в проверенные каналы. Редактор подтверждает появление поста в канале. [Подключение](docs/integrations.md#контрольная-отправка-viber) · [Публикация](docs/integrations.md#публикация-в-viber-из-медиаплана) |
+| X | Отключён | Доступ к API платный. Редакция вернётся к проверке и выпуску адаптера только при необходимости. [Подключение X](docs/x-account.md) |
+| WhatsApp Channels | Выпущен | С версии `1.2.0` публикует текст и фотографии с подписью. Проверяет появление поста в канале. [Подключение по QR-коду](docs/whatsapp-channel.md) |
 | Threads | На проверке | Подключение профиля, текст, фото и статистика проверяются на стенде. Для выпуска нужна публикация в реальном профиле. [Подключение Threads](docs/threads-account.md) |
 | Facebook | На проверке | Текст, ссылки и фото на странице редакции. Для выпуска нужна проверка на реальной странице. [Подключение Facebook](docs/facebook-page.md) |
-| Reddit | Запланирован | Текстовые посты со ссылками в сообществе с установленным приложением Devvit. Живая приёмка предстоит. [Подключение Reddit](docs/reddit-community.md) |
+| Reddit | На проверке | Текстовые посты со ссылками в сообществе с установленным приложением Devvit. Живая приёмка предстоит. [Подключение Reddit](docs/reddit-community.md) |
 | LinkedIn | На проверке | Текст, ссылки и фото на странице организации. Личные профили запланированы. [Подключение LinkedIn](docs/linkedin-organization.md) |
 
 [Задачи и проверки по каждой площадке](docs/publication-adapter-tasks.md)
 
-### Keep our X channel running
+### Расходы на X
 
-Our target is 120 posts per language each month. X charges $0.20 to publish a post with a link. At that rate, $1 covers five posts, $24 covers one language for a month, and $72 covers three. [Support our X channel](https://github.com/sponsors/sapogov1978) · [X API pricing](https://docs.x.com/x-api/getting-started/pricing)
+Первоначальный расчёт редакции предполагал 120 постов со ссылками в месяц на каждом языке. При цене 0,20 доллара за пост это 24 доллара за один язык и 72 доллара за три. Публикации в X отключены. [Тарифы X API](https://docs.x.com/x-api/getting-started/pricing) · [Поддержать проект](https://github.com/sponsors/sapogov1978)
 
 ## Установка
 
-Чтобы запустить редакцию, [скачайте мастер 1.3.0](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.3.0/aelev-media-engine-installer-1.3.0.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
+Чтобы запустить редакцию, [скачайте мастер 1.3.1](https://github.com/sapogov1978/AELEV-media-engine/releases/download/v1.3.1/aelev-media-engine-installer-1.3.1.zip) и распакуйте архив. Мастер укажет готовый Docker-образ для Render или своего сервера. Публичный образ можно скачать без входа в GitHub. [Образ в GitHub Packages](https://github.com/sapogov1978/AELEV-media-engine/pkgs/container/aelev-media-engine)
 
-Если вам также нужны исходники версии 1.3.0, клонируйте репозиторий через Git.
+Если вам также нужны исходники версии 1.3.1, клонируйте репозиторий через Git.
 
 ```sh
-git clone --branch v1.3.0 https://github.com/sapogov1978/AELEV-media-engine.git
+git clone --branch v1.3.1 https://github.com/sapogov1978/AELEV-media-engine.git
 ```
 
-Или [скачайте ZIP-архив исходников 1.3.0](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.3.0.zip) и распакуйте его.
+Или [скачайте ZIP-архив исходников 1.3.1](https://github.com/sapogov1978/AELEV-media-engine/archive/refs/tags/v1.3.1.zip) и распакуйте его.
 
 Откройте в браузере файл `install.html` в распакованной папке мастера. [Пошаговое руководство со скриншотами](docs/installation-guide.md)
 

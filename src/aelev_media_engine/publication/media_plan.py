@@ -22,7 +22,10 @@ from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.automatic_operator import pending_retry_count
-from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
+from aelev_media_engine.publication.automatic_transport import (
+    AutomaticDeliveryAdapter,
+    editor_confirms_delivery,
+)
 from aelev_media_engine.publication.control_route_models import ControlRoute
 from aelev_media_engine.publication.control_transport import REJECTION_MESSAGES, ControlRejection
 from aelev_media_engine.publication.daily_slots import (
@@ -96,6 +99,11 @@ class InvalidPlanWindow(ValueError):
     pass
 
 
+class PendingConfirmation(BaseModel):
+    intent_id: UUID
+    send_number: int
+
+
 class PlanDestination(BaseModel):
     destination_id: UUID
     platform: str
@@ -107,6 +115,7 @@ class PlanDestination(BaseModel):
     rejection_message: str | None = None
     state: DeliveryState = "pending"
     attempt_id: UUID | None = None
+    confirmation: PendingConfirmation | None = None
     started_at: datetime | None = None
     publication_url: str | None = None
     provider_post_id: str | None = None
@@ -215,6 +224,7 @@ class _Delivery:
     provider_post_id: str | None = None
     target: Target | None = None
     rejection: ControlRejection | None = None
+    confirmation: PendingConfirmation | None = None
 
 
 type _Deliveries = dict[tuple[UUID, UUID, str], _Delivery]
@@ -249,7 +259,9 @@ async def _read_calendar(
     return _Calendar(dates[:-1], tuple(as_utc(instant) for instant in row))
 
 
-async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict[UUID, _Deliveries]:
+async def _delivery_results(
+    session: AsyncSession, draft_ids: set[UUID], editor_keys: Set[str] = frozenset()
+) -> dict[UUID, _Deliveries]:
     results: dict[UUID, _Deliveries] = defaultdict(dict)
     successor = aliased(ManualDeliveryAttempt)
     manual = await session.scalars(
@@ -275,6 +287,8 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
             AutomaticDeliveryAttempt.reserved_at,
             AutomaticDeliveryAttempt.provider_post_id,
             AutomaticDeliveryAttempt.rejection,
+            AutomaticDeliveryAttempt.adapter_key,
+            AutomaticDeliveryAttempt.send_number,
         )
         .where(AutomaticDeliveryIntent.draft_id.in_(draft_ids))
         .outerjoin(
@@ -282,7 +296,8 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
             AutomaticDeliveryAttempt.intent_id == AutomaticDeliveryIntent.id,
         )
     )
-    for intent, attempt_id, state, reserved_at, provider_post_id, rejection in automatic:
+    for row in automatic:
+        intent, attempt_id, state, reserved_at, provider_post_id, rejection, adapter, number = row
         key = (intent.approval_id, intent.destination_id, intent.destination_url)
         results[intent.draft_id][key] = _Delivery(
             "cancelled" if intent.cancelled_at else state or "pending",
@@ -290,6 +305,11 @@ async def _delivery_results(session: AsyncSession, draft_ids: set[UUID]) -> dict
             _instant(reserved_at),
             provider_post_id=provider_post_id,
             rejection=rejection,
+            confirmation=PendingConfirmation(intent_id=intent.id, send_number=number)
+            if not intent.cancelled_at
+            and state in {"accepted", "unknown"}
+            and adapter in editor_keys
+            else None,
             target=Target.model_validate(intent.development_target)
             if intent.development_target
             else None,
@@ -313,6 +333,7 @@ def _destination(
         if delivery.rejection
         else None,
         attempt_id=delivery.attempt_id,
+        confirmation=delivery.confirmation,
         started_at=delivery.started_at,
         publication_url=delivery.publication_url,
         provider_post_id=delivery.provider_post_id,
@@ -518,7 +539,12 @@ async def _entries(
     draft_ids = {draft.id for draft, _, _, _, _ in rows}
     if not draft_ids:
         return [], []
-    results = await _delivery_results(session, draft_ids)
+    editor_keys = {
+        key
+        for key, adapter in (automatic_adapters or {}).items()
+        if key in automatic_adapter_keys and editor_confirms_delivery(adapter)
+    }
+    results = await _delivery_results(session, draft_ids, editor_keys)
     approval_ids = {schedule.approval_id for _, schedule, _, _, _ in rows}
     approval_ids.update(key[0] for deliveries in results.values() for key in deliveries)
     approvals = {

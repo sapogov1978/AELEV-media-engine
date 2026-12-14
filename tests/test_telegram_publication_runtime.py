@@ -86,7 +86,7 @@ def test_runtime_separates_control_and_automatic_adapters(
     )
     configured = configure_publication_runtime(sessions, {})
     assert configured.control_adapter_keys == {"telegram", "viber"}
-    assert configured.automatic_adapter_keys == {"telegram"}
+    assert configured.automatic_adapter_keys == {"telegram", "viber"}
     assert set(configured.handlers) == {
         CONTROL_DELIVERY_KIND,
         AUTOMATIC_DELIVERY_KIND,

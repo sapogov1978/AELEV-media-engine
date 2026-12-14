@@ -186,7 +186,8 @@ def test_catalog_limits_match_the_payload_accepted_by_each_adapter() -> None:
         )
 
     assert catalog["viber"]["text_limits"] == [
-        {"field": "text", "maximum": 7000, "unit": "code_points"}
+        {"field": "text", "maximum": 7000, "unit": "code_points"},
+        {"field": "caption", "maximum": 768, "unit": "code_points"},
     ]
     body = "📈" * 6995
     assert len(viber_control_text("A", body)) == 7000

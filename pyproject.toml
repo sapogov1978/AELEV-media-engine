@@ -1,6 +1,6 @@
 [project]
 name = "aelev-media-engine"
-version = "1.3.0"
+version = "1.3.1"
 description = "AELEV Media Engine — редакционное приложение для подготовки и публикации материалов"
 requires-python = ">=3.12"
 dependencies = [

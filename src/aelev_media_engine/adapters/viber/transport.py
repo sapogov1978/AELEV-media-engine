@@ -1,5 +1,6 @@
 import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,6 +18,7 @@ from aelev_media_engine.security.egress import (
 
 VIBER_CHANNEL_ORIGIN = "https://chatapi.viber.com"
 TEXT_LIMIT = PublicationTextLimit("text", 7000, "code_points")
+CAPTION_LIMIT = PublicationTextLimit("caption", 768, "code_points")
 _VIBER_TOKEN = re.compile(r"[A-Za-z0-9_+=/-]{20,512}")
 
 
@@ -61,20 +63,28 @@ async def _channel_request(
     )
 
 
-async def request_viber_control_post(
+async def request_viber_post(
     credential_ref: CredentialReference,
     *,
     vault: CredentialVault,
     credential_sessions: async_sessionmaker[AsyncSession],
     sender_id: str,
     text: str,
+    media: str | None = None,
 ) -> ExternalResponse:
-    if not sender_id or not 0 < len(text) <= TEXT_LIMIT.maximum:
+    limit = TEXT_LIMIT if media is None else CAPTION_LIMIT
+    if not sender_id or not 0 < len(text) <= limit.maximum:
         raise ExternalRequestError("invalid_publication_request")
+    fields = {"from": sender_id, "type": "text", "text": text}
+    if media is not None:
+        url = urlsplit(media)
+        if url.scheme != "https" or not url.hostname or not url.path.endswith(".jpeg"):
+            raise ExternalRequestError("invalid_publication_request")
+        fields.update(type="picture", media=media)
     return await _channel_request(
         credential_ref,
         "/pa/post",
-        {"from": sender_id, "type": "text", "text": text},
+        fields,
         vault=vault,
         credential_sessions=credential_sessions,
     )

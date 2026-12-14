@@ -223,7 +223,7 @@ async def test_viber_control_respects_approval_and_never_repeats_send(
         )
 
     monkeypatch.setattr(viber_channel, "request_viber_channel_info", account_info)
-    monkeypatch.setattr(viber_control, "request_viber_control_post", post)
+    monkeypatch.setattr(viber_control, "request_viber_post", post)
     async with (
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app=app), base_url="https://editorial.test") as client,
