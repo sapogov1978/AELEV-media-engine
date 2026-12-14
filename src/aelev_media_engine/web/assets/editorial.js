@@ -26,6 +26,7 @@ const blockers = {
   source_unavailable: "Источник недоступен.", automatic_route_unavailable: "Ждёт автоматического маршрута.",
 };
 const PAGE = 12;
+const recordPlural = new Intl.PluralRules("ru");
 const MAX_DRAFT_TAGS = 5;
 const field = (node, name) => String(new FormData(node).get(name) ?? "").trim();
 const fieldInput = (name, value = "", settings = {}) => element("input", undefined, { name, value, ...settings });
@@ -170,10 +171,11 @@ function textForm(title, submit, profile, onSave, original = {}, extra = []) {
   return node;
 }
 
-function pagination(title, page, last, go) {
+function pagination(title, page, last, total, go) {
   const nav = element("nav", undefined, { className: "post-pagination" });
   nav.setAttribute("aria-label", title);
-  const status = element("span", `Страница ${page} из ${last}`, { role: "status" });
+  const unit = { one: "запись", few: "записи", many: "записей" }[recordPlural.select(total)];
+  const status = element("span", `Страница ${page} из ${last} · ${total} ${unit}`, { role: "status" });
   const numbers = element("div", undefined, { className: "post-page-numbers" });
 
   function control(text, number) {
@@ -189,7 +191,7 @@ function pagination(title, page, last, go) {
   if (start > 2) numbers.append("…");
   for (let number = start; number <= end; number++) numbers.append(control(String(number), number));
   if (end < last - 1) numbers.append("…");
-  numbers.append(control(String(last), last));
+  if (last > 1) numbers.append(control(String(last), last));
   nav.append(status, control("Назад", page - 1), numbers, control("Вперёд", page + 1));
   return nav;
 }
@@ -219,8 +221,8 @@ function pageList({ title, key, pages = new Map(), path, params = {}, render, em
     pages.set(key, { page: selected, query });
     root.replaceChildren(...rows);
     if (!rows.length && empty) root.append(copy(empty));
-    if (last > 1) {
-      root.append(pagination(title, selected, last, (next) => load(next, true)));
+    if (total > 0) {
+      root.append(pagination(title, selected, last, total, (next) => load(next, true)));
     }
     if (focus) {
       root.focus({ preventScroll: true });

@@ -11,6 +11,13 @@ from test_web_own_release import _editor_page, pw
 pytestmark = pytest.mark.postgres
 
 
+async def _expect_single_page(pager: Any, count: str) -> None:
+    await pw.expect(pager.get_by_role("status")).to_have_text(f"Страница 1 из 1 · {count}")
+    await pw.expect(pager.get_by_role("button")).to_have_text(["Назад", "1", "Вперёд"])
+    await pw.expect(pager.locator("button:enabled")).to_have_count(0)
+    await pw.expect(pager.locator('[aria-current="page"]')).to_have_text("1")
+
+
 async def test_own_draft_pages_keep_composer_and_recover_after_deletion(
     editorial_client: AsyncClient,
 ) -> None:
@@ -60,7 +67,7 @@ async def test_own_draft_pages_keep_composer_and_recover_after_deletion(
         page.once("dialog", lambda dialog: dialog.accept())
         await page.get_by_role("button", name="Удалить").click()
         await pw.expect(page.get_by_text("Черновик удалён.")).to_be_visible()
-        await pw.expect(pager).to_have_count(0)
+        await _expect_single_page(pager, "12 записей")
         await pw.expect(page.get_by_role("button", name="Открыть черновик")).to_have_count(12)
         await pw.expect(text).to_have_value("Новый пост в работе")
 
@@ -83,6 +90,8 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         offset = int(query["offset"])
         calls.append((key, offset))
         total = 25 if query.get("search") else 110
+        if query.get("search") == "редкая тема":
+            total = {"externalfalse": 2, "externaltrue": 0, "feed": 5}[key]
         items = [
             {
                 "id": str(UUID(int=i + 1)),
@@ -164,3 +173,13 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         await pw.expect(pager("Отобранные материалы")).to_contain_text("Страница 2 из 10")
         await click("Ручной разбор")
         await pw.expect(pager("Ручной разбор")).to_contain_text("Страница 3 из 10")
+        await page.get_by_label("Поиск по заголовку").fill("редкая тема")
+        await click("Найти")
+        await _expect_single_page(pager(drafts), "2 записи")
+        await pw.expect(pager(approved)).to_have_count(0)
+        await pw.expect(page.get_by_text("Согласованных постов пока нет.")).to_be_visible()
+        await click("Лента")
+        await page.get_by_label("Поиск по постам").fill("редкая тема")
+        await click("Найти")
+        await _expect_single_page(pager("Лента"), "5 записей")
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")

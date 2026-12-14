@@ -225,7 +225,7 @@ button.danger { color: #96343b; }
   opacity: 1;
 }
 @container (max-width: 25rem) {
-  .post-page-numbers { order: 1; width: 100%; }
+  .post-page-numbers:has(> :nth-child(2)) { order: 1; width: 100%; }
 }
 .card.editorial-in-review { border-inline-start: .3rem solid #a45312; }
 .editorial-review-badge:not([hidden]) {
