@@ -170,7 +170,11 @@ async def test_editorial_own_post_and_actor_bound_idempotency(
         "login": "owner",
     }
     assert entries[-1] == {"created_at": initial["revisions"][0]["created_at"], "login": "writer"}
-    next_page = await client.get(history_url, headers=writer, params={"limit": 2, "offset": 2})
+    assert "X-Total-Count" not in history.headers
+    next_page = await client.get(
+        history_url, headers=writer, params={"limit": 2, "offset": 2, "include_total": True}
+    )
+    assert next_page.headers["X-Total-Count"] == "5"
     assert next_page.status_code == 200 and next_page.json() == entries[2:4]
     assert (await client.get(history_url, headers=other)).json() == entries
 

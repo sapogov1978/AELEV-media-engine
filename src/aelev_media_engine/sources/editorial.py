@@ -14,6 +14,7 @@ from aelev_media_engine.editorial.selection_models import (
     EditorialSelection,
 )
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.models import Credential
 from aelev_media_engine.source_adapters.runtime import SourceAdapter, source_adapters
@@ -215,6 +216,7 @@ async def list_editorial_sources(
     view: Literal["editorial", "manual"] = "editorial",
     kind: SourceKind | None = None,
     revision_id: UUID | None = None,
+    report_total: ReportTotal | None = None,
 ) -> list[EditorialSource]:
     """Прочитать подходящие редакционные метаданные в одном снимке БД."""
     if limit <= 0 or offset < 0:
@@ -263,6 +265,14 @@ async def list_editorial_sources(
         query = query.where(Source.kind == kind)
     if revision_id is not None:
         query = query.where(SourceRevision.id == revision_id)
+    # Только для внутренних источников _view дополнительно проверяет доказательство.
+    if kind == SourceKind.EXTERNAL or view == "manual":
+        if report_total:
+            report_total(await count_rows(session, query))
+            report_total = None
+        query = query.offset(offset).limit(limit)
+        offset = 0
+    total = 0
     adapters = source_adapters()
     rows = (await session.stream(query)).tuples()
     sources: list[EditorialSource] = []
@@ -272,16 +282,21 @@ async def list_editorial_sources(
             item = _view(tuple(metadata), adapters)
             if item is None:
                 continue
+            total += 1
+            if len(sources) == limit:
+                continue
             if offset:
                 offset -= 1
                 continue
             sources.append(
                 replace(item, selection_reason=selection_reason, candidate_status=candidate_status)
             )
-            if len(sources) == limit:
+            if len(sources) == limit and not report_total:
                 break
     finally:
         await rows.close()
+    if report_total:
+        report_total(total)
     return sources
 
 

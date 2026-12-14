@@ -6,6 +6,7 @@ from sqlalchemy import Date, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Language
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     automatic_publication_time,
@@ -52,6 +53,7 @@ async def read_post_feed(
     search: str | None,
     limit: int,
     offset: int,
+    report_total: ReportTotal | None = None,
 ) -> PostFeed:
     authorize(principal, Action.VIEW_REPORTS)
     control = await session.get_one(PublicationDeliveryControl, DELIVERY_CONTROL_ID)
@@ -102,6 +104,8 @@ async def read_post_feed(
                 text.collate("pg_unicode_fast").icontains(search, autoescape=True),
             )
         )
+    if report_total:
+        report_total(await count_rows(session, statement))
     rows = (
         await session.execute(
             statement.order_by(published.desc(), AutomaticDeliveryAttempt.id)

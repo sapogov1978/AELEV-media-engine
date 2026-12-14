@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aelev_media_engine.editorial.models import Draft, Language
 from aelev_media_engine.editorial.service import current_original_titles, external_expires_at
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.publication.freshness import expired_unpublished, publication_deadline
 from aelev_media_engine.publication.models import (
     ExternalPublicationPlan,
@@ -29,7 +30,12 @@ class ExpiredPost:
 
 
 async def list_expired_posts(
-    session: AsyncSession, principal: Principal, *, limit: int, offset: int
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    limit: int,
+    offset: int,
+    report_total: ReportTotal | None = None,
 ) -> list[ExpiredPost]:
     statement = (
         select(Draft, PublicationSchedule, ExternalPublicationPlan)
@@ -46,11 +52,11 @@ async def list_expired_posts(
             expired_unpublished(utc_now(), ranked=True),
         )
         .order_by(publication_deadline(ranked=True).desc(), Draft.id)
-        .offset(offset)
-        .limit(limit)
     )
     authorize(principal, Action.READ_CONTENT)
-    rows = (await session.execute(statement)).tuples().all()
+    if report_total:
+        report_total(await count_rows(session, statement))
+    rows = (await session.execute(statement.offset(offset).limit(limit))).tuples().all()
     titles = await current_original_titles(session, {draft.id for draft, _, _ in rows})
     posts = []
     for draft, schedule, plan in rows:

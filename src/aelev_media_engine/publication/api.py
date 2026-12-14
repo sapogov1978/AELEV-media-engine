@@ -8,7 +8,12 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, R
 from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.api_docs import (
+    PAGE_RESPONSES,
+    RequestedTotal,
+    json_request_body,
+    read_json_request,
+)
 from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound, get_draft_for_change
 from aelev_media_engine.job_models import JobState
 from aelev_media_engine.jobs import utc_now
@@ -206,10 +211,16 @@ def build_publication_router(
         except (PublicationConflict, PublicationDeferred, DraftConflict) as error:
             raise HTTPException(409, str(error)) from None
 
-    @router.get("/content/feed", tags=["content"], summary="Посмотреть ленту публикаций")
+    @router.get(
+        "/content/feed",
+        tags=["content"],
+        summary="Посмотреть ленту публикаций",
+        responses=PAGE_RESPONSES,
+    )
     async def post_feed(
         request: Request,
         bearer: BearerCredentials,
+        report_total: RequestedTotal,
         platform_id: UUID | None = None,
         from_date: date | None = None,
         to_date: date | None = None,
@@ -229,17 +240,26 @@ def build_publication_router(
                 search=search.strip() if search else None,
                 limit=limit,
                 offset=offset,
+                report_total=report_total,
             )
 
-    @router.get("/content/expired", tags=["content"], summary="Посмотреть скисшие посты")
+    @router.get(
+        "/content/expired",
+        tags=["content"],
+        summary="Посмотреть скисшие посты",
+        responses=PAGE_RESPONSES,
+    )
     async def expired_posts(
         request: Request,
         bearer: BearerCredentials,
+        report_total: RequestedTotal,
         limit: Annotated[int, Query(ge=1, le=100)] = 30,
         offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     ) -> list[ExpiredPost]:
         async with editor(request, bearer, Action.VIEW_REPORTS) as (session, principal):
-            return await list_expired_posts(session, principal, limit=limit, offset=offset)
+            return await list_expired_posts(
+                session, principal, limit=limit, offset=offset, report_total=report_total
+            )
 
     @router.post(
         "/content/{draft_id:uuid}/requeue",

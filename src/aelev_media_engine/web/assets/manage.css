@@ -201,7 +201,32 @@ button.danger { color: #96343b; }
 .editorial-board { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
 .editorial-column { min-width: 0; border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; }
 .editorial-column > h2 { margin-bottom: .7rem; }
-.editorial-column > .card { margin-bottom: .6rem; overflow-wrap: anywhere; }
+.post-list { min-width: 0; scroll-margin-block-start: 1rem; overflow-wrap: anywhere; container-type: inline-size; }
+.post-list:focus-visible { outline: 2px solid var(--accent); outline-offset: .25rem; }
+.post-list > .card, .post-list > .editorial-actions { margin-bottom: .6rem; }
+.post-forwards { margin-block: 1rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+.post-forwards:has(.post-list:empty) { display: none; }
+.post-forwards h2 { margin-bottom: .7rem; }
+.post-pagination, .post-page-numbers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: .3rem;
+}
+.post-pagination { margin-block: .75rem; }
+.post-pagination [role="status"] { width: 100%; text-align: center; font-size: .875rem; color: #455875; }
+.post-pagination button { padding: .4rem .55rem; min-width: 2.25rem; min-height: 2.25rem; }
+.post-pagination button:disabled { cursor: default; }
+.post-pagination [aria-current="page"], .source-materials-list [aria-pressed="true"] {
+  color: white;
+  background: var(--accent);
+  border-color: var(--accent);
+  opacity: 1;
+}
+@container (max-width: 25rem) {
+  .post-page-numbers { order: 1; width: 100%; }
+}
 .card.editorial-in-review { border-inline-start: .3rem solid #a45312; }
 .editorial-review-badge:not([hidden]) {
   display: inline-block;

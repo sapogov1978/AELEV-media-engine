@@ -26,6 +26,7 @@ from aelev_media_engine.editorial.models import (
 )
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.publication.freshness import EXTERNAL_LIFETIME, expired_unpublished
 from aelev_media_engine.publication.models import (
     ExternalPublicationPlan,
@@ -648,6 +649,7 @@ async def list_drafts(
     source_group: Literal["internal", "external", "own"] | None = None,
     release_approved: bool | None = None,
     archived: bool = False,
+    report_total: ReportTotal | None = None,
 ) -> list[tuple[Draft, str | None]]:
     _page(limit, offset)
     statement = select(Draft).where(
@@ -728,6 +730,21 @@ async def list_drafts(
         statement = statement.where(
             title.collate("pg_unicode_fast").icontains(search, autoescape=True)
         )
+    if report_total:
+        # Состояние заявки зависит от текущей версии текста и согласования переводов.
+        if check_pending:
+            total = await count_rows(session, statement.where(OwnReleaseRequest.draft_id.is_(None)))
+            pending = await session.execute(
+                statement.add_columns(OwnReleaseRequest).where(
+                    OwnReleaseRequest.draft_id.is_not(None)
+                )
+            )
+            for draft, request in pending.tuples():
+                if await _current_own_request(session, draft, request) == release_approved:
+                    total += 1
+        else:
+            total = await count_rows(session, statement)
+        report_total(total)
     statement = (
         statement.order_by(order, Draft.id.desc())
         .with_for_update(read=True, of=Draft)
@@ -946,15 +963,17 @@ async def list_draft_edits(
     *,
     limit: int,
     offset: int = 0,
+    report_total: ReportTotal | None = None,
 ) -> list[DraftEdit]:
     _page(limit, offset)
     await get_draft(session, principal, draft_id, lock=False)
-    rows = await session.execute(
+    statement = (
         select(DraftRevision.created_at, Actor.login)
         .join(Actor, Actor.id == DraftRevision.author_id)
         .where(DraftRevision.draft_id == draft_id, DraftRevision.translation_job_id.is_(None))
         .order_by(DraftRevision.created_at.desc(), DraftRevision.id.desc())
-        .limit(limit)
-        .offset(offset)
     )
+    if report_total:
+        report_total(await count_rows(session, statement))
+    rows = await session.execute(statement.limit(limit).offset(offset))
     return [DraftEdit(as_utc(created_at), login) for created_at, login in rows.tuples()]

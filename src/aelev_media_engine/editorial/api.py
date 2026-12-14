@@ -17,7 +17,12 @@ from pydantic import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.api_docs import (
+    PAGE_RESPONSES,
+    RequestedTotal,
+    json_request_body,
+    read_json_request,
+)
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import get_draft_image
@@ -331,10 +336,11 @@ def build_editorial_router(
         except (DraftNotFound, SourceNotFound) as error:
             raise HTTPException(404, str(error)) from None
 
-    @router.get("", summary="Список черновиков и согласованных постов")
+    @router.get("", summary="Список черновиков и согласованных постов", responses=PAGE_RESPONSES)
     async def drafts(
         request: Request,
         bearer: BearerCredentials,
+        report_total: RequestedTotal,
         limit: PageSize = 30,
         offset: PageOffset = 0,
         search: Annotated[str | None, Query(max_length=120)] = None,
@@ -353,6 +359,7 @@ def build_editorial_router(
                 principal,
                 limit=limit,
                 offset=offset,
+                report_total=report_total,
                 search=search,
                 source_group=source_group,
                 release_approved=release_approved,
@@ -515,12 +522,14 @@ def build_editorial_router(
         async with actor(request, bearer) as (session, principal):
             return await read_external_queue(session, principal, limit=limit, offset=offset)
 
-    @router.get("/inbox", summary="Кандидаты из источников")
+    @router.get("/inbox", summary="Кандидаты из источников", responses=PAGE_RESPONSES)
     async def inbox(
         request: Request,
         bearer: BearerCredentials,
+        report_total: RequestedTotal,
         limit: PageSize = 30,
         offset: PageOffset = 0,
+        kind: SourceKind | None = None,
         view: Annotated[
             Literal["editorial", "manual"],
             Query(description="manual — отдельный список внешних материалов без автоотбора."),
@@ -528,7 +537,9 @@ def build_editorial_router(
     ) -> list[InboxItem]:
         async with actor(request, bearer) as (session, principal):
             authorize(principal, Action.PROCESS_INBOX)
-            rows = await list_editorial_sources(session, limit=limit, offset=offset, view=view)
+            rows = await list_editorial_sources(
+                session, limit=limit, offset=offset, report_total=report_total, view=view, kind=kind
+            )
             return [InboxItem.model_validate(item) for item in rows]
 
     @router.put(
@@ -622,16 +633,20 @@ def build_editorial_router(
         "/{draft_id:uuid}/edit-history",
         summary="Посмотреть историю правок поста",
         description="Возвращает время и логин пользователя для каждого ручного сохранения текста.",
+        responses=PAGE_RESPONSES,
     )
     async def edit_history(
         draft_id: UUID,
         request: Request,
         bearer: BearerCredentials,
+        report_total: RequestedTotal,
         limit: PageSize = 30,
         offset: PageOffset = 0,
     ) -> list[DraftEdit]:
         async with actor(request, bearer) as (session, principal):
-            return await list_draft_edits(session, principal, draft_id, limit=limit, offset=offset)
+            return await list_draft_edits(
+                session, principal, draft_id, limit=limit, offset=offset, report_total=report_total
+            )
 
     @router.get("/{draft_id:uuid}/source-details", summary="Определить статью и язык оригинала")
     async def source_details(

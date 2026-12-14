@@ -218,6 +218,19 @@ async def test_signed_tick_filters_allowed_sources_and_keeps_manual_intake(
     manual = (await selection_client.get(_INBOX, params={"view": "manual"})).json()
     assert {item["id"] for item in manual} == {inbox[2], metadata[0], previous[0]}
     assert all(item["candidate_status"] is None for item in manual)
+    for view, expected in (("editorial", visible.json()), ("manual", manual)):
+        page = await selection_client.get(
+            _INBOX,
+            params={
+                "view": view,
+                "kind": "external",
+                "include_total": True,
+                "offset": 1,
+                "limit": 1,
+            },
+        )
+        assert page.headers["X-Total-Count"] == str(len(expected))
+        assert page.json() == expected[1:2]
     assert (await _tick(selection_client))["claimed"] == 0
     assert len(calls) == 3
 
