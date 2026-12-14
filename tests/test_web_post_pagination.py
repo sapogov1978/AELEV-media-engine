@@ -46,13 +46,13 @@ async def test_own_draft_pages_keep_composer_and_recover_after_deletion(
 
     async with _editor_page(client) as page:
         await page.get_by_role("button", name="Написать свой пост").click()
-        pager = page.get_by_role("navigation", name="Черновики своих постов")
+        pager = page.get_by_role("navigation", name="Черновики своих постов", exact=True)
         await pw.expect(pager.get_by_text("Назад")).to_be_disabled()
         await pager.get_by_text("Вперёд").click()
         await pw.expect(pager.get_by_text("Вперёд")).to_be_disabled()
         await pw.expect(page.get_by_text("Пост 0", exact=True)).to_be_visible()
         await page.get_by_role("button", name="Открыть черновик").click()
-        history = page.get_by_role("navigation", name="История правок")
+        history = page.get_by_role("navigation", name="История правок", exact=True)
         await history.get_by_role("button", name="Вперёд").click()
         await pw.expect(history).to_contain_text("Страница 2 из 2")
         await pw.expect(page.locator(".editorial-edit-history li")).to_have_count(1)
@@ -130,8 +130,14 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
 
         drafts, approved = "Черновики", "Согласованные посты"
         await pw.expect(pager(drafts)).to_contain_text("Страница 1 из 10")
+        await pw.expect(page.locator("#post-drafts .post-list > nav:first-child")).to_be_visible()
+        await pw.expect(
+            page.locator("#approved-posts .post-list > nav:first-child")
+        ).to_be_visible()
+        await pw.expect(pager("Черновики · внизу")).to_be_visible()
         calls.clear()
-        await turn(drafts, "Вперёд", 2)
+        await turn("Черновики · внизу", "Вперёд", 2)
+        await pw.expect(pager(drafts)).to_contain_text("Страница 2 из 10")
         await turn(approved, "10", 10)
         assert calls == [("internalfalse", 12), ("internaltrue", 108)]
         await pw.expect(page.get_by_text("internalfalse 12", exact=True)).to_be_visible()
@@ -176,7 +182,8 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         await page.get_by_label("Поиск по заголовку").fill("редкая тема")
         await click("Найти")
         await _expect_single_page(pager(drafts), "2 записи")
-        await pw.expect(pager(approved)).to_have_count(0)
+        await pw.expect(pager(approved)).to_contain_text("0 записей")
+        await pw.expect(pager(approved).locator("button:enabled")).to_have_count(0)
         await pw.expect(page.get_by_text("Согласованных постов пока нет.")).to_be_visible()
         await click("Лента")
         await page.get_by_label("Поиск по постам").fill("редкая тема")

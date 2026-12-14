@@ -1,3 +1,4 @@
+import { localList } from "./pagination.js";
 import {
   api, bindForm, button, chip, element, externalLink, form, label, records, showStatus, submitButton,
 } from "./ui.js";
@@ -74,7 +75,7 @@ function telegramResult(accepted) {
     : "Telegram не подтвердил отправку. Уведомление можно отправить из карточки пользователя.";
 }
 
-function actorCard(actor) {
+function actorCard(actor, refresh) {
   const path = `/auth/actors/${encodeURIComponent(actor.actor_id)}`;
   const card = element("details", undefined, { className: "card" });
   const summary = element("summary");
@@ -160,12 +161,13 @@ function actorCard(actor) {
   return card;
 }
 
-async function refresh() {
-  const users = await api("/auth/actors");
-  records().replaceChildren(...users.map(actorCard));
-}
-
 export async function mountUsers() {
+  const users = localList({ title: "Пользователи", empty: "Пользователей пока нет." });
+  records().replaceChildren(users.root);
+  async function refresh() {
+    const actors = await api("/auth/actors");
+    users.show(actors.map((actor) => actorCard(actor, refresh)));
+  }
   const add = document.querySelector("#add-actor");
   bindForm(add, async (node) => {
     const fields = new FormData(node);

@@ -21,8 +21,10 @@ from aelev_media_engine.analytics.reports import (
     ReportPeriod,
     read_report,
 )
+from aelev_media_engine.api_docs import PAGE_RESPONSES, RequestedTotal
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 
@@ -63,12 +65,19 @@ class PublicationMissing(LookupError):
 
 
 async def read_publications(
-    session: AsyncSession, principal: Principal, *, limit: int, offset: int
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    limit: int,
+    offset: int,
+    report_total: ReportTotal | None = None,
 ) -> list[PublicationView]:
     authorize(principal, Action.VIEW_REPORTS)
+    query = select(AnalyticsPublication)
+    if report_total:
+        report_total(await count_rows(session, query))
     rows = await session.scalars(
-        select(AnalyticsPublication)
-        .order_by(AnalyticsPublication.confirmed_at.desc(), AnalyticsPublication.attempt_id)
+        query.order_by(AnalyticsPublication.confirmed_at.desc(), AnalyticsPublication.attempt_id)
         .offset(offset)
         .limit(limit)
     )
@@ -92,15 +101,17 @@ async def read_snapshots(
     *,
     limit: int,
     offset: int,
+    report_total: ReportTotal | None = None,
 ) -> list[SnapshotView]:
     publication = await read_publication(session, principal, attempt_id)
+    query = select(MetricSnapshot).where(
+        MetricSnapshot.attempt_id == attempt_id,
+        MetricSnapshot.measured_at >= publication.confirmed_at,
+    )
+    if report_total:
+        report_total(await count_rows(session, query))
     rows = await session.scalars(
-        select(MetricSnapshot)
-        .where(
-            MetricSnapshot.attempt_id == attempt_id,
-            MetricSnapshot.measured_at >= publication.confirmed_at,
-        )
-        .order_by(MetricSnapshot.measured_at.desc(), MetricSnapshot.collection_id)
+        query.order_by(MetricSnapshot.measured_at.desc(), MetricSnapshot.collection_id)
         .offset(offset)
         .limit(limit)
     )
@@ -150,23 +161,41 @@ def build_analytics_router(
         except PublicationMissing as error:
             raise HTTPException(404, str(error)) from None
 
-    @router.get("/publications", summary="Посмотреть историю публикаций")
+    @router.get("/publications", summary="Посмотреть историю публикаций", responses=PAGE_RESPONSES)
     async def publications(
-        request: Request, bearer: BearerCredentials, limit: PageSize = 30, offset: PageOffset = 0
+        request: Request,
+        bearer: BearerCredentials,
+        report_total: RequestedTotal,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
     ) -> list[PublicationView]:
         async with viewer(request, bearer) as (session, principal):
-            return await read_publications(session, principal, limit=limit, offset=offset)
+            return await read_publications(
+                session, principal, limit=limit, offset=offset, report_total=report_total
+            )
 
-    @router.get("/publications/{attempt_id:uuid}/snapshots", summary="Посмотреть снимки метрик")
+    @router.get(
+        "/publications/{attempt_id:uuid}/snapshots",
+        summary="Посмотреть снимки метрик",
+        responses=PAGE_RESPONSES,
+    )
     async def snapshots(
         request: Request,
         bearer: BearerCredentials,
         attempt_id: UUID,
+        report_total: RequestedTotal,
         limit: PageSize = 30,
         offset: PageOffset = 0,
     ) -> list[SnapshotView]:
         async with viewer(request, bearer) as (session, principal):
-            return await read_snapshots(session, principal, attempt_id, limit=limit, offset=offset)
+            return await read_snapshots(
+                session,
+                principal,
+                attempt_id,
+                limit=limit,
+                offset=offset,
+                report_total=report_total,
+            )
 
     @router.get("/reports", summary="Сформировать отчёт за неделю или месяц")
     async def report(

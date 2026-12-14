@@ -180,6 +180,10 @@ async def test_source_crud_is_scoped_in_api(
     }
     assert created.json() == canonical
     assert (await source_client.get(internal)).json() == [canonical]
+    for path, expected in ((internal, "1"), (external, "0")):
+        past_end = await source_client.get(path, params={"include_total": True, "offset": 1})
+        assert past_end.json() == []
+        assert past_end.headers["X-Total-Count"] == expected
     repository_calls = len(calls)
     for url in (
         "https://github.com/aelev/EXAMPLE",

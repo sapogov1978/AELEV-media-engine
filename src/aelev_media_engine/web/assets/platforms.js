@@ -1,3 +1,4 @@
+import { localList } from "./pagination.js";
 import {
   api, bindForm, button, chip, element, externalLink, form, label, languageName, records, showStatus,
   submitButton,
@@ -650,10 +651,28 @@ async function openControlRoute(host, routeId) {
 }
 
 export async function mountPlatforms() {
-  await Promise.all([showPlatforms(), refreshRequests()]);
-}
-
-async function showPlatforms() {
+  const connected = localList({ title: "Подключённые площадки", empty: "Площадок пока нет." });
+  const requests = localList({ title: "Заявки на адаптеры", empty: "Заявок на адаптеры нет." });
+  records().replaceChildren(connected.root);
+  const requestArea = document.querySelector("#adapter-requests");
+  let cards = [];
+  function reveal(id) {
+    const index = cards.findIndex((card) => card.id === `platform-${id}`);
+    if (index < 0) return;
+    connected.reveal(index);
+    cards[index].open = true;
+    cards[index].querySelector("summary").focus();
+  }
+  async function refreshRequests() {
+    try {
+      const rows = await api("/channels/adapter-requests");
+      requests.show(rows.map((request) => requestCard(request, reveal)));
+      requestArea.replaceChildren(requests.root);
+    } catch (error) {
+      requestArea.textContent = error.message;
+    }
+  }
+  const loadingRequests = refreshRequests();
   const add = document.querySelector("#add-platform");
   const [catalog, profile] = await Promise.all([
     api("/channels/adapters").then((adapters) => {
@@ -667,12 +686,12 @@ async function showPlatforms() {
   ]);
   const refresh = () => Promise.all([listPlatforms(), refreshRequests()]);
   add.append(platformForm(null, catalog, refresh, profile.languages));
-  await listPlatforms();
+  await Promise.all([listPlatforms(), loadingRequests]);
 
   async function listPlatforms() {
     const platforms = await api("/channels");
     let openRequestedControl;
-    records().replaceChildren(...platforms.map((platform) => {
+    cards = platforms.map((platform) => {
       const card = element("details", undefined, { id: `platform-${platform.id}`, className: "card" });
       card.open = location.hash.split("/")[0] === `#${card.id}` || new URLSearchParams(location.search).get("platform") === platform.id;
       const summary = element("summary");
@@ -694,60 +713,40 @@ async function showPlatforms() {
         control,
       );
       return card;
-    }));
+    });
+    connected.show(cards);
+    connected.reveal(cards.findIndex((card) => card.open));
     if (openRequestedControl) await openRequestedControl();
-    if (!platforms.length) {
-      records().append(element("p", "Площадок пока нет.", { className: "empty" }));
-    }
   }
 }
 
-async function showRequests() {
-  const area = document.querySelector("#adapter-requests");
-  const requests = await api("/channels/adapter-requests");
-  area.replaceChildren(...requests.map((request) => {
-    const card = element("article", undefined, { className: "adapter-request stack" });
-    const destinations = element("dl");
-    for (const destination of request.destinations) {
-      const address = element("dd");
-      address.append(externalLink(destination.url));
-      destinations.append(element("dt", languageName(destination.language)), address);
-    }
-    const heading = element("h3");
-    const link = element("a", request.name, { href: `#platform-${request.platform_id}` });
-    link.addEventListener("click", () => {
-      const platform = document.getElementById(`platform-${request.platform_id}`);
-      if (platform) {
-        platform.open = true;
-        platform.querySelector("summary").focus();
-      }
-    });
-    heading.append(link);
-    card.append(heading);
-    if (request.destinations.length) card.append(destinations);
-    else card.append(element("p", "Назначения выключены."));
-    return card;
-  }));
-  if (!requests.length) {
-    area.replaceChildren(element("p", "Заявок на адаптеры нет."));
+function requestCard(request, reveal) {
+  const card = element("article", undefined, { className: "adapter-request stack" });
+  const destinations = element("dl");
+  for (const destination of request.destinations) {
+    const address = element("dd");
+    address.append(externalLink(destination.url));
+    destinations.append(element("dt", languageName(destination.language)), address);
   }
+  const heading = element("h3");
+  const link = element("a", request.name, { href: `#platform-${request.platform_id}` });
+  link.addEventListener("click", () => reveal(request.platform_id));
+  heading.append(link);
+  card.append(heading);
+  if (request.destinations.length) card.append(destinations);
+  else card.append(element("p", "Назначения выключены."));
+  return card;
 }
 
 function showAdapters(catalog) {
-  const area = document.querySelector("#adapter-catalog");
-  if (!catalog.length) {
-    area.replaceChildren(element("p", "Готовых адаптеров пока нет."));
-    return;
-  }
-  const list = element("ul");
-  for (const adapter of catalog) {
-    list.append(element("li", adapter.display_name ?? adapter.key));
-  }
-  area.replaceChildren(list);
-}
-
-function refreshRequests() {
-  return showRequests().catch((error) => {
-    document.querySelector("#adapter-requests").textContent = error.message;
+  const adapters = localList({
+    title: "Готовые адаптеры", empty: "Готовых адаптеров пока нет.",
+    render: (rows) => {
+      const list = element("ul");
+      for (const adapter of rows) list.append(element("li", adapter.display_name ?? adapter.key));
+      return [list];
+    },
   });
+  adapters.show(catalog);
+  document.querySelector("#adapter-catalog").replaceChildren(adapters.root);
 }

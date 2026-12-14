@@ -1,3 +1,4 @@
+import { localList } from "./pagination.js";
 import { action, api, bindForm, element, records, showStatus } from "./ui.js";
 
 function saveTag(path, method, body) {
@@ -36,7 +37,7 @@ function saveOnChange(field, save) {
   });
 }
 
-function tagField(tag) {
+function tagField(tag, remove) {
   const path = `/tags/${encodeURIComponent(tag.id)}`;
   const field = element("input", undefined, {
     type: "text", defaultValue: tag.name, maxLength: 65, autocomplete: "off", spellcheck: false,
@@ -46,7 +47,7 @@ function tagField(tag) {
   saveOnChange(field, async (name, previous) => {
     if (!name) {
       await saveTag(`${path}?expected_name=${encodeURIComponent(previous)}`, "DELETE");
-      field.remove();
+      remove(field);
       showStatus(`Хештег ${previous} удалён.`);
       return;
     }
@@ -62,21 +63,29 @@ function tagField(tag) {
 export async function mountTags() {
   const tags = await api("/tags");
   const addTag = document.querySelector("#add-tag");
-  const area = records();
-  if (!addTag) {
-    const items = tags.map((tag) => element("p", tag.name, { className: "card" }));
-    area.replaceChildren(...(items.length ? items : [element("p", "Тегов пока нет.", { className: "empty" })]));
-    return;
+  const list = localList({
+    title: "Теги", empty: "Тегов пока нет.",
+    render: (fields) => {
+      if (!addTag) return fields;
+      const grid = element("div", undefined, { className: "tag-fields" });
+      grid.append(...fields);
+      return [grid];
+    },
+  });
+  const fields = tags.map((tag) => addTag ? tagField(tag, remove) : element("p", tag.name, { className: "card" }));
+  function remove(field) {
+    fields.splice(fields.indexOf(field), 1);
+    list.show(fields);
   }
-
-  const fields = element("div", undefined, { className: "tag-fields" });
-  fields.append(...tags.map(tagField));
-  area.replaceChildren(fields);
+  records().replaceChildren(list.root);
+  list.show(fields);
+  if (!addTag) return;
   bindForm(addTag, async (node) => {
     const field = node.elements.namedItem("name");
     const name = field.value;
     const added = await saveTag("/tags", "POST", { name });
-    fields.append(tagField(added));
+    fields.push(tagField(added, remove));
+    list.show(fields, Infinity);
     if (field.value === name) node.reset();
     showStatus(`Хештег ${added.name} добавлен.`);
   });

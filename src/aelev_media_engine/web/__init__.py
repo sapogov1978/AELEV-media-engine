@@ -40,6 +40,7 @@ _ROLES = {role.value: label for role, label in ROLE_LABELS.items()}
 _ASSETS = {
     "manage.css": (_ASSET_DIRECTORY / "manage.css", "text/css"),
     "manage.js": (_ASSET_DIRECTORY / "manage.js", "text/javascript"),
+    "pagination.js": (_ASSET_DIRECTORY / "pagination.js", "text/javascript"),
     "editorial.js": (_ASSET_DIRECTORY / "editorial.js", "text/javascript"),
     "distribution.js": (_ASSET_DIRECTORY / "distribution.js", "text/javascript"),
     "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),

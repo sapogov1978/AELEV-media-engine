@@ -1,3 +1,4 @@
+import { localList, pageList } from "./pagination.js";
 import { api, bindForm, button, element, externalLink, languageName } from "./ui.js";
 
 const metricNames = {
@@ -24,7 +25,6 @@ const day = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeZone: "UTC"
 const moment = new Intl.DateTimeFormat("ru", {
   dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
 });
-const pageSize = 20;
 
 function table(headers, rows) {
   const box = element("div", undefined, { className: "report-table", tabIndex: 0 });
@@ -151,24 +151,7 @@ function measurement(snapshot) {
   return card;
 }
 
-async function pages(container, path, render, empty) {
-  const items = element("div");
-  let offset = 0;
-  const load = async () => {
-    const result = await api(`${path}?limit=${pageSize}&offset=${offset}`);
-    if (offset === 0 && result.length === 0) {
-      items.append(element("p", empty, { className: "empty" }));
-    }
-    items.append(...result.map(render));
-    offset += result.length;
-    next.hidden = result.length < pageSize;
-  };
-  const next = button("Показать ещё", load, "report-page");
-  await load();
-  container.append(items, next);
-}
-
-function publicationCard(publication) {
+function publicationCard(publication, pages) {
   const card = element("article", undefined, { className: "card report-card stack" });
   const summary = element("p");
   const language = languageName(publication.language) ?? publication.language;
@@ -184,13 +167,14 @@ function publicationCard(publication) {
   }
   const snapshots = element("div");
   const reveal = button("Показать замеры", async () => {
-    await pages(
-      snapshots,
-      `/analytics/publications/${encodeURIComponent(publication.attempt_id)}/snapshots`,
-      measurement,
-      "Для этой публикации ещё нет замеров.",
-    );
-    reveal.remove();
+    const history = pageList({
+      title: `Замеры · ${publication.title || publication.platform_name}`,
+      path: `/analytics/publications/${encodeURIComponent(publication.attempt_id)}/snapshots`,
+      pages, render: (rows) => rows.map(measurement),
+      empty: "Для этой публикации ещё нет замеров.",
+    });
+    await history.load();
+    snapshots.replaceChildren(history.root);
   });
   snapshots.append(reveal);
   card.append(snapshots);
@@ -230,10 +214,12 @@ export async function mountReports() {
       const report = await api(`/analytics/reports?${query}`);
       const last = new Date(Date.parse(report.until_date) - 86_400_000);
       period.textContent = `${day.format(new Date(report.from_date))} — ${day.format(last)} · ${report.timezone}`;
-      groups.replaceChildren(...report.groups.map((group) => reportGroup(group, report.group_by)));
-      if (!report.groups.length) {
-        groups.append(element("p", "За этот период публикаций нет.", { className: "empty" }));
-      }
+      const results = localList({
+        title: "Группы отчёта", empty: "За этот период публикаций нет.",
+        render: (rows) => rows.map((group) => reportGroup(group, report.group_by)),
+      });
+      results.show(report.groups);
+      groups.replaceChildren(results.root);
     } catch (error) {
       period.textContent = "";
       throw error;
@@ -242,15 +228,17 @@ export async function mountReports() {
     }
   };
   bindForm(filters, loadReport);
+  const pages = new Map();
+  const history = pageList({
+    title: "История публикаций", path: "/analytics/publications", pages,
+    render: (rows) => rows.map((publication) => publicationCard(publication, pages)),
+    empty: "Подтверждённых публикаций пока нет.",
+  });
+  document.querySelector("#publication-history").replaceChildren(history.root);
   submit.disabled = true;
   await Promise.all([
     loadAiSpending(),
     loadReport().finally(() => { submit.disabled = false; }),
-    pages(
-      document.querySelector("#publication-history"),
-      "/analytics/publications",
-      publicationCard,
-      "Подтверждённых публикаций пока нет.",
-    ),
+    history.load(),
   ]);
 }

@@ -79,14 +79,17 @@ async def open_section(
 ) -> TelegramAnswer:
     section = _BY_NAME[name]
     authorize(dialog.principal, SECTIONS[name].permission)
-    pagination = {"offset": page * _PAGE_SIZE, "limit": _PAGE_SIZE + 1}
+    offset = page * _PAGE_SIZE
+    limit = _PAGE_SIZE + 1
     if section.kind is None:
-        tags = await list_tags(dialog.session, **pagination)
+        tags = await list_tags(dialog.session, offset=offset, limit=limit)
         entries = [(tag.id, tag.name) for tag in tags]
         add = "Добавить хештег"
         empty = "В реестре пока нет хештегов."
     else:
-        sources = await list_registered_sources(dialog.session, section.kind, **pagination)
+        sources = await list_registered_sources(
+            dialog.session, section.kind, offset=offset, limit=limit
+        )
         entries = []
         for source in sources:
             view = source_view(source)

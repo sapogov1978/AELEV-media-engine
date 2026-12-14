@@ -1,3 +1,4 @@
+import { localList, pageChoices, pageList } from "./pagination.js";
 import { action, api, bindForm, button, can, element, externalLink, form, label, languageName, records, showStatus, submitButton, telegramHeaders } from "./ui.js";
 import { editorialInstant, timeText } from "./distribution.js";
 
@@ -25,8 +26,6 @@ const blockers = {
   review_pending: "Ждёт согласования текстов.", expired: "Срок публикации прошёл.",
   source_unavailable: "Источник недоступен.", automatic_route_unavailable: "Ждёт автоматического маршрута.",
 };
-const PAGE = 12;
-const recordPlural = new Intl.PluralRules("ru");
 const MAX_DRAFT_TAGS = 5;
 const field = (node, name) => String(new FormData(node).get(name) ?? "").trim();
 const fieldInput = (name, value = "", settings = {}) => element("input", undefined, { name, value, ...settings });
@@ -85,11 +84,12 @@ function tagForm(items, selected, save) {
   const error = element("p", "", { className: "status", role: "alert", hidden: true });
   error.dataset.error = "true";
   node.append(error);
-  for (const { name } of items) {
-    node.append(label(name, fieldInput("tag", name, {
-      type: "checkbox", checked: selected.includes(name),
-    })));
-  }
+  const boxes = items.map(({ name }) => fieldInput("tag", name, {
+    type: "checkbox", checked: selected.includes(name),
+  }));
+  const tags = localList({ title: "Хештеги", empty: "Тегов пока нет." });
+  tags.show(boxes.map((box) => label(box.value, box)));
+  node.append(tags.root);
   node.append(actions(submitButton("Сохранить теги")));
 
   function showError(message) {
@@ -100,7 +100,6 @@ function tagForm(items, selected, save) {
   }
 
   function updateSelection() {
-    const boxes = [...node.querySelectorAll('input[name="tag"]')];
     const chosen = boxes.filter((box) => box.checked);
     for (const box of boxes) box.disabled = !box.checked && chosen.length >= MAX_DRAFT_TAGS;
     counter.textContent = `${chosen.length} из ${MAX_DRAFT_TAGS}`;
@@ -169,68 +168,6 @@ function textForm(title, submit, profile, onSave, original = {}, extra = []) {
   if (title) return disclosure(title, node);
   node.classList.add("card");
   return node;
-}
-
-function pagination(title, page, last, total, go) {
-  const nav = element("nav", undefined, { className: "post-pagination" });
-  nav.setAttribute("aria-label", title);
-  const unit = { one: "запись", few: "записи", many: "записей" }[recordPlural.select(total)];
-  const status = element("span", `Страница ${page} из ${last} · ${total} ${unit}`, { role: "status" });
-  const numbers = element("div", undefined, { className: "post-page-numbers" });
-
-  function control(text, number) {
-    const node = button(text, () => go(number));
-    node.disabled = number < 1 || number > last || number === page;
-    if (number === page) node.setAttribute("aria-current", "page");
-    return node;
-  }
-
-  const start = last <= 7 ? 2 : Math.max(2, Math.min(page - 1, last - 3));
-  const end = last <= 7 ? last - 1 : start + 2;
-  numbers.append(control("1", 1));
-  if (start > 2) numbers.append("…");
-  for (let number = start; number <= end; number++) numbers.append(control(String(number), number));
-  if (end < last - 1) numbers.append("…");
-  if (last > 1) numbers.append(control(String(last), last));
-  nav.append(status, control("Назад", page - 1), numbers, control("Вперёд", page + 1));
-  return nav;
-}
-
-function pageList({ title, key, pages = new Map(), path, params = {}, render, empty, active, onPage }) {
-  const root = element("div", undefined, { className: "post-list", tabIndex: -1 });
-  const query = new URLSearchParams(params).toString();
-  let request = 0;
-
-  async function load(number, focus = false) {
-    const current = ++request;
-    const saved = pages.get(key);
-    const page = number ?? (saved?.query === query ? saved.page : 1);
-    const args = new URLSearchParams(query);
-    args.set("limit", PAGE);
-    args.set("offset", (page - 1) * PAGE);
-    args.set("include_total", "true");
-    const { result, total } = await api(`${path}?${args}`, "GET", undefined, {}, { withTotal: true });
-    if (current !== request || !active()) return;
-    const last = Math.max(1, Math.ceil(total / PAGE));
-    // После удаления или перемещения поста последняя страница может исчезнуть.
-    if (page > last && total) return load(last, focus);
-    const selected = Math.min(page, last);
-    const rows = render(result);
-    root.setAttribute("aria-label", `${title}, страница ${selected} из ${last}`);
-    root.setAttribute("role", "group");
-    pages.set(key, { page: selected, query });
-    root.replaceChildren(...rows);
-    if (!rows.length && empty) root.append(copy(empty));
-    if (total > 0) {
-      root.append(pagination(title, selected, last, total, (next) => load(next, true)));
-    }
-    if (focus) {
-      root.focus({ preventScroll: true });
-      root.scrollIntoView({ block: "start" });
-      onPage?.();
-    }
-  }
-  return { root, load };
 }
 
 function editHistory(draftPath, pages, active) {
@@ -451,7 +388,8 @@ function factReportPanel(versions) {
       totals.append(element("li", `${title} · ${counts[state]}`));
     }
     group.append(totals);
-    for (const finding of findings) {
+    const results = localList({ title: `Проверка фактов · ${languageName(lang)}` });
+    results.show(findings.map((finding) => {
       const detail = element("details", undefined, { className: "fact-finding" });
       detail.append(element("summary", `${findingLabels[finding.verdict]} · ${finding.assertion}`));
       const body = element("div", undefined, { className: "stack" });
@@ -474,11 +412,11 @@ function factReportPanel(versions) {
       if (sources.childElementCount) body.append(element("strong", "Источники"), sources);
       if (body.childElementCount) {
         detail.append(body);
-        group.append(detail);
-      } else {
-        group.append(copy(`${findingLabels[finding.verdict]} · ${finding.assertion}`));
+        return detail;
       }
-    }
+      return copy(`${findingLabels[finding.verdict]} · ${finding.assertion}`);
+    }));
+    group.append(results.root);
     area.append(group);
   }
   return area;
@@ -721,11 +659,10 @@ function checkboxGroup(caption, values, selected, name, allLabel) {
     });
     group.append(label(allLabel, all));
   }
-  for (const [value, title] of values) {
-    group.append(label(title, fieldInput(name, value, {
-      type: "checkbox", checked: selected.includes(value),
-    })));
-  }
+  const choices = values.map(([value, title]) => label(title, fieldInput(name, value, {
+    type: "checkbox", checked: selected.includes(value),
+  })));
+  pageChoices(group, caption, choices);
   group.addEventListener("change", () => updateAll(group));
   updateAll(group);
   return group;
@@ -871,7 +808,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     scope.append(element("legend", "Каналы для этой новости"));
     const channels = preview.development_channels || [];
     if (!channels.length) scope.append(copy("Пока нет каналов на языках выпуска."));
-    for (const channel of channels) {
+    const choices = channels.map((channel) => {
       const checkbox = fieldInput("developmentChannel", channel.destination_id, {
         type: "checkbox", checked: channel.included, disabled: !canChange,
       });
@@ -888,8 +825,9 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
           scope.disabled = false;
         }
       });
-      scope.append(label(`${channel.platform_name} · ${languageName(channel.language)}`, checkbox));
-    }
+      return label(`${channel.platform_name} · ${languageName(channel.language)}`, checkbox);
+    });
+    pageChoices(scope, "Каналы для этой новости", choices);
     area.append(scope);
   } else if (canChange && platforms.length) {
     const node = form();
@@ -1639,7 +1577,7 @@ export async function mountEditorial(initialPost) {
     if (canReadForwards && !searchText) {
       const title = "Пересылки из Telegram";
       const forwards = pageList({
-        title, key: "forwards", pages, path: forwardPath, params: { without_draft: true }, active,
+        title, key: "forwards", pages, path: forwardPath, empty: "Пересылок пока нет.", params: { without_draft: true }, active,
         render: (items) => items.filter((item) => !item.draft_id).map((item) => {
           const row = card(item.source_name || "Пересылка из Telegram");
           row.append(copy(forwardStates[item.status]), copy(timeText(item.published_at)));

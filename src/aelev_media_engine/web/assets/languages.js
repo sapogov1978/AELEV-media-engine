@@ -1,3 +1,4 @@
+import { localList } from "./pagination.js";
 import { action, api, button, element, label, languageName, languageOptions, showStatus } from "./ui.js";
 
 const settingsPath = "/content/languages";
@@ -34,10 +35,11 @@ export async function mountLanguages() {
     type: "search", maxLength: 100, placeholder: "Название или код", autocomplete: "off",
   });
   const choices = element("fieldset");
-  const list = element("div", undefined, { className: "language-options" });
-  choices.append(element("legend", "Рабочие языки"), list);
+  const list = localList({ title: "Рабочие языки", empty: "Языки не найдены." });
+  list.root.classList.add("language-options");
+  choices.append(element("legend", "Рабочие языки"), list.root);
 
-  const renderChoices = () => {
+  const renderChoices = (page) => {
     const query = search.value.trim().toLocaleLowerCase("ru");
     const custom = query ? languageCode(query) : undefined;
     const selected = new Set(profile.languages);
@@ -65,7 +67,7 @@ export async function mountLanguages() {
       const title = languageLabel(tag, name);
       return label(isPrimary ? `${title} · основной` : title, checkbox);
     });
-    list.replaceChildren(...(rows.length ? rows : [element("p", "Языки не найдены.")]));
+    list.show(rows, page);
   };
 
   const render = () => {
@@ -91,14 +93,12 @@ export async function mountLanguages() {
     } finally {
       const restoreFocus = hadFocus
         && [document.body, control].includes(document.activeElement);
-      const scroll = list.scrollTop;
       render();
       primary.disabled = false;
       choices.disabled = false;
-      list.scrollTop = scroll;
       if (restoreFocus) {
         const target = control === primary ? primary
-          : list.querySelector(`input[value="${CSS.escape(control.value)}"]`);
+          : list.root.querySelector(`input[value="${CSS.escape(control.value)}"]`);
         target?.focus({ preventScroll: true });
       }
     }
@@ -107,8 +107,7 @@ export async function mountLanguages() {
   primary.addEventListener("change", () =>
     void action(null, () => save(profile.languages, primary.value, primary)));
   search.addEventListener("input", () => {
-    renderChoices();
-    list.scrollTop = 0;
+    renderChoices(1);
   });
   render();
   area.replaceChildren(label("Основной язык", primary), label("Поиск языка", search), choices);

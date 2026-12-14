@@ -1,3 +1,4 @@
+import { localList } from "./pagination.js";
 import { action, api, bindForm, button, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
 
 const labels = {
@@ -187,18 +188,26 @@ function planSections(plan, refresh) {
         showStatus(count ? `Готовы к повторной отправке: ${count}.` : "Отправки уже ожидают обработки.");
       }));
   }
-  for (const day of plan.days) {
+  const calendar = localList({ title: "Дни медиаплана" });
+  calendar.show(plan.days.map((day) => {
     const date = new Date(day.date + "T00:00:00Z");
     const group = element("section", undefined, { className: "stack" });
     group.append(element("h3", new Intl.DateTimeFormat("ru", { dateStyle: "long", timeZone: "UTC" }).format(date)));
     if (!day.entries.length) group.append(element("p", "Публикаций нет."));
-    for (const item of day.entries) group.append(planEntry(item, plan.timezone, refresh));
-    dates.append(group);
-  }
+    else {
+      const entries = localList({ title: `Публикации за ${day.date}` });
+      entries.show(day.entries.map((item) => planEntry(item, plan.timezone, refresh)));
+      group.append(entries.root);
+    }
+    return group;
+  }));
+  dates.append(calendar.root);
   sections.push(dates);
   if (plan.unscheduled.length) {
     const waiting = card("Ожидают даты выпуска");
-    for (const item of plan.unscheduled) waiting.append(planEntry(item, plan.timezone, refresh));
+    const entries = localList({ title: "Ожидают даты выпуска" });
+    entries.show(plan.unscheduled.map((item) => planEntry(item, plan.timezone, refresh)));
+    waiting.append(entries.root);
     sections.push(waiting);
   }
   return sections;

@@ -10,7 +10,12 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.api_docs import json_request_body, read_json_request
+from aelev_media_engine.api_docs import (
+    PAGE_RESPONSES,
+    RequestedTotal,
+    json_request_body,
+    read_json_request,
+)
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
@@ -220,12 +225,18 @@ def build_source_router(
         except SourceConflict as error:
             raise HTTPException(409, str(error)) from None
 
-    @router.get("", summary="Список источников")
+    @router.get("", summary="Список источников", responses=PAGE_RESPONSES)
     async def list_sources(
-        request: Request, bearer: BearerCredentials, limit: PageSize = 100, offset: PageOffset = 0
+        request: Request,
+        bearer: BearerCredentials,
+        report_total: RequestedTotal,
+        limit: PageSize = 100,
+        offset: PageOffset = 0,
     ) -> list[SourceView]:
         async with actor(request, bearer) as (session, _):
-            sources = await list_registered_sources(session, kind, limit=limit, offset=offset)
+            sources = await list_registered_sources(
+                session, kind, limit=limit, offset=offset, report_total=report_total
+            )
             return [source_view(source) for source in sources]
 
     @router.get("/{source_id:uuid}", summary="Получить источник")

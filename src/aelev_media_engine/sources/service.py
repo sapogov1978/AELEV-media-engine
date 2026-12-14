@@ -9,6 +9,7 @@ from sqlalchemy.sql.selectable import Exists
 
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.jobs import Lease, as_utc, enqueue, utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.security.models import Credential
 from aelev_media_engine.source_adapters.contracts import revision_digest
@@ -157,15 +158,19 @@ async def get_source(
 
 
 async def list_registered_sources(
-    session: AsyncSession, kind: SourceKind, *, limit: int, offset: int
+    session: AsyncSession,
+    kind: SourceKind,
+    *,
+    limit: int,
+    offset: int,
+    report_total: ReportTotal | None = None,
 ) -> list[Source]:
+    query = select(Source).where(Source.kind == kind, Source.status != SourceStatus.ARCHIVED)
+    if report_total:
+        report_total(await count_rows(session, query))
     return list(
         await session.scalars(
-            select(Source)
-            .where(Source.kind == kind, Source.status != SourceStatus.ARCHIVED)
-            .order_by(Source.created_at, Source.id)
-            .offset(offset)
-            .limit(limit)
+            query.order_by(Source.created_at, Source.id).offset(offset).limit(limit)
         )
     )
 

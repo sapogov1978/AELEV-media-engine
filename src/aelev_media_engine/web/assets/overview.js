@@ -1,3 +1,4 @@
+import { localList } from "./pagination.js";
 import { api, element } from "./ui.js";
 
 const number = new Intl.NumberFormat("ru");
@@ -11,13 +12,19 @@ const stages = {
 function breakdown(title, rows) {
   const details = element("details");
   details.append(element("summary", title));
-  const list = element("ul");
-  for (const [name, value] of rows) {
-    const item = element("li");
-    item.append(element("strong", name), " · ", value);
-    list.append(item);
-  }
-  details.append(list);
+  const sources = localList({
+    title, render: (page) => {
+      const list = element("ul");
+      for (const [name, value] of page) {
+        const item = element("li");
+        item.append(element("strong", name), " · ", value);
+        list.append(item);
+      }
+      return [list];
+    },
+  });
+  sources.show(rows);
+  details.append(sources.root);
   return details;
 }
 
@@ -50,7 +57,7 @@ function audienceCount(data) {
   return number.format(data.subscribers);
 }
 
-function audienceByPlatform(platforms) {
+function audienceTable(platforms) {
   const table = element("table");
   table.createTHead().insertRow().append(
     element("th", "Площадка", { scope: "col" }),
@@ -65,8 +72,14 @@ function audienceByPlatform(platforms) {
   }
   const wrapper = element("div", undefined, { className: "report-table audience-table" });
   wrapper.append(table);
+  return wrapper;
+}
+
+function audienceByPlatform(platforms) {
   const details = element("details");
-  details.append(element("summary", "По площадкам"), wrapper);
+  const list = localList({ title: "По площадкам", render: (rows) => [audienceTable(rows)] });
+  list.show(platforms);
+  details.append(element("summary", "По площадкам"), list.root);
   return details;
 }
 

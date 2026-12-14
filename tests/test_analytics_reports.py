@@ -170,6 +170,9 @@ async def test_report_api_uses_view_reports_permission(
     await collect_snapshot(database_sessions, confirmed_attempt, uuid4(), {})
     history = await client.get("/api/v1/analytics/publications")
     assert history.status_code == 200, history.text
+    assert "X-Total-Count" not in history.headers
+    page = await client.get("/api/v1/analytics/publications?include_total=true&offset=1")
+    assert page.headers["X-Total-Count"] == "1" and page.json() == []
     [post] = history.json()
     assert post["attempt_id"] == str(confirmed_attempt) and "credential_ref" not in post
     async with database_sessions.begin() as session:
@@ -184,6 +187,12 @@ async def test_report_api_uses_view_reports_permission(
     snapshots = await client.get(f"/api/v1/analytics/publications/{confirmed_attempt}/snapshots")
     assert snapshots.status_code == 200, snapshots.text
     unsupported, unverified = snapshots.json()
+    page = await client.get(
+        f"/api/v1/analytics/publications/{confirmed_attempt}/snapshots",
+        params={"limit": 1, "offset": 1, "include_total": True},
+    )
+    assert page.headers["X-Total-Count"] == "2"
+    assert page.json() == [unverified]
     assert unsupported["metrics"]["clicks"]["reason"] == "unsupported"
     assert unverified["metrics"]["clicks"]["value"] is None
     assert unverified["metrics"]["clicks"]["reason"] == "unverified_link"

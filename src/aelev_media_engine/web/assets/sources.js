@@ -1,8 +1,7 @@
+import { pageList } from "./pagination.js";
 import {
   api, bindForm, button, can, chip, element, externalLink, form, label, records, showStatus, submitButton,
 } from "./ui.js";
-
-const PAGE_SIZE = 30;
 
 function showPreview(panel, preview) {
   panel.replaceChildren(element("strong", preview.display_name), externalLink(preview.url));
@@ -17,27 +16,11 @@ export async function mountSources(section) {
   const path = `/sources/${section}`;
   const external = section === "external";
   const editable = can("manage_sources");
-  let offset = 0;
-
-  async function refresh() {
-    const sources = await api(`${path}?limit=${PAGE_SIZE}&offset=${offset}`);
-    const rows = sources.map(sourceCard);
-    if (!rows.length) rows.push(element("p", "Источников пока нет.", { className: "empty" }));
-    const pages = element("div", undefined, { className: "actions" });
-    if (offset > 0) {
-      pages.append(button("Предыдущая страница", async () => {
-        offset -= PAGE_SIZE;
-        await refresh();
-      }));
-    }
-    if (sources.length === PAGE_SIZE) {
-      pages.append(button("Следующая страница", async () => {
-        offset += PAGE_SIZE;
-        await refresh();
-      }));
-    }
-    records().replaceChildren(...rows, pages);
-  }
+  const sources = pageList({
+    title: external ? "Внешние источники" : "Внутренние источники",
+    path, render: (rows) => rows.map(sourceCard), empty: "Источников пока нет.",
+  });
+  records().replaceChildren(sources.root);
 
   function sourceCard(source) {
     const sourcePath = `${path}/${encodeURIComponent(source.id)}`;
@@ -59,20 +42,20 @@ export async function mountSources(section) {
       submitButton("Сохранить адрес"),
       button(source.enabled ? "Выключить" : "Включить", async () => {
         await api(`${sourcePath}/enabled`, "PUT", { enabled: !source.enabled });
-        await refresh();
+        await sources.load();
         showStatus(source.enabled ? "Источник выключен." : "Источник включён.");
       }),
       button("Удалить", async () => {
         if (!window.confirm("Удалить источник из списка?")) return;
         await api(sourcePath, "DELETE");
-        await refresh();
+        await sources.load();
         showStatus("Источник удалён.");
       }, "quiet danger"),
     );
     editor.append(label("Обновить адрес", url), buttons);
     bindForm(editor, async () => {
       await api(sourcePath, "PATCH", { url: url.value.trim() });
-      await refresh();
+      await sources.load();
       showStatus("Адрес обновлён.");
     });
     card.append(editor);
@@ -80,7 +63,7 @@ export async function mountSources(section) {
   }
 
   const addForm = document.querySelector("#add-source");
-  if (!addForm) return refresh();
+  if (!addForm) return sources.load();
   const address = addForm.elements.namedItem("url");
   const previewPanel = addForm.querySelector("#source-preview");
   const submit = addForm.querySelector("button[type=submit]");
@@ -108,10 +91,9 @@ export async function mountSources(section) {
     node.reset();
     if (external) clearPreview();
     node.closest("details").open = false;
-    offset = 0;
-    await refresh();
+    await sources.load();
     const subject = external ? "Источник" : "Репозиторий";
     showStatus(`${subject} «${saved.display_name}» добавлен.`);
   });
-  await refresh();
+  await sources.load();
 }
