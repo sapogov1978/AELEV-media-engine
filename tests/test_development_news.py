@@ -21,11 +21,14 @@ from aelev_media_engine.editorial.development_news import (
     DevelopmentNewsResult,
     DevelopmentSelection,
     DevelopmentSelectionRequest,
+    DevelopmentStory,
     EditorialAction,
     PriorChange,
+    StoryReviewRequest,
 )
 from aelev_media_engine.editorial.model_admission import ModelAdmission
 from aelev_media_engine.editorial.models import Draft, Language
+from aelev_media_engine.editorial.story_quality import StoryBrief, StoryReview
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_handlers import build_job_handlers
 from aelev_media_engine.job_models import Job, JobAttempt, JobState
@@ -56,21 +59,39 @@ from aelev_media_engine.worker import run_batch
 
 _PROPOSALS = "/api/v1/content/development-proposals"
 _TECHNICAL = "Версия 0.2.2. Сборки AMD64 и ARM64. Исправлена запятая."
-_EFFECT = "Публикация восстанавливается с последней подтверждённой отправки после перезапуска."
-_NEWS_TEXT = "Media Engine теперь восстанавливает очередь после перезапуска."
-_IMPACT = "Редакция продолжает выпуск с сохранённого результата вместо повторной отправки."
+_GOAL = "Редакции нужно доставить пост в каждый канал один раз."
+_PROBLEM = "После перезапуска подписчики могли получить дубликат."
+_CAUSE = "Очередь Media Engine хранила подтверждения в памяти."
+_SOLUTION = "Разработчики стали записывать подтверждения в базу данных."
+_NEWS_TEXT = (
+    "После перезапуска обработчик читает из базы список каналов, которые уже получили пост. "
+    "Если первый канал подтвердил приём, обработчик пропускает его и сразу переходит ко второму."
+)
+_GAIN = "Редакция может продолжить выпуск без повторной рассылки."
+_REASON = "Проверка без перезапуска пропустит потерю подтверждений."
+_ADVICE = "Остановите обработчик между отправками и проверьте, что после запуска нет дублей."
+_IMPACT = f"{_REASON} {_ADVICE}"
+_EFFECT = f"{_GOAL} {_PROBLEM} {_CAUSE} {_SOLUTION} {_NEWS_TEXT} {_GAIN}"
 _ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
+
+
+_BRIEF = StoryBrief(
+    assumption=_PROBLEM, motivation=_GOAL, consequence=_CAUSE, gain=_GAIN, lesson=_ADVICE
+)
 
 
 class _Provider:
     def __init__(self) -> None:
         self.calls: list[DevelopmentSelectionRequest] = []
+        self.reviews: list[StoryReviewRequest] = []
+        self.marks: list[StoryReview] = []
         self.writes: list[DevelopmentNewsRequest] = []
         self.action: EditorialAction = "PUBLISH"
         self.before_admission: Callable[[], Awaitable[None]] | None = None
         self.before_reply: Callable[[], Awaitable[None]] | None = None
         self.quote = _EFFECT
         self.text = _NEWS_TEXT
+        self.insufficient_evidence = False
 
     async def select_development_news(
         self, request: DevelopmentSelectionRequest, admit: ModelAdmission
@@ -86,9 +107,33 @@ class _Provider:
         excerpt = _EFFECT if request.text.endswith(_EFFECT) else request.text
         return DevelopmentSelection(
             action=action,
+            brief=_BRIEF if action == "PUBLISH" else None,
             reason="Причина отбора записи.",
             merge_with=1 if action == "MERGE" else None,
             evidence_excerpt=None if action == "SKIP" else excerpt,
+        )
+
+    async def review_development_news(
+        self, request: StoryReviewRequest, admit: ModelAdmission
+    ) -> StoryReview | None:
+        if not await admit():
+            return None
+        self.reviews.append(request)
+        if self.before_reply:
+            await self.before_reply()
+        if self.marks:
+            return self.marks.pop(0)
+        return StoryReview(
+            interest=85,
+            clarity=85,
+            usefulness=85,
+            gain=85,
+            style=85,
+            headline=85,
+            supported=True,
+            advice_fits=True,
+            duplicate_of=None,
+            feedback="Причина подтверждена исходными данными.",
         )
 
     async def propose_development_news(
@@ -99,13 +144,32 @@ class _Provider:
         self.writes.append(request)
         if self.before_reply is not None:
             await self.before_reply()
+        if self.insufficient_evidence:
+            return DevelopmentNewsResult(
+                language=request.language,
+                assessment="unconfirmed_impact",
+                story=None,
+                evidence_excerpt=None,
+            )
         return DevelopmentNewsResult(
             language=request.language,
             assessment="significant",
-            title="Выпуск выдерживает перезапуск",
-            text=self.text,
-            reader_impact=_IMPACT,
             evidence_excerpt=self.quote,
+            story=DevelopmentStory(
+                context_citations=[],
+                title="Выпуск выдерживает перезапуск",
+                goal=_GOAL,
+                problem=_PROBLEM,
+                cause=_CAUSE,
+                solution=_SOLUTION,
+                current_behavior=self.text,
+                project_gain=_GAIN,
+                advice_reason=_REASON,
+                advice=_ADVICE,
+                cause_excerpt=_CAUSE,
+                solution_excerpt=_SOLUTION,
+                gain_excerpt=_GAIN,
+            ),
         )
 
 
@@ -231,8 +295,14 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
     assert draft.json()["source_url"] == new.url and draft.json()["reader_impact"] == _IMPACT
     assert draft.status_code == 200
     assert draft.json()["revisions"][0]["title"] == "Выпуск выдерживает перезапуск"
-    assert draft.json()["revisions"][0]["text"].count(_IMPACT) == 1
-    assert all(request.prompt_version == "editor-v1" for request in provider.calls)
+    assert draft.json()["revisions"][0]["text"].split("\n\n") == [
+        f"{_GOAL} {_PROBLEM} {_CAUSE}",
+        _SOLUTION,
+        f"{_NEWS_TEXT} {_GAIN}",
+        _IMPACT,
+    ]
+    assert provider.writes[0].prompt_version == "writer-v9"
+    assert all(request.prompt_version == "editor-v5" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:
@@ -340,6 +410,8 @@ async def test_manual_news_rejects_unobserved_model_permission_and_revoked_polic
     [
         pytest.param("Такого утверждения нет в ченджлоге.", _NEWS_TEXT, id="unknown-quote"),
         pytest.param(None, "Короткий ответ.", id="too-short"),
+        pytest.param(None, "Проверка прошла. " * 32, id="padding"),
+        pytest.param(None, "Пакет принят.\n\nЗадание перенесено.", id="extra-paragraph"),
         pytest.param(None, "Очередь восстановлена; выпуск можно продолжить.", id="semicolon"),
         pytest.param(
             None,
@@ -358,7 +430,7 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
 ) -> None:
     client, provider = editorial
     editor = await editor_principal(client, database_sessions)
-    changelog = "Очередь запоминает последнюю успешную отправку; выпуск продолжится с этого места."
+    changelog = _EFFECT
     async with database_sessions.begin() as session:
         source = await _source(session, editor, 1)
         imported = await import_source_batch(
@@ -389,7 +461,8 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     queued = (await client.get(response.headers["Location"])).json()
     assert queued["status"] == "queued" and queued["editor_action"] == "PUBLISH"
     rejected = await run_batch(database_sessions, handlers, max_jobs=1)
-    assert rejected.failed == 1
+    short = text == "Короткий ответ."
+    assert (rejected.succeeded if short else rejected.failed) == 1
     assert (await client.get("/api/v1/content")).json() == []
     async with database_sessions() as session:
         [job] = list(
@@ -397,22 +470,105 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
                 select(Job).where(Job.kind == DEVELOPMENT_NEWS_KIND, Job.state == JobState.QUEUED)
             )
         )
-        assert job.state == JobState.QUEUED and job.attempts == 1
+        assert job.state == JobState.QUEUED and job.attempts == (0 if short else 1)
         due_at = job.available_at
     length = provider.writes[0].length
     assert length and length.minimum == 512 and length.maximum == 1024
     provider.quote = changelog
-    provider.text = ("Проверка прошла. " * 32).strip()
+    provider.text = _NEWS_TEXT
     recovered = await run_batch(
         database_sessions,
         handlers,
-        clock=lambda: due_at,
+        clock=lambda: max(due_at, utc_now()),
     )
-    assert recovered.succeeded == 1
+    if short:
+        assert provider.writes[1].feedback and "Получено" in provider.writes[1].feedback
+    assert recovered.succeeded == 2
     assert len(provider.calls) == 1
     assert len(provider.writes) == 2 and provider.writes[1].language == Language.RU
     assert (await client.get(response.headers["Location"])).json()["status"] == "draft_created"
     assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_writer_declines_a_count_without_a_documented_change(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    provider.insufficient_evidence = True
+    counts = "Из 15 подтверждённых пакетов действуют 14. Один пакет отозвали после смены условий."
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, counts, days_ago=2, name="counts"),),
+                next_cursor="done",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    await _tick(client)
+    await _tick(client)
+    [proposal] = (await client.get(_PROPOSALS)).json()
+    assert proposal["editor_action"] == "PUBLISH"
+    assert proposal["status"] == "unconfirmed_impact"
+    assert proposal["draft_id"] is None
+    assert len(provider.writes) == 1
+    assert (await client.get("/api/v1/content")).json() == []
+
+
+def test_development_story_requires_the_cause_fix_and_advice() -> None:
+    story = dict(
+        context_citations=[],
+        title="Выпуск после сбоя",
+        goal=_GOAL,
+        problem=_PROBLEM,
+        cause=_CAUSE,
+        solution=_SOLUTION,
+        current_behavior=_NEWS_TEXT,
+        project_gain=_GAIN,
+        advice_reason=_REASON,
+        advice=_ADVICE,
+        cause_excerpt=_CAUSE,
+        solution_excerpt=_SOLUTION,
+        gain_excerpt=_GAIN,
+    )
+    for field in story:
+        incomplete = story.copy()
+        del incomplete[field]
+        with pytest.raises(ValueError):
+            DevelopmentStory.model_validate(incomplete)
+    request = DevelopmentNewsRequest(
+        Language.RU, "https://example.org", NOW, _EFFECT, "Восстановление очереди", _EFFECT
+    )
+    for field in ("cause_excerpt", "solution_excerpt"):
+        result = DevelopmentNewsResult(
+            language=Language.RU,
+            assessment="significant",
+            evidence_excerpt=_EFFECT,
+            story=DevelopmentStory.model_validate({**story, field: "Цитата из другой новости."}),
+        )
+        with pytest.raises(ValueError, match="Цитаты автора"):
+            result.check(request)
+
+    unrelated = "У другого компонента уменьшился расход памяти."
+    request = DevelopmentNewsRequest(
+        Language.RU, "https://example.org", NOW, f"{_EFFECT} {unrelated}", "Выпуск", _EFFECT
+    )
+    result = DevelopmentNewsResult(
+        language=Language.RU,
+        assessment="significant",
+        evidence_excerpt=_EFFECT,
+        story=DevelopmentStory.model_validate(
+            {**story, "project_gain": unrelated, "gain_excerpt": unrelated}
+        ),
+    )
+    with pytest.raises(ValueError, match="отрывок редактора"):
+        result.check(request)
 
 
 @pytest.mark.postgres
@@ -542,7 +698,7 @@ async def test_news_response_outlives_batch_and_lease_without_a_duplicate(
 
     provider.before_reply = slow_reply
     async with _client(settings, migrated_schema, clock=utc_now, job_handlers=jobs) as runner:
-        for status in ("queued", "draft_created"):
+        for status in ("queued", "queued", "draft_created"):
             headers = _tick_headers(str(uuid4()), drift=int((utc_now() - NOW).total_seconds()))
             tick = await runner.post("/internal/tick", headers=headers)
             assert tick.status_code == 200, tick.text
@@ -598,7 +754,13 @@ def test_selection_rejects_a_borrowed_quote_and_invalid_link() -> None:
     ):
         with pytest.raises(ValueError):
             DevelopmentSelection.model_validate(
-                dict(action=action, reason="Причина", evidence_excerpt=excerpt, merge_with=index)
+                dict(
+                    action=action,
+                    brief=_BRIEF if action == "PUBLISH" else None,
+                    reason="Причина",
+                    evidence_excerpt=excerpt,
+                    merge_with=index,
+                )
             ).check(request)
 
 
@@ -651,7 +813,7 @@ async def test_editor_migration_preserves_previous_results_and_protects_decision
     assert before["status"] == "technical_only" and before["editor_action"] is None
     after = (await client.get(pending.headers["Location"])).json()
     assert after["status"] == "draft_created" and len(provider.calls) == 1
-    with pytest.raises(AssertionError, match="Нельзя удалить решения редактора"):
+    with pytest.raises(AssertionError, match="Откат удалит данные литературной проверки"):
         run_cli(migrated_schema, "alembic", "downgrade", previous)
     assert after == (await client.get(pending.headers["Location"])).json()
 
@@ -765,3 +927,218 @@ async def test_reselect_archives_automatic_draft_and_reuses_only_active_copy(
     assert len(provider.calls) == 3 and len(provider.writes) == 2
     [row] = (await client.get("/api/v1/content/development")).json()["items"]
     assert row["state"] == "filtered_out" and row["draft_id"] is None
+
+
+def _rating(mark: int, *, repeat: int | None = None) -> StoryReview:
+    return StoryReview(
+        interest=mark,
+        clarity=mark,
+        usefulness=mark,
+        gain=mark,
+        style=mark,
+        headline=mark,
+        supported=True,
+        advice_fits=True,
+        duplicate_of=repeat,
+        feedback="Покажите, что произойдёт при перезапуске.",
+    )
+
+
+async def _queue_story(
+    client: AsyncClient,
+    sessions: async_sessionmaker[AsyncSession],
+    index: int,
+    *,
+    visible: bool = True,
+) -> Source:
+    from aelev_media_engine.editorial.development_news import queue_development_proposal
+    from aelev_media_engine.sources.service import SOURCE_REVISION_KIND, prepare_source_revision
+
+    editor = await editor_principal(client, sessions)
+    async with sessions.begin() as s:
+        source = await _source(s, editor, index)
+        if visible:
+            await update_source(
+                s, source.id, SourceUpdate(permissions=_ANALYSIS | {SourceOperation.VIEW}), editor
+            )
+        imported = await import_source_batch(
+            s,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=1, name=f"story{index}"),),
+                initial_complete=True,
+                advance_cursor=True,
+                next_cursor="first",
+            ),
+        )
+        rid = imported.records[0].revision_id
+        assert rid
+    await run_batch(sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    async with sessions.begin() as s:
+        await queue_development_proposal(s, editor, rid, Language.RU)
+    return source
+
+
+@pytest.mark.postgres
+async def test_literary_review_checkpoints_and_cross_project_duplicates(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    client, provider = editorial
+    await _queue_story(client, database_sessions, 1)
+    provider.marks = [_rating(84), _rating(85)]
+    jobs = {
+        DEVELOPMENT_NEWS_KIND: build_job_handlers(None, development_news_provider=provider)[
+            DEVELOPMENT_NEWS_KIND
+        ]
+    }
+    for _ in range(4):
+        assert (await run_batch(database_sessions, jobs, max_jobs=1)).succeeded == 1
+        assert (await client.get("/api/v1/content")).json() == []
+    assert len(provider.calls) == len(provider.reviews) == 1
+    one, two = provider.writes
+    assert one.brief == two.brief == _BRIEF
+    assert one.feedback is None and two.feedback == _rating(84).feedback
+    assert two.previous_text and _GOAL in two.previous_text
+
+    async def unavailable() -> None:
+        raise TimeoutError
+
+    provider.before_reply = unavailable
+    assert (await run_batch(database_sessions, jobs, max_jobs=1)).failed == 1
+    provider.before_reply = None
+    async with database_sessions() as s:
+        due = (
+            await s.scalars(
+                select(Job.available_at).where(
+                    Job.kind == DEVELOPMENT_NEWS_KIND, Job.state == JobState.QUEUED
+                )
+            )
+        ).one()
+    assert (await run_batch(database_sessions, jobs, clock=lambda: due)).succeeded == 1
+    assert len(provider.writes) == 2
+    assert len((await client.get("/api/v1/content")).json()) == 1
+    path = "/api/v1/content/selection-journal?kind=development"
+    [first] = (await client.get(path)).json()
+    info = first["quality"]
+    assert [r["total"] for r in info["reviews"]] == [84, 85]
+    assert info["versions"] == 2 and "candidate" not in info and "context" not in info
+    assert info["brief"]["gain"] == _GAIN
+    assert {e["quote"] for e in info["evidence"]} == {_CAUSE, _SOLUTION, _GAIN}
+    await _queue_story(client, database_sessions, 2, visible=False)
+    provider.marks = [_rating(100, repeat=1)]
+    assert (await run_batch(database_sessions, jobs)).succeeded == 3
+    [related] = provider.reviews[-1].related
+    assert related.title == "aelev/repo-1" and _BRIEF.lesson in related.summary
+    assert not provider.calls[-1].previous
+    second = next(row for row in (await client.get(path)).json() if row["result"] == "duplicate")
+    assert second["quality"] is None and second["draft_id"] is None
+    assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_failed_quality_checks_do_not_block_following_news(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    client, provider = editorial
+    await _queue_story(client, database_sessions, 1)
+    provider.marks = [
+        _rating(100).model_copy(update={"supported": False}),
+        _rating(100).model_copy(update={"advice_fits": False}),
+        _rating(83),
+    ]
+    jobs = {
+        DEVELOPMENT_NEWS_KIND: build_job_handlers(None, development_news_provider=provider)[
+            DEVELOPMENT_NEWS_KIND
+        ]
+    }
+    assert (await run_batch(database_sessions, jobs)).succeeded == 7
+    [first] = (await client.get(_PROPOSALS)).json()
+    assert first["status"] == "quality_rejected" and first["draft_id"] is None
+    assert len(provider.writes) == len(provider.reviews) == 3
+    await _queue_story(client, database_sessions, 2)
+    assert (await run_batch(database_sessions, jobs)).succeeded == 3
+    assert not provider.reviews[-1].related
+    assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_revocation_while_literary_editor_works_discards_result(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    client, provider = editorial
+    source = await _queue_story(client, database_sessions, 1)
+    jobs = {
+        DEVELOPMENT_NEWS_KIND: build_job_handlers(None, development_news_provider=provider)[
+            DEVELOPMENT_NEWS_KIND
+        ]
+    }
+    assert (await run_batch(database_sessions, jobs, max_jobs=2)).succeeded == 2
+    editor = await editor_principal(client, database_sessions)
+
+    async def revoke() -> None:
+        async with database_sessions.begin() as s:
+            await update_source(
+                s, source.id, SourceUpdate(permissions=frozenset({SourceOperation.STORE})), editor
+            )
+
+    provider.before_reply = revoke
+    await run_batch(database_sessions, jobs)
+    [first] = (await client.get(_PROPOSALS)).json()
+    assert first["status"] == "unavailable" and first["draft_id"] is None
+    assert len(provider.reviews) == 1
+
+
+@pytest.mark.postgres
+async def test_new_platform_limit_between_writing_and_review(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    from aelev_media_engine.publication.models import Platform
+
+    client, provider = editorial
+    await _queue_story(client, database_sessions, 1)
+    jobs = {
+        DEVELOPMENT_NEWS_KIND: build_job_handlers(None, development_news_provider=provider)[
+            DEVELOPMENT_NEWS_KIND
+        ]
+    }
+    provider.text = "Короткий ответ."
+    assert (await run_batch(database_sessions, jobs, max_jobs=2)).succeeded == 2
+    assert provider.writes[0].length is None
+    async with database_sessions.begin() as session:
+        session.add(
+            Platform(id=uuid4(), name="Telegram", version=1, enabled=True, adapter_key="telegram")
+        )
+    provider.text = _NEWS_TEXT
+    assert (await run_batch(database_sessions, jobs)).succeeded == 3
+    assert len(provider.writes) == 2 and len(provider.reviews) == 1
+    assert provider.writes[1].feedback and "Получено" in provider.writes[1].feedback
+    assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_story_migration_preserves_pending_job_and_prevents_loss_of_review(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+    migrated_schema: Settings,
+) -> None:
+    client, provider = editorial
+    await _queue_story(client, database_sessions, 1)
+    previous = "0078_development_cover"
+    pending = (await client.get(_PROPOSALS)).json()
+    await asyncio.to_thread(run_cli, migrated_schema, "alembic", "downgrade", previous)
+    await asyncio.to_thread(run_cli, migrated_schema, "alembic", "upgrade", "head")
+    assert (await client.get(_PROPOSALS)).json() == pending
+    jobs = {
+        DEVELOPMENT_NEWS_KIND: build_job_handlers(None, development_news_provider=provider)[
+            DEVELOPMENT_NEWS_KIND
+        ]
+    }
+    assert (await run_batch(database_sessions, jobs)).succeeded == 3
+    with pytest.raises(AssertionError, match="Откат удалит данные литературной проверки"):
+        await asyncio.to_thread(run_cli, migrated_schema, "alembic", "downgrade", previous)
+    [proposal] = (await client.get(_PROPOSALS)).json()
+    assert proposal["status"] == "draft_created" and proposal["draft_id"]

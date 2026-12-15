@@ -526,10 +526,9 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
     settings = OpenAISettings.from_environment()
     client = OpenAIResponses(SecretStr("test-key"))
     provider = editorial.OpenAIEditorialProvider(settings, client, AiBudget(database_sessions))
-    excerpt = (
-        "Обновление меняет только заводские настройки переводчика. "
-        "Операторские overrides и очередь сохраняются."
-    )
+    cause = "При обновлении переводчик заменял настройки оператора значениями из общего файла."
+    solution = "Теперь обновление меняет только заводские настройки переводчика."
+    excerpt = f"{cause} {solution} Операторские overrides и очередь сохраняются."
     change = PriorChange("2026-11-05", "Старая запись", uuid4())
     request = DevelopmentSelectionRequest(Language.RU, _LINK, NOW, excerpt, (change,))
     calls = []
@@ -541,19 +540,48 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
         model = str(values["model"])
         calls.append((model, values["reasoning_effort"]))
         answer: dict[str, object]
-        if values["schema_name"] == "aelev_development_editor_v1":
-            assert values["max_output_tokens"] == (8192 if editor_model == "gpt-6.2-sol" else 2048)
+        if values["schema_name"] == "aelev_development_editor_v2":
+            assert values["max_output_tokens"] == (
+                16_384 if editor_model == "gpt-6.2-sol" else 2048
+            )
             assert data["previous"] == [
                 {"number": 1, "date": change.date, "excerpt": change.excerpt, "can_merge": True}
             ]
             assert str(change.draft_id) not in str(data)
+            assert "What went wrong" in str(values["instructions"])
+            assert "evidence of the gain" in str(values["instructions"])
+            assert editorial._DEVELOPMENT_STYLE_EXAMPLE not in str(values["instructions"])
             answer = dict(
                 action="PUBLISH",
+                brief=dict(
+                    assumption=cause,
+                    motivation=cause,
+                    consequence=cause,
+                    gain=solution,
+                    lesson=solution,
+                ),
                 reason="Что сохранится при обновлении переводчика.",
                 evidence_excerpt=excerpt,
                 merge_with=None,
             )
+        elif values["schema_name"] == "aelev_development_review_v1":
+            assert data["title"] and data["post"] and "feedback" not in data
+            assert "independent literary editor" in str(values["instructions"])
+            assert data["citations"]["cause_excerpt"] == cause
+            answer = dict(
+                interest=90,
+                clarity=90,
+                usefulness=90,
+                gain=90,
+                style=90,
+                headline=90,
+                supported=True,
+                advice_fits=True,
+                duplicate_of=None,
+                feedback="Пример и вывод связаны.",
+            )
         else:
+            assert data["brief"]["motivation"] == cause
             assert data["selected_passage"] == excerpt and "previous" not in data
             assert values["max_output_tokens"] == (4096 if writer_effort else 16_384)
             assert data["photo_length"] == {
@@ -563,12 +591,41 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             }
             assert "по умолчанию" in str(values["instructions"])
             assert "Keep evidence_excerpt verbatim" in str(values["instructions"])
+            assert editorial._DEVELOPMENT_STYLE_EXAMPLE in str(values["instructions"])
+            assert "same failure mechanism" in str(values["instructions"])
+            assert "Graphify" not in str(data)
+            assert data["changelog"] == excerpt
+            assert values["schema_name"] == "aelev_development_news_v6"
+            assert "unconfirmed_impact" in str(values["instructions"])
             answer = dict(
                 language="ru",
                 assessment="significant",
-                title="Обновление переводчика сохранит очередь",
-                text="Обновление изменит только значения по умолчанию.",
-                reader_impact="Настройки, которые вы выбрали вручную, сохранятся.",
+                story=dict(
+                    title="Как сохранить настройки при обновлении переводчика",
+                    goal="Оператору важно обновить переводчик и сохранить свои настройки.",
+                    problem="При обновлении программа сбрасывала их.",
+                    cause="Программа заменяла их значениями из общего файла.",
+                    solution=(
+                        "Разработчики ограничили область обновления. Теперь оно меняет только "
+                        "значения по умолчанию."
+                    ),
+                    current_behavior=(
+                        "Если оператор уже выбрал своё значение, переводчик сохраняет его при "
+                        "обновлении. Очередь заданий тоже сохраняется."
+                    ),
+                    project_gain="Оператору больше не приходится заново настраивать переводчик.",
+                    advice_reason=(
+                        "Тест со стандартными значениями пропустит сброс настроек пользователя."
+                    ),
+                    advice=(
+                        "Перед обновлением измените одну настройку, а вторую оставьте без "
+                        "изменений. Проверьте, что новое значение получила только вторая."
+                    ),
+                    context_citations=[],
+                    cause_excerpt=cause,
+                    solution_excerpt=solution,
+                    gain_excerpt="Операторские overrides и очередь сохраняются.",
+                ),
                 evidence_excerpt=excerpt,
             )
         return ResponsesResult(model, answer, 100, 10, (), 0)
@@ -583,18 +640,30 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
 
     length = development_length({"telegram", "viber"}, Language.RU, _LINK)
     writing = DevelopmentNewsRequest(
-        Language.RU, _LINK, NOW, excerpt, result.reason, excerpt, length
+        Language.RU, _LINK, NOW, excerpt, result.reason, excerpt, length, brief=result.brief
     )
     draft = await provider.propose_development_news(writing, admit)
     assert draft and draft.evidence_excerpt == excerpt
-    assert draft.text == "Обновление изменит только значения по умолчанию."
-    effort = {"gpt-6.2-sol": "high", "gpt-6.3-astra": "xhigh", DEFAULT_MODEL: "low"}[editor_model]
-    assert calls == [(editor_model, effort), ("gpt-6.2-sol", writer_effort or "xhigh")]
+    draft.check(writing)
+    assert draft.story and "по умолчанию" in draft.story.solution
+    effort = {"gpt-6.2-sol": "xhigh", "gpt-6.3-astra": "xhigh", DEFAULT_MODEL: "low"}[editor_model]
+    from aelev_media_engine.editorial.development_news import StoryReviewRequest
+
+    review = await provider.review_development_news(
+        StoryReviewRequest(writing, draft.story, ()), admit
+    )
+    assert review and review.accepted
+    assert calls == [
+        (editor_model, effort),
+        ("gpt-6.2-sol", writer_effort or "xhigh"),
+        ("gpt-6.2-sol", "xhigh"),
+    ]
     async with database_sessions() as session:
         usage = await session.scalars(select(AiUsage).where(AiUsage.task == "development_news"))
         assert {item.prompt_version: item.actual_microusd for item in usage} == {
-            "editor-v1": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
+            "editor-v5": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
                 editor_model
             ],
-            "writer-v3": 350,
+            "writer-v9": 350,
+            "reviewer-v1": 350,
         }

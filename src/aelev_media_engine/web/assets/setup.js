@@ -29,12 +29,12 @@ const storageFields = ["endpoint", "region", "bucket", "access_key", "secret_key
 let modelOptions = new Map();
 let modelLoad = 0;
 
-const roles = ["editor", "writer"];
+const roles = ["editor", "writer", "reviewer"];
 let effortOptions = new Map();
 
 function defaultEffort(role, id) {
-  if (id === "gpt-6-luna") return role === "editor" ? "low" : "none";
-  if (id === "gpt-6.2-sol") return role === "editor" ? "high" : "xhigh";
+  if (id === "gpt-6-luna") return role === "writer" ? "none" : "low";
+  if (id === "gpt-6.2-sol") return "xhigh";
   return "";
 }
 
@@ -53,7 +53,7 @@ function showEfforts(role, selected = "") {
 function selectModels(options, selected = "", saved = null) {
   modelOptions = new Map(options.map(({ id, priced }) => [id, priced]));
   effortOptions = new Map(options.map(({ id, efforts }) => [id, efforts || []]));
-  for (const name of ["model_name", "editor_model", "writer_model"]) {
+  for (const name of ["model_name", ...roles.map(role => role + "_model")]) {
     const select = field(name);
     const current = name === "model_name" ? selected : saved?.[name] || select.value;
     select.replaceChildren(new Option("Выберите модель", ""));
@@ -261,6 +261,7 @@ function model() {
   return {
     ...modelConnection(), model: value("model_name"), search_url: text("model_search_url"),
     development: {
+      reviewer_model: value("reviewer_model"), reviewer_effort: text("reviewer_effort"),
       editor_model: value("editor_model"), writer_model: value("writer_model"),
       editor_effort: text("editor_effort"), writer_effort: text("writer_effort"),
     },
@@ -476,7 +477,7 @@ function fillSettings(settings) {
   if (Number(value("model_budget")) === 0) field("model_budget").value = "";
   const selected = settings.model.model;
   const savedRoles = settings.model.development;
-  const ids = new Set([selected, savedRoles?.editor_model, savedRoles?.writer_model].filter(Boolean));
+  const ids = new Set([selected, savedRoles?.editor_model, savedRoles?.writer_model, savedRoles?.reviewer_model].filter(Boolean));
   const known = Array.from(ids, (id) => ({id, priced: true, efforts: settings.model.efforts?.[id]}));
   selectModels(settings.model.provider === "disabled" ? [] : known, selected, savedRoles);
   modelStatus.textContent = "Чтобы сменить модель, загрузите список.";

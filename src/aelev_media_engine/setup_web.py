@@ -133,6 +133,8 @@ def openai_settings(data: ModelInput) -> OpenAISettings:
         return settings.model_copy(
             update={
                 "development_editor_model": roles.editor_model,
+                "development_reviewer_model": roles.reviewer_model,
+                "development_reviewer_effort": roles.reviewer_effort,
                 "development_news_model": roles.writer_model,
                 "development_editor_effort": roles.editor_effort,
                 "development_news_effort": roles.writer_effort,
@@ -173,9 +175,13 @@ async def check_model(data: ModelInput) -> ModelInput:
         raise InstallationError("Выбранная модель недоступна. Загрузите список моделей снова.")
     if data.development is not None and any(
         name not in catalog
-        for name in (data.development.editor_model, data.development.writer_model)
+        for name in (
+            data.development.editor_model,
+            data.development.writer_model,
+            data.development.reviewer_model,
+        )
     ):
-        raise InstallationError("Проверьте доступ к моделям редактора и автора.")
+        raise InstallationError("Проверьте доступ к моделям всех трёх ролей.")
     if price := catalog[data.model]:
         data = data.model_copy(
             update={
@@ -780,7 +786,12 @@ def _view(settings: Settings, config: InstalledConfiguration | None) -> dict[str
             "development": roles.model_dump() if config.model.provider != "disabled" else None,
             "efforts": {
                 name: reasoning_options(name)
-                for name in (config.model.model, roles.editor_model, roles.writer_model)
+                for name in (
+                    config.model.model,
+                    roles.editor_model,
+                    roles.writer_model,
+                    roles.reviewer_model,
+                )
                 if config.model.provider == "openai" and reasoning_options(name)
             },
             "api_base": config.model.api_base,

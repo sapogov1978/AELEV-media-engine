@@ -85,6 +85,8 @@ class DevelopmentModels(BaseModel):
 
     editor_model: ModelName
     writer_model: ModelName
+    reviewer_model: ModelName = Field(default_factory=lambda fields: fields["editor_model"])
+    reviewer_effort: ReasoningEffort | None = None
     editor_effort: ReasoningEffort | None = None
     writer_effort: ReasoningEffort | None = None
 
@@ -92,16 +94,24 @@ class DevelopmentModels(BaseModel):
         for model, effort in (
             (self.editor_model, self.editor_effort),
             (self.writer_model, self.writer_effort),
+            (self.reviewer_model, self.reviewer_effort),
         ):
             if effort is not None and (not openai or effort not in reasoning_options(model)):
                 raise ValueError("Уровень рассуждения недоступен для выбранной модели")
+
+    def review_effort(self) -> ReasoningEffort | None:
+        if self.reviewer_effort is not None:
+            return self.reviewer_effort
+        if self.reviewer_model == SOL_MODEL:
+            return "xhigh"
+        return "low" if self.reviewer_model == DEFAULT_MODEL else None
 
     def effort(self, *, editor: bool) -> ReasoningEffort | None:
         if editor:
             if self.editor_effort is not None:
                 return self.editor_effort
             if self.editor_model == SOL_MODEL:
-                return "high"
+                return "xhigh"
             return "low" if self.editor_model == DEFAULT_MODEL else None
         if self.writer_effort is not None:
             return self.writer_effort
@@ -218,6 +228,12 @@ class OpenAISettings(BaseModel):
     development_news_model: ModelName = Field(
         default_factory=lambda fields: DEFAULT_MODEL if fields["api_base"] else SOL_MODEL
     )
+    development_reviewer_effort: ReasoningEffort | None = None
+    development_reviewer_model: ModelName = Field(
+        default_factory=lambda fields: (
+            fields["development_news_model"] if fields["api_base"] else SOL_MODEL
+        )
+    )
     development_editor_effort: ReasoningEffort | None = None
     development_news_effort: ReasoningEffort | None = None
     development_editor_model: ModelName = Field(
@@ -244,6 +260,8 @@ class OpenAISettings(BaseModel):
     def development(self) -> DevelopmentModels:
         return DevelopmentModels(
             editor_model=self.development_editor_model,
+            reviewer_model=self.development_reviewer_model,
+            reviewer_effort=self.development_reviewer_effort,
             writer_model=self.development_news_model,
             editor_effort=self.development_editor_effort,
             writer_effort=self.development_news_effort,

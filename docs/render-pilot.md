@@ -163,6 +163,8 @@ GRANT SELECT, UPDATE ON aelev_media.editorial_development_cover TO aelev_media_a
 GRANT SELECT ON aelev_media.editorial_development_cover TO aelev_media_backup;
 ```
 
+Перед запуском литературной проверки примените миграцию `0079_story_review`. Она добавляет столбец в таблицу `editorial_development_proposals`. Существующие права на таблицу сохраняются. После записи данных проверки откат миграции заблокирован. [Настройки трёх моделей](integrations.md)
+
 После миграции `0059_environment_installation` дайте роли веб-сервиса доступ на чтение таблицы настроек. Для сохранения настроек разрешите изменение двух полей.
 
 ```sql

@@ -131,7 +131,7 @@ class GitHubWebReader:
 
     async def verify_changelog(self, source: GitHubSource, sha: str) -> None:
         try:
-            await self._read_changelog_file(source, sha)
+            await self.read_markdown(source, sha)
         except SourceUnavailable:
             raise SourceUnavailable("В основной ветке репозитория не найден CHANGELOG.md") from None
 
@@ -153,7 +153,7 @@ class GitHubWebReader:
         if sha == cursor:
             return SourceBatch((), sha)
 
-        document = await self._read_changelog_file(source, sha)
+        document = await self.read_markdown(source, sha)
         base = (
             f"https://github.com/{current.owner}/{current.repository}/blob/{sha}/"
             f"{_encoded_path(source.path)}"
@@ -161,7 +161,7 @@ class GitHubWebReader:
         records = _changelog_records(document, base, include_content=include_content)
         return SourceBatch(records, sha, advance_cursor=True, initial_complete=True)
 
-    async def _read_changelog_file(self, source: GitHubSource, ref: str) -> str:
+    async def read_markdown(self, source: GitHubSource, ref: str) -> str:
         repository = _repository_path(source.owner, source.repository)
         path = _encoded_path(source.path)
         address = f"{RAW_ORIGIN}{repository}/{_commit_sha(ref)}/{path}"
@@ -169,11 +169,15 @@ class GitHubWebReader:
             self._raw_fetch, address, accept="text/plain", max_bytes=_MAX_FILE_BYTES
         )
         if file.url != address:
-            raise SourceAdapterError("GitHub изменил адрес файла ченджлога")
+            raise SourceAdapterError(
+                "GitHub изменил адрес файла ченджлога"
+                if source.path.rsplit("/", 1)[-1] == "CHANGELOG.md"
+                else "GitHub изменил адрес документа"
+            )
         try:
             return file.body.decode("utf-8-sig")
         except UnicodeError:
-            raise SourceAdapterError("Некорректная кодировка ченджлога GitHub") from None
+            raise SourceAdapterError("Некорректная кодировка документа GitHub") from None
 
     @staticmethod
     async def _get(fetch: Fetch, url: str, *, accept: str, max_bytes: int) -> AdapterResponse:

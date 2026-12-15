@@ -191,7 +191,7 @@ async def test_signed_tick_writes_selected_translations_only_after_publication_r
             "title": None,
             "text": _ORIGINAL_TEXT,
             "schema_version": 2,
-            "prompt_version": "v4",
+            "prompt_version": "v5",
         }
 
     ready = (await client.get(url)).json()

@@ -67,7 +67,12 @@ async def test_archived_news_gets_a_short_variant_before_first_slot_on_new_platf
             ),
         )
     await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
-    full = " ".join([_EFFECT] * 5)
+    short = (
+        "При остановке очередь забывала об отправках.\n\n"
+        "Подтверждения перенесли в базу.\n\n"
+        "После перезапуска отправка продолжается без дублей.\n\n"
+        "Проверьте это перезапуском между отправками."
+    )
     material = await client.post(
         "/api/v1/content/from-source",
         headers=csrf(client),
@@ -75,7 +80,7 @@ async def test_archived_news_gets_a_short_variant_before_first_slot_on_new_platf
             "source_revision_id": str(batch.records[0].revision_id),
             "language": "ru",
             "title": "Перезапуск",
-            "text": full,
+            "text": _EFFECT,
             "reader_impact": _IMPACT,
         },
     )
@@ -96,7 +101,7 @@ async def test_archived_news_gets_a_short_variant_before_first_slot_on_new_platf
     current = (await client.get(path)).json()
     original = await _confirm(client, draft_id, current["preview_token"])
     await _dispatch_due_publications(database_sessions, publisher, now)
-    original_text = full + "\n\n" + _IMPACT
+    original_text = _EFFECT + "\n\n" + _IMPACT
     assert len(publisher.sent) == 1 and publisher.sent[0].text == original_text
 
     # Первое назначение принимает полный текст, новое применяет правила X.
@@ -134,11 +139,11 @@ async def test_archived_news_gets_a_short_variant_before_first_slot_on_new_platf
     accepted = await client.post(
         f"{path}/variants/{pending['destination_id']}",
         headers=csrf(client),
-        json={"fingerprint": pending["fingerprint"], "title": pending["title"], "text": _EFFECT},
+        json={"fingerprint": pending["fingerprint"], "title": pending["title"], "text": short},
     )
     assert accepted.status_code == 200, accepted.text
     await _dispatch_due_publications(database_sessions, publisher, now)
     assert [(item.destination_url, item.text) for item in publisher.sent] == [
         (next(d["url"] for d in earlier["destinations"] if d["language"] == "ru"), original_text),
-        (next(d["url"] for d in newer["destinations"] if d["language"] == "ru"), _EFFECT),
+        (next(d["url"] for d in newer["destinations"] if d["language"] == "ru"), short),
     ]

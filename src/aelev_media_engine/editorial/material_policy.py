@@ -1,3 +1,4 @@
+import re
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -32,3 +33,12 @@ def release_languages(draft: Draft) -> tuple[Language, ...]:
     if draft.release_languages is None:
         return allowed
     return tuple(language for language in allowed if language in draft.release_languages)
+
+
+def preserves_story_paragraphs(kind: MaterialKind, original: str, result: str) -> bool:
+    """Сохранить структуру новости при автоматическом переводе или сокращении."""
+
+    def count(text: str) -> int:
+        return len(re.split(r"\n[ \t]*\n(?:[ \t]*\n)*", text.replace("\r\n", "\n").strip()))
+
+    return kind is not MaterialKind.DEVELOPMENT or count(original) != 4 or count(result) == 4

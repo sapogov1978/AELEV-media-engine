@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, computed_field
 from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +13,7 @@ from aelev_media_engine.editorial.selection_models import (
     EditorialCandidateDecision,
     EditorialSelection,
 )
+from aelev_media_engine.editorial.story_quality import StoryBrief, StoryEvidence, StoryReview
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.pagination import ReportTotal, count_rows
@@ -23,7 +24,22 @@ from aelev_media_engine.sources.schemas import SourceKind
 type JournalDecision = Literal["PUBLISH", "MERGE", "DIGEST", "SKIP", "recommended", "excluded"]
 
 
+class ReviewEntry(StoryReview):
+    @computed_field
+    def total(self) -> float:
+        return self.score
+
+
+class QualityEntry(BaseModel):
+    brief: StoryBrief
+    reviews: list[ReviewEntry]
+    evidence: list[StoryEvidence]
+    revision_note: str | None
+    versions: int
+
+
 class SelectionEntry(BaseModel):
+    quality: QualityEntry | None = None
     source: str
     date: datetime | None
     title: str | None
@@ -62,6 +78,9 @@ async def selection_log(
             .where(p.editor_action.is_not(None))
             .add_columns(
                 p.source_date.label("date"),
+                case(
+                    (visible.c.can_view, p.progress.op("-")("candidate").op("-")("context"))
+                ).label("quality"),
                 p.editor_action.label("decision"),
                 case((visible.c.can_view, p.editor_reason)).label("reason"),
                 p.policy_version,

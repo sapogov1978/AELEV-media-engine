@@ -31,8 +31,8 @@ def test_default_changelog_roles_are_independent_of_the_main_openai_model() -> N
     settings = openai_settings(model)
     roles = settings.development
     assert settings.translation_model == "gpt-6-luna"
-    assert roles.editor_model == roles.writer_model == "gpt-6.2-sol"
-    assert roles.effort(editor=True) == "high"
+    assert roles.editor_model == roles.writer_model == roles.reviewer_model == "gpt-6.2-sol"
+    assert roles.effort(editor=True) == roles.review_effort() == "xhigh"
     assert roles.effort(editor=False) == "xhigh"
 
 
