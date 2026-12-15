@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,6 +17,7 @@ from aelev_media_engine.editorial.external_ranking import (
 )
 from aelev_media_engine.editorial.fact_check import FactCheckProvider
 from aelev_media_engine.editorial.image_storage import ImageStorage
+from aelev_media_engine.editorial.story_context import document_context
 from aelev_media_engine.editorial.translation import TranslationProvider
 from aelev_media_engine.editorial_bot.digest import (
     DIGEST_KIND,
@@ -35,6 +37,8 @@ from aelev_media_engine.operations.backup_job import (
 )
 from aelev_media_engine.publication.variant_jobs import ShorteningProvider, build_shortening_handler
 from aelev_media_engine.publication.variants import VARIANT_JOB
+from aelev_media_engine.source_adapters.github.sources import _github_web_reader
+from aelev_media_engine.source_sync import _transport
 from aelev_media_engine.worker import JobHandler
 
 
@@ -93,6 +97,11 @@ def build_configured_job_handlers(
                 development_news_provider if development_news_provider is not None else configured
             ),
             selection_provider=configured,
+            development_documents=partial(
+                document_context, _github_web_reader("development", _transport())
+            )
+            if configured and development_news_provider is None
+            else None,
         )
     )
     shortener = shortening_provider if shortening_provider is not None else configured

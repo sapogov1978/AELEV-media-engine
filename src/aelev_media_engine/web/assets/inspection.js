@@ -4,6 +4,7 @@ import { pageList } from "./pagination.js";
 const states = {
   queued: "В очереди", running: "Выполняется", dead_letter: "Попытки исчерпаны", succeeded: "Завершено",
   retry: "Назначен повтор", expired: "Истёк срок выполнения", draft_created: "Создан черновик",
+  duplicate: "Повтор темы", quality_rejected: "После трёх версий пост не прошёл проверку",
   technical_only: "Техническое изменение", already_prepared: "Уже подготовлено", unconfirmed_impact: "Недостаточно фактов для отдельного поста",
   unavailable: "Материал недоступен", accepted: "Редактор принял", rejected: "Редактор отклонил",
 };
@@ -78,6 +79,41 @@ export function inspectionList({ title, path, fields = [], params = {}, render, 
 const internal = { PUBLISH: "Отдельный пост", DIGEST: "В дайджест", MERGE: "Дополнить пост", SKIP: "Пропустить" };
 const external = { recommended: "Рекомендовано", excluded: "Не отобрано" };
 
+function storyQuality(quality) {
+  const panel = element("details");
+  const last = quality.reviews.at(-1);
+  const score = last ? " · " + last.total + " из 100" : "";
+  panel.append(element("summary", "Редакционное задание и оценка" + score));
+  for (const [key, label] of Object.entries({
+    assumption: "Что казалось верным", motivation: "Зачем понадобилось изменение",
+    consequence: "Что мешало работе", gain: "Что получил проект", lesson: "Чем это полезно читателю",
+  })) {
+    panel.append(element("strong", label), element("p", quality.brief[key]));
+  }
+  panel.append(element("p", "Версий текста · " + quality.versions));
+  for (const review of quality.reviews) {
+    panel.append(element("strong", "Оценка · " + review.total + " из 100"));
+    panel.append(element("p", [
+      "Интерес " + review.interest, "Понятность " + review.clarity,
+      "Практическая ценность " + review.usefulness, "Польза для проекта " + review.gain,
+      "Стиль " + review.style, "Заголовок " + review.headline,
+    ].join(" · ")));
+    if (!review.supported) panel.append(element("p", "Есть неподтверждённые утверждения."));
+    if (!review.advice_fits) panel.append(element("p", "Совет не решает исходную проблему."));
+    panel.append(element("p", review.feedback));
+  }
+  if (quality.revision_note && quality.revision_note !== last?.feedback) {
+    panel.append(element("p", quality.revision_note));
+  }
+  if (quality.evidence.length) panel.append(element("strong", "Утверждения и цитаты последней оценки"));
+  for (const evidence of quality.evidence) {
+    const link = externalLink(evidence.url);
+    link.textContent = "Открыть источник";
+    panel.append(element("p", evidence.claim), element("blockquote", evidence.quote), link);
+  }
+  return panel;
+}
+
 function selection(item) {
   const title = item.title || item.source;
   const heading = [item.title ? item.source : "", stamp(item.date), item.topic].filter(Boolean).join(" · ");
@@ -89,6 +125,7 @@ function selection(item) {
   if (item.draft_id) box.append(element("a", item.decision === "MERGE" ? "Связанный пост" : "Открыть пост", {
     href: "/manage/posts?post=" + encodeURIComponent(item.draft_id),
   }));
+  if (item.quality) box.append(storyQuality(item.quality));
   if (item.url) box.append(externalLink(item.url));
   if (item.policy_version) box.append(element("small", "Версия разрешений " + item.policy_version));
   return box;

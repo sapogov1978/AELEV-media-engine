@@ -14,6 +14,8 @@ def test_compose_passes_runtime_settings_only_to_their_consumers(tmp_path: Path)
 
     shared = {
         "AELEV_MEDIA_OPENAI_API_BASE": "https://model.example.org/v1",
+        "AELEV_MEDIA_OPENAI_DEVELOPMENT_REVIEWER_MODEL": "gpt-6.2-sol",
+        "AELEV_MEDIA_OPENAI_DEVELOPMENT_REVIEWER_EFFORT": "xhigh",
         "AELEV_MEDIA_IMAGE_S3_BUCKET": "test-bucket",
         "AELEV_MEDIA_EDITORIAL_BOT_TOKEN": "test-bot",
     }

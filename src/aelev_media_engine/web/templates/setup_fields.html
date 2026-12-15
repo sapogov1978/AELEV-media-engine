@@ -192,14 +192,14 @@
       </select>
     </label>
     <p id="model-list-status" class="status" role="status">Введите данные для подключения к поставщику.</p>
-    <p><strong>Новости разработки</strong><br>Редактор отбирает записи ченджлога. Автор пишет текст по выбранной цитате.</p>
-    {% for role, title in [("editor", "Редактор"), ("writer", "Автор")] %}
+    <p><strong>Новости разработки</strong><br>Редактор выбирает тему. Автор пишет пост. Литературный редактор оценивает текст и предлагает правки.</p>
+    {% for role, title in [("editor", "Редактор"), ("writer", "Автор"), ("reviewer", "Литературный редактор")] %}
     <label>{{ title }}
       <select name="{{ role }}_model" aria-describedby="model-list-status">
         <option value="">Выберите модель</option>
       </select>
     </label>
-    <label>Уровень рассуждения {{ "редактора" if role == "editor" else "автора" }}
+    <label>Уровень рассуждения {{ {"editor":"редактора", "writer":"автора", "reviewer":"литературного редактора"}[role] }}
       <select name="{{ role }}_effort">
         <option value="">По умолчанию</option>
       </select>

@@ -579,6 +579,8 @@ async def test_installation_creates_owner_disables_setup_and_updates_settings(
             "editor_effort": "high",
             "writer_model": "gpt-6-luna",
             "writer_effort": "medium",
+            "reviewer_model": "gpt-6-luna",
+            "reviewer_effort": "low",
         }
         change = {
             "version": profile["version"],
@@ -1013,7 +1015,7 @@ async def test_environment_installation_can_be_reconfigured_after_restart(
         assert settings.fact_check_model == "fixture-fact-model"
         assert settings.development_editor_model == "gpt-6.2-sol"
         assert settings.development_news_model == "gpt-6.2-sol"
-        assert settings.development.effort(editor=True) == "high"
+        assert settings.development.effort(editor=True) == "xhigh"
         assert settings.development.effort(editor=False) == "xhigh"
         record.model.development = OpenAISettings(
             development_editor_model="gpt-6.3-astra",

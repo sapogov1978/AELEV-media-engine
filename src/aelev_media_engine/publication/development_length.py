@@ -16,6 +16,10 @@ _ZERO = UUID(int=0)
 _PHOTO = DraftImageView(id=_ZERO, media_type="image/jpeg", size=1, sha256="0" * 64, url="")
 
 
+class CaptionLengthError(ValueError):
+    """Число единиц в ответе автора вышло за границы подписи."""
+
+
 @dataclass(frozen=True, slots=True)
 class DevelopmentLength:
     maximum: int
@@ -44,7 +48,10 @@ class DevelopmentLength:
             )
         )
         if prose.used < self.minimum or full.used > full.maximum:
-            raise ValueError("Длина текста новости выходит за пределы подписи к фото")
+            raise CaptionLengthError(
+                f"Длина текста новости выходит за пределы подписи к фото. "
+                f"Получено {prose.used} ({self.unit}). Нужно от {self.minimum} до {self.available}."
+            )
 
 
 def _photo_post(language: Language, url: str, title: str, text: str) -> AutomaticDeliveryRequest:

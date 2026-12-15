@@ -167,6 +167,7 @@ async def reselect_news(
         proposal.decision = proposal.editor_action = proposal.editor_reason = None
         proposal.draft_id = proposal.merge_draft_id = None
         proposal.quote_start = proposal.quote_length = None
+        proposal.progress = None
         proposal.policy_version = proposal.evidence_digest = None
     record_audit(
         session,
