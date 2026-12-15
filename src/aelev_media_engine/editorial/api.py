@@ -26,6 +26,7 @@ from aelev_media_engine.api_docs import (
 from aelev_media_engine.editorial.image_api import DraftImageView, image_view
 from aelev_media_engine.editorial.image_storage import ImageStorage
 from aelev_media_engine.editorial.images import get_draft_image
+from aelev_media_engine.editorial.journal import JournalDecision, SelectionEntry, selection_log
 from aelev_media_engine.editorial.material_policy import (
     ReleaseLanguagesInput,
     available_release_languages,
@@ -335,6 +336,25 @@ def build_editorial_router(
             raise HTTPException(409, str(error)) from None
         except (DraftNotFound, SourceNotFound) as error:
             raise HTTPException(404, str(error)) from None
+
+    @router.get(
+        "/selection-journal",
+        summary="Проверить решения автоматического отбора",
+        responses=PAGE_RESPONSES,
+    )
+    async def journal(
+        request: Request,
+        bearer: BearerCredentials,
+        report_total: RequestedTotal,
+        kind: SourceKind,
+        decision: JournalDecision | None = None,
+        source: Annotated[str | None, Query(max_length=300)] = None,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> list[SelectionEntry]:
+        async with actor(request, bearer) as (session, principal):
+            authorize(principal, Action.MANAGE_SOURCES)
+            return await selection_log(session, kind, decision, source, limit, offset, report_total)
 
     @router.get("", summary="Список черновиков и согласованных постов", responses=PAGE_RESPONSES)
     async def drafts(

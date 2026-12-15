@@ -1,3 +1,4 @@
+import { choices, stamp } from "./inspection.js";
 import { localList } from "./pagination.js";
 import {
   api, bindForm, button, chip, element, externalLink, form, label, records, showStatus, submitButton,
@@ -157,16 +158,31 @@ function actorCard(actor, refresh) {
     await refresh();
     showStatus("Пользователь обновлён.");
   });
-  card.append(summary, editor);
+  if (actor.password_pending) summary.append(chip("Требуется пароль", false));
+  card.append(summary, editor, accessPanel(actor, path));
   return card;
 }
 
 export async function mountUsers() {
   const users = localList({ title: "Пользователи", empty: "Пользователей пока нет." });
-  records().replaceChildren(users.root);
+  const filter = form({ className: "inspection-filters" });
+  const search = element("input", undefined, { type: "search", name: "search" });
+  const role = choices("role", { "": "Все роли", ...roleLabels });
+  const state = choices("state", { "": "Все", enabled: "Включены", disabled: "Выключены", pending: "Требуется пароль" });
+  filter.append(label("Логин или контакт", search), label("Роль", role), label("Доступ", state), submitButton("Найти"));
+  records().replaceChildren(filter, users.root);
+  let actors = [];
+  function show(page) {
+    const text = search.value.trim().toLowerCase();
+    const visible = actors.filter((actor) => (!role.value || actor.roles.includes(role.value)) &&
+      (!state.value || (state.value === "pending" ? actor.password_pending : actor.enabled === (state.value === "enabled"))) &&
+      [actor.login, actor.email, actor.telegram_username && "@" + actor.telegram_username].some((name) => name?.toLowerCase().includes(text)));
+    users.show(visible.map((actor) => actorCard(actor, refresh)), page);
+  }
+  bindForm(filter, () => show(1));
   async function refresh() {
-    const actors = await api("/auth/actors");
-    users.show(actors.map((actor) => actorCard(actor, refresh)));
+    actors = await api("/auth/actors");
+    show();
   }
   const add = document.querySelector("#add-actor");
   bindForm(add, async (node) => {
@@ -198,4 +214,30 @@ export async function mountUsers() {
       || result.email_accepted === false || result.telegram_accepted === false);
   });
   await refresh();
+}
+
+function accessPanel(actor, path) {
+  const area = element("div", undefined, { className: "stack" });
+  async function show() {
+    const state = await api(path + "/access");
+    area.replaceChildren(element("h3", "Доступ пользователя"),
+      element("p", "Учётная запись создана · " + stamp(state.created_at)),
+      element("p", "Сеансы браузера · " + state.browsers + " · Токены входа · " + state.tokens));
+    if (state.telegram_id) area.append(element("p", "ID Telegram · " + state.telegram_id));
+    else area.append(element("p", state.invitation_until ? "Приглашение в Telegram действует до " + stamp(state.invitation_until)
+      : "Действующего приглашения в Telegram нет."));
+    if (state.browsers || state.tokens) area.append(button("Завершить все сеансы", async () => {
+      const message = state.self_account ? "Вы выйдете из панели на всех устройствах." : "Потребуется повторный вход.";
+      if (!window.confirm("Завершить сеансы и отозвать токены пользователя " + actor.login + "? " + message)) return;
+      await api(path + "/sessions", "DELETE");
+      if (state.self_account) window.location.assign("/manage/login");
+      else {
+        await show();
+        showStatus("Сеансы завершены.");
+      }
+    }, "quiet danger"));
+    area.append(button("Обновить сведения о доступе", show));
+  }
+  area.append(button("Сеансы и приглашение", show));
+  return area;
 }

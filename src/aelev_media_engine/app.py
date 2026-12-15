@@ -40,6 +40,7 @@ from aelev_media_engine.editorial_bot.forward_preparation import ForwardCommentP
 from aelev_media_engine.editorial_bot.ingress import build_editorial_bot_router
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
+from aelev_media_engine.operations.api import build_operations_router
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.operations.monitoring import build_monitoring_router
 from aelev_media_engine.publication.api import build_publication_router
@@ -183,6 +184,7 @@ def create_app(
             {"name": "tags", "description": "Реестр хештегов публикаций."},
             {"name": "channels", "description": "Площадки и адреса на языках редакции."},
             {"name": "approvals", "description": "Выбор площадок и согласование выпуска."},
+            {"name": "system", "description": "Задания, ошибки, резервные копии и аудит."},
             {"name": "analytics", "description": "История выпуска, метрики и отчёты."},
             {"name": "overview", "description": "Очередь выпуска и число подписчиков."},
             {
@@ -205,6 +207,7 @@ def create_app(
     audience_overview = AudienceOverview(publication.audience)
     app.include_router(build_overview_router(sessions, audience_overview))
     app.include_router(build_analytics_router(sessions, ai=openai_settings))
+    app.include_router(build_operations_router(sessions))
     app.include_router(build_monitoring_router(sessions, ai=openai_settings))
     for kind in (SourceKind.DEVELOPMENT, SourceKind.EXTERNAL):
         app.include_router(build_source_router(sessions, kind=kind))

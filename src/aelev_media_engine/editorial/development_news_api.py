@@ -33,9 +33,7 @@ _PATH = "/api/v1/content/development-proposals"
 class ProposalInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    source_revision_id: UUID = Field(
-        description="ID записи ченджлога из списка материалов для разбора."
-    )
+    source_revision_id: UUID = Field(description="Идентификатор записи ченджлога.")
     language: Language | None = Field(
         default=None, description="Язык новости. По умолчанию основной."
     )

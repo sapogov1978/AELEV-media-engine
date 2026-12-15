@@ -738,6 +738,14 @@ async def test_reselect_archives_automatic_draft_and_reuses_only_active_copy(
     assert (await client.get(f"/api/v1/content/{first['id']}")).json()["archived_at"]
     await _tick(client)
     [second] = (await client.get("/api/v1/content")).json()
+    journal = await client.get(
+        "/api/v1/content/selection-journal",
+        params={"kind": "development", "decision": "PUBLISH", "include_total": True},
+    )
+    assert journal.status_code == 200, journal.text
+    assert journal.headers["X-Total-Count"] == "1"
+    [item] = journal.json()
+    assert item["draft_id"] == second["id"] and item["result"] == "draft_created"
     assert first["id"] != second["id"]
     assert len(provider.calls) == len(provider.writes) == 2
     assert first["source_revision_id"] == second["source_revision_id"]

@@ -1,3 +1,5 @@
+import { deliveryPanel } from "./deliveries.js";
+import { choices, inspectionList } from "./inspection.js";
 import { localList } from "./pagination.js";
 import { action, api, bindForm, button, element, externalLink, form, label, languageName, records, showStatus, submitButton } from "./ui.js";
 
@@ -98,10 +100,30 @@ function planEntry(item, timeZone, refresh) {
       href: `/manage/posts?post=${encodeURIComponent(item.draft_id)}`,
     }));
   }
+  if (item.approval_id) card.append(deliveryPanel(item, timeZone, refresh, editorialInstant));
   return card;
 }
 
-export async function mountDistribution(selectedId = "") {
+function schedules(zone, refresh) {
+  const panel = element("details", undefined, { className: "card" });
+  const list = inspectionList({
+    title: "Расписания всех площадок", path: "/distribution/schedules",
+    fields: [label("Вид поста", choices("kind", { "": "Все", ...kinds })),
+      label("Заголовок", element("input", undefined, { type: "search", name: "search", maxLength: 120 }))],
+    render(item) {
+      const box = card(item.title || kinds[item.kind]);
+      box.append(element("p", kinds[item.kind] + " · " + (item.scheduled_at ? timeText(item.scheduled_at, zone) + " · " + zone : "Суточная очередь")),
+        deliveryPanel(item, zone, refresh, editorialInstant),
+        element("a", "Открыть пост", { href: "/manage/posts?post=" + encodeURIComponent(item.draft_id) }));
+      return box;
+    },
+  });
+  panel.append(element("summary", "Расписания всех площадок"), list.panel);
+  panel.addEventListener("toggle", () => { if (panel.open) void list.refresh(); });
+  return { panel, refresh: () => panel.open && list.refresh() };
+}
+
+export async function mountDistribution(selectedId = "", firstDay = "") {
   const [platforms, pauseState, quota, developmentQuota] = await Promise.all([
     api("/content/media-plan/platforms"), api("/distribution/pause"), api("/distribution/external-quota"), api("/distribution/development-quota"),
   ]);
@@ -113,7 +135,17 @@ export async function mountDistribution(selectedId = "") {
   picker.append(label("Площадка публикации", select));
   if (!platforms.length) picker.append(element("p", "Пока нет подключённых площадок с адаптером публикации."));
   const calendar = element("div", undefined, { className: "stack" });
-  const refresh = () => mountDistribution(select.value);
+  const date = element("input", undefined, { type: "date", value: firstDay, min: "0002-01-01", max: "9998-12-31" });
+  const period = form({ className: "inspection-filters" });
+  period.append(label("Начало периода", date), submitButton("Показать период"), button("Сегодня", () => {
+    date.value = "";
+    return openPlan();
+  }));
+  picker.append(period);
+  bindForm(period, openPlan);
+  const refresh = () => mountDistribution(select.value, date.value);
+  const update = async () => { await Promise.all([openPlan(), all?.refresh()]); };
+  const all = document.body.dataset.telegramForm ? null : schedules(quota.timezone, update);
   const settings = card("Общие настройки выпуска редакции");
   const pause = element("details");
   pause.append(element("summary", pauseState.paused ? "Возобновить выпуск" : "Приостановить выпуск"),
@@ -161,9 +193,26 @@ export async function mountDistribution(selectedId = "") {
     calendar.replaceChildren();
     if (!id) return;
     try {
-      const plan = await api(`/content/media-plan?${new URLSearchParams({ platform_id: id })}`);
+      const query = new URLSearchParams({ platform_id: id });
+      if (date.value) query.set("start_date", date.value);
+      const plan = await api("/content/media-plan?" + query);
       if (requestNumber === latestRequest && calendar.isConnected) {
-        calendar.replaceChildren(...planSections(plan, openPlan), button("Обновить медиаплан", openPlan));
+        const navigation = element("div", undefined, { className: "actions" });
+        const days = plan.days;
+        function move(delta) {
+          const start = new Date(days[0].date + "T00:00:00Z");
+          start.setUTCDate(start.getUTCDate() + days.length * delta);
+          if (start.getUTCFullYear() < 2 || start.getUTCFullYear() > 9998) throw new Error("Дата вне диапазона.");
+          date.value = start.toISOString().slice(0, 10);
+          return openPlan();
+        }
+        if (days.length) {
+          date.value = days[0].date;
+          navigation.append(button("Предыдущий период", () => move(-1)),
+            element("strong", days[0].date + " — " + days.at(-1).date), button("Следующий период", () => move(1)));
+        }
+        navigation.append(button("Обновить медиаплан", update));
+        calendar.replaceChildren(navigation, ...planSections(plan, update));
       }
     } catch (error) {
       if (requestNumber === latestRequest && calendar.isConnected) {
@@ -173,7 +222,7 @@ export async function mountDistribution(selectedId = "") {
     }
   }
   select.addEventListener("change", () => action(null, openPlan));
-  records().replaceChildren(picker, calendar, settings);
+  records().replaceChildren(picker, calendar, ...(all ? [all.panel] : []), settings);
   await openPlan();
 }
 
@@ -184,6 +233,7 @@ function planSections(plan, refresh) {
   if (plan.waiting_for_retry) {
     dates.append(element("p", `Языковых версий для повторной отправки: ${plan.waiting_for_retry}.`),
       button("Повторить отклонённые отправки", async () => {
+        if (!window.confirm("Повторить отклонённые отправки на площадке «" + plan.platform.name + "»?")) return;
         const count = await api(`/distribution/platforms/${plan.platform.id}/retry-rejected`, "POST");
         await refresh();
         showStatus(count ? `Готовы к повторной отправке: ${count}.` : "Отправки уже ожидают обработки.");
@@ -194,6 +244,9 @@ function planSections(plan, refresh) {
     const date = new Date(day.date + "T00:00:00Z");
     const group = element("section", undefined, { className: "stack" });
     group.append(element("h3", new Intl.DateTimeFormat("ru", { dateStyle: "long", timeZone: "UTC" }).format(date)));
+    for (const [title, quota] of [["Новости разработки", day.development], ["Внешние посты", day.external]]) {
+      if (quota) group.append(element("p", title + " · Лимит " + quota.limit + " · Использовано " + quota.used + " · Прогноз " + quota.forecast));
+    }
     if (!day.entries.length) group.append(element("p", "Публикаций нет."));
     else {
       const entries = localList({ title: `Публикации за ${day.date}` });

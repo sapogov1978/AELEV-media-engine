@@ -201,6 +201,24 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         draft_id, approval_id = await prepare("first", -timedelta(minutes=1))
         waiting_id, waiting_approval = await prepare("waiting", timedelta(hours=1))
 
+        schedules = await client.get(
+            "/api/v1/distribution/schedules",
+            params={"kind": "own", "limit": 1, "include_total": True},
+        )
+        assert schedules.status_code == 200, schedules.text
+        assert schedules.headers["X-Total-Count"] == "2"
+        assert schedules.json()[0]["draft_id"] == waiting_id
+        waiting_path = f"/api/v1/distribution/{waiting_id}/schedule"
+        original = (await client.get(waiting_path)).json()
+        move = {
+            "approval_id": waiting_approval,
+            "expected_scheduled_at": original["scheduled_at"],
+            "scheduled_at": (utc_now() + timedelta(hours=2)).isoformat(),
+        }
+        assert (await client.put(waiting_path, headers=csrf(client), json=move)).status_code == 200
+        stale = await client.put(waiting_path, headers=csrf(client), json=move)
+        assert stale.status_code == 409
+
         async def plan_blocker(reader: AsyncClient) -> str | None:
             response = await reader.get(
                 "/api/v1/content/media-plan", params={"platform_id": platform["id"]}
@@ -237,6 +255,17 @@ async def test_qualified_ordinary_publication_is_scheduled_reconciled_and_cancel
         assert publisher.sent == []
 
         waiting = f"/api/v1/distribution/{waiting_id}"
+        group = {
+            "approval_id": waiting_approval,
+            "destination_ids": [destination, "ffffffff-ffff-ffff-ffff-ffffffffffff"],
+        }
+        rejected = await client.post(waiting + "/cancel-pending", headers=csrf(client), json=group)
+        assert rejected.status_code == 409, rejected.text
+        assert (await client.get(waiting + "/automatic")).json() == []
+        group["destination_ids"] = [destination]
+        assert (
+            await client.post(waiting + "/cancel-pending", headers=csrf(client), json=group)
+        ).status_code == 204
         cancelled = await client.delete(
             f"{waiting}/destinations/{destination}/automatic", headers=csrf(client)
         )
@@ -520,10 +549,23 @@ async def test_retry_resumes_only_rejected_languages_of_selected_platform(
                 persisted = await session.get_one(ControlRoute, replacement.id)
                 persisted.qualified_at = utc_now()
         retry = f"/api/v1/distribution/platforms/{platforms[0]['id']}/retry-rejected"
+        attempts = (await client.get(path + "/automatic")).json()
+        en = next(a for a in attempts if a["destination_url"] == "https://first.test/en")
+        assert en["can_retry"]
+        assert not any(
+            a["can_retry"] for a in attempts if a["attempt_state"] in {"published", "unknown"}
+        )
+        url = path + "/automatic/" + en["intent_id"] + "/retry"
+        payload = {"attempt_id": en["attempt_id"], "send_number": en["send_number"]}
+        assert (
+            await client.post(url, headers=csrf(client), json={**payload, "send_number": 99})
+        ).status_code == 409
+        assert (await client.post(url, headers=csrf(client), json=payload)).status_code == 204
+        assert (await client.post(url, headers=csrf(client), json=payload)).status_code == 409
         responses = await asyncio.gather(
             *(client.post(retry, headers=csrf(client)) for _ in range(2))
         )
-        assert sorted(r.json() for r in responses) == [0, 2]
+        assert sorted(r.json() for r in responses) == [0, 1]
         for _ in range(3):
             await _tick(client)
         after = await states()

@@ -34,15 +34,20 @@ from aelev_media_engine.source_sync import (
     resolve_external_source,
     resolve_repository,
 )
+from aelev_media_engine.sources.diagnostics import diagnose
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
     ExternalSourcePreview,
     SourceAccess,
     SourceAddress,
+    SourceDiagnostics,
     SourceDraft,
     SourceEnabledUpdate,
     SourceKind,
+    SourceOperation,
+    SourcePolicyInput,
     SourceStatus,
+    SourceUpdate,
     SourceView,
 )
 from aelev_media_engine.sources.service import (
@@ -52,12 +57,14 @@ from aelev_media_engine.sources.service import (
     archive_source,
     find_confirmed_repository,
     get_registered_source,
+    get_source,
     list_registered_sources,
     reconfigure_external_source,
     reconfigure_internal_source,
     register_external_source,
     register_source,
     set_source_enabled,
+    update_source,
 )
 
 type PageSize = Annotated[int, Query(ge=1, le=100)]
@@ -244,6 +251,55 @@ def build_source_router(
         async with actor(request, bearer) as (session, _):
             source = await get_registered_source(session, source_id, kind)
             return source_view(source)
+
+    @router.get("/{source_id:uuid}/diagnostics", summary="Проверить чтение и разрешения источника")
+    async def diagnostics(
+        request: Request, source_id: UUID, bearer: BearerCredentials
+    ) -> SourceDiagnostics:
+        async with actor(request, bearer) as (session, principal):
+            authorize(principal, Action.MANAGE_SOURCES)
+            return await diagnose(session, await get_registered_source(session, source_id, kind))
+
+    @router.put(
+        "/{source_id:uuid}/permissions",
+        summary="Изменить разрешения и интервал опроса",
+        openapi_extra=json_request_body(SourcePolicyInput),
+    )
+    async def permissions(
+        request: Request, source_id: UUID, bearer: BearerCredentials
+    ) -> SourceDiagnostics:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            data = await read_json_request(
+                request, SourcePolicyInput, invalid_detail="Проверьте разрешения и интервал опроса"
+            )
+            if data.model and not data.store:
+                raise HTTPException(422, "Для передачи модели разрешите хранение текста")
+            previous = await get_source(session, source_id, kind=kind, lock=True)
+            if previous.status == SourceStatus.ARCHIVED:
+                raise SourceNotFound("Источник не найден")
+            if previous.policy_version != data.expected_version:
+                raise SourceConflict("Разрешения изменились. Откройте настройки источника заново.")
+            allowed = {
+                op
+                for op, enabled in (
+                    (SourceOperation.VIEW, data.view),
+                    (SourceOperation.STORE, data.store),
+                    (SourceOperation.MODEL, data.model),
+                    (SourceOperation.REUSE, SourceOperation.REUSE in previous.permissions),
+                )
+                if enabled
+            }
+            source = await update_source(
+                session,
+                source_id,
+                SourceUpdate(
+                    permissions=frozenset(allowed), poll_interval_seconds=data.poll_interval_seconds
+                ),
+                principal,
+                kind=kind,
+            )
+            await session.flush()
+            return await diagnose(session, source)
 
     examples: dict[str, JsonValue] = (
         {"repository": {"summary": "Репозиторий разработки", "value": {"url": _REPOSITORY_EXAMPLE}}}

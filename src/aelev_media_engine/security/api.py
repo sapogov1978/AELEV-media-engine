@@ -167,6 +167,15 @@ class ActorUpdateRequest(BaseModel):
         return self
 
 
+class ActorAccess(BaseModel):
+    telegram_id: str | None
+    created_at: datetime
+    self_account: bool
+    browsers: int
+    tokens: int
+    invitation_until: datetime | None
+
+
 class ActorResponse(BaseModel):
     actor_id: UUID
     login: str
@@ -737,6 +746,72 @@ def build_security_router(
             response.delete_cookie(SESSION_COOKIE, secure=True, httponly=True, samesite="strict")
             response.delete_cookie(CSRF_COOKIE, secure=True, samesite="strict")
         return response
+
+    @router.get(
+        "/actors/{actor_id:uuid}/access", summary="Проверить сеансы и приглашение пользователя"
+    )
+    async def actor_access(
+        actor_id: UUID, request: Request, response: Response, bearer: BearerCredentials
+    ) -> ActorAccess:
+        response.headers["Cache-Control"] = "no-store"
+        now = utc_now()
+        async with sessions() as session:
+            principal = await _require_administrator(
+                session, request, bearer, now=now, mutation=False
+            )
+            account = await session.get(Actor, actor_id)
+            if account is None:
+                raise HTTPException(404, "Пользователь не найден")
+            invitation = await session.get(TelegramInvitation, actor_id)
+            browsers, tokens = (
+                await session.execute(
+                    select(
+                        func.count().filter(WebSession.kind == SessionKind.BROWSER),
+                        func.count().filter(WebSession.kind == SessionKind.BEARER),
+                    ).where(
+                        WebSession.actor_id == actor_id,
+                        WebSession.expires_at > now,
+                        WebSession.revoked_at.is_(None),
+                    )
+                )
+            ).one()
+            return ActorAccess(
+                telegram_id=str(account.telegram_user_id)
+                if account.telegram_user_id is not None
+                else None,
+                created_at=account.created_at,
+                self_account=principal.actor_id == actor_id,
+                browsers=browsers,
+                tokens=tokens,
+                invitation_until=invitation.expires_at
+                if invitation and invitation.expires_at > now
+                else None,
+            )
+
+    @router.delete(
+        "/actors/{actor_id:uuid}/sessions",
+        summary="Завершить сеансы пользователя и отозвать токены входа",
+        status_code=204,
+    )
+    async def end_sessions(actor_id: UUID, request: Request, bearer: BearerCredentials) -> Response:
+        async with sessions.begin() as session:
+            await lock_actor_administration(session)
+            now = utc_now()
+            principal = await _require_administrator(
+                session, request, bearer, now=now, mutation=True
+            )
+            account = await session.get(Actor, actor_id, with_for_update=True)
+            if account is None:
+                raise HTTPException(404, "Пользователь не найден")
+            await revoke_actor_sessions(session, actor_id, now=now)
+            record_audit(
+                session,
+                actor_id=principal.actor_id,
+                subject_id=actor_id,
+                action="actor.sessions_revoked",
+                now=now,
+            )
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.get("/actors")
     async def list_actors(

@@ -2,13 +2,15 @@ from collections.abc import Mapping, Set
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from pydantic import BaseModel
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from aelev_media_engine.editorial.models import Draft, MaterialKind
+from aelev_media_engine.editorial.models import Draft, DraftRevision, MaterialKind
 from aelev_media_engine.editorial.service import ensure_draft_review_available, external_expires_at
 from aelev_media_engine.jobs import as_utc, utc_now
+from aelev_media_engine.pagination import ReportTotal, count_rows
 from aelev_media_engine.publication.approval import get_preview
 from aelev_media_engine.publication.automatic_models import (
     OCCUPIED_AUTOMATIC_STATES,
@@ -31,6 +33,57 @@ from aelev_media_engine.publication.schemas import (
     Target,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+
+
+class ScheduleSummary(BaseModel):
+    draft_id: UUID
+    approval_id: UUID
+    kind: MaterialKind
+    title: str | None
+    scheduled_at: datetime | None
+
+
+async def schedule_list(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    kind: MaterialKind | None,
+    search: str | None,
+    limit: int,
+    offset: int,
+    report_total: ReportTotal | None,
+) -> list[ScheduleSummary]:
+    authorize(principal, Action.MANAGE_PUBLICATIONS)
+    title = (
+        select(DraftRevision.title)
+        .where(DraftRevision.draft_id == Draft.id, DraftRevision.language == Draft.language)
+        .order_by(DraftRevision.number.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    at = func.coalesce(ExternalPublicationPlan.slot_at, PublicationSchedule.scheduled_at)
+    query = (
+        select(
+            PublicationSchedule.draft_id,
+            PublicationSchedule.approval_id,
+            Draft.kind,
+            title.label("title"),
+            at.label("scheduled_at"),
+        )
+        .join(Draft, Draft.id == PublicationSchedule.draft_id)
+        .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
+        .where(Draft.deleted_at.is_(None), Draft.archived_at.is_(None))
+    )
+    if kind:
+        query = query.where(Draft.kind == kind)
+    if search:
+        query = query.where(title.icontains(search, autoescape=True))
+    if report_total:
+        report_total(await count_rows(session, query))
+    rows = await session.execute(
+        query.order_by(Draft.created_at.desc(), Draft.id).offset(offset).limit(limit)
+    )
+    return [ScheduleSummary.model_validate(row) for row in rows.mappings()]
 
 
 class ScheduleNotFound(LookupError):
@@ -235,7 +288,15 @@ async def set_schedule(
             raise PublicationConflict("У материалов суточной очереди нет индивидуального времени")
     elif at is None:
         raise PublicationConflict("Укажите время выпуска собственного поста")
-    schedule = await session.get(PublicationSchedule, draft_id)
+    schedule = await session.get(
+        PublicationSchedule, draft_id, with_for_update=True, populate_existing=True
+    )
+    if data.expected_scheduled_at is not None and (
+        schedule is None
+        or schedule.approval_id != data.approval_id
+        or _scheduled_at(schedule) != as_utc(data.expected_scheduled_at)
+    ):
+        raise PublicationConflict("Расписание изменилось. Проверьте новое время выпуска.")
     if (
         schedule is not None
         and schedule.approval_id == data.approval_id

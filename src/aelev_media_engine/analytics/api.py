@@ -21,6 +21,7 @@ from aelev_media_engine.analytics.reports import (
     ReportPeriod,
     read_report,
 )
+from aelev_media_engine.analytics.spending import SpendingGroup, SpendingLine, spending_lines
 from aelev_media_engine.api_docs import PAGE_RESPONSES, RequestedTotal
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.jobs import utc_now
@@ -223,5 +224,26 @@ def build_analytics_router(
             estimated_spending_usd=Decimal(usage.spent_microusd) / 1_000_000,
             unpriced_calls=usage.unpriced_calls,
         )
+
+    @router.get(
+        "/ai-spending/details",
+        summary="Расходы на ИИ по задачам, моделям и запросам за месяц UTC",
+        responses=PAGE_RESPONSES,
+    )
+    async def spending_details(
+        request: Request,
+        bearer: BearerCredentials,
+        report_total: RequestedTotal,
+        on: Annotated[date | None, Query(le=date(9999, 11, 30))] = None,
+        group_by: SpendingGroup = "model",
+        model: Annotated[str | None, Query(max_length=128)] = None,
+        task: Annotated[str | None, Query(max_length=64)] = None,
+        limit: PageSize = 30,
+        offset: PageOffset = 0,
+    ) -> list[SpendingLine]:
+        async with viewer(request, bearer) as (session, _):
+            return await spending_lines(
+                session, on or utc_now().date(), group_by, model, task, limit, offset, report_total
+            )
 
     return router

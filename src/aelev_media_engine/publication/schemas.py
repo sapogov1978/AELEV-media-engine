@@ -363,6 +363,9 @@ class DeliveryPause(Input):
 
 
 class ScheduleInput(Input):
+    expected_scheduled_at: AwareDatetime | None = Field(
+        default=None, description="Прежнее время выпуска при переносе"
+    )
     approval_id: Annotated[UUID, Field(description="ID подтверждения из поля approval.id")]
     scheduled_at: Annotated[
         AwareDatetime | None,

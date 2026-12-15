@@ -202,6 +202,18 @@ async def test_signed_tick_only_admits_screened_external_sources(
     selected = await _tick(selection_client)
     assert selected["succeeded"] == 3 and selected["failed"] == 0
     assert set(calls) == {_METHOD, "routine", "restricted-view"}
+    journal = "/api/v1/content/selection-journal"
+    log = await selection_client.get(journal, params={"kind": "external", "include_total": True})
+    assert log.status_code == 200, log.text
+    assert log.headers["X-Total-Count"] == "3"
+    assert sorted(x["decision"] for x in log.json()) == ["excluded", "recommended", "recommended"]
+    [hidden] = [x for x in log.json() if x["source"] == "restricted-view"]
+    assert hidden["url"] is hidden["title"] is hidden["reason"] is None
+    excluded = await selection_client.get(
+        journal, params={"kind": "external", "decision": "excluded", "source": "ALLOW"}
+    )
+    assert [x["reason"] for x in excluded.json()] == [_REASON]
+    assert (await selection_client.post(journal, headers=headers, json={})).status_code == 405
     run_cli(migrated_schema, "alembic", "downgrade", "0019_editorial_selection")
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     visible = await selection_client.get(_INBOX)
