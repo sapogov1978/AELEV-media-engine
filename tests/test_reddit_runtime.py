@@ -6,6 +6,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from test_automatic_delivery_app import _TICK_SECRET, _tick
+from test_editorial_images import ImageStorageFixture, _png, _upload
 from test_publication_targets import _choose, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 from test_telegram_publication_runtime import vault_settings as vault_settings
@@ -34,7 +35,7 @@ _BODY = "Тестовый текст со ссылкой https://example.org/res
 
 @pytest.mark.postgres
 @pytest.mark.usefixtures("daily_backup_done")
-async def test_reddit_configures_subreddit_and_recovers_ack_without_duplicate(
+async def test_reddit_recovers_control_ack_and_blocks_unsupported_photo(
     migrated_schema: Settings,
     vault_settings: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -63,7 +64,7 @@ async def test_reddit_configures_subreddit_and_recovers_ack_without_duplicate(
                 sends.append(attempt)
                 identifier = f"t3_{100 + len(posts)}"
                 posts[attempt] = (payload, identifier, utc_now().isoformat())
-                if payload["title"] == _ARTICLE:
+                if payload["title"] == _CONTROL:
                     raise ExternalRequestError("timeout")
                 reply = {**_IDENTITY, "state": "accepted", "post_id": identifier}
             else:
@@ -87,6 +88,7 @@ async def test_reddit_configures_subreddit_and_recovers_ack_without_duplicate(
     monkeypatch.setattr(jobs, "retry_delay", lambda _attempt: timedelta(0))
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
         inbound_settings=InboundSettings(tick_secret=SecretStr(_TICK_SECRET)),
     )
     async with (
@@ -142,6 +144,10 @@ async def test_reddit_configures_subreddit_and_recovers_ack_without_duplicate(
             json={"version": draft["version"], "languages": ["ru"]},
         )
         assert languages.status_code == 200, languages.text
+        uploaded = await _upload(
+            client, base, csrf(client), _png("blue"), languages.json()["version"]
+        )
+        assert uploaded.is_success, uploaded.text
         review = (await client.get(base + "/review")).json()
         accepted = await client.post(
             base + "/review",
@@ -159,9 +165,8 @@ async def test_reddit_configures_subreddit_and_recovers_ack_without_duplicate(
             headers=csrf(client),
             json={"expected_preview_token": preview["preview_token"], "publish_now": True},
         )
-        assert release.status_code == 200, release.text
-        for _ in range(5):
+        assert release.status_code == 409, release.text
+        assert preview["destination_texts"][0]["state"] == "invalid"
+        for _ in range(2):
             await _tick(client)
-        [delivery] = (await client.get(f"/api/v1/distribution/{draft['id']}/automatic")).json()
-        assert delivery["attempt_state"] == "published" and delivery["send_number"] == 1
-        assert len(sends) == 2 and posts[sends[1]][0]["body"] == _BODY
+        assert len(sends) == 1

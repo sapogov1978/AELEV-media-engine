@@ -478,8 +478,12 @@ async def _preview(
             revision_id=revision.id if revision is not None else None,
             report_id=item.report.id if item.report is not None else None,
         )
-    formatted = await destination_texts(
-        session, draft, targets, current_routes, languages, attachment, source_material
+    formatted = (
+        await destination_texts(
+            session, draft, targets, current_routes, languages, attachment, source_material
+        )
+        if attachment
+        else []
     )
     by_destination = {item.destination_id: item for item in formatted}
     available_automatic_routes = await _automatic_route_options(
@@ -526,6 +530,10 @@ async def _preview(
         else None
     )
     editorial_block = _editorial_block(review, targets, source, requeued_at)
+    if attachment is None and editorial_block in (None, "review_pending"):
+        editorial_block = (
+            "cover_required" if draft.kind is MaterialKind.DEVELOPMENT else "image_required"
+        )
     expires_at = external_expires_at(draft.kind, draft.published_at, requeued_at=requeued_at)
     decision = review.decision or review.original_decision
     delivery_block = _delivery_block(
@@ -645,7 +653,7 @@ async def _preview(
             and not states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}
         )
     )
-    if accepted and review.original_decision is not None:
+    if attachment is not None and accepted and review.original_decision is not None:
         request = await session.get(OwnReleaseRequest, draft.id)
         if (
             request is not None
@@ -692,7 +700,8 @@ async def _preview(
         languages=languages,
         destination_texts=formatted,
         variants_allowed=(
-            source.available
+            attachment is not None
+            and source.available
             and draft.archived_at is None
             and (expires_at is None or utc_now() < expires_at)
             and decision is not None
@@ -708,7 +717,7 @@ async def _preview(
         source=source_material,
         targets=targets,
         blocker=editorial_block
-        if editorial_block == "material_language_required"
+        if editorial_block in {"material_language_required", "image_required", "cover_required"}
         else (
             delivery_block
             if delivery_block
@@ -1007,6 +1016,7 @@ async def approve(
     )
     if (
         pending is not None
+        and preview.image is not None
         and pending.preview_token == expected_preview_token
         and review.original_decision is not None
         and pending.original_review_id == review.original_decision.id
@@ -1054,6 +1064,7 @@ async def approve(
         raise PublicationConflict("Источник недоступен или ограничивает пересылку")
     if editorial_block == "material_language_required":
         raise PublicationConflict("Укажите язык внешнего материала перед согласованием")
+    _require_image(review.draft, preview)
     if preview.blocker == "duplicate_destinations":
         raise PublicationConflict("Выберите точный адрес аккаунта только на одной площадке")
     if preview.own_release is not None or (
@@ -1142,13 +1153,18 @@ async def finalize_ranked_review(
         automatic_adapter_keys=automatic_adapter_keys,
         automatic_adapters=automatic_adapters,
     )
-    if not source.available or preview.blocker in {
-        "duplicate_destinations",
-        "material_language_required",
-        "review_pending",
-        "expired",
-        "source_unavailable",
-    }:
+    if (
+        preview.image is None
+        or not source.available
+        or preview.blocker
+        in {
+            "duplicate_destinations",
+            "material_language_required",
+            "review_pending",
+            "expired",
+            "source_unavailable",
+        }
+    ):
         return None
     approval = await _save_approval(session, principal, review, preview, scheduled_at=None)
     urgent = plan.urgent and plan.slot_until is not None and plan.slot_until > utc_now()
@@ -1235,6 +1251,13 @@ async def requeue_expired_post(
     )
 
 
+def _require_image(draft: Draft, preview: PublicationPreview) -> None:
+    if preview.image is None:
+        if draft.kind is MaterialKind.DEVELOPMENT:
+            raise PublicationConflict("Загрузите обложку в настройках новостей разработки")
+        raise PublicationConflict("Добавьте фото перед выпуском поста")
+
+
 async def _save_approval(
     session: AsyncSession,
     principal: Principal,
@@ -1243,6 +1266,7 @@ async def _save_approval(
     *,
     scheduled_at: datetime | None,
 ) -> ApprovalView:
+    _require_image(review.draft, preview)
     assert review.decision is not None
     await queue_overlong_texts(session, preview)
     draft = review.draft

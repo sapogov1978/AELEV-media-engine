@@ -15,13 +15,15 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from test_editorial_api import _editorial_token
 from test_editorial_api import editorial_client as editorial_client
-from test_editorial_images import ImageStorageFixture, _png, _upload
+from test_editorial_images import ImageStorageFixture, _jpeg, _png, _upload
 from test_editorial_translation import _accept_original, _record_passed
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
-from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.editorial.development_cover import change_cover
+from aelev_media_engine.editorial.images import attach_image, get_draft_image
+from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import utc_now
@@ -186,7 +188,33 @@ async def _new_draft(client: AsyncClient, text: str) -> str:
     return str(response.json()["id"])
 
 
-async def _approve_texts(client: AsyncClient, sessions: Sessions, draft_id: str) -> dict[str, Any]:
+async def _release_photo(client: AsyncClient, sessions: Sessions, draft_id: str) -> None:
+    """Фото для тестовых издателей, которые проверяют метаданные вложения."""
+    async with sessions.begin() as session:
+        draft = await session.get_one(Draft, UUID(draft_id))
+        if await get_draft_image(session, draft.id):
+            return
+        editor = await editor_principal(client, sessions)
+        storage = ImageStorageFixture()
+        if draft.kind is MaterialKind.DEVELOPMENT:
+            await change_cover(session, editor, storage, 0, _jpeg(), "image/jpeg")
+        else:
+            await attach_image(
+                session,
+                storage,
+                draft,
+                version=draft.version,
+                actor_id=editor.actor_id,
+                content=_jpeg(),
+                media_type="image/jpeg",
+            )
+
+
+async def _approve_texts(
+    client: AsyncClient, sessions: Sessions, draft_id: str, *, photo: bool = True
+) -> dict[str, Any]:
+    if photo:
+        await _release_photo(client, sessions, draft_id)
     url = f"{_CONTENT}/{draft_id}"
     await _accept_original(client, sessions, url)
     current = (await client.get(url)).json()
@@ -266,6 +294,7 @@ async def test_publish_now_dispatches_only_the_selected_post(
             json={"version": 1, "languages": ["ru"]},
         )
         assert result.status_code == 200, result.text
+        await _release_photo(client, database_sessions, draft_id)
         own_drafts = await client.get(
             _CONTENT, params={"source_group": "own", "release_approved": False}
         )
@@ -307,6 +336,7 @@ async def test_publish_now_dispatches_only_the_selected_post(
             },
         )
         assert approved.status_code == 200, approved.text
+        await _release_photo(client, database_sessions, draft_id)
         own_drafts = await client.get(
             _CONTENT, params={"source_group": "own", "release_approved": False}
         )
@@ -533,6 +563,8 @@ async def test_editor_chooses_exact_and_independent_destinations_for_two_posts(
     draft_ids = [
         await _new_draft(client, text) for text in ("Первый материал.", "Второй материал.")
     ]
+    for identifier in draft_ids:
+        await _release_photo(client, database_sessions, identifier)
     first_approval = f"{_APPROVALS}/{draft_ids[0]}"
     assert (await client.get(first_approval, headers=author)).status_code == 403
     assert (
@@ -740,7 +772,7 @@ async def test_publication_migration_preserves_review_and_refuses_to_discard_app
     await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     draft_id = await _new_draft(client, "Публикация существовала до миграции.")
-    await _approve_texts(client, database_sessions, draft_id)
+    await _approve_texts(client, database_sessions, draft_id, photo=False)
     review_path = f"{_CONTENT}/{draft_id}/review"
     review = (await client.get(review_path)).json()
     review_query = (
@@ -769,6 +801,8 @@ async def test_publication_migration_preserves_review_and_refuses_to_discard_app
 
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     assert (await client.get(review_path)).json() == review
+    await _release_photo(client, database_sessions, draft_id)
+    await _accept_localized(client, f"{_CONTENT}/{draft_id}")
     platform = await _register(client, _platform("Редакционная площадка", "forum"))
     await _qualify_fixture_routes(database_sessions, platform)
     preview = await _choose(client, draft_id, 0, [platform["name"]])

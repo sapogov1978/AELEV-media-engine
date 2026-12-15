@@ -48,6 +48,7 @@ SECTION_ACTIONS = {
     "settings": "settings",
     "profile": "profile",
     "installation": "installation",
+    "cover": "cover",
     "users": "users",
     "adapter_requests": "adapters",
     "languages": "languages",

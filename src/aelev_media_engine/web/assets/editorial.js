@@ -23,6 +23,8 @@ const sourceGroups = {
 const blockers = {
   choose_destinations: "Ждёт выбора площадок.",
   unavailable_platforms: "Ждёт доступных площадок.", duplicate_destinations: "Выберите разные аккаунты.",
+  image_required: "Добавьте фото перед выпуском.",
+  cover_required: "Загрузите обложку в настройках новостей разработки.",
   review_pending: "Ждёт согласования текстов.", expired: "Срок публикации прошёл.",
   source_unavailable: "Источник недоступен.", automatic_route_unavailable: "Ждёт автоматического маршрута.",
 };
@@ -205,14 +207,18 @@ function focusPostSection(section) {
   heading.scrollIntoView({ block: "start" });
 }
 
-function photoPicker(caption, required = false) {
-  const input = fieldInput("image", "", { type: "file", accept: "image/png,image/jpeg", required });
+function photoPicker(caption, required = false, cover = false) {
+  const input = fieldInput("image", "", { type: "file", accept: cover ? "image/jpeg" : "image/png,image/jpeg", required });
   const preview = element("div", undefined, { hidden: true });
   input.addEventListener("change", () => {
     preview.replaceChildren();
     const file = input.files[0];
     preview.hidden = !file;
     if (!file) return;
+    if (cover && (file.size > 1000000 || file.type !== "image/jpeg")) {
+      preview.append(copy("Выберите файл JPEG размером до 1 МБ."));
+      return;
+    }
     if (file.size > 5 * 1024 * 1024 || !["image/jpeg", "image/png"].includes(file.type)) {
       preview.append(copy("Выберите изображение PNG или JPEG до 5 МиБ."));
       return;
@@ -236,9 +242,13 @@ function image(draft) {
   if (allowed.origin !== location.origin || !allowed.pathname.startsWith("/api/v1/content/")) {
     return null;
   }
-  const photo = element("img", undefined, { alt: "Фото публикации", className: "editorial-media" });
+  return privatePhoto(allowed.href, "Фото публикации");
+}
+
+function privatePhoto(address, alt) {
+  const photo = element("img", undefined, { alt, className: "editorial-media" });
   if (document.body.dataset.telegramForm) {
-    fetch(allowed.href, { headers: telegramHeaders(), credentials: "omit", redirect: "error" })
+    fetch(address, { headers: telegramHeaders(), credentials: "omit", redirect: "error" })
       .then(async (reply) => {
         if (!reply.ok) throw new Error();
         const url = URL.createObjectURL(await reply.blob());
@@ -248,7 +258,7 @@ function image(draft) {
         photo.alt = "Не удалось загрузить фото";
         photo.dispatchEvent(new Event("error"));
       });
-  } else photo.src = allowed.href;
+  } else photo.src = address;
   return photo;
 }
 
@@ -343,7 +353,32 @@ function draftEditor(draft, review, editable, refresh) {
   return { node, dirty };
 }
 
-function ownPhotoControls(draft, refresh, requireSaved) {
+export async function mountCover() {
+  const area = document.querySelector("#cover-form");
+  const path = "/settings/development-cover";
+  let current;
+  try {
+    current = await api(path);
+  } catch (error) {
+    area.replaceChildren(copy(error.message), button("Повторить", mountCover));
+    return;
+  }
+  const picker = photoPicker("Обложка в формате JPEG до 1 МБ", true, true);
+  const controls = choiceForm("", picker.controls, "Сохранить обложку", async (node) => {
+    await api(`${path}?version=${current.version}`, "PUT", new FormData(node));
+    await mountCover();
+    showStatus("Обложка сохранена.");
+  });
+  area.replaceChildren();
+  if (current.version) {
+    const photo = privatePhoto(`/api/v1${path}/image?version=${current.version}`, "Текущая обложка");
+    photo.onerror = () => photo.replaceWith(copy("Не удалось загрузить текущую обложку."));
+    area.append(photo);
+  } else area.append(copy("До загрузки обложки выпуск новостей разработки недоступен."));
+  area.append(controls);
+}
+
+function photoControls(draft, refresh, requireSaved) {
   const path = `/content/${encodeURIComponent(draft.id)}/image?version=${draft.version}`;
   const picker = photoPicker("Фото PNG или JPEG", true);
   const title = draft.image ? "Заменить фото" : "Добавить фото";
@@ -904,7 +939,7 @@ function publicationPanel(draft, review, preview, { photo, citationMode }, refre
     } else {
       area.append(copy(plan.score === null ? "Пост ждёт оценки." : "Пост ждёт отбора на выпуск."));
     }
-    if (canChange && !plan.started && preview.targets.length && !(active && plan.urgent)) {
+    if (canChange && preview.image && !plan.started && preview.targets.length && !(active && plan.urgent)) {
       const urgent = button("Опубликовать сейчас", async () => {
         requireSaved();
         await api(`${path}/urgent`, "POST", { expected_preview_token: preview.preview_token });
@@ -1192,7 +1227,7 @@ export async function mountEditorial(initialPost) {
         if (updated) { draft = updated; changed = true; }
       }
       if (current !== generation) return;
-      if (telegram && !draft.image && !photoLookups.has(id)) {
+      if (draft.source_url && !draft.image && !photoLookups.has(id)) {
         photoLookups.add(id);
         const attached = await api(`${draftPath}/image/original?version=${draft.version}`, "POST")
           .catch(() => null);
@@ -1276,7 +1311,16 @@ export async function mountEditorial(initialPost) {
       })));
     }
     const shownPreview = previewPanel(draft, review, preview, canDecide, refresh, requireSaved);
-    if (own && editable) shownPreview.area.append(...ownPhotoControls(draft, refresh, requireSaved));
+    if (!draft.image) {
+      const notice = copy(draft.kind === "development" ? blockers.cover_required : blockers.image_required);
+      if (draft.kind === "development" && can("manage_settings")) {
+        notice.append(" ", element("a", "Открыть настройки", { href: "/manage/settings/cover" }));
+      }
+      shownPreview.area.append(notice);
+    }
+    if (draft.kind !== "development" && editable) {
+      shownPreview.area.append(...photoControls(draft, refresh, requireSaved));
+    }
     shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
       canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired, preview?.external_plan));
     const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);

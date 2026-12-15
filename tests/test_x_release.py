@@ -12,6 +12,7 @@ from sqlalchemy import select
 from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_editorial_bot_commands import EditorChat
 from test_editorial_bot_ingress import _BOT, _SECRET, _actor, _bot_buttons
+from test_editorial_images import ImageStorageFixture, _jpeg, _upload
 from test_external_egress import Wire
 from test_external_egress import wire as wire
 from test_publication_targets import Sessions, _choose, _register
@@ -34,6 +35,7 @@ from aelev_media_engine.ai.responses import OpenAIResponses, ResponsesResult
 from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.model_admission import ModelAdmission
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.job_models import Job
@@ -89,7 +91,7 @@ async def test_x_qualified_account_publishes_exact_approval_once(
     async def create(
         _self: XPublisher, text: str, media_id: str | None, *, attempt_id: UUID
     ) -> ExternalResponse:
-        assert media_id is None
+        assert media_id == (None if text == _CONTROL else "8877")
         assert attempt_id not in attempted
         attempted.add(attempt_id)
         if scenario == "rate-limited" and text != _CONTROL:
@@ -110,7 +112,13 @@ async def test_x_qualified_account_publishes_exact_approval_once(
         text, timestamp = posts[post_id]
         return _response(
             200,
-            {"id": post_id, "text": text, "author_id": "1001", "created_at": timestamp.isoformat()},
+            {
+                "id": post_id,
+                "text": text,
+                "author_id": "1001",
+                "created_at": timestamp.isoformat(),
+                "attachments": {"media_keys": [] if text == _CONTROL else ["3_8877"]},
+            },
         )
 
     async def metrics(_self: XMetrics, _account: account.XAccount, path: str) -> dict[str, object]:
@@ -140,6 +148,8 @@ async def test_x_qualified_account_publishes_exact_approval_once(
         assert parameters["schema_name"] == "publication_short_text_v1"
         assert parameters["web_search"] is False
         data = json.loads(parameters["input_text"])
+        assert parameters["wait_for_result"] is True
+        assert data["excess"] == data["used"] - 280 > 0
         assert data["maximum"] == 280 and data["unit"] == "weighted"
         assert data["language"] == "ru" and data["rendered"].startswith("Результат")
         model_calls.append(data["text"])
@@ -149,8 +159,15 @@ async def test_x_qualified_account_publishes_exact_approval_once(
 
     if scenario == "model-proposal":
         monkeypatch.setattr(OpenAIResponses, "request_structured", model_response)
+
+    async def upload(_self: XPublisher, image: DraftImageView) -> tuple[str, str]:
+        assert image.media_type == "image/jpeg"
+        return "8877", "3_8877"
+
+    monkeypatch.setattr(XPublisher, "_upload_photo", upload)
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
         shortening_provider=Shortener()
         if scenario in {"confirmed", "lost-create-response"}
         else None,
@@ -233,6 +250,15 @@ async def test_x_qualified_account_publishes_exact_approval_once(
             json={"version": material.json()["version"], "languages": ["ru"]},
         )
         assert languages.status_code == 200, languages.text
+        photo = await _upload(
+            client,
+            base,
+            csrf(client),
+            _jpeg(),
+            languages.json()["version"],
+            media_type="image/jpeg",
+        )
+        assert photo.status_code == 200, photo.text
         review = (await client.get(base + "/review")).json()
         accepted = await client.post(
             base + "/review",

@@ -52,6 +52,8 @@ type ApprovalBlock = Literal[
     "unavailable_platforms",
     "duplicate_destinations",
     "review_pending",
+    "image_required",
+    "cover_required",
     "expired",
     "source_unavailable",
     "automatic_route_unavailable",

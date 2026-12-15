@@ -14,7 +14,14 @@ from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_editorial_api import _editorial_token
 from test_editorial_fact_check import Checker
 from test_editorial_translation import TranslationFixture
-from test_publication_targets import Sessions, _choose, _confirm, _platform, _register
+from test_publication_targets import (
+    Sessions,
+    _choose,
+    _confirm,
+    _platform,
+    _register,
+    _release_photo,
+)
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine import jobs
@@ -102,7 +109,7 @@ class Publisher:
         return request.destination_url == self.account.url
 
     def supports_content(self, request):
-        return request.image is None
+        return request.image is not None
 
     async def publish(self, request):
         async with self.sessions() as session:
@@ -437,6 +444,7 @@ async def test_added_platform_dispatches_through_installed_adapter(
         )
         assert created.status_code == 201, created.text
         draft_id = created.json()["id"]
+        await _release_photo(client, database_sessions, draft_id)
         review = f"/api/v1/content/{draft_id}/review"
         delivery = f"/api/v1/distribution/{draft_id}/automatic"
         await _tick(client)

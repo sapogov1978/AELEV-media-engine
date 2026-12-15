@@ -64,7 +64,7 @@ class AutomaticPublisherFixture:
         )
 
     def supports_content(self, request: AutomaticDeliveryRequest) -> bool:
-        return request.image is None
+        return request.image is not None and request.image.media_type == "image/jpeg"
 
     async def publish(self, request: AutomaticDeliveryRequest) -> ControlObservation:
         self.sent.append(request)

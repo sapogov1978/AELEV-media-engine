@@ -20,6 +20,8 @@ class DocumentParser(HTMLParser):
         self._article_text: list[str] = []
         self.canonical: str | None = None
         self.published: str | None = None
+        self.og_image: str | None = None
+        self.twitter_image: str | None = None
         self.language: str | None = None
 
     @property
@@ -53,6 +55,10 @@ class DocumentParser(HTMLParser):
         if tag == "meta":
             attrs_by_name = dict(attrs)
             key = attrs_by_name.get("property") or attrs_by_name.get("name") or ""
+            if self._in_head and key.lower() in {"og:image", "og:image:url"} and not self.og_image:
+                self.og_image = attrs_by_name.get("content")
+            if self._in_head and key.lower() == "twitter:image" and not self.twitter_image:
+                self.twitter_image = attrs_by_name.get("content")
             if key.lower() == "article:published_time" and self.published is None:
                 self.published = attrs_by_name.get("content")
         if self._include_text:

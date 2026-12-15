@@ -46,8 +46,11 @@ _AUTHOR_PASSWORD = "local-editorial-test-password"
 
 @pytest.fixture
 async def editorial_client(migrated_schema: Settings) -> AsyncIterator[AsyncClient]:
+    from test_editorial_images import ImageStorageFixture
+
     app = create_app(
-        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+        migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
     )
     async with (
         app.router.lifespan_context(app),
@@ -338,6 +341,15 @@ async def test_sourced_draft_requires_current_metadata_and_reader_impact(
     assert news.status_code == 201, news.text
     assert news.json()["kind"] == "development" and news.json()["source_url"] == proof_url
     assert news.json()["reader_impact"] in news.json()["revisions"][0]["text"]
+
+    revised = "Команда восстановила ссылки. Теперь программа проверяет каждую связь."
+    edited_news = await client.patch(
+        f"{_CONTENT}/{news.json()['id']}",
+        headers=csrf(client),
+        json={"language": "ru", "version": news.json()["version"], "text": revised},
+    )
+    assert edited_news.status_code == 200, edited_news.text
+    assert edited_news.json()["revisions"][0]["text"] == revised
 
     editorial = {
         "language": "en",

@@ -26,7 +26,6 @@ from aelev_media_engine.editorial.images import (
     attach_image,
     get_draft_image,
     read_image,
-    require_own_post,
 )
 from aelev_media_engine.editorial.material_policy import (
     available_release_languages,
@@ -188,6 +187,8 @@ _BLOCKERS = {
     "unavailable_platforms": "Пост будет ждать доступных площадок.",
     "duplicate_destinations": "Выберите разные назначения для публикации.",
     "review_pending": "Сначала согласуйте тексты.",
+    "image_required": "Добавьте фото перед выпуском.",
+    "cover_required": "Загрузите обложку в настройках новостей разработки.",
     "expired": "Срок актуальности материала истёк.",
     "source_unavailable": "Источник сейчас недоступен.",
     "automatic_route_unavailable": "Пост будет ждать подключения площадки.",
@@ -605,6 +606,7 @@ class _Dialog:
                     [
                         self.button("Изменить текст", "edit", draft_id),
                         self.button("Теги", "tags", draft_id),
+                        self.button("Фото", "photo", draft_id),
                     ]
                 )
                 if can_publish:
@@ -748,7 +750,7 @@ class _Dialog:
             sections.append(f"Оригинал · {preview.source.url}")
         if preview.tags:
             sections.append(" ".join(preview.tags))
-        image_visible = preview.image is None or (
+        image_visible = preview.image is not None and (
             self.image_storage is not None and self.bot_token is not None
         )
         if preview.image is not None:
@@ -832,6 +834,7 @@ class _Dialog:
         actions = []
         if (
             preview.external_plan is not None
+            and preview.image is not None
             and preview.targets
             and not preview.external_plan.started
             and (
@@ -1559,7 +1562,7 @@ class _Dialog:
                 rows, page, lambda label, position: self.button(label, "edit", draft_id, position)
             )
             return self.message("Какой текст изменить?", *rows, draft=draft_id)
-        if name == "photo" and draft.kind == MaterialKind.OWN:
+        if name == "photo" and draft.kind is not MaterialKind.DEVELOPMENT:
             await self.begin("photo_entry", draft=str(draft_id), version=draft.version)
             return self.message(
                 "Пришлите фото в формате JPEG или PNG.", [self.button("Отмена", "cancel")]
@@ -1867,7 +1870,6 @@ class _Dialog:
         if self.bot_token is None or self.image_storage is None:
             return self.message("Хранилище фото сейчас недоступно.", draft=draft_id)
         draft = await get_draft_for_edit(self.session, self.principal, draft_id)
-        require_own_post(draft)
         if draft.version != state.data["version"]:
             return self.stale(draft_id)
         content, media_type = await read_telegram_photo(self.bot_token, str(state.data["value"]))

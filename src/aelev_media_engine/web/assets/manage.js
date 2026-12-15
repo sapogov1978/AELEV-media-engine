@@ -5,7 +5,7 @@ import { mountSources } from "./sources.js";
 import { mountPlatforms } from "./platforms.js";
 import { mountReports } from "./reports.js";
 import { mountTags } from "./tags.js";
-import { mountEditorial } from "./editorial.js";
+import { mountCover, mountEditorial } from "./editorial.js";
 import { mountDistribution } from "./distribution.js";
 import { mountOverview } from "./overview.js";
 import { mountLanguages } from "./languages.js";
@@ -47,5 +47,6 @@ const pages = {
   tags: mountTags,
   reports: mountReports,
   languages: mountLanguages,
+  cover: mountCover,
 };
 if (Object.hasOwn(pages, page)) void action(null, pages[page]);

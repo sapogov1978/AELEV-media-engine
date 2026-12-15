@@ -316,8 +316,12 @@ async def runtime_client(
     migrated_schema: Settings, openai_calls: list[str]
 ) -> AsyncIterator[AsyncClient]:
     configured = migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    from test_editorial_images import ImageStorageFixture
+
     app = create_app(
-        configured, inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET))
+        configured,
+        image_storage=ImageStorageFixture(),
+        inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
     )
     async with (
         app.router.lifespan_context(app),
@@ -551,6 +555,11 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             )
         else:
             assert data["selected_passage"] == excerpt and "previous" not in data
+            assert data["photo_length"] == {
+                "minimum": 512,
+                "maximum": 1024 - len(_LINK) - len("\n\nDevelopment\n\n"),
+                "unit": "utf16_units",
+            }
             assert "по умолчанию" in str(values["instructions"])
             assert "Keep evidence_excerpt verbatim" in str(values["instructions"])
             answer = dict(
@@ -569,7 +578,12 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
     monkeypatch.setattr(client, "request_structured", simulate)
     result = await provider.select_development_news(request, admit)
     assert result and result.action == "PUBLISH"
-    writing = DevelopmentNewsRequest(Language.RU, _LINK, NOW, excerpt, result.reason, excerpt)
+    from aelev_media_engine.publication.development_length import development_length
+
+    length = development_length({"telegram", "viber"}, Language.RU, _LINK)
+    writing = DevelopmentNewsRequest(
+        Language.RU, _LINK, NOW, excerpt, result.reason, excerpt, length
+    )
     draft = await provider.propose_development_news(writing, admit)
     assert draft and draft.evidence_excerpt == excerpt
     assert draft.text == "Обновление изменит только значения по умолчанию."
@@ -581,5 +595,5 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             "editor-v1": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
                 editor_model
             ],
-            "writer-v2": 350,
+            "writer-v3": 350,
         }

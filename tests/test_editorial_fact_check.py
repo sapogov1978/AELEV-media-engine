@@ -166,8 +166,11 @@ def checker() -> Checker:
 
 @pytest.fixture
 async def fact_client(migrated_schema: Settings, checker: Checker) -> AsyncIterator[AsyncClient]:
+    from test_editorial_images import ImageStorageFixture
+
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
         inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
         translation_provider=TranslationFixture(),
         fact_check_provider=checker,

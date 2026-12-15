@@ -4,7 +4,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch
 from aelev_media_engine.source_adapters.pages.source import PAGE_CONTENT_TYPES, read_web_page
+from aelev_media_engine.source_adapters.pages.source_photo import (
+    accepts_photo_address,
+    read_original_photo,
+)
 from aelev_media_engine.source_adapters.runtime import (
+    OriginalPhotoReader,
     SourceAdapter,
     SourceSnapshot,
     SourceTransport,
@@ -31,6 +36,7 @@ async def _read_evidence(fetch: Fetch, url: str) -> SourceBatch:
 
 SOURCE_ADAPTER = SourceAdapter(
     key="web",
+    original_photo=OriginalPhotoReader(accepts_photo_address, read_original_photo),
     read=_read,
     content_types=PAGE_CONTENT_TYPES,
     probe_content=read_web_page,

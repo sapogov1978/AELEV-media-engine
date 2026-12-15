@@ -12,7 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import update
 from test_automatic_delivery_app import _TICK_SECRET, _tick
-from test_editorial_images import ImageStorageFixture, _png
+from test_editorial_images import ImageStorageFixture, _png, _upload
 from test_publication_targets import Sessions, _approve_texts, _confirm, _platform, _register
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 from test_telegram_post import _reply, _widget
@@ -217,6 +217,12 @@ async def test_external_telegram_release_sends_one_post_with_its_approved_origin
         else:
             assert source_requests == [f"{source}?embed=1"]
             assert draft["image"] is None
+            retry = await _upload(
+                client, f"/api/v1/content/{draft_id}", csrf(client), photo, draft["version"]
+            )
+            assert retry.status_code == 200, retry.text
+            draft.update(retry.json())
+            with_photo = True
         selected = await client.put(
             f"/api/v1/content/{draft_id}/tags",
             headers=csrf(client),

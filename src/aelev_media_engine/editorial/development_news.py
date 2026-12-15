@@ -34,9 +34,18 @@ from aelev_media_engine.editorial.language_tags import LANGUAGE_LENGTH
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review_models import EditorialReview
-from aelev_media_engine.editorial.service import DraftOrigin, create_draft
+from aelev_media_engine.editorial.service import (
+    MAX_DRAFT_TEXT,
+    DraftOrigin,
+    compose_draft_text,
+    create_draft,
+)
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import Lease, enqueue, utc_now
+from aelev_media_engine.publication.development_length import (
+    DevelopmentLength,
+    current_development_length,
+)
 from aelev_media_engine.security.access import (
     Action,
     AuthorizationError,
@@ -164,8 +173,9 @@ class DevelopmentNewsRequest:
     text: str = field(repr=False)
     reason: str = field(repr=False)
     excerpt: str = field(repr=False)
-    schema_version: Literal[2] = 2
-    prompt_version: Literal["writer-v2"] = "writer-v2"
+    length: DevelopmentLength | None = None
+    schema_version: Literal[3] = 3
+    prompt_version: Literal["writer-v3"] = "writer-v3"
 
 
 def _valid_text(value: str) -> str:
@@ -182,7 +192,7 @@ type NewsTitle = Annotated[
     str, StringConstraints(min_length=1, max_length=300), AfterValidator(_valid_text)
 ]
 type NewsText = Annotated[
-    str, StringConstraints(min_length=1, max_length=6000), AfterValidator(_valid_text)
+    str, StringConstraints(min_length=1, max_length=MAX_DRAFT_TEXT), AfterValidator(_valid_text)
 ]
 type NewsImpact = Annotated[
     str, StringConstraints(min_length=1, max_length=2000), AfterValidator(_valid_text)
@@ -551,6 +561,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                     evidence.text,
                     proposal.editor_reason,
                     evidence.text[start : start + length],
+                    length=await current_development_length(session, language, proposal.source_url),
                 )
 
         async def verify(session: AsyncSession) -> Principal:
@@ -559,6 +570,12 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
             if current != evidence or (
                 selection_request is not None
                 and await _previous_changes(session, revision_id) != selection_request.previous
+            ):
+                raise RetryJob(utc_now())
+            if (
+                writing_request is not None
+                and writing_request.length
+                != await current_development_length(session, language, writing_request.url)
             ):
                 raise RetryJob(utc_now())
             return editor
@@ -600,6 +617,14 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                     and result.evidence_excerpt != writing_request.excerpt
                 ):
                     raise ValueError("Автор изменил цитату редактора")
+                if result.assessment == "significant" and writing_request.length is not None:
+                    assert result.title and result.text and result.reader_impact
+                    writing_request.length.check(
+                        language,
+                        writing_request.url,
+                        result.title.strip(),
+                        compose_draft_text(result.text, result.reader_impact.strip()),
+                    )
         except (LostLease, RetryJob):
             raise
         except Exception:

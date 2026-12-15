@@ -84,6 +84,7 @@ async def _dispatch_due_publications(
         sessions,
         {AUTOMATIC_DELIVERY_KIND: handler},
         max_jobs=max_jobs,
+        max_seconds=120,
         clock=lambda: now,
         schedule_due=partial(
             enqueue_due_automatic_deliveries, adapter_keys=frozenset({PUBLICATION_FIXTURE_KEY})
@@ -127,9 +128,40 @@ async def prepare_channel_selection_draft(client: AsyncClient, sessions: Session
 
 
 async def _schedule_news(
-    client: AsyncClient, sessions: Sessions, revision_id: UUID, platform_name: str
+    client: AsyncClient,
+    sessions: Sessions,
+    revision_id: UUID,
+    platform_name: str,
+    *,
+    historical_image: bool = False,
 ) -> str:
     draft_id = await _draft_news(client, revision_id)
+    if historical_image:
+        # Для проверки отката до 0060 требуется вложение без ссылки на общую обложку из 0078.
+        from hashlib import sha256
+        from uuid import uuid4
+
+        from test_editorial_images import _jpeg
+
+        from aelev_media_engine.editorial.models import Draft, DraftImage
+
+        async with sessions.begin() as session:
+            draft = await session.get_one(Draft, UUID(draft_id))
+            draft.version += 1
+            data = _jpeg()
+            session.add(
+                DraftImage(
+                    id=uuid4(),
+                    draft_id=draft.id,
+                    author_id=draft.owner_id,
+                    draft_version=draft.version,
+                    active=True,
+                    media_type="image/jpeg",
+                    size=len(data),
+                    sha256=sha256(data).hexdigest(),
+                    created_at=utc_now(),
+                )
+            )
     await _approve_texts(client, sessions, draft_id)
     selected = (await client.get(f"/api/v1/approvals/{draft_id}")).json()
     assert platform_name in selected["selected_platform_names"]
@@ -561,7 +593,9 @@ async def test_new_platform_starts_history_and_existing_platform_continues(
     await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
     drafts = []
     for record in batch.records:
-        route = await _schedule_news(client, database_sessions, record.revision_id, originals[0])
+        route = await _schedule_news(
+            client, database_sessions, record.revision_id, originals[0], historical_image=True
+        )
         drafts.append(route.split("/")[-2])
 
     now = (

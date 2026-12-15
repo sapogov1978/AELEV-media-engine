@@ -7,6 +7,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from test_development_release import _dispatch_due_publications
+from test_editorial_images import ImageStorageFixture
 from test_editorial_translation import (
     TranslationFixture,
     _accept_original,
@@ -23,6 +24,7 @@ from test_publication_targets import (
     _platform,
     _qualify_fixture_routes,
     _register,
+    _release_photo,
 )
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -49,6 +51,7 @@ async def release_client(
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
         translation_provider=translator,
+        image_storage=ImageStorageFixture(),
         inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
         automatic_adapters={PUBLICATION_FIXTURE_KEY: publisher},
     )
@@ -89,13 +92,14 @@ async def _prepare_post(
     )
     assert attempted.status_code == 409
     assert await _jobs_for(sessions, draft_id) == []
+    await _release_photo(client, sessions, draft_id)
     if author_approved:
         await _approve_original(client, path)
     else:
         await _accept_original(client, sessions, path)
     assert await _jobs_for(sessions, draft_id) == []
     chosen = await client.put(
-        path + "/release-languages", headers=csrf(client), json={"version": 1, "languages": ["en"]}
+        path + "/release-languages", headers=csrf(client), json={"version": 2, "languages": ["en"]}
     )
     assert chosen.status_code == 200, chosen.text
     assert await _jobs_for(sessions, draft_id) == []

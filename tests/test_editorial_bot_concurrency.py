@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from test_editorial_bot_commands import EditorChat
 from test_editorial_bot_ingress import _EDITOR, _actor
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
+from test_editorial_bot_ingress import private_photo_preview as private_photo_preview
 from test_publication_targets import Sessions, _approve_texts, _choose, _platform, _register
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -19,6 +20,7 @@ from aelev_media_engine.publication.schemas import PublicationPreview
 pytestmark = pytest.mark.postgres
 
 
+@pytest.mark.usefixtures("private_photo_preview")
 async def test_two_editors_can_approve_the_same_draft_concurrently(
     editorial_bot_client: AsyncClient,
     database_sessions: Sessions,

@@ -166,7 +166,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 "csrf_header": CSRF_HEADER,
             },
             status_code=200 if allowed else 403,
-            headers=_POST_HEADERS if allowed and page == "posts" else _HEADERS,
+            headers=_POST_HEADERS if allowed and page in {"posts", "cover"} else _HEADERS,
         )
 
     return router

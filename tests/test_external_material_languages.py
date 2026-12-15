@@ -20,6 +20,7 @@ from test_publication_targets import (
     _platform,
     _qualify_fixture_routes,
     _register,
+    _release_photo,
 )
 from test_publication_targets import editorial_client as editorial_client
 from test_publication_targets import publication_client as publication_client
@@ -166,6 +167,7 @@ async def test_approved_russian_article_waits_and_releases_only_to_russian_desti
     )
     assert response.status_code == 201, response.text
     draft_id = response.json()["id"]
+    await _release_photo(client, database_sessions, draft_id)
     checker = Checker()
     checker.citation_excerpt = claim
     checked = await run_batch(

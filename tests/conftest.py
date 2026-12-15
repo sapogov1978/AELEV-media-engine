@@ -71,6 +71,7 @@ def isolated_material_probe(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr(material_probe, "fetch_material_page", unavailable)
+    monkeypatch.setattr(material_probe, "fetch_linked_article_page", unavailable)
 
 
 @pytest.fixture

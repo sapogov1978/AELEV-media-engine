@@ -315,7 +315,7 @@ def _draft_title(title: str | None) -> str | None:
     return _checked_text(title.strip(), MAX_DRAFT_TITLE, "Некорректный заголовок черновика")
 
 
-def _draft_text(text: str, impact: str | None = None) -> str:
+def compose_draft_text(text: str, impact: str | None = None) -> str:
     error = "Некорректный текст черновика"
     text = _checked_text(text, MAX_DRAFT_TEXT, error)
     if impact is not None and impact not in text:
@@ -356,7 +356,7 @@ async def replay_sourced_draft(
     authorize(principal, Action.PROCESS_INBOX)
     if material.release_languages is not None:
         authorize(principal, Action.MANAGE_PUBLICATIONS)
-    text = _draft_text(text)
+    text = compose_draft_text(text)
     impact = (
         _checked_text(reader_impact.strip(), MAX_READER_IMPACT, "Укажите результат для читателя")
         if reader_impact is not None
@@ -402,7 +402,7 @@ async def create_draft(
     requested_language = _language(language) if language is not None else None
     language = requested_language or working_languages[0]
     origin = _normal_origin(origin)
-    text = _draft_text(text)
+    text = compose_draft_text(text)
     title = _draft_title(title)
     fingerprint = _fingerprint(requested_language, text, origin, title)
     if author_approved:
@@ -422,7 +422,7 @@ async def create_draft(
         and not _material_verified
     ):
         material = await _resolve_material(origin.source_url, material, working_languages)
-    original = _draft_text(text, origin.reader_impact)
+    original = compose_draft_text(text, origin.reader_impact)
     records = await session.scalars(
         insert(Draft)
         .values(
@@ -472,6 +472,10 @@ async def create_draft(
     )
     session.add(revision)
     await session.flush()
+    if origin.kind is MaterialKind.DEVELOPMENT:
+        from aelev_media_engine.editorial.development_cover import attach_current_cover
+
+        await attach_current_cover(session, draft)
     await enqueue_fact_check(session, draft, revision)
     if origin.kind is MaterialKind.EXTERNAL and image_storage is not None:
         from aelev_media_engine.editorial.original_photo import attach_initial_original_photo
@@ -832,7 +836,7 @@ async def edit_draft(
     if not is_original and language not in release_languages(draft):
         raise DraftConflict("Этот язык не входит в выпуск материала")
     previous = original if is_original else await _current_revision(session, draft_id, language)
-    updated_text = _draft_text(text, draft.reader_impact if is_original else None)
+    updated_text = compose_draft_text(text)
     if title is not None or replace_title:
         title = _draft_title(title)
     elif previous is not None and previous.original_revision_id in (None, original.id):
@@ -926,7 +930,7 @@ async def save_generated_translation(
         language=job.target_language,
         number=1 if previous is None else previous.number + 1,
         title=_draft_title(title),
-        text=_draft_text(text),
+        text=compose_draft_text(text),
         original_revision_id=job.original_revision_id,
         translation_job_id=job_id,
         translation_provider=_checked_text(provider, 80, "Некорректное имя поставщика"),

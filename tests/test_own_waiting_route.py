@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from test_automatic_delivery_app import _TICK_SECRET, _tick
 from test_development_release import _dispatch_due_publications
+from test_editorial_images import ImageStorageFixture, _jpeg, _upload
 from test_editorial_translation import TranslationFixture, _approve_original
 from test_external_egress import Wire
 from test_external_egress import wire as wire
@@ -36,6 +37,7 @@ from aelev_media_engine.adapters.x.metrics import XMetrics
 from aelev_media_engine.adapters.x.publisher import XPublisher
 from aelev_media_engine.app import create_app
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.inbound import InboundSettings
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication import automatic_worker, control_worker
@@ -81,12 +83,24 @@ async def test_queued_own_post_waits_for_qualified_x_account(
     async def read(_self: XPublisher, post: str) -> ExternalResponse:
         text, created = posts[post]
         return _response(
-            200, {"id": post, "text": text, "author_id": "1001", "created_at": created.isoformat()}
+            200,
+            {
+                "id": post,
+                "text": text,
+                "author_id": "1001",
+                "created_at": created.isoformat(),
+                "attachments": {"media_keys": [] if text == _CONTROL else ["3_8877"]},
+            },
         )
 
     async def metrics(_self: XMetrics, _account: account.XAccount, path: str) -> dict[str, Any]:
         return {"id": "1001", "public_metrics": {}}
 
+    async def upload(_self: XPublisher, image: DraftImageView) -> tuple[str, str]:
+        assert image.media_type == "image/jpeg"
+        return "8877", "3_8877"
+
+    monkeypatch.setattr(XPublisher, "_upload_photo", upload)
     monkeypatch.setattr(account, "authenticated_user", identity)
     monkeypatch.setattr(XPublisher, "_create_post", create)
     monkeypatch.setattr(XPublisher, "_get_post", read)
@@ -96,6 +110,7 @@ async def test_queued_own_post_waits_for_qualified_x_account(
     monkeypatch.setattr(automatic_worker, "_RECONCILE_DELAY", timedelta(0))
     app = create_app(
         migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
         translation_provider=translator,
         inbound_settings=InboundSettings(tick_secret=SecretStr(_TICK_SECRET)),
     )
@@ -127,11 +142,20 @@ async def test_queued_own_post_waits_for_qualified_x_account(
         draft_id = created.json()["id"]
         content = f"/api/v1/content/{draft_id}"
         approval_path = f"/api/v1/approvals/{draft_id}"
+        photo = await _upload(
+            client,
+            content,
+            csrf(client),
+            _jpeg(),
+            created.json()["version"],
+            media_type="image/jpeg",
+        )
+        assert photo.status_code == 200, photo.text
         await _approve_original(client, content)
         languages = await client.put(
             content + "/release-languages",
             headers=csrf(client),
-            json={"version": created.json()["version"], "languages": ["en"]},
+            json={"version": photo.json()["version"], "languages": ["en"]},
         )
         assert languages.status_code == 200, languages.text
         preview = await _choose(client, draft_id, 0, ["X"])

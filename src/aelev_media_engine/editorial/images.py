@@ -48,11 +48,6 @@ async def get_draft_image(session: AsyncSession, draft_id: UUID) -> DraftImage |
     return images.one_or_none()
 
 
-def require_own_post(draft: Draft) -> None:
-    if draft.kind is not MaterialKind.OWN:
-        raise DraftConflict("Прикреплять изображение можно к собственному посту")
-
-
 def _require_image_post(draft: Draft) -> None:
     if draft.kind not in (MaterialKind.OWN, MaterialKind.EXTERNAL):
         raise DraftConflict("Изображения доступны для собственных и внешних постов")
@@ -112,7 +107,11 @@ async def detach_image(session: AsyncSession, draft: Draft, *, version: int) -> 
 
 
 async def read_image(storage: ImageStorage, image: DraftImage) -> bytes:
-    content = await storage.get(image.object_key, image.size)
-    if len(content) != image.size or sha256(content).hexdigest() != image.sha256:
+    return await read_verified_image(storage, image.object_key, image.size, image.sha256)
+
+
+async def read_verified_image(storage: ImageStorage, key: str, size: int, digest: str) -> bytes:
+    content = await storage.get(key, size)
+    if len(content) != size or sha256(content).hexdigest() != digest:
         raise ImageStorageUnavailable("Контрольная сумма изображения не совпала")
     return content

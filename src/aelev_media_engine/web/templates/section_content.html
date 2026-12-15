@@ -12,6 +12,12 @@
         <div id="overview-audience" aria-live="polite">Загружаем данные…</div>
       </section>
     </div>
+    {% elif page == "cover" %}
+    <section class="card stack" id="development-cover">
+      <h2>Обложка новостей разработки</h2>
+      <p>Обложка появится у новых постов и в черновиках. У постов с согласованным выпуском сохранится прежнее фото.</p>
+      <div id="cover-form">Загружаем обложку…</div>
+    </section>
     {% elif page == "languages" %}
     <div class="card stack" id="language-settings">Загружаем языки…</div>
     {% elif page == "settings" %}
@@ -107,7 +113,7 @@
     {% include "reports.html" %}
     {% endif %}
     {% if page != "forbidden" %}
-    {% if page not in ("overview", "reports", "platforms", "languages", "settings") %}
+    {% if page not in ("overview", "reports", "platforms", "languages", "cover", "settings") %}
     <div id="records" class="records"></div>
     {% endif %}
     <noscript><p>Включите JavaScript для работы с панелью.</p></noscript>

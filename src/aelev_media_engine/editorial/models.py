@@ -191,6 +191,29 @@ class DraftRevision(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class DevelopmentCover(Base):
+    __tablename__ = "editorial_development_cover"
+    __table_args__ = (
+        CheckConstraint("id", name="ck_development_cover_singleton"),
+        CheckConstraint(
+            "(version = 0 AND sha256 IS NULL AND size IS NULL AND author_id IS NULL) OR "
+            "(version > 0 AND sha256 IS NOT NULL AND sha256 ~ '^[0-9a-f]{64}$' "
+            "AND size IS NOT NULL AND size BETWEEN 1 AND 1000000 AND author_id IS NOT NULL)",
+            name="ck_development_cover_content",
+        ),
+    )
+
+    id: Mapped[bool] = mapped_column(primary_key=True)
+    version: Mapped[int]
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    size: Mapped[int | None]
+    author_id: Mapped[UUID | None] = mapped_column(ForeignKey("actors.id"))
+
+    @staticmethod
+    def object_key(digest: str) -> str:
+        return f"editorial-images/development/{digest}"
+
+
 class DraftImage(Base):
     __tablename__ = "editorial_draft_images"
     __table_args__ = (
@@ -219,6 +242,10 @@ class DraftImage(Base):
     active: Mapped[bool]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
+    shared_cover: Mapped[bool] = mapped_column(server_default=false())
+
     @property
     def object_key(self) -> str:
+        if self.shared_cover:
+            return DevelopmentCover.object_key(self.sha256)
         return f"editorial-images/{self.draft_id}/{self.sha256}"

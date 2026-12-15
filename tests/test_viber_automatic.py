@@ -92,7 +92,7 @@ def test_viber_format_counts_the_whole_message() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.parametrize(
-    "photo,expected_state",
+    "browser,expected_state",
     [(False, "accepted"), (True, "accepted"), (False, "unknown"), (False, "absent")],
 )
 async def test_automatic_viber_channel_from_approval_to_editor_confirmation(
@@ -100,7 +100,7 @@ async def test_automatic_viber_channel_from_approval_to_editor_confirmation(
     database_sessions: Sessions,
     monkeypatch: pytest.MonkeyPatch,
     wire: Wire,
-    photo: bool,
+    browser: bool,
     expected_state: str,
 ) -> None:
     monkeypatch.setenv(
@@ -160,18 +160,17 @@ async def test_automatic_viber_channel_from_approval_to_editor_confirmation(
         assert confirmed.status_code == 200, confirmed.text
 
         draft = await _new_draft(client, "Обычная публикация.")
-        if photo:
-            with BytesIO() as output, Image.new("RGB", (3, 3), "blue") as image:
-                image.save(output, format="JPEG")
-                upload = await _upload(
-                    client,
-                    f"/api/v1/content/{draft}",
-                    csrf(client),
-                    output.getvalue(),
-                    1,
-                    media_type="image/jpeg",
-                )
-            assert upload.status_code == 200, upload.text
+        with BytesIO() as output, Image.new("RGB", (3, 3), "blue") as image:
+            image.save(output, format="JPEG")
+            upload = await _upload(
+                client,
+                f"/api/v1/content/{draft}",
+                csrf(client),
+                output.getvalue(),
+                1,
+                media_type="image/jpeg",
+            )
+        assert upload.status_code == 200, upload.text
         await _approve_texts(client, database_sessions, draft)
         preview = await _choose(client, draft, 0, [platform["name"]])
         approval = await _confirm(client, draft, preview["preview_token"])
@@ -220,7 +219,7 @@ async def test_automatic_viber_channel_from_approval_to_editor_confirmation(
             assert (
                 await client.post(confirm, headers=csrf(client), json={**proof, **stale})
             ).status_code == 409
-        if photo:
+        if browser:
             from test_web_own_release import _editor_page
 
             async with _editor_page(client) as page:
@@ -264,6 +263,5 @@ async def test_automatic_viber_channel_from_approval_to_editor_confirmation(
             "type": "text",
             "text": "*Заголовок*\n\nОбычная публикация.",
         }
-        if photo:
-            fields.update(type="picture", media=_MEDIA)
+        fields.update(type="picture", media=_MEDIA)
         assert posts[1:] == [fields] * (2 if expected_state == "accepted" else 1)

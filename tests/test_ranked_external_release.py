@@ -12,6 +12,7 @@ from test_publication_targets import (
     PublicationFixturePublisher,
     Sessions,
     _choose,
+    _release_photo,
 )
 from test_security_api import _BOOTSTRAP_TOKEN, _OWNER_PASSWORD, create_owner, csrf, login
 
@@ -135,6 +136,7 @@ async def test_ranked_external_slots_translate_only_selected_posts_and_share_urg
             assert posted.status_code == 201, posted.text
             identifier = posted.json()["id"]
             ids[score] = identifier
+            await _release_photo(client, database_sessions, identifier)
             await _accept_original(client, database_sessions, f"{_CONTENT}/{identifier}")
             if score == 6:
                 draft = (await client.get(f"{_CONTENT}/{identifier}")).json()

@@ -8,6 +8,7 @@ const labels = {
   failed: "Ошибка отправки", succeeded: "Проверка завершена",
 };
 const blockers = {
+  image_required: "Ждёт фото", cover_required: "Ждёт обложки новостей разработки",
   approval_stale: "Требуется новое согласование", automatic_route_unavailable: "Ждёт готового маршрута",
   choose_destinations: "Ждёт выбора площадок", development_head_pending: "Ждёт более ранней новости",
   development_import_pending: "Ждёт импорта ченджлога", duplicate_destinations: "Проверьте адреса площадок",

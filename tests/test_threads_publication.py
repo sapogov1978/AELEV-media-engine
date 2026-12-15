@@ -149,7 +149,9 @@ async def test_threads_transport_uses_fixed_origin_and_does_not_follow_redirect(
 
 
 @pytest.mark.postgres
-@pytest.mark.parametrize("scenario", ["text", "photo", "lost-response", "denied", "refresh"])
+@pytest.mark.parametrize(
+    "scenario", ["missing-photo", "photo", "lost-response", "denied", "refresh"]
+)
 async def test_threads_oauth_control_and_automatic_release(
     migrated_schema: Settings,
     database_sessions: Sessions,
@@ -252,7 +254,7 @@ async def test_threads_oauth_control_and_automatic_release(
         identifier = draft.json()["id"]
         base = f"/api/v1/content/{identifier}"
         version = draft.json()["version"]
-        if scenario == "photo":
+        if scenario != "missing-photo":
             uploaded = await _upload(client, base, headers, _png("blue", size=(320, 320)), version)
             assert uploaded.status_code == 200, uploaded.text
             version = uploaded.json()["version"]
@@ -295,6 +297,10 @@ async def test_threads_oauth_control_and_automatic_release(
                 "publish_now": True,
             },
         )
+        if scenario == "missing-photo":
+            assert released.status_code == 409 and "фото" in released.text
+            assert len(api.writes) == 1
+            return
         assert released.status_code == 200, released.text
         for _ in range(4):
             await _tick(client)
@@ -309,7 +315,7 @@ async def test_threads_oauth_control_and_automatic_release(
         assert api.calls.count("/refresh_access_token") == int(scenario == "refresh")
         if scenario != "denied":
             assert api.posts[-1]["text"] == "Результат\n\nСборка работает."
-            assert api.posts[-1]["media_type"] == ("IMAGE" if scenario == "photo" else "TEXT_POST")
+            assert api.posts[-1]["media_type"] == "IMAGE"
 
 
 @pytest.mark.postgres

@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -25,10 +26,11 @@ from test_editorial_bot_ingress import (
     _origin,
 )
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
+from test_editorial_bot_ingress import private_photo_preview as private_photo_preview
 from test_editorial_fact_check import _EVIDENCE_URL, Checker, _tick
 from test_editorial_translation import TranslationFixture, _record_passed
 from test_inbound import TICK_SECRET
-from test_publication_targets import Sessions
+from test_publication_targets import Sessions, _release_photo
 from test_security_api import (
     _AUTHOR_PASSWORD,
     _BOOTSTRAP_TOKEN,
@@ -225,8 +227,9 @@ async def prepared_forward_chat(
         )
 
 
-@pytest.mark.usefixtures("daily_backup_done")
+@pytest.mark.usefixtures("daily_backup_done", "private_photo_preview")
 async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
+    monkeypatch: pytest.MonkeyPatch,
     prepared_forward_chat: tuple[
         EditorChat, ForwardWriter, ForwardTranslator, Checker, datetime, str
     ],
@@ -246,7 +249,18 @@ async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     assert _EDITORIAL_COMMENT in comment["text"]
     assert "факты проверены" in comment["text"]
     preview_languages = await chat.press(comment, "Предпросмотр в Telegram")
-    shown = await chat.press(preview_languages, "Английский")
+    send = AsyncMock(return_value=1)
+    monkeypatch.setattr("aelev_media_engine.editorial_bot.commands.send_private_post_preview", send)
+    receipt_preview = await chat.press(preview_languages, "Английский")
+    assert "Предпросмотр отправлен" in receipt_preview["text"]
+    send.assert_awaited_once()
+    assert send.await_args
+    _, chat_id, post = send.await_args.args
+    shown = {
+        "chat_id": chat_id,
+        "reply_markup": send.await_args.kwargs["reply_markup"],
+        **post.parameters(),
+    }
     assert (
         shown["text"]
         == f"{_FORWARDED_TITLE}\n\n{_EDITORIAL_COMMENT} ({_EVIDENCE_URL})\n\n{report_url}"
@@ -281,6 +295,22 @@ async def test_forward_prepares_comment_checks_facts_and_shows_release_preview(
     stale = await chat.press(detail, "Итоги проверки")
     assert "устарела" in stale["text"]
     texts = await chat.press(localized, "Согласовать тексты без ссылок фактчекинга")
+    release = await chat.press(texts, "Подготовить выпуск")
+    assert "Согласовать выпуск" not in _bot_buttons(release)
+    assert "Добавьте фото" in release["text"]
+    from test_editorial_images import _jpeg
+
+    card = await chat.press(release, "Открыть черновик")
+    add = await chat.press(card, "Фото")
+    assert "Пришлите фото" in add["text"]
+    upload = await chat.deliver(_message(next(chat.updates), photo=[{"file_id": "fixture"}]))
+    monkeypatch.setattr(
+        "aelev_media_engine.editorial_bot.commands.read_telegram_photo",
+        AsyncMock(return_value=(_jpeg(), "image/jpeg")),
+    )
+    updated = await chat.press(upload, "Сохранить")
+    assert "Фото сохранено" in updated["text"]
+    texts = await chat.press(updated, "Согласовать тексты без ссылок фактчекинга")
     release = await chat.press(texts, "Подготовить выпуск")
     assert "Согласовать выпуск" in _bot_buttons(release)
     assert _EVIDENCE_URL not in release["text"]
@@ -365,6 +395,8 @@ async def test_native_menu_opens_the_top_level_sections(editorial_bot_client: As
         "Языки редакции",
         "Площадки и адаптеры",
     } <= _bot_buttons(settings).keys()
+    cover = await chat.press(settings, "Обложка новостей разработки", user=_TELEGRAM_USER)
+    assert "JPEG до 1 МБ" in cover["text"]
     platforms = await chat.press(settings, "Площадки и адаптеры", user=_TELEGRAM_USER)
     assert {"Добавить площадку", "Заявки на адаптеры"} <= _bot_buttons(platforms).keys()
     assert "Пользователи" not in _bot_buttons(await chat.type("/settings"))
@@ -454,6 +486,7 @@ async def _stage_warning(sessions: Sessions, draft_id: str, revision_id: str) ->
         )
 
 
+@pytest.mark.usefixtures("private_photo_preview")
 async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     editorial_bot_client: AsyncClient, database_sessions: Sessions
 ) -> None:
@@ -531,6 +564,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert "Оригинал утверждён" in accepted["text"]
     assert (await client.get(review_url)).json()["original_decision"]["decision"] == "accepted"
 
+    await _release_photo(client, database_sessions, draft_id)
     # Редактор подготовил переводы вручную.
     for language, localized_text in (
         ("en", "We adjusted the release time."),
@@ -582,6 +616,7 @@ async def test_linked_editor_creates_and_schedules_a_post_from_buttons(
     assert datetime.fromisoformat(schedule["scheduled_at"]) == scheduled
 
 
+@pytest.mark.usefixtures("private_photo_preview")
 async def test_bot_requests_own_translation_only_after_queue_command(
     editorial_bot_client: AsyncClient, database_sessions: Sessions
 ) -> None:
@@ -601,6 +636,8 @@ async def test_bot_requests_own_translation_only_after_queue_command(
     )
     assert draft.status_code == 201
     draft_id = draft.json()["id"]
+
+    await _release_photo(client, database_sessions, draft_id)
 
     async def requested_languages() -> list[str]:
         async with database_sessions() as session:

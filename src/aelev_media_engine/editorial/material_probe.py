@@ -430,15 +430,17 @@ def _article_identity(url: str) -> tuple[str, str, tuple[tuple[str, str], ...]]:
     return address.hostname or "", address.path.rstrip("/"), arguments
 
 
+def same_article(url: str, other: str) -> bool:
+    return _article_identity(url) == _article_identity(other)
+
+
 async def read_linked_article(url: str) -> LinkedArticle:
     body = await fetch_linked_article_page(url)
     if body is None:
         raise LinkedArticleUnavailable
     try:
         page = parse_html(body, include_text=False)
-        if page.canonical and _article_identity(urljoin(url, page.canonical)) != _article_identity(
-            url
-        ):
+        if page.canonical and not same_article(url, urljoin(url, page.canonical)):
             raise LinkedArticleUnavailable
         reader = _ArticleProse()
         reader.feed(body)

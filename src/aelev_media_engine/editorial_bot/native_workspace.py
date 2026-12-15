@@ -141,6 +141,11 @@ async def open_section(dialog: _Dialog, name: str, page: int) -> TelegramAnswer:
             if permits(dialog.principal, action)
         ]
         return dialog.message("Настройки", *rows)
+    if name == "cover":
+        return dialog.message(
+            "Обложка новостей разработки\n\nВ настройках загрузите JPEG до 1 МБ.",
+            *dialog.form_rows("Открыть настройки обложки", "cover"),
+        )
     if name == "overview":
         queue = await queue_overview(dialog.session)
         counts = cast(dict[str, int], queue["counts"])

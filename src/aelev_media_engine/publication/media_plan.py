@@ -465,7 +465,9 @@ def _development_entries(
         return
     development_blocker: PlanBlock | None = None
     if not started:
-        if not preview.approval or not preview.approval.current:
+        if preview.blocker == "cover_required":
+            development_blocker = "cover_required"
+        elif not preview.approval or not preview.approval.current:
             development_blocker = "approval_stale"
         elif not any(t.destination_id in ready_ids for t in destinations):
             development_blocker = "automatic_route_unavailable"

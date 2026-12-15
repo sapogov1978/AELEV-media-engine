@@ -18,5 +18,6 @@ SETTINGS_TABS = {
     "installation": ("Параметры системы", Action.MANAGE_SETTINGS),
     "users": ("Пользователи", Action.MANAGE_ACTORS),
     "platforms": ("Площадки и адаптеры", Action.MANAGE_DESTINATIONS),
+    "cover": ("Обложка новостей разработки", Action.MANAGE_SETTINGS),
     "languages": ("Языки редакции", Action.MANAGE_LANGUAGES),
 }

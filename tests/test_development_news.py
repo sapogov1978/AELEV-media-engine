@@ -339,6 +339,7 @@ async def test_manual_news_rejects_unobserved_model_permission_and_revoked_polic
     ("quote", "text"),
     [
         pytest.param("Такого утверждения нет в ченджлоге.", _NEWS_TEXT, id="unknown-quote"),
+        pytest.param(None, "Короткий ответ.", id="too-short"),
         pytest.param(None, "Очередь восстановлена; выпуск можно продолжить.", id="semicolon"),
         pytest.param(
             None,
@@ -374,6 +375,11 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
         json={"source_revision_id": str(imported.records[0].revision_id)},
     )
     assert response.status_code == 202
+    from aelev_media_engine.publication.models import Platform
+
+    async with database_sessions.begin() as session:
+        for key, enabled in (("telegram", True), ("viber", True), ("facebook", False)):
+            session.add(Platform(id=uuid4(), name=key, version=1, enabled=enabled, adapter_key=key))
     provider.quote = quote if quote is not None else changelog
     provider.text = text
     handler = build_job_handlers(None, development_news_provider=provider)[DEVELOPMENT_NEWS_KIND]
@@ -393,8 +399,10 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
         )
         assert job.state == JobState.QUEUED and job.attempts == 1
         due_at = job.available_at
+    length = provider.writes[0].length
+    assert length and length.minimum == 512 and length.maximum == 1024
     provider.quote = changelog
-    provider.text = _NEWS_TEXT
+    provider.text = ("Проверка прошла. " * 32).strip()
     recovered = await run_batch(
         database_sessions,
         handlers,

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from aelev_media_engine.editorial.external_ranking import enqueue_external_ranking
+from aelev_media_engine.editorial.images import get_draft_image
 from aelev_media_engine.editorial.material_policy import release_languages
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review_models import EditorialReview, ReviewDecision, ReviewStage
@@ -84,6 +85,8 @@ async def queue_external(
 async def _ready_route(session: AsyncSession, draft: Draft, keys: Set[str]) -> bool:
     selection = await session.get(PublicationSelection, draft.id)
     if selection is None or not selection.platform_ids or not keys:
+        return False
+    if await get_draft_image(session, draft.id) is None:
         return False
     later = aliased(ControlRoute)
     rows = await session.execute(
@@ -258,6 +261,8 @@ async def reserve_urgent_external(
 ) -> ExternalPublicationPlan:
     from aelev_media_engine.editorial.review import current_translation_approval
 
+    if await get_draft_image(session, draft.id) is None:
+        raise PublicationConflict("Добавьте фото перед выпуском поста")
     control = await _control(session)
     if control.paused:
         raise PublicationConflict("Выпуск приостановлен")

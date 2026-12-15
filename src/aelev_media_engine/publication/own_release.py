@@ -221,7 +221,7 @@ async def prepare_due_own_releases(
             automatic_adapter_keys=automatic_adapter_keys,
             automatic_adapters=automatic_adapters,
         )
-        if preview.blocker == "duplicate_destinations":
+        if preview.image is None or preview.blocker == "duplicate_destinations":
             continue
         approved = await _save_approval(
             session, principal, review, preview, scheduled_at=request.scheduled_at or now

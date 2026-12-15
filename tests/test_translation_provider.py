@@ -97,7 +97,7 @@ async def test_temporary_translation_failure_retries_without_recording_draft_tex
     assert (retried.claimed, retried.succeeded, retried.failed) == (1, 1, 0)
     assert provider.requests[0] == provider.requests[-1]
     draft = (await client.get(url)).json()
-    assert draft["version"] == 3
+    assert draft["version"] == 4
     assert {item["language"]: item["text"] for item in draft["revisions"]} == {
         "ru": _TEXT,
         **{language.value: text for language, text in _TRANSLATIONS.items()},
@@ -116,5 +116,5 @@ async def test_wrong_result_language_never_creates_a_translation(
     )
     assert (batch.claimed, batch.succeeded, batch.failed) == (2, 0, 2)
     draft = (await client.get(url)).json()
-    assert draft["version"] == 1
+    assert draft["version"] == 2
     assert [item["language"] for item in draft["revisions"]] == ["ru"]

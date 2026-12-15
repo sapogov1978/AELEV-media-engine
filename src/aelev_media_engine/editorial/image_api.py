@@ -11,6 +11,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
+from aelev_media_engine.editorial.development_cover import change_cover
 from aelev_media_engine.editorial.forward_model_policy import draft_forwarded_source_policy
 from aelev_media_engine.editorial.image_storage import ImageStorage, ImageStorageUnavailable
 from aelev_media_engine.editorial.images import (
@@ -21,10 +22,10 @@ from aelev_media_engine.editorial.images import (
     detach_image,
     get_draft_image,
     read_image,
-    require_own_post,
+    read_verified_image,
     validate_image,
 )
-from aelev_media_engine.editorial.models import DraftImage, MaterialKind
+from aelev_media_engine.editorial.models import DevelopmentCover, DraftImage, MaterialKind
 from aelev_media_engine.editorial.original_photo import attach_original_photo
 from aelev_media_engine.editorial.service import (
     DraftConflict,
@@ -33,7 +34,7 @@ from aelev_media_engine.editorial.service import (
     get_draft_for_edit,
 )
 from aelev_media_engine.jobs import utc_now
-from aelev_media_engine.security.access import AuthorizationError, Principal
+from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.sources.editorial import require_editorial_photo_access
@@ -50,6 +51,11 @@ type Version = Annotated[int, Query(ge=1, description="Текущая верси
 
 class _ImageRequestTooLarge(MultiPartException):
     pass
+
+
+class CoverView(BaseModel):
+    version: int
+    size: int | None
 
 
 class DraftImageView(BaseModel):
@@ -121,7 +127,9 @@ def _require_storage(storage: ImageStorage | None) -> ImageStorage:
 def build_image_router(
     sessions: async_sessionmaker[AsyncSession], storage: ImageStorage | None
 ) -> APIRouter:
-    router = APIRouter(prefix="/api/v1/content/{draft_id}/image", tags=["content"])
+    router = APIRouter(tags=["content"])
+    image_path = "/api/v1/content/{draft_id}/image"
+    cover_path = "/api/v1/settings/development-cover"
 
     @asynccontextmanager
     async def actor(
@@ -146,10 +154,8 @@ def build_image_router(
         except ExternalRequestError:
             raise HTTPException(503, "Фото исходного сообщения временно недоступно") from None
 
-    @router.put(
-        "",
-        summary="Прикрепить или заменить изображение собственного поста",
-        openapi_extra={
+    def image_body(description: str) -> dict[str, object]:
+        return {
             "requestBody": {
                 "required": True,
                 "content": {
@@ -161,14 +167,70 @@ def build_image_router(
                                 "image": {
                                     "type": "string",
                                     "format": "binary",
-                                    "description": "Одно изображение PNG или JPEG до 5 МиБ.",
+                                    "description": description,
                                 },
                             },
                         },
                     },
                 },
             },
+        }
+
+    @router.get(cover_path, summary="Проверить обложку новостей разработки")
+    async def get_cover(request: Request, bearer: BearerCredentials) -> CoverView:
+        async with actor(request, bearer) as (session, principal):
+            authorize(principal, Action.MANAGE_SETTINGS)
+            cover = await session.get_one(DevelopmentCover, True)
+            return CoverView(version=cover.version, size=cover.size)
+
+    @router.put(
+        cover_path,
+        summary="Загрузить общую обложку новостей разработки",
+        description="Выберите файл JPEG размером до 1 МБ. При первой загрузке укажите version=0.",
+        openapi_extra=image_body("Одно изображение JPEG до 1 МБ."),
+    )
+    async def put_cover(
+        request: Request,
+        bearer: BearerCredentials,
+        version: Annotated[int, Query(ge=0)],
+    ) -> CoverView:
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            authorize(principal, Action.MANAGE_SETTINGS)
+            content, media_type = await _upload(request)
+            cover = await change_cover(
+                session, principal, _require_storage(storage), version, content, media_type
+            )
+            return CoverView(version=cover.version, size=cover.size)
+
+    @router.get(
+        cover_path + "/image",
+        summary="Скачать текущую обложку",
+        response_class=Response,
+        responses={
+            200: {"content": {"image/jpeg": {"schema": {"type": "string", "format": "binary"}}}}
         },
+    )
+    async def cover_image(
+        request: Request, bearer: BearerCredentials, version: Version
+    ) -> Response:
+        async with actor(request, bearer) as (session, principal):
+            authorize(principal, Action.MANAGE_SETTINGS)
+            cover = await session.get_one(DevelopmentCover, True)
+            if cover.version != version or not cover.sha256 or not cover.size:
+                raise HTTPException(404, "Обложка не найдена. Обновите настройки.")
+            content = await read_verified_image(
+                _require_storage(storage), cover.object_key(cover.sha256), cover.size, cover.sha256
+            )
+        return Response(
+            content,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.put(
+        image_path,
+        summary="Прикрепить или заменить фото собственного или внешнего поста",
+        openapi_extra=image_body("Одно изображение PNG или JPEG до 5 МиБ."),
     )
     async def put_image(
         draft_id: UUID, version: Version, request: Request, bearer: BearerCredentials
@@ -177,7 +239,6 @@ def build_image_router(
             image_storage = _require_storage(storage)
             content, media_type = await _upload(request)
             draft = await get_draft_for_edit(session, principal, draft_id)
-            require_own_post(draft)
             attachment = await attach_image(
                 session,
                 image_storage,
@@ -189,7 +250,7 @@ def build_image_router(
             )
             return DraftImageChange(version=draft.version, image=image_view(attachment))
 
-    @router.post("/original", summary="Получить фото исходного сообщения")
+    @router.post(image_path + "/original", summary="Получить фото исходного сообщения")
     async def import_original_image(
         draft_id: UUID, version: Version, request: Request, bearer: BearerCredentials
     ) -> DraftImageChange:
@@ -226,7 +287,7 @@ def build_image_router(
             return DraftImageChange(version=draft.version, image=image_view(attachment))
 
     @router.get(
-        "",
+        image_path,
         summary="Скачать изображение черновика",
         response_class=Response,
         responses={
@@ -253,7 +314,7 @@ def build_image_router(
             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
         )
 
-    @router.delete("", status_code=204, summary="Открепить изображение от поста")
+    @router.delete(image_path, status_code=204, summary="Открепить изображение от поста")
     async def remove_image(
         draft_id: UUID, version: Version, request: Request, bearer: BearerCredentials
     ) -> Response:

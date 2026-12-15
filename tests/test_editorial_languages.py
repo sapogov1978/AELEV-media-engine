@@ -53,8 +53,11 @@ async def fresh_editorial_client(
     run_cli(postgres_schema, "alembic", "upgrade", "head")
     run_cli(postgres_schema, "alembic", "check")
     await finish_daily_backup(postgres_schema)
+    from test_editorial_images import ImageStorageFixture
+
     app = create_app(
         postgres_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)}),
+        image_storage=ImageStorageFixture(),
         inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
         translation_provider=configured_translator,
     )

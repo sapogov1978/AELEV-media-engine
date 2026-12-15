@@ -1,4 +1,3 @@
-import asyncio
 import re
 from typing import Protocol
 from uuid import UUID
@@ -131,8 +130,7 @@ def build_shortening_handler(provider: ShorteningProvider) -> PreparedHandler:
         remaining = (lease.expires_at - utc_now()).total_seconds()
         if remaining <= 0:
             raise LostLease
-        async with asyncio.timeout(min(remaining, 30)):
-            result = await provider.shorten(initial[2], admit)
+        result = await provider.shorten(initial[2], admit)
         if not admitted or result is None:
             return _noop
 
@@ -152,4 +150,4 @@ def build_shortening_handler(provider: ShorteningProvider) -> PreparedHandler:
 
         return apply
 
-    return PreparedHandler(prepare)
+    return PreparedHandler(prepare, wait_for_result=True)

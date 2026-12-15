@@ -5,6 +5,7 @@ from httpx import AsyncClient
 from test_editorial_bot_commands import EditorChat
 from test_editorial_bot_ingress import _EDITOR, _actor, _bot_buttons
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
+from test_editorial_bot_ingress import private_photo_preview as private_photo_preview
 from test_publication_targets import Sessions, _approve_texts, _new_draft, _platform, _register
 from test_security_api import _AUTHOR_PASSWORD, _OWNER_PASSWORD, create_owner, login
 
@@ -71,6 +72,7 @@ async def test_tag_buttons_limit_selection_to_five_and_allow_replacement(
     assert (await client.get(f"/api/v1/content/{draft_id}")).json()["tags"] == choices[1:]
 
 
+@pytest.mark.usefixtures("private_photo_preview")
 async def test_platform_buttons_toggle_current_selection_and_allow_an_empty_queue(
     editorial_bot_client: AsyncClient, database_sessions: Sessions
 ) -> None:

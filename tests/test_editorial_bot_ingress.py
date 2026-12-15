@@ -62,6 +62,30 @@ _HOME_ACTIONS = {"Обзор", "Посты", "Медиаплан", "Личный
 
 
 @pytest.fixture
+def private_photo_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from test_editorial_images import ImageStorageFixture, _jpeg
+
+    from aelev_media_engine import app
+    from aelev_media_engine.editorial_bot import commands
+
+    class Photos(ImageStorageFixture):
+        async def get(self, key: str, size: int) -> bytes:
+            return _jpeg()
+
+    build = commands.build_command_handler
+
+    def with_preview(*args: Any, **kwargs: Any) -> Any:
+        return build(
+            *args, **{**kwargs, "image_storage": Photos(), "bot_token": SecretStr("fixture")}
+        )
+
+    monkeypatch.setattr(app, "build_command_handler", with_preview)
+    monkeypatch.setattr(commands, "send_private_preview", AsyncMock(return_value=1))
+
+
+@pytest.fixture
 async def editorial_bot_client(
     migrated_schema: Settings, monkeypatch: pytest.MonkeyPatch, unavailable_telegram_preview: None
 ) -> AsyncIterator[AsyncClient]:

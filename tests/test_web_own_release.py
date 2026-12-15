@@ -13,7 +13,7 @@ import test_own_release_translations
 from httpx import AsyncClient
 from pydantic import SecretStr
 from test_editorial_api import editorial_client as editorial_client
-from test_editorial_images import _png
+from test_editorial_images import _png, _upload
 from test_editorial_images import image_storage as image_storage
 from test_editorial_translation import _approve_original, _jobs_for
 from test_own_release_translations import ReleaseFixture
@@ -82,6 +82,12 @@ async def _editor_page(client: AsyncClient) -> AsyncIterator[Any]:
             yield page
         finally:
             await browser.close()
+
+
+async def _choose_file(page: Any) -> None:
+    await page.locator('input[type="file"]').set_input_files(
+        {"name": "post.png", "mimeType": "image/png", "buffer": _png("blue")}
+    )
 
 
 @pytest.fixture
@@ -153,6 +159,7 @@ async def test_own_buttons_after_choosing_language_and_platform(
     await page.get_by_role("button", name="Написать свой пост", exact=True).click()
     await page.get_by_label("Заголовок", exact=True).fill("Проверка выпуска")
     await page.get_by_label("Текст", exact=True).fill("Оригинал для проверки выпуска.")
+    await _choose_file(page)
     await page.get_by_role("button", name="К согласованию и публикации").click()
     immediate = page.get_by_role("button", name="Опубликовать сейчас", exact=True)
     queue = page.get_by_role("button", name="Опубликовать в очередь", exact=True)
@@ -219,6 +226,7 @@ async def test_publication_languages_follow_selected_platforms(
         await page.get_by_role("button", name="Написать свой пост", exact=True).click()
         await page.get_by_label("Заголовок", exact=True).fill("Две площадки")
         await page.get_by_label("Текст", exact=True).fill("Проверка языков выпуска.")
+        await _choose_file(page)
         await page.get_by_role("button", name="К согласованию и публикации").click()
         async with page.expect_response(
             lambda r: r.request.method == "POST" and r.url.endswith("/review")
@@ -287,6 +295,7 @@ async def test_saved_draft_confirms_narrower_languages_after_channels_reload(
     )
     draft = created.json()
     path = f"/api/v1/content/{draft['id']}"
+    assert (await _upload(client, path, csrf(client), _png("blue"), draft["version"])).is_success
     await _approve_original(client, path)
     await _choose(client, draft["id"], 0, ["X"])
     async with _editor_page(client) as page:
@@ -338,6 +347,7 @@ async def test_english_post_can_queue_for_x_without_credentials(
         await page.get_by_label("Заголовок", exact=True).fill(title)
         await page.get_by_label("Текст", exact=True).fill("A short editorial update for X.")
         await page.get_by_role("checkbox", name="X", exact=True).check()
+        await _choose_file(page)
         await page.get_by_role("button", name="К согласованию и публикации").click()
         async with page.expect_response(
             lambda r: r.request.method == "POST" and r.url.endswith("/review")
@@ -607,6 +617,9 @@ async def test_connected_x_links_to_control_post_before_first_send(
     assert created.status_code == 201
     draft = created.json()
     resource = "/api/v1/content/" + draft["id"]
+    photo = await _upload(client, resource, csrf(client), _png("blue"), draft["version"])
+    assert photo.is_success
+    draft.update(photo.json())
     await _approve_original(client, resource)
     languages = await client.put(
         resource + "/release-languages",
@@ -812,3 +825,20 @@ async def test_remove_platform_in_settings_requires_confirmation_and_handles_sta
         await page.reload()
         await pw.expect(page.locator(f"#platform-{other['id']}")).to_be_visible()
         assert (await client.get("/api/v1/channels")).json() == [other]
+
+
+async def test_admin_saves_development_cover_and_sees_it_after_reload(
+    image_editor: AsyncClient,
+) -> None:
+    from test_editorial_images import _jpeg
+
+    async with _editor_page(image_editor) as page:
+        await page.goto(str(image_editor.base_url.join("/manage/settings/cover")))
+        await page.get_by_label("Обложка в формате JPEG до 1 МБ").set_input_files(
+            {"name": "cover.jpg", "mimeType": "image/jpeg", "buffer": _jpeg()}
+        )
+        await page.get_by_role("button", name="Сохранить обложку").click()
+        photo = page.get_by_role("img", name="Текущая обложка")
+        await pw.expect(photo).to_have_js_property("naturalWidth", 64)
+        await page.reload()
+        await pw.expect(photo).to_have_js_property("naturalWidth", 64)

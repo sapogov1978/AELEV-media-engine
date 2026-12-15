@@ -56,8 +56,11 @@ async def translation_client(
     migrated_schema: Settings, translator: TranslationFixture
 ) -> AsyncIterator[AsyncClient]:
     configured = migrated_schema.model_copy(update={"bootstrap_token": SecretStr(_BOOTSTRAP_TOKEN)})
+    from test_editorial_images import ImageStorageFixture
+
     app = create_app(
         configured,
+        image_storage=ImageStorageFixture(),
         inbound_settings=InboundSettings(tick_secret=SecretStr(TICK_SECRET)),
         translation_provider=translator,
     )
@@ -125,6 +128,13 @@ async def _approve_original(client: AsyncClient, url: str) -> UUID:
 
 
 async def _request_own_release(client: AsyncClient, draft_id: str) -> None:
+    from test_editorial_images import _png, _upload
+
+    path = f"/api/v1/content/{draft_id}"
+    draft = (await client.get(path)).json()
+    if not draft["image"]:
+        uploaded = await _upload(client, path, csrf(client), _png("blue"), draft["version"])
+        assert uploaded.status_code == 200, uploaded.text
     endpoint = f"/api/v1/approvals/{draft_id}"
     preview = (await client.get(endpoint)).json()
     response = await client.post(
@@ -171,7 +181,7 @@ async def test_signed_tick_writes_selected_translations_only_after_publication_r
     assert {job.payload["target_language"] for job in jobs} == {"en", "sr-Latn"}
     assert {job.payload["schema_version"] for job in jobs} == {3}
     assert {job.payload["approval_id"] for job in jobs} == {str(approval)}
-    assert (await client.get(url)).json()["version"] == 1
+    assert (await client.get(url)).json()["version"] == 2
     assert await _process(client) == 2
     assert len(translator.requests) == 2
     for received in translator.requests:
@@ -191,7 +201,7 @@ async def test_signed_tick_writes_selected_translations_only_after_publication_r
     assert history.status_code == 200
     assert history.json() == [{"created_at": versions["ru"]["created_at"], "login": "owner"}]
     original_id = versions["ru"]["id"]
-    assert ready["version"] == 3 and versions["ru"]["translation_provider"] is None
+    assert ready["version"] == 4 and versions["ru"]["translation_provider"] is None
     for language, text in _TEXTS.items():
         assert versions[language]["text"] == text
         assert versions[language]["original_revision_id"] == original_id
@@ -300,7 +310,7 @@ async def test_stale_approvals_and_legacy_jobs_finish_without_model_access(
     edited = await client.patch(
         url,
         headers=csrf(client),
-        json={"version": 1, "language": "ru", "text": "Новый исходный текст."},
+        json={"version": 2, "language": "ru", "text": "Новый исходный текст."},
     )
     assert edited.status_code == 200, edited.text
     current_original_id = edited.json()["revisions"][0]["id"]
@@ -370,7 +380,7 @@ async def test_own_post_jobs_require_explicit_approval_after_migration_and_edit(
     edited = await client.patch(
         url,
         headers=csrf(client),
-        json={"version": 1, "language": "ru", "text": _REVISED_TEXT},
+        json={"version": 2, "language": "ru", "text": _REVISED_TEXT},
     )
     assert edited.status_code == 200, edited.text
     assert len(await _jobs_for(database_sessions, draft_id)) == 4
@@ -406,5 +416,5 @@ async def test_running_job_cannot_save_after_approved_report_changes(
     assert await _process(client) == 2
     assert len(translator.requests) == 1
     current = (await client.get(url)).json()
-    assert current["version"] == 1
+    assert current["version"] == 2
     assert [item["id"] for item in current["revisions"]] == [draft["revisions"][0]["id"]]
