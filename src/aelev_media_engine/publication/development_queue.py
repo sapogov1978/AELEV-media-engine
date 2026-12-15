@@ -10,6 +10,7 @@ from sqlalchemy.orm import InstrumentedAttribute, aliased
 
 from aelev_media_engine.editorial.development_news import (
     FILTERED_DECISIONS,
+    RESELECT_NEWS_KIND,
     Decision,
     DevelopmentProposal,
 )
@@ -103,13 +104,14 @@ async def pending_development_news(
             Job.state,
             maintain_column_froms=True,
         )
+        .outerjoin(DevelopmentProposal, DevelopmentProposal.source_revision_id == SourceRevision.id)
+        .outerjoin(Job, Job.id == DevelopmentProposal.job_id)
         .outerjoin(
             Draft,
             (Draft.source_revision_id == SourceRevision.id)
-            & (Draft.kind == MaterialKind.DEVELOPMENT),
+            & (Draft.kind == MaterialKind.DEVELOPMENT)
+            & (Draft.archived_at.is_(None) | Job.kind.is_distinct_from(RESELECT_NEWS_KIND)),
         )
-        .outerjoin(DevelopmentProposal, DevelopmentProposal.source_revision_id == SourceRevision.id)
-        .outerjoin(Job, Job.id == DevelopmentProposal.job_id)
         .outerjoin(DevelopmentRelease, DevelopmentRelease.source_revision_id == SourceRevision.id)
         .where(
             SourceRevision.published_at.is_not(None),

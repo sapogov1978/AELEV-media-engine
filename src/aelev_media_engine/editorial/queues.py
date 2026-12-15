@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.development_news import (
     FILTERED_DECISIONS,
+    RESELECT_NEWS_KIND,
     Decision,
     DevelopmentProposal,
 )
@@ -166,7 +167,16 @@ async def _development_draft_ids(
     drafts: dict[UUID, list[UUID]] = defaultdict(list)
     rows = await session.execute(
         select(Draft.source_revision_id, Draft.id)
-        .where(Draft.kind == MaterialKind.DEVELOPMENT, Draft.source_revision_id.in_(revision_ids))
+        .where(
+            Draft.kind == MaterialKind.DEVELOPMENT,
+            Draft.source_revision_id.in_(revision_ids),
+            Draft.archived_at.is_(None)
+            | ~exists().where(
+                DevelopmentProposal.source_revision_id == Draft.source_revision_id,
+                Job.id == DevelopmentProposal.job_id,
+                Job.kind == RESELECT_NEWS_KIND,
+            ),
+        )
         .order_by(Draft.created_at, Draft.id)
     )
     for revision_id, draft_id in rows:

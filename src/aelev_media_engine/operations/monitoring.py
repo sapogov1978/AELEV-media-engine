@@ -22,6 +22,7 @@ _JOB_KINDS = (
     "sources.refresh",
     "sources.prepare_revision",
     "editorial.development_news",
+    "editorial.reselect_development_news",
     "editorial.selection",
     "editorial.translate",
     "editorial.fact_check",

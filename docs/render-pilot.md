@@ -156,6 +156,13 @@ WHERE schemaname = 'aelev_media' AND tablename <> 'alembic_version'
 GRANT SELECT, INSERT, UPDATE ON aelev_media.publication_external_plan TO aelev_media_app;
 ```
 
+После миграции `0078_development_cover` выдайте роли приложения права на чтение и замену обложки. Для отдельной роли резервного копирования выполните также вторую команду.
+
+```sql
+GRANT SELECT, UPDATE ON aelev_media.editorial_development_cover TO aelev_media_app;
+GRANT SELECT ON aelev_media.editorial_development_cover TO aelev_media_backup;
+```
+
 После миграции `0059_environment_installation` дайте роли веб-сервиса доступ на чтение таблицы настроек. Для сохранения настроек разрешите изменение двух полей.
 
 ```sql

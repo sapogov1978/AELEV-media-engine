@@ -555,6 +555,7 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             )
         else:
             assert data["selected_passage"] == excerpt and "previous" not in data
+            assert values["max_output_tokens"] == (4096 if writer_effort else 16_384)
             assert data["photo_length"] == {
                 "minimum": 512,
                 "maximum": 1024 - len(_LINK) - len("\n\nDevelopment\n\n"),

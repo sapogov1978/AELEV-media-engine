@@ -54,6 +54,27 @@ _CONDITIONAL_CONFLICT = frozenset(
 )
 
 
+def _image_files(connection: psycopg.Connection, schema: str) -> list[tuple[str, str, int]]:
+    cover = connection.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = %s AND table_name = 'editorial_development_cover'",
+        (schema,),
+    ).fetchone()
+    if cover:
+        query = sql.SQL(
+            "SELECT CASE WHEN shared_cover THEN 'development' ELSE draft_id::text END, "
+            "sha256, size FROM {0}.editorial_draft_images "
+            "UNION SELECT 'development', sha256, size FROM {0}.editorial_development_cover "
+            "WHERE version > 0 ORDER BY 1, 2, 3"
+        )
+    else:
+        query = sql.SQL(
+            "SELECT DISTINCT draft_id::text, sha256, size "
+            "FROM {0}.editorial_draft_images ORDER BY 1, 2, 3"
+        )
+    return connection.execute(query.format(sql.Identifier(schema))).fetchall()
+
+
 def create_snapshot(parameters: dict[str, str], schema: str, dump: Path) -> Manifest:
     with psycopg.connect(make_conninfo(**parameters, connect_timeout=10, options="")) as connection:
         if connection.info.server_version // 10_000 != 18:
@@ -69,12 +90,7 @@ def create_snapshot(parameters: dict[str, str], schema: str, dump: Path) -> Mani
         ).fetchall()
         if len(revisions) != 1:
             raise BackupError("В схеме нужна одна ревизия Alembic")
-        images = connection.execute(
-            sql.SQL(
-                "SELECT DISTINCT draft_id::text, sha256, size "
-                "FROM {}.editorial_draft_images ORDER BY 1, 2, 3"
-            ).format(sql.Identifier(schema))
-        ).fetchall()
+        images = _image_files(connection, schema)
         manifest = Manifest(
             source=database_fingerprint(parameters),
             database_schema=schema,

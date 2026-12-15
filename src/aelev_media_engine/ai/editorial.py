@@ -543,13 +543,24 @@ class OpenAIEditorialProvider:
     async def propose_development_news(
         self, request: DevelopmentNewsRequest, admit: ModelAdmission
     ) -> DevelopmentNewsResult | None:
+        effort = (
+            self._settings.development.effort(editor=False)
+            if self._settings.api_base is None
+            else None
+        )
+        # Общий предел учитывает и рассуждения, и сам текст с цитатой.
+        limit = (
+            16_384
+            if self._settings.development_news_model == SOL_MODEL and effort == "xhigh"
+            else 4096
+        )
+        if request.length:
+            limit = max(limit, 2 * request.length.maximum)
         try:
             result = await self._structured(
                 task="development_news",
                 model=self._settings.development_news_model,
-                reasoning=self._settings.development.effort(editor=False)
-                if self._settings.api_base is None
-                else None,
+                reasoning=effort,
                 instructions=_DEVELOPMENT_NEWS_PROMPT,
                 data={
                     "language": request.language.value,
@@ -568,7 +579,7 @@ class OpenAIEditorialProvider:
                 },
                 schema_name="aelev_development_news_v3",
                 schema=DevelopmentNewsResult.model_json_schema(),
-                max_output_tokens=max(4096, 2 * request.length.maximum) if request.length else 4096,
+                max_output_tokens=limit,
                 prompt_version=request.prompt_version,
                 schema_version=request.schema_version,
                 admit=admit,

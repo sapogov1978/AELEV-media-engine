@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.development_news import (
     DEVELOPMENT_NEWS_KIND,
+    RESELECT_NEWS_KIND,
     DevelopmentNewsProvider,
     build_development_news_handler,
 )
@@ -52,6 +53,7 @@ def build_job_handlers(
         handlers[FACT_CHECK_KIND] = build_fact_check_handler(fact_check_provider)
     if development_news_provider is not None:
         handlers[DEVELOPMENT_NEWS_KIND] = build_development_news_handler(development_news_provider)
+        handlers[RESELECT_NEWS_KIND] = handlers[DEVELOPMENT_NEWS_KIND]
     if selection_provider is not None:
         handlers[SELECTION_KIND] = build_selection_handler(selection_provider)
     return handlers

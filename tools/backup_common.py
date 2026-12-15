@@ -57,7 +57,7 @@ class BackupError(ValueError):
 
 
 class Attachment(BaseModel):
-    key: str = Field(pattern=r"^editorial-images/[0-9a-f-]{36}/[0-9a-f]{64}$")
+    key: str = Field(pattern=r"^editorial-images/(?:[0-9a-f-]{36}|development)/[0-9a-f]{64}$")
     sha256: str = Field(pattern=_DIGEST)
     size: int = Field(ge=1, le=5 * _BLOCK)
 

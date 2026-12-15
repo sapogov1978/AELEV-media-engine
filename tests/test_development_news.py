@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from conftest import editor_principal, run_cli
@@ -696,3 +696,64 @@ async def test_editor_uses_only_earlier_entries_authorized_at_collection(
     assert not provider.calls[0].previous
     assert [entry.excerpt for entry in provider.calls[1].previous] == [_TECHNICAL]
     assert provider.calls[1].previous[0].draft_id is None
+
+
+@pytest.mark.postgres
+async def test_reselect_archives_automatic_draft_and_reuses_only_active_copy(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    from aelev_media_engine.editorial.models import DevelopmentCover
+    from aelev_media_engine.editorial.reselection import reselect_news
+    from aelev_media_engine.editorial.service import DraftConflict
+
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=3, name="test"),),
+                next_cursor="done",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    await _tick(client)
+    await _tick(client)
+    [first] = (await client.get("/api/v1/content")).json()
+    revisions = {imported.records[0].revision_id}
+    batch_id = uuid4()
+    async with database_sessions.begin() as session:
+        assert await reselect_news(session, editor, revisions, batch_id=batch_id) == 1
+        assert await reselect_news(session, editor, revisions, batch_id=batch_id) == 0
+        cover = await session.get_one(DevelopmentCover, True)
+        cover.sha256, cover.size = "e" * 64, 250
+        cover.version, cover.author_id = 1, editor.actor_id
+    async with database_sessions.begin() as session:
+        with pytest.raises(DraftConflict, match="текущей оценки"):
+            await reselect_news(session, editor, revisions, batch_id=uuid4())
+    assert (await client.get("/api/v1/content")).json() == []
+    assert (await client.get(f"/api/v1/content/{first['id']}")).json()["archived_at"]
+    await _tick(client)
+    [second] = (await client.get("/api/v1/content")).json()
+    assert first["id"] != second["id"]
+    assert len(provider.calls) == len(provider.writes) == 2
+    assert first["source_revision_id"] == second["source_revision_id"]
+    async with database_sessions.begin() as session:
+        draft = await session.get_one(Draft, UUID(second["id"]))
+        assert draft.version == 2  # Автоматическая обложка.
+        draft.version += 1
+        await session.flush()
+        with pytest.raises(DraftConflict, match="неизменённый"):
+            await reselect_news(session, editor, revisions, batch_id=uuid4())
+        await session.rollback()
+    async with database_sessions.begin() as session:
+        assert await reselect_news(session, editor, revisions, batch_id=batch_id) == 0
+        assert await reselect_news(session, editor, revisions, batch_id=uuid4()) == 1
+    provider.action = "SKIP"
+    await _tick(client)
+    assert len(provider.calls) == 3 and len(provider.writes) == 2
+    [row] = (await client.get("/api/v1/content/development")).json()["items"]
+    assert row["state"] == "filtered_out" and row["draft_id"] is None

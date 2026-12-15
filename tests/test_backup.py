@@ -12,6 +12,7 @@ from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
 from mypy_boto3_s3 import S3Client
 
+from aelev_media_engine.config import Settings
 from aelev_media_engine.editorial.image_storage import ImageStorageSettings
 
 # Оператор запускает команды из корня проекта.
@@ -432,3 +433,42 @@ def test_restore_checks_attachment_bytes_before_writing(
         with pytest.raises(BackupError, match="Контрольная сумма вложения"):
             restore.verify_attachments(manifest)
         stub.assert_no_pending_responses()
+
+
+@pytest.mark.postgres
+async def test_snapshot_includes_unattached_and_shared_cover_once(
+    migrated_schema: Settings,
+) -> None:
+    import psycopg
+
+    url = migrated_schema.sqlalchemy_url().set(drivername="postgresql")
+    with psycopg.connect(url.render_as_string(hide_password=False)) as conn:
+        schema = conn.execute("SELECT current_schema()").fetchone()
+        assert schema and backup._image_files(conn, schema[0]) == []
+        conn.execute(
+            "CREATE TEMP TABLE editorial_development_cover AS "
+            "SELECT 1 AS version, %s::text AS sha256, 200 AS size",
+            ("1" * 64,),
+        )
+        conn.execute(
+            "CREATE TEMP TABLE editorial_draft_images "
+            "(draft_id uuid, shared_cover boolean, sha256 text, size integer)"
+        )
+        scope = conn.execute(
+            "SELECT nspname FROM pg_namespace WHERE oid=pg_my_temp_schema()"
+        ).fetchone()
+        assert scope
+        assert backup._image_files(conn, scope[0]) == [("development", "1" * 64, 200)]
+        conn.execute(
+            "INSERT INTO editorial_draft_images "
+            "SELECT gen_random_uuid(),true,sha256,size FROM editorial_development_cover "
+            "CROSS JOIN generate_series(1,3)"
+        )
+        conn.execute(
+            "INSERT INTO editorial_draft_images VALUES (gen_random_uuid(),true,%s,100)", ("2" * 64,)
+        )
+        assert backup._image_files(conn, scope[0]) == [
+            ("development", "1" * 64, 200),
+            ("development", "2" * 64, 100),
+        ]
+        Attachment(key=f"editorial-images/development/{'1' * 64}", size=200, sha256="1" * 64)

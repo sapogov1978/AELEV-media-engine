@@ -77,6 +77,7 @@ from aelev_media_engine.worker import (
 )
 
 DEVELOPMENT_NEWS_KIND = "editorial.development_news"
+RESELECT_NEWS_KIND = "editorial.reselect_development_news"
 _MODEL_ADMISSION_ACTION = "development_news.model_admitted"
 _SENTENCE_BREAK = re.compile(r"""[.!?…]+[»”'"]?(?=\s|$)|\n+""")
 type EditorialAction = Literal["PUBLISH", "MERGE", "DIGEST", "SKIP"]
@@ -499,13 +500,13 @@ async def _set_unavailable(session: AsyncSession, lease: Lease) -> None:
         proposal.decision = "unavailable"
 
 
-async def _existing_draft(session: AsyncSession, revision_id: UUID) -> UUID | None:
-    rows = await session.scalars(
-        select(Draft.id)
-        .where(Draft.source_revision_id == revision_id)
-        .order_by(Draft.created_at, Draft.id)
-        .limit(1)
-    )
+async def _existing_draft(
+    session: AsyncSession, revision_id: UUID, *, reselect: bool
+) -> UUID | None:
+    query = select(Draft.id).where(Draft.source_revision_id == revision_id)
+    if reselect:
+        query = query.where(Draft.archived_at.is_(None))
+    rows = await session.scalars(query.order_by(Draft.created_at, Draft.id).limit(1))
     return rows.first()
 
 
@@ -515,7 +516,19 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
             proposal = await session.scalar(
                 select(DevelopmentProposal).where(DevelopmentProposal.job_id == lease.job_id)
             )
-            if proposal is None or lease.payload != {"proposal_id": str(proposal.id)}:
+            if proposal is None:
+                raise InvalidJobPayload("Нет записи подготовки новости разработки")
+            reselect = lease.kind == RESELECT_NEWS_KIND
+            request_id = proposal.id
+            if reselect:
+                try:
+                    request_id = UUID(str(lease.payload.get("request_id")))
+                except ValueError:
+                    raise InvalidJobPayload("Нет номера повторного отбора") from None
+            expected = {"proposal_id": str(proposal.id)}
+            if reselect:
+                expected["request_id"] = str(request_id)
+            if lease.payload != expected:
                 raise InvalidJobPayload("Некорректная задача подготовки новости разработки")
             revision_id = proposal.source_revision_id
             try:
@@ -523,7 +536,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                 await _current_editor(session, proposal.actor_id)
             except (SourceConflict, SourceNotFound, SourcePermissionDenied, AuthorizationError):
                 return _set_unavailable
-            existing = await _existing_draft(session, revision_id)
+            existing = await _existing_draft(session, revision_id, reselect=reselect)
             if existing is not None:
 
                 async def use_existing(apply_session: AsyncSession, _lease: Lease) -> None:
@@ -642,7 +655,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
             if row.decision is not None:
                 return
             row.policy_version = evidence.access.policy_version
-            existing_id = await _existing_draft(session, revision_id)
+            existing_id = await _existing_draft(session, revision_id, reselect=reselect)
             if existing_id is not None:
                 row.draft_id = existing_id
                 row.decision = "already_prepared"
@@ -657,8 +670,8 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                     row.quote_length = len(selection.evidence_excerpt)
                     writer = await enqueue(
                         session,
-                        kind=DEVELOPMENT_NEWS_KIND,
-                        idempotency_key=f"write:{row.id}",
+                        kind=lease.kind,
+                        idempotency_key=f"write:{request_id}",
                         payload=lease.payload,
                         now=utc_now(),
                     )
@@ -691,7 +704,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                     source_revision_id=revision_id,
                     reader_impact=result.reader_impact,
                 ),
-                request_id=row.id,
+                request_id=request_id,
                 _working_languages=tuple(map(Language, row.working_languages)),
             )
             row.draft_id = draft.id
