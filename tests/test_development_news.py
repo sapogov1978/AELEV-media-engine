@@ -21,6 +21,7 @@ from aelev_media_engine.editorial.development_news import (
     DevelopmentNewsResult,
     DevelopmentSelection,
     DevelopmentSelectionRequest,
+    DevelopmentStory,
     EditorialAction,
     PriorChange,
 )
@@ -56,9 +57,21 @@ from aelev_media_engine.worker import run_batch
 
 _PROPOSALS = "/api/v1/content/development-proposals"
 _TECHNICAL = "Версия 0.2.2. Сборки AMD64 и ARM64. Исправлена запятая."
-_EFFECT = "Публикация восстанавливается с последней подтверждённой отправки после перезапуска."
-_NEWS_TEXT = "Media Engine теперь восстанавливает очередь после перезапуска."
-_IMPACT = "Редакция продолжает выпуск с сохранённого результата вместо повторной отправки."
+_PROBLEM = "После перезапуска Media Engine мог повторно отправить опубликованный пост."
+_CAUSE = "Очередь теряла сведения о подтверждённых отправках при остановке процесса."
+_SOLUTION = "Разработчики сохранили последнее подтверждение в базе данных."
+_NEWS_TEXT = (
+    "Теперь после перезапуска обработчик читает из базы номер последней подтверждённой отправки. "
+    "Он продолжает выпуск со следующей записи. "
+    "Если первый канал уже получил пост, обработчик пропускает этот канал и переходит ко второму."
+)
+_LESSON = "Состояние очереди должно пережить остановку обработчика."
+_ADVICE = (
+    "В тесте перезапустите обработчик между двумя отправками и проверьте, "
+    "что каждый канал получил пост один раз."
+)
+_IMPACT = f"{_LESSON} {_ADVICE}"
+_EFFECT = f"{_PROBLEM} {_CAUSE} {_SOLUTION} {_NEWS_TEXT}"
 _ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
 
 
@@ -71,6 +84,7 @@ class _Provider:
         self.before_reply: Callable[[], Awaitable[None]] | None = None
         self.quote = _EFFECT
         self.text = _NEWS_TEXT
+        self.insufficient_evidence = False
 
     async def select_development_news(
         self, request: DevelopmentSelectionRequest, admit: ModelAdmission
@@ -99,13 +113,28 @@ class _Provider:
         self.writes.append(request)
         if self.before_reply is not None:
             await self.before_reply()
+        if self.insufficient_evidence:
+            return DevelopmentNewsResult(
+                language=request.language,
+                assessment="unconfirmed_impact",
+                story=None,
+                evidence_excerpt=None,
+            )
         return DevelopmentNewsResult(
             language=request.language,
             assessment="significant",
-            title="Выпуск выдерживает перезапуск",
-            text=self.text,
-            reader_impact=_IMPACT,
             evidence_excerpt=self.quote,
+            story=DevelopmentStory(
+                title="Выпуск выдерживает перезапуск",
+                problem=_PROBLEM,
+                cause=_CAUSE,
+                solution=_SOLUTION,
+                current_behavior=self.text,
+                lesson=_LESSON,
+                advice=_ADVICE,
+                cause_excerpt=_CAUSE,
+                solution_excerpt=_SOLUTION,
+            ),
         )
 
 
@@ -231,8 +260,14 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
     assert draft.json()["source_url"] == new.url and draft.json()["reader_impact"] == _IMPACT
     assert draft.status_code == 200
     assert draft.json()["revisions"][0]["title"] == "Выпуск выдерживает перезапуск"
-    assert draft.json()["revisions"][0]["text"].count(_IMPACT) == 1
-    assert all(request.prompt_version == "editor-v1" for request in provider.calls)
+    assert draft.json()["revisions"][0]["text"].split("\n\n") == [
+        f"{_PROBLEM} {_CAUSE}",
+        _SOLUTION,
+        _NEWS_TEXT,
+        _IMPACT,
+    ]
+    assert provider.writes[0].prompt_version == "writer-v4"
+    assert all(request.prompt_version == "editor-v2" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:
@@ -340,6 +375,8 @@ async def test_manual_news_rejects_unobserved_model_permission_and_revoked_polic
     [
         pytest.param("Такого утверждения нет в ченджлоге.", _NEWS_TEXT, id="unknown-quote"),
         pytest.param(None, "Короткий ответ.", id="too-short"),
+        pytest.param(None, "Проверка прошла. " * 32, id="padding"),
+        pytest.param(None, "Пакет принят.\n\nЗадание перенесено.", id="extra-paragraph"),
         pytest.param(None, "Очередь восстановлена; выпуск можно продолжить.", id="semicolon"),
         pytest.param(
             None,
@@ -358,7 +395,7 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
 ) -> None:
     client, provider = editorial
     editor = await editor_principal(client, database_sessions)
-    changelog = "Очередь запоминает последнюю успешную отправку; выпуск продолжится с этого места."
+    changelog = _EFFECT
     async with database_sessions.begin() as session:
         source = await _source(session, editor, 1)
         imported = await import_source_batch(
@@ -402,7 +439,7 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     length = provider.writes[0].length
     assert length and length.minimum == 512 and length.maximum == 1024
     provider.quote = changelog
-    provider.text = ("Проверка прошла. " * 32).strip()
+    provider.text = _NEWS_TEXT
     recovered = await run_batch(
         database_sessions,
         handlers,
@@ -413,6 +450,68 @@ async def test_news_retries_invalid_model_output_without_creating_a_duplicate(
     assert len(provider.writes) == 2 and provider.writes[1].language == Language.RU
     assert (await client.get(response.headers["Location"])).json()["status"] == "draft_created"
     assert len((await client.get("/api/v1/content")).json()) == 1
+
+
+@pytest.mark.postgres
+async def test_writer_declines_a_count_without_a_documented_change(
+    editorial: tuple[AsyncClient, _Provider],
+    database_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    provider.insufficient_evidence = True
+    counts = "Из 15 подтверждённых пакетов действуют 14. Один пакет отозвали после смены условий."
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, counts, days_ago=2, name="counts"),),
+                next_cursor="done",
+                advance_cursor=True,
+                initial_complete=True,
+            ),
+        )
+    await _tick(client)
+    await _tick(client)
+    [proposal] = (await client.get(_PROPOSALS)).json()
+    assert proposal["editor_action"] == "PUBLISH"
+    assert proposal["status"] == "unconfirmed_impact"
+    assert proposal["draft_id"] is None
+    assert len(provider.writes) == 1
+    assert (await client.get("/api/v1/content")).json() == []
+
+
+def test_development_story_requires_the_cause_fix_and_advice() -> None:
+    story = dict(
+        title="Выпуск после сбоя",
+        problem=_PROBLEM,
+        cause=_CAUSE,
+        solution=_SOLUTION,
+        current_behavior=_NEWS_TEXT,
+        lesson=_LESSON,
+        advice=_ADVICE,
+        cause_excerpt=_CAUSE,
+        solution_excerpt=_SOLUTION,
+    )
+    for field in story:
+        incomplete = story.copy()
+        del incomplete[field]
+        with pytest.raises(ValueError):
+            DevelopmentStory.model_validate(incomplete)
+    request = DevelopmentNewsRequest(
+        Language.RU, "https://example.org", NOW, _EFFECT, "Восстановление очереди", _EFFECT
+    )
+    for field in ("cause_excerpt", "solution_excerpt"):
+        result = DevelopmentNewsResult(
+            language=Language.RU,
+            assessment="significant",
+            evidence_excerpt=_EFFECT,
+            story=DevelopmentStory.model_validate({**story, field: "Цитата из другой новости."}),
+        )
+        with pytest.raises(ValueError, match="Цитаты автора"):
+            result.check(request)
 
 
 @pytest.mark.postgres

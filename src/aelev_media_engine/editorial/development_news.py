@@ -36,6 +36,8 @@ from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
 from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.editorial.service import (
     MAX_DRAFT_TEXT,
+    MAX_DRAFT_TITLE,
+    MAX_READER_IMPACT,
     DraftOrigin,
     compose_draft_text,
     create_draft,
@@ -163,7 +165,7 @@ class DevelopmentSelectionRequest:
     source_date: datetime
     text: str = field(repr=False)
     previous: tuple[PriorChange, ...] = field(repr=False)
-    prompt_version: Literal["editor-v1"] = "editor-v1"
+    prompt_version: Literal["editor-v2"] = "editor-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,8 +177,8 @@ class DevelopmentNewsRequest:
     reason: str = field(repr=False)
     excerpt: str = field(repr=False)
     length: DevelopmentLength | None = None
-    schema_version: Literal[3] = 3
-    prompt_version: Literal["writer-v3"] = "writer-v3"
+    schema_version: Literal[4] = 4
+    prompt_version: Literal["writer-v4"] = "writer-v4"
 
 
 def _valid_text(value: str) -> str:
@@ -189,21 +191,28 @@ def _valid_text(value: str) -> str:
     return value
 
 
+def _single_line(value: str) -> str:
+    if len(value.splitlines()) != 1 or ";" in value:
+        raise ValueError("Ожидается одна строка без точки с запятой")
+    return _valid_text(value)
+
+
 type NewsTitle = Annotated[
-    str, StringConstraints(min_length=1, max_length=300), AfterValidator(_valid_text)
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_DRAFT_TITLE),
+    AfterValidator(_single_line),
 ]
 type NewsText = Annotated[
-    str, StringConstraints(min_length=1, max_length=MAX_DRAFT_TEXT), AfterValidator(_valid_text)
-]
-type NewsImpact = Annotated[
-    str, StringConstraints(min_length=1, max_length=2000), AfterValidator(_valid_text)
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_DRAFT_TEXT),
+    AfterValidator(_single_line),
 ]
 type ChangelogQuote = Annotated[
     str, StringConstraints(min_length=12, max_length=2000), AfterValidator(_valid_text)
 ]
 
 
-class DevelopmentSelection(BaseModel):
+class _DevelopmentResponse(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
@@ -212,6 +221,8 @@ class DevelopmentSelection(BaseModel):
         revalidate_instances="always",
     )
 
+
+class DevelopmentSelection(_DevelopmentResponse):
     action: EditorialAction
     reason: Annotated[
         str, StringConstraints(min_length=1, max_length=600), AfterValidator(_valid_text)
@@ -237,40 +248,80 @@ class DevelopmentSelection(BaseModel):
         return None
 
 
-class DevelopmentNewsResult(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        frozen=True,
-        strict=True,
-        hide_input_in_errors=True,
-        revalidate_instances="always",
-    )
+class DevelopmentStory(_DevelopmentResponse):
+    cause_excerpt: ChangelogQuote
+    solution_excerpt: ChangelogQuote
+    title: NewsTitle
+    problem: NewsText
+    cause: NewsText
+    solution: NewsText
+    current_behavior: NewsText
+    lesson: NewsText
+    advice: NewsText
 
+    @property
+    def text(self) -> str:
+        return "\n\n".join((f"{self.problem} {self.cause}", self.solution, self.current_behavior))
+
+    @property
+    def reader_impact(self) -> str:
+        return f"{self.lesson} {self.advice}"
+
+    @property
+    def full_text(self) -> str:
+        return compose_draft_text(self.text, self.reader_impact)
+
+
+class DevelopmentNewsResult(_DevelopmentResponse):
     language: Language
     assessment: Assessment
-    title: NewsTitle | None
-    text: NewsText | None
-    reader_impact: NewsImpact | None
     evidence_excerpt: ChangelogQuote | None
+    story: DevelopmentStory | None
 
     @model_validator(mode="after")
     def validate_assessment(self) -> Self:
-        prose = (self.title, self.text, self.reader_impact)
-        elements = (*prose, self.evidence_excerpt)
-        if self.assessment == "significant":
-            if any(element is None for element in elements):
-                raise ValueError("Для новости требуются текст, практический эффект и цитата")
-            for part in prose:
-                assert part is not None
-                if ";" in part:
-                    raise ValueError("В тексте новости недопустима точка с запятой")
-                if self.language.base == "ru" and any(
-                    len(sentence.split()) > 20 for sentence in _SENTENCE_BREAK.split(part)
-                ):
+        if self.assessment != "significant":
+            if self.story is not None or self.evidence_excerpt is not None:
+                raise ValueError("Пропущенное изменение не формирует новость")
+            return self
+        story = self.story
+        if story is None or self.evidence_excerpt is None:
+            raise ValueError("Для новости требуются все части рассказа и цитата")
+        if (
+            len(story.reader_impact) > MAX_READER_IMPACT
+            or len(story.text) + 2 + len(story.reader_impact) > MAX_DRAFT_TEXT
+        ):
+            raise ValueError("Превышена длина новости или вывода")
+        full_text = story.full_text
+        if len(full_text.split("\n\n")) != 4:
+            raise ValueError("В новости нужны четыре отдельных абзаца")
+        seen: set[str] = set()
+        for part in (story.title, full_text):
+            for sentence in _SENTENCE_BREAK.split(part):
+                words = sentence.casefold().split()
+                if not words:
+                    continue
+                if self.language.base == "ru" and len(words) > 20:
                     raise ValueError("Предложение в новости должно содержать не более 20 слов")
-        elif any(element is not None for element in elements):
-            raise ValueError("Пропущенное изменение не формирует новость")
+                key = " ".join(words)
+                if key in seen:
+                    raise ValueError("Автор повторил предложение в новости")
+                seen.add(key)
         return self
+
+    def check(self, request: DevelopmentNewsRequest) -> None:
+        if self.language != request.language:
+            raise ValueError("Автор сменил язык новости")
+        story = self.story
+        if story is None:
+            return
+        if self.evidence_excerpt != request.excerpt or any(
+            quote not in request.text
+            for quote in (request.excerpt, story.cause_excerpt, story.solution_excerpt)
+        ):
+            raise ValueError("Цитаты автора не совпадают с записью ченджлога")
+        if request.length is not None:
+            request.length.check(self.language, request.url, story.title, story.full_text)
 
 
 class DevelopmentNewsProvider(Protocol):
@@ -625,19 +676,7 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
                 if received is None or not admitted:
                     return _set_unavailable
                 result = DevelopmentNewsResult.model_validate(received)
-                if result.language != language or (
-                    result.evidence_excerpt is not None
-                    and result.evidence_excerpt != writing_request.excerpt
-                ):
-                    raise ValueError("Автор изменил цитату редактора")
-                if result.assessment == "significant" and writing_request.length is not None:
-                    assert result.title and result.text and result.reader_impact
-                    writing_request.length.check(
-                        language,
-                        writing_request.url,
-                        result.title.strip(),
-                        compose_draft_text(result.text, result.reader_impact.strip()),
-                    )
+                result.check(writing_request)
         except (LostLease, RetryJob):
             raise
         except Exception:
@@ -687,22 +726,18 @@ def build_development_news_handler(provider: DevelopmentNewsProvider) -> Prepare
             if result.assessment != "significant":
                 row.decision = result.assessment
                 return
-            if (
-                result.text is None
-                or result.reader_impact is None
-                or result.evidence_excerpt is None
-            ):
-                raise ValueError("У новости отсутствует подтверждённый эффект")
+            story = result.story
+            assert story is not None and result.evidence_excerpt is not None
             draft = await create_draft(
                 session,
                 editor,
                 language=language,
-                text=result.text,
-                title=result.title,
+                text=story.text,
+                title=story.title,
                 origin=DraftOrigin(
                     kind=MaterialKind.DEVELOPMENT,
                     source_revision_id=revision_id,
-                    reader_impact=result.reader_impact,
+                    reader_impact=story.reader_impact,
                 ),
                 request_id=request_id,
                 _working_languages=tuple(map(Language, row.working_languages)),

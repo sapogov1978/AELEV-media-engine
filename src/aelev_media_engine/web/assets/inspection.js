@@ -4,7 +4,7 @@ import { pageList } from "./pagination.js";
 const states = {
   queued: "В очереди", running: "Выполняется", dead_letter: "Попытки исчерпаны", succeeded: "Завершено",
   retry: "Назначен повтор", expired: "Истёк срок выполнения", draft_created: "Создан черновик",
-  technical_only: "Техническое изменение", already_prepared: "Уже подготовлено", unconfirmed_impact: "Автор не подтвердил пользу для читателя",
+  technical_only: "Техническое изменение", already_prepared: "Уже подготовлено", unconfirmed_impact: "Недостаточно фактов для отдельного поста",
   unavailable: "Материал недоступен", accepted: "Редактор принял", rejected: "Редактор отклонил",
 };
 const failures = {

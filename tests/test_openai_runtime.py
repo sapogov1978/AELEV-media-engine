@@ -526,10 +526,9 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
     settings = OpenAISettings.from_environment()
     client = OpenAIResponses(SecretStr("test-key"))
     provider = editorial.OpenAIEditorialProvider(settings, client, AiBudget(database_sessions))
-    excerpt = (
-        "Обновление меняет только заводские настройки переводчика. "
-        "Операторские overrides и очередь сохраняются."
-    )
+    cause = "При обновлении переводчик заменял настройки оператора значениями из общего файла."
+    solution = "Теперь обновление меняет только заводские настройки переводчика."
+    excerpt = f"{cause} {solution} Операторские overrides и очередь сохраняются."
     change = PriorChange("2026-11-05", "Старая запись", uuid4())
     request = DevelopmentSelectionRequest(Language.RU, _LINK, NOW, excerpt, (change,))
     calls = []
@@ -547,6 +546,7 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
                 {"number": 1, "date": change.date, "excerpt": change.excerpt, "can_merge": True}
             ]
             assert str(change.draft_id) not in str(data)
+            assert "What went wrong" in str(values["instructions"])
             answer = dict(
                 action="PUBLISH",
                 reason="Что сохранится при обновлении переводчика.",
@@ -563,12 +563,33 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             }
             assert "по умолчанию" in str(values["instructions"])
             assert "Keep evidence_excerpt verbatim" in str(values["instructions"])
+            assert values["schema_name"] == "aelev_development_news_v4"
+            assert "unconfirmed_impact" in str(values["instructions"])
             answer = dict(
                 language="ru",
                 assessment="significant",
-                title="Обновление переводчика сохранит очередь",
-                text="Обновление изменит только значения по умолчанию.",
-                reader_impact="Настройки, которые вы выбрали вручную, сохранятся.",
+                story=dict(
+                    title="Как сохранить настройки при обновлении переводчика",
+                    problem="После обновления переводчик терял настройки оператора.",
+                    cause="Программа заменяла их значениями из общего файла.",
+                    solution=(
+                        "Разработчики ограничили область обновления. Теперь оно меняет только "
+                        "значения по умолчанию."
+                    ),
+                    current_behavior=(
+                        "Если оператор уже выбрал своё значение, переводчик сохраняет его при "
+                        "обновлении. Очередь заданий тоже сохраняется."
+                    ),
+                    lesson=(
+                        "В конфигурации важно различать выбор пользователя и значения по умолчанию."
+                    ),
+                    advice=(
+                        "Перед обновлением измените одну настройку, а вторую оставьте без "
+                        "изменений. Проверьте, что новое значение получила только вторая."
+                    ),
+                    cause_excerpt=cause,
+                    solution_excerpt=solution,
+                ),
                 evidence_excerpt=excerpt,
             )
         return ResponsesResult(model, answer, 100, 10, (), 0)
@@ -587,14 +608,15 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
     )
     draft = await provider.propose_development_news(writing, admit)
     assert draft and draft.evidence_excerpt == excerpt
-    assert draft.text == "Обновление изменит только значения по умолчанию."
+    draft.check(writing)
+    assert draft.story and "по умолчанию" in draft.story.solution
     effort = {"gpt-6.2-sol": "high", "gpt-6.3-astra": "xhigh", DEFAULT_MODEL: "low"}[editor_model]
     assert calls == [(editor_model, effort), ("gpt-6.2-sol", writer_effort or "xhigh")]
     async with database_sessions() as session:
         usage = await session.scalars(select(AiUsage).where(AiUsage.task == "development_news"))
         assert {item.prompt_version: item.actual_microusd for item in usage} == {
-            "editor-v1": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
+            "editor-v2": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
                 editor_model
             ],
-            "writer-v3": 350,
+            "writer-v4": 350,
         }

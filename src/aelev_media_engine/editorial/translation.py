@@ -12,6 +12,7 @@ from pydantic import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from aelev_media_engine.editorial.material_policy import preserves_story_paragraphs
 from aelev_media_engine.editorial.model_admission import record_model_admission
 from aelev_media_engine.editorial.models import Language
 from aelev_media_engine.editorial.service import (
@@ -59,7 +60,7 @@ class TranslationRequest(BaseModel):
     title: TranslationTitle | None = Field(default=None, repr=False)
     text: TranslationText = Field(repr=False)
     schema_version: Literal[2] = 2
-    prompt_version: Literal["v4"] = "v4"
+    prompt_version: Literal["v5"] = "v5"
 
 
 class TranslationResult(BaseModel):
@@ -134,6 +135,8 @@ def build_translation_handler(provider: TranslationProvider) -> PreparedHandler:
             raise TranslationProviderError("Поставщик вернул перевод на другой язык")
         if (result.title is None) != (request.title is None):
             raise TranslationProviderError("Поставщик неверно перевёл заголовок")
+        if not preserves_story_paragraphs(source.kind, source.text, result.text):
+            raise TranslationProviderError("Перевод должен сохранить четыре абзаца новости")
 
         async def apply(session: AsyncSession, lease: Lease) -> None:
             current = await translation_input(session, job, lock=True)

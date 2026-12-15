@@ -39,6 +39,7 @@ class TranslationInput:
     text: str = field(repr=False)
     author_id: UUID = field(repr=False)
     source_policy: ForwardSourcePolicy
+    kind: MaterialKind
     expires_at: datetime | None
     title: str | None = field(default=None, repr=False)
 
@@ -140,6 +141,7 @@ async def translation_input(
         original.text,
         original.author_id,
         source_policy,
+        draft.kind,
         min((deadline for deadline in deadlines if deadline is not None), default=None),
         title=original.title,
     )

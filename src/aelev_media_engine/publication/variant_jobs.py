@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.editorial.forward_model_policy import draft_forwarded_source_policy
+from aelev_media_engine.editorial.material_policy import preserves_story_paragraphs
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.review_models import EditorialReview, ReviewDecision
@@ -139,6 +140,8 @@ def build_shortening_handler(provider: ShorteningProvider) -> PreparedHandler:
             if current is None or current[3] != initial[3]:
                 return
             draft, preview, item, _ = current
+            if not preserves_story_paragraphs(draft.kind, item.text, result.text):
+                raise ValueError("Сокращение должно сохранить четыре абзаца новости")
             numbers = r"\d+(?:[.,]\d+)*%?"
             if set(re.findall(numbers, f"{result.title or ''} {result.text}")) != set(
                 re.findall(numbers, f"{item.title or ''} {item.text}")
