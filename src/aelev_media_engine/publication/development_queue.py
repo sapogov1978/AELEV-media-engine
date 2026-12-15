@@ -35,6 +35,7 @@ from aelev_media_engine.sources.service import (
     active_development_sources,
     current_development_revisions,
     lock_development_selection,
+    removed_revision,
 )
 
 DEFAULT_DEVELOPMENT_TAG = "Development"
@@ -110,6 +111,7 @@ async def pending_development_news(
             Draft,
             (Draft.source_revision_id == SourceRevision.id)
             & (Draft.kind == MaterialKind.DEVELOPMENT)
+            & Draft.deleted_at.is_(None)
             & (Draft.archived_at.is_(None) | Job.kind.is_distinct_from(RESELECT_NEWS_KIND)),
         )
         .outerjoin(DevelopmentRelease, DevelopmentRelease.source_revision_id == SourceRevision.id)
@@ -210,7 +212,12 @@ def platform_archive_head(platform_id: UUID | InstrumentedAttribute[UUID]) -> Co
         select(DevelopmentRelease.source_revision_id)
         .join(SourceRevision, SourceRevision.id == DevelopmentRelease.source_revision_id)
         .join(Draft, Draft.id == DevelopmentRelease.draft_id)
-        .where(~development_skipped_on_platform(platform_id), or_(~started, unresolved))
+        .where(
+            ~removed_revision(),
+            Draft.deleted_at.is_(None),
+            ~development_skipped_on_platform(platform_id),
+            or_(~started, unresolved),
+        )
         .order_by(
             SourceRevision.published_at,
             SourceRevision.source_external_id,
@@ -235,6 +242,12 @@ async def reserve_development_release(
     """Зарезервировать начало выпуска с уже удерживаемыми блокировками очереди и черновика."""
     if draft.source_revision_id is None:
         raise PublicationConflict("Для новости требуется датированная запись ченджлога")
+    if await session.scalar(
+        select(removed_revision())
+        .select_from(SourceRevision)
+        .where(SourceRevision.id == draft.source_revision_id)
+    ):
+        raise PublicationConflict("Источник новости удалён")
     existing = await session.get(DevelopmentRelease, draft.source_revision_id)
     if existing is not None and existing.draft_id != draft.id:
         raise PublicationConflict("Эта запись ченджлога уже вошла в другой выпуск")

@@ -57,9 +57,15 @@
 {"expected_version":3,"view":true,"store":true,"model":false,"poll_interval_seconds":null}
 ```
 
+Для удаления запросите `GET /sources/{section}/{source_id}/removal` с правом `manage_sources`. Ответ содержит `display_name`, число неопубликованных постов `unpublished`, их количество в архиве `archived` и расписании `scheduled`, число опубликованных постов `published` и число постов на сверке `unconfirmed`. Покажите пользователю `message`. При `unconfirmed > 0` дождитесь сверки и запросите сведения заново.
+
+После подтверждения передайте полученное значение `confirmation` в `DELETE /sources/{section}/{source_id}?confirmation=...`. При входе через браузер передайте заголовок CSRF. Код `204` подтверждает удаление или повтор запроса для уже удалённого источника. Код `409` требует повторной проверки состава материалов и нового подтверждения. Сервер также возвращает `409` при отсутствии подтверждения, блокировке поста и незавершённой сверке.
+
 Запрос `GET /content/selection-journal` требует `kind=development` или `kind=external`. Фильтр `source` ищет часть названия. Для ченджлогов `decision` принимает `PUBLISH`, `SKIP`, `MERGE` или `DIGEST`. Для внешних материалов доступны `recommended` и `excluded`. Поле `result` показывает результат подготовки новости или решение редактора. Для `MERGE` поле `draft_id` указывает связанный пост. Запрос не меняет состояние редакционной очереди.
 
 ### Расписания и отправки
+
+После удаления источника запрос `GET /distribution/{draft_id}/schedule` для выпущенного поста возвращает `source_removed=true`. Список `automatic_targets` исключает каналы, для которых система не создала отправку. Запрос `GET /distribution/{draft_id}/automatic` сохраняет сведения о публикациях и отменённых отправках.
 
 Запрос `GET /distribution/schedules` возвращает расписания действующих постов на всех площадках. Фильтры `kind` и `search` задают вид материала и часть заголовка. Запросите сведения об отдельном посте через `GET /distribution/{draft_id}/schedule` и `GET /distribution/{draft_id}/automatic`.
 

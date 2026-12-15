@@ -52,6 +52,7 @@ def _waiting_for_retry(platform_id: UUID | None = None) -> Select[tuple[UUID]]:
         .join(PublicationSchedule, PublicationSchedule.draft_id == AutomaticDeliveryIntent.draft_id)
         .where(
             Job.kind == AUTOMATIC_DELIVERY_KIND,
+            Draft.deleted_at.is_(None),
             Job.state == JobState.QUEUED,
             Job.payload["publication_url"].as_string().is_(None),
             ~Draft.excluded_development_channels.contains(array([Destination.id])),

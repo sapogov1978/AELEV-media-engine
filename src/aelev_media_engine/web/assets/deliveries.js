@@ -127,7 +127,8 @@ export function deliveryPanel(item, zone, refresh, editorialInstant) {
           approval_id: schedule.approval_id, destination_ids: pending.map((target) => target.destination_id),
         }), "Ожидающие отправки отменены.");
       }, "quiet danger"));
-      if (!schedule.approval_current) controls.append(element("p", "Согласование устарело. Проверьте пост."));
+      if (schedule.source_removed) controls.append(element("p", "Источник удалён. Оставшиеся отправки отменены."));
+      else if (!schedule.approval_current) controls.append(element("p", "Согласование устарело. Проверьте пост."));
       const started = active.some((entry) => ["reserved", "accepted", "published", "unknown"].includes(entry.attempt_state));
       if (item.kind === "own" && schedule.scheduled_at && schedule.approval_current && !started && pending.length) {
         const edit = form({ className: "inspection-filters" });

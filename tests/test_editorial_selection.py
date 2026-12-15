@@ -308,6 +308,16 @@ async def test_signed_tick_only_admits_screened_external_sources(
     assert hidden["state"] == "source_unavailable"
     assert hidden["title"] is None and hidden["url"] is None
 
+    path = f"/api/v1/sources/external/{source_id}"
+    preview = (await selection_client.get(path + "/removal")).json()
+    assert preview["unpublished"] == 1 and preview["published"] == 0
+    result = await selection_client.delete(
+        path, headers=headers, params={"confirmation": preview["confirmation"]}
+    )
+    assert result.status_code == 204
+    assert (await selection_client.get(queue_url)).json()["items"] == []
+    assert (await selection_client.get(draft_url)).status_code == 404
+
 
 @pytest.mark.parametrize("phase", ["before_request", "after_request"])
 @pytest.mark.usefixtures("daily_backup_done")

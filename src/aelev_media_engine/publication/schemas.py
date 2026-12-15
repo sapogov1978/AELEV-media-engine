@@ -391,6 +391,7 @@ class ScheduleView(BaseModel):
     expires_at: datetime | None
     destinations: list[ScheduledDestination]
     automatic_targets: list[Target] = Field(default_factory=list)
+    source_removed: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 type DailyLimit = Annotated[StrictInt, Field(ge=0, le=2_147_483_647)]

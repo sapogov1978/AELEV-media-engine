@@ -163,6 +163,7 @@ async def _import_waiting_approvals(session: AsyncSession, now: datetime, limit:
         .where(
             Draft.kind == MaterialKind.EXTERNAL,
             Draft.archived_at.is_(None),
+            Draft.deleted_at.is_(None),
             publication_deadline() > now,
             ExternalPublicationPlan.draft_id.is_(None),
             ExternalRelease.draft_id.is_(None),
@@ -210,6 +211,7 @@ async def assign_external_slots(
             ExternalPublicationPlan.slot_at < end,
             ExternalRelease.draft_id.is_(None),
             Draft.archived_at.is_(None),
+            Draft.deleted_at.is_(None),
         )
     )
     capacity = quota.daily_limit - quota.used - (booked or 0)
@@ -228,6 +230,7 @@ async def assign_external_slots(
         .where(
             ExternalRelease.draft_id.is_(None),
             Draft.archived_at.is_(None),
+            Draft.deleted_at.is_(None),
             ExternalPublicationPlan.queued_at < start,
             ExternalPublicationPlan.score.is_not(None),
             Draft.published_at <= now,

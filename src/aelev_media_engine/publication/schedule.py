@@ -33,6 +33,7 @@ from aelev_media_engine.publication.schemas import (
     Target,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+from aelev_media_engine.sources.service import draft_source_removed
 
 
 class ScheduleSummary(BaseModel):
@@ -183,6 +184,20 @@ async def _schedule_view(
     *,
     current: bool,
 ) -> ScheduleView:
+    source_removed = draft.source_revision_id is not None and bool(
+        await session.scalar(
+            select(draft_source_removed()).select_from(Draft).where(Draft.id == draft.id)
+        )
+    )
+    recorded = None
+    if source_removed:
+        recorded = set(
+            await session.scalars(
+                select(AutomaticDeliveryIntent.destination_id).where(
+                    AutomaticDeliveryIntent.approval_id == schedule.approval_id
+                )
+            )
+        )
     targets = await _approval_targets(session, schedule.draft_id, schedule.approval_id)
     attempts = await _attempts(session, schedule)
     manual_targets = {
@@ -212,6 +227,7 @@ async def _schedule_view(
         draft_id=schedule.draft_id,
         approval_id=schedule.approval_id,
         approval_current=current,
+        source_removed=source_removed,
         scheduled_at=plan.slot_at if plan is not None else _scheduled_at(schedule),
         expires_at=external_expires_at(
             draft.kind,
@@ -234,6 +250,7 @@ async def _schedule_view(
                 preview.targets if draft.kind is MaterialKind.DEVELOPMENT else targets.values()
             )
             if target.mode == "automatic"
+            and (recorded is None or target.destination_id in recorded)
         ],
     )
 

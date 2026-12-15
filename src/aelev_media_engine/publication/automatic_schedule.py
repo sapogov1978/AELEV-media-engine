@@ -46,6 +46,7 @@ from aelev_media_engine.publication.models import (
 )
 from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.models import SecurityAudit
+from aelev_media_engine.sources.service import draft_source_removed
 from aelev_media_engine.worker import JobHandler, run_batch
 
 logger = logging.getLogger(__name__)
@@ -285,6 +286,8 @@ async def enqueue_due_automatic_deliveries(
             target["revision_id"].as_string().is_not(None),
             Draft.version == PublicationApproval.draft_version,
             Draft.archived_at.is_(None),
+            Draft.deleted_at.is_(None),
+            ~draft_source_removed(),
             func.coalesce(PublicationSelection.version, 0) == PublicationApproval.selection_version,
             Platform.id == cast(target["platform_id"].as_string(), Uuid),
             Platform.enabled,

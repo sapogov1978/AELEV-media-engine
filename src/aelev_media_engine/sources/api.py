@@ -36,6 +36,7 @@ from aelev_media_engine.source_sync import (
 )
 from aelev_media_engine.sources.diagnostics import diagnose
 from aelev_media_engine.sources.models import Source
+from aelev_media_engine.sources.removal import RemovalPreview, archive_source, removal_preview
 from aelev_media_engine.sources.schemas import (
     ExternalSourcePreview,
     SourceAccess,
@@ -54,7 +55,6 @@ from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
     SourcePermissionDenied,
-    archive_source,
     find_confirmed_repository,
     get_registered_source,
     get_source,
@@ -415,10 +415,40 @@ def build_source_router(
             )
             return source_view(source)
 
-    @router.delete("/{source_id:uuid}", status_code=204, summary="Удалить источник")
-    async def remove(request: Request, source_id: UUID, bearer: BearerCredentials) -> Response:
+    @router.get(
+        "/{source_id:uuid}/removal", summary="Проверить материалы перед удалением источника"
+    )
+    async def preview_removal(
+        request: Request, source_id: UUID, response: Response, bearer: BearerCredentials
+    ) -> RemovalPreview:
+        async with actor(request, bearer) as (session, principal):
+            authorize(principal, Action.MANAGE_SOURCES)
+            response.headers["Cache-Control"] = "no-store"
+            source = await get_registered_source(session, source_id, kind)
+            return await removal_preview(session, source)
+
+    @router.delete(
+        "/{source_id:uuid}",
+        status_code=204,
+        summary="Удалить источник и его неопубликованные материалы",
+        responses={409: {"description": "Обновите подтверждение или проверьте начатую отправку."}},
+    )
+    async def remove(
+        request: Request,
+        source_id: UUID,
+        bearer: BearerCredentials,
+        confirmation: Annotated[
+            str | None,
+            Query(
+                max_length=64,
+                description="Значение confirmation из GET /{source_id}/removal",
+            ),
+        ] = None,
+    ) -> Response:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            await archive_source(session, source_id, principal, kind=kind)
+            await archive_source(
+                session, source_id, principal, kind=kind, confirmation=confirmation
+            )
         return Response(status_code=204)
 
     return router

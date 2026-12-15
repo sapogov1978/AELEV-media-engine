@@ -92,6 +92,7 @@ from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
     SourcePermissionDenied,
+    draft_source_removed,
 )
 
 _PREVIEW_ATTEMPT_ID = UUID(int=0)
@@ -109,11 +110,17 @@ async def _publication_source_policy(
     # Команды блокируют источник перед черновиком в том же порядке, что и проверка текста.
     origin = (
         await session.execute(
-            select(Draft.source_revision_id, DevelopmentRelease.draft_id)
+            select(
+                Draft.source_revision_id,
+                DevelopmentRelease.draft_id,
+                draft_source_removed().label("removed"),
+            )
             .outerjoin(DevelopmentRelease, DevelopmentRelease.draft_id == Draft.id)
             .where(Draft.id == draft_id)
         )
     ).one_or_none()
+    if origin is not None and origin.removed:
+        return _SourcePolicy(available=False)
     # После выпуска основанием служит согласованная новость, даже если ченджлог изменился.
     if origin is None or origin.source_revision_id is None or origin.draft_id is not None:
         return _SourcePolicy(available=True)

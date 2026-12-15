@@ -161,6 +161,10 @@ async def test_source_sections_mount_crud_and_enable_switch() -> None:
         expected[root + "/{source_id}"] = {"get", "patch", "delete"}
         expected[root + "/{source_id}/diagnostics"] = {"get"}
         expected[root + "/{source_id}/permissions"] = {"put"}
+        expected[root + "/{source_id}/removal"] = {"get"}
+        removal = paths[root + "/{source_id}"]["delete"]
+        assert "409" in removal["responses"]
+        assert any(p["name"] == "confirmation" for p in removal["parameters"])
         toggle = root + "/{source_id}/enabled"
         expected[toggle] = {"put"}
         body = paths[root]["post"]["requestBody"]["content"]["application/json"]["schema"]

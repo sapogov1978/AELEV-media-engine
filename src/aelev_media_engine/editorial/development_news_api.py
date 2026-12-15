@@ -21,10 +21,12 @@ from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.security.access import Action, AuthorizationError, Principal, authorize
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
+from aelev_media_engine.sources.models import SourceRevision
 from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
     SourcePermissionDenied,
+    removed_revision,
 )
 
 _PATH = "/api/v1/content/development-proposals"
@@ -113,6 +115,8 @@ def build_development_news_router(sessions: async_sessionmaker[AsyncSession]) ->
             rows = await session.execute(
                 select(DevelopmentProposal, Job)
                 .join(Job, Job.id == DevelopmentProposal.job_id)
+                .join(SourceRevision, SourceRevision.id == DevelopmentProposal.source_revision_id)
+                .where(~removed_revision())
                 .where(
                     DevelopmentProposal.editor_action == editor_action if editor_action else true()
                 )
@@ -148,7 +152,11 @@ def build_development_news_router(sessions: async_sessionmaker[AsyncSession]) ->
         request: Request, bearer: BearerCredentials, proposal_id: UUID
     ) -> ProposalView:
         async with editor(request, bearer) as (session, _):
-            item = await session.get(DevelopmentProposal, proposal_id)
+            item = await session.scalar(
+                select(DevelopmentProposal)
+                .join(SourceRevision, SourceRevision.id == DevelopmentProposal.source_revision_id)
+                .where(DevelopmentProposal.id == proposal_id, ~removed_revision())
+            )
             if item is None:
                 raise HTTPException(404, "Запись подготовки новости не найдена")
             return _view(item, await session.get_one(Job, item.job_id))

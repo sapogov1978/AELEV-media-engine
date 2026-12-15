@@ -74,7 +74,8 @@ async def test_bot_manages_each_source_registry(
     assert lookups == [address]
 
     deleting = await chat.press(added, "Удалить")
-    assert "Удалить из списка?" in deleting["text"]
+    assert "все его неопубликованные материалы?" in deleting["text"]
+    assert "Постов к удалению — 0" in deleting["text"]
     enabled = await chat.press(added, "Включить")
     assert "Включён" in enabled["text"]
     assert "устарела" in (await chat.press(deleting, "Да, удалить"))["text"]

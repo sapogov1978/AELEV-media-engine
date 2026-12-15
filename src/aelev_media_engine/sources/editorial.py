@@ -34,6 +34,7 @@ from aelev_media_engine.sources.service import (
     _require_available,
     _snapshot_allows,
     get_source,
+    removed_revision,
 )
 
 _EXTERNAL_LIFETIME = timedelta(days=14)
@@ -108,6 +109,7 @@ def _eligible_metadata(now: datetime, *, include_expired: bool = False) -> Selec
             SourceRevision.source_external_id == Source.external_id,
             SourceRevision.prepared_at.is_not(None),
             SourceRevision.deleted.is_(False),
+            ~removed_revision(),
             ~_newer_revision_exists(),
         )
     )

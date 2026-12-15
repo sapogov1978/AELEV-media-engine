@@ -70,7 +70,11 @@ from aelev_media_engine.publication.variants import queue_overlong_texts
 from aelev_media_engine.security.access import Action, Principal, authorize, principal_for_actor
 from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
 from aelev_media_engine.sources.models import SourceRevision
-from aelev_media_engine.sources.service import active_development_sources, development_history_ready
+from aelev_media_engine.sources.service import (
+    active_development_sources,
+    development_history_ready,
+    draft_source_removed,
+)
 
 _DAYS = 14
 type PlanTiming = Literal["started", "scheduled", "forecast"]
@@ -419,6 +423,7 @@ def _development_entries(
     paused: bool,
     platform: PlanPlatform,
     skipped: bool,
+    removed: bool,
 ) -> Iterator[tuple[PlanEntry, datetime | None]]:
     active = {
         target.destination_id: target
@@ -456,9 +461,11 @@ def _development_entries(
         target.destination_id for target in active.values() if target.route_version is not None
     }
     for target in active.values():
-        if (target.destination_id, target.url) not in occupied:
+        if not removed and (target.destination_id, target.url) not in occupied:
             destinations.append(_destination(target, _Delivery("pending"), titles))
-    if not destinations and skipped:
+    if removed:
+        destinations = [target for target in destinations if target.state == "published"]
+    if not destinations and (skipped or removed):
         return
     started = min((t.started_at for t in destinations if t.started_at), default=None)
     if started and started < start and all(t.state == "published" for t in destinations):
@@ -508,11 +515,13 @@ async def _entries(
                 ExternalRelease.started_at,
                 (Draft.kind == MaterialKind.DEVELOPMENT)
                 & development_skipped_on_platform(platform.id),
+                draft_source_removed(),
             )
             .join(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
             .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
             .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
             .where(
+                Draft.deleted_at.is_(None),
                 or_(
                     PublicationSchedule.scheduled_at.is_(None),
                     PublicationSchedule.scheduled_at < end,
@@ -533,12 +542,12 @@ async def _entries(
                         AutomaticDeliveryAttempt.reserved_at < end,
                     )
                     .exists(),
-                )
+                ),
             )
             .order_by(Draft.created_at, Draft.id)
         )
     ).all()
-    draft_ids = {draft.id for draft, _, _, _, _ in rows}
+    draft_ids = {draft.id for draft, *_ in rows}
     if not draft_ids:
         return [], []
     editor_keys = {
@@ -547,7 +556,7 @@ async def _entries(
         if key in automatic_adapter_keys and editor_confirms_delivery(adapter)
     }
     results = await _delivery_results(session, draft_ids, editor_keys)
-    approval_ids = {schedule.approval_id for _, schedule, _, _, _ in rows}
+    approval_ids = {schedule.approval_id for _, schedule, *_ in rows}
     approval_ids.update(key[0] for deliveries in results.values() for key in deliveries)
     approvals = {
         approval.id: approval
@@ -569,7 +578,7 @@ async def _entries(
         titles = dict(revisions.tuples().all())
     entries: list[tuple[PlanEntry, datetime | None]] = []
     waiting_for_routes: list[PlanEntry] = []
-    for draft, schedule, requeued_at, external_start, skipped in rows:
+    for draft, schedule, requeued_at, external_start, skipped, removed in rows:
         deliveries = results[draft.id]
         approval = approvals[schedule.approval_id]
         if draft.kind is MaterialKind.DEVELOPMENT:
@@ -594,10 +603,13 @@ async def _entries(
                     paused,
                     platform,
                     skipped,
+                    removed,
                 )
             )
             continue
         targets = _destinations(approval, deliveries, approvals, titles)
+        if removed:
+            targets = [target for target in targets if target.state == "published"]
         if draft.kind is MaterialKind.OWN:
             targets = [target for target in targets if target.destination_id in destination_ids]
         if not targets and approval.targets:
@@ -1006,6 +1018,7 @@ async def read_media_plan(
                 .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
                 .where(
                     Draft.archived_at.is_(None),
+                    Draft.deleted_at.is_(None),
                     or_(
                         Draft.id.in_(existing),
                         ExternalRelease.draft_id.is_(None)
@@ -1321,7 +1334,9 @@ async def book_day_slots(
     scheduled = (
         select(PublicationSchedule.draft_id)
         .join(Draft)
-        .where(Draft.kind != MaterialKind.OWN, Draft.archived_at.is_(None))
+        .where(
+            Draft.kind != MaterialKind.OWN, Draft.archived_at.is_(None), Draft.deleted_at.is_(None)
+        )
         .exists()
     )
     ranked = (

@@ -24,9 +24,9 @@ from aelev_media_engine.sources.api import (
     source_view,
     update_discovered_source,
 )
+from aelev_media_engine.sources.removal import archive_source, removal_preview
 from aelev_media_engine.sources.schemas import SourceAddress, SourceKind
 from aelev_media_engine.sources.service import (
-    archive_source,
     get_registered_source,
     list_registered_sources,
     set_source_enabled,
@@ -229,6 +229,8 @@ async def _source_action(
     source = await get_registered_source(dialog.session, target, _kind(section))
     current = str(source.policy_version)
     version = "navigation" if action.operation == "mscard" else current
+    if action.operation == "msremove":
+        version = (await removal_preview(dialog.session, source)).confirmation
     if not dialog.verifies(action, supplied, version):
         return dialog.stale()
     await dialog.clear()
@@ -241,14 +243,29 @@ async def _source_action(
             )
             return _prompt(dialog, section)
         case "msdelete":
-            return _confirm_delete(dialog, section, target, current, source_view(source).url)
+            preview = await removal_preview(dialog.session, source)
+            if preview.unconfirmed:
+                return _source_card(dialog, section, source, notice=preview.message)
+            return dialog.message(
+                f"{source_view(source).url}\n\n{preview.message}",
+                [
+                    dialog.button(
+                        "Да, удалить",
+                        "msremove",
+                        target,
+                        section.number,
+                        version=preview.confirmation,
+                    )
+                ],
+                [dialog.button("Отмена", "mscard", target, section.number)],
+            )
         case "msremove":
             await archive_source(
                 dialog.session,
                 target,
                 dialog.principal,
                 kind=_kind(section),
-                expected_version=source.policy_version,
+                confirmation=version,
                 now=dialog.now,
             )
             return await open_section(dialog, section.name, notice="Источник удалён.")

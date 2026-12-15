@@ -35,6 +35,8 @@ export async function mountSources(section) {
     if (!editable) return card;
 
     const editor = form();
+    const removalNotice = element("p", undefined, { className: "inline-error", hidden: true });
+    removalNotice.setAttribute("role", "alert");
     const url = element("input", undefined, {
       name: "url", type: external ? "text" : "url", value: source.url, maxLength: 2048, required: true,
     });
@@ -47,13 +49,22 @@ export async function mountSources(section) {
         showStatus(source.enabled ? "Источник выключен." : "Источник включён.");
       }),
       button("Удалить", async () => {
-        if (!window.confirm("Удалить источник из списка?")) return;
-        await api(sourcePath, "DELETE");
+        removalNotice.hidden = true;
+        try {
+          const preview = await api(sourcePath + "/removal");
+          if (preview.unconfirmed) throw new Error(preview.message);
+          if (!window.confirm(preview.message)) return;
+          await api(sourcePath + "?" + new URLSearchParams({ confirmation: preview.confirmation }), "DELETE");
+        } catch (error) {
+          removalNotice.textContent = error.message;
+          removalNotice.hidden = false;
+          return;
+        }
         await sources.load();
         showStatus("Источник удалён.");
       }, "quiet danger"),
     );
-    editor.append(label("Обновить адрес", url), buttons);
+    editor.append(label("Обновить адрес", url), buttons, removalNotice);
     bindForm(editor, async () => {
       await api(sourcePath, "PATCH", { url: url.value.trim() });
       await sources.load();

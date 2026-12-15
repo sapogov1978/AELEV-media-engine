@@ -217,7 +217,11 @@ async def test_source_crud_is_scoped_in_api(
         assert (await get_source(session, UUID(page.json()["id"]))).adapter == "web"
         item = await get_source(session, UUID(created.json()["id"]))
         assert item.adapter == "rss" and item.access == "public" and not item.permissions
-    removed_page = await source_client.delete(f"{external}/{page.json()['id']}", headers=headers)
+    page_path = f"{external}/{page.json()['id']}"
+    token = (await source_client.get(page_path + "/removal")).json()["confirmation"]
+    removed_page = await source_client.delete(
+        page_path, headers=headers, params={"confirmation": token}
+    )
     assert removed_page.status_code == 204
     external_id = created.json()["id"]
     for root, key, other in (
@@ -274,8 +278,11 @@ async def test_source_crud_is_scoped_in_api(
             replay = await source_client.post(root, headers=headers, json=repository)
             assert replay.status_code == 201 and replay.json() == listed.json()
             assert len(calls) == repository_calls
+        token = (await source_client.get(path + "/removal")).json()["confirmation"]
         for _ in range(2):
-            removed = await source_client.delete(path, headers=headers)
+            removed = await source_client.delete(
+                path, headers=headers, params={"confirmation": token}
+            )
             assert removed.status_code == 204 and not removed.content
         assert (await source_client.get(path)).status_code == 404
         assert (await source_client.get(root)).json() == []

@@ -7,6 +7,7 @@ from aelev_media_engine.job_models import Job, JobAttempt, JobState
 from aelev_media_engine.source_adapters.runtime import source_adapters
 from aelev_media_engine.sources.models import Source, SourceRevision
 from aelev_media_engine.sources.schemas import SourceDiagnostics
+from aelev_media_engine.sources.service import removed_revision
 
 
 async def diagnose(session: AsyncSession, source: Source) -> SourceDiagnostics:
@@ -28,7 +29,7 @@ async def diagnose(session: AsyncSession, source: Source) -> SourceDiagnostics:
                 func.count(),
                 func.count(SourceRevision.prepared_at),
                 func.max(SourceRevision.received_at),
-            ).where(SourceRevision.source_id == source.id)
+            ).where(SourceRevision.source_id == source.id, ~removed_revision())
         )
     ).one()
     return SourceDiagnostics.model_validate(

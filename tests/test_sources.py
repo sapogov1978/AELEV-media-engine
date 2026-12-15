@@ -222,7 +222,12 @@ async def test_source_registry_authorization_and_history(
     assert disabled.status_code == 200 and not disabled.json()["enabled"]
     async with database_sessions.begin() as session:
         await revoke_source_access(session, source.id, principal=principal)
-    archived = await editor_client.delete(f"{_BASE}/{source.id}", headers=_csrf(editor_client))
+    path = f"{_BASE}/{source.id}"
+    assert (await editor_client.delete(path, headers=_csrf(editor_client))).status_code == 409
+    token = (await editor_client.get(path + "/removal")).json()["confirmation"]
+    archived = await editor_client.delete(
+        path, params={"confirmation": token}, headers=_csrf(editor_client)
+    )
     assert archived.status_code == 204
     assert (await editor_client.get(f"{_BASE}/{source.id}")).status_code == 404
     async with database_sessions() as session:
