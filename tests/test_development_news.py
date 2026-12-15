@@ -267,8 +267,8 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
         f"{_NEWS_TEXT} {_GAIN}",
         _IMPACT,
     ]
-    assert provider.writes[0].prompt_version == "writer-v5"
-    assert all(request.prompt_version == "editor-v3" for request in provider.calls)
+    assert provider.writes[0].prompt_version == "writer-v8"
+    assert all(request.prompt_version == "editor-v4" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:

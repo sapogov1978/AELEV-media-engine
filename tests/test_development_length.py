@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aelev_media_engine.ai.editorial import _DEVELOPMENT_STYLE_EXAMPLE
 from aelev_media_engine.editorial.image_api import DraftImageView
 from aelev_media_engine.editorial.material_policy import preserves_story_paragraphs
 from aelev_media_engine.editorial.models import Draft, Language, MaterialKind
@@ -16,6 +17,19 @@ from aelev_media_engine.publication.schemas import PublicationSource, Publicatio
 from aelev_media_engine.publication.variants import destination_texts
 
 _SOURCE = "https://example.org/" + "a" * 113
+
+
+def test_approved_style_example_matches_the_guide_and_photo_limits() -> None:
+    guide = Path(__file__).parents[1] / "docs" / "development-news-example.md"
+    section = guide.read_text().split("### Образец стиля\n", 1)[1]
+    description, title, body = section.split("**", 2)
+    assert _DEVELOPMENT_STYLE_EXAMPLE == f"{title}\n\n{body.strip()}"
+    assert len(body.strip().split("\n\n")) == 4
+    language = Language.RU
+    url = description.split("](", 1)[1].split(")", 1)[0]
+    length = development_length({"telegram", "whatsapp", "viber"}, language, url)
+    assert length is not None
+    length.check(language, url, title, body.strip())
 
 
 def test_photo_range_measures_utf16_prose_and_final_caption_separately() -> None:

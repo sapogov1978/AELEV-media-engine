@@ -548,6 +548,7 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             assert str(change.draft_id) not in str(data)
             assert "What went wrong" in str(values["instructions"])
             assert "evidence of the gain" in str(values["instructions"])
+            assert editorial._DEVELOPMENT_STYLE_EXAMPLE not in str(values["instructions"])
             answer = dict(
                 action="PUBLISH",
                 reason="Что сохранится при обновлении переводчика.",
@@ -564,6 +565,10 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             }
             assert "по умолчанию" in str(values["instructions"])
             assert "Keep evidence_excerpt verbatim" in str(values["instructions"])
+            assert editorial._DEVELOPMENT_STYLE_EXAMPLE in str(values["instructions"])
+            assert "same failure mechanism" in str(values["instructions"])
+            assert "Graphify" not in str(data)
+            assert data["changelog"] == excerpt
             assert values["schema_name"] == "aelev_development_news_v5"
             assert "unconfirmed_impact" in str(values["instructions"])
             answer = dict(
@@ -619,8 +624,8 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
     async with database_sessions() as session:
         usage = await session.scalars(select(AiUsage).where(AiUsage.task == "development_news"))
         assert {item.prompt_version: item.actual_microusd for item in usage} == {
-            "editor-v3": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
+            "editor-v4": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
                 editor_model
             ],
-            "writer-v5": 350,
+            "writer-v8": 350,
         }

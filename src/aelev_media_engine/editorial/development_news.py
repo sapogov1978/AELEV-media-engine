@@ -165,7 +165,7 @@ class DevelopmentSelectionRequest:
     source_date: datetime
     text: str = field(repr=False)
     previous: tuple[PriorChange, ...] = field(repr=False)
-    prompt_version: Literal["editor-v3"] = "editor-v3"
+    prompt_version: Literal["editor-v4"] = "editor-v4"
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +178,7 @@ class DevelopmentNewsRequest:
     excerpt: str = field(repr=False)
     length: DevelopmentLength | None = None
     schema_version: Literal[5] = 5
-    prompt_version: Literal["writer-v5"] = "writer-v5"
+    prompt_version: Literal["writer-v8"] = "writer-v8"
 
 
 def _valid_text(value: str) -> str:
