@@ -165,7 +165,7 @@ class DevelopmentSelectionRequest:
     source_date: datetime
     text: str = field(repr=False)
     previous: tuple[PriorChange, ...] = field(repr=False)
-    prompt_version: Literal["editor-v2"] = "editor-v2"
+    prompt_version: Literal["editor-v3"] = "editor-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,8 +177,8 @@ class DevelopmentNewsRequest:
     reason: str = field(repr=False)
     excerpt: str = field(repr=False)
     length: DevelopmentLength | None = None
-    schema_version: Literal[4] = 4
-    prompt_version: Literal["writer-v4"] = "writer-v4"
+    schema_version: Literal[5] = 5
+    prompt_version: Literal["writer-v5"] = "writer-v5"
 
 
 def _valid_text(value: str) -> str:
@@ -251,21 +251,30 @@ class DevelopmentSelection(_DevelopmentResponse):
 class DevelopmentStory(_DevelopmentResponse):
     cause_excerpt: ChangelogQuote
     solution_excerpt: ChangelogQuote
+    gain_excerpt: ChangelogQuote
     title: NewsTitle
+    goal: NewsText
     problem: NewsText
     cause: NewsText
     solution: NewsText
     current_behavior: NewsText
-    lesson: NewsText
+    project_gain: NewsText
+    advice_reason: NewsText
     advice: NewsText
 
     @property
     def text(self) -> str:
-        return "\n\n".join((f"{self.problem} {self.cause}", self.solution, self.current_behavior))
+        return "\n\n".join(
+            (
+                f"{self.goal} {self.problem} {self.cause}",
+                self.solution,
+                f"{self.current_behavior} {self.project_gain}",
+            )
+        )
 
     @property
     def reader_impact(self) -> str:
-        return f"{self.lesson} {self.advice}"
+        return f"{self.advice_reason} {self.advice}"
 
     @property
     def full_text(self) -> str:
@@ -320,6 +329,8 @@ class DevelopmentNewsResult(_DevelopmentResponse):
             for quote in (request.excerpt, story.cause_excerpt, story.solution_excerpt)
         ):
             raise ValueError("Цитаты автора не совпадают с записью ченджлога")
+        if story.gain_excerpt not in request.excerpt:
+            raise ValueError("Цитата о пользе для проекта должна входить в отрывок редактора")
         if request.length is not None:
             request.length.check(self.language, request.url, story.title, story.full_text)
 

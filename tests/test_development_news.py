@@ -57,21 +57,19 @@ from aelev_media_engine.worker import run_batch
 
 _PROPOSALS = "/api/v1/content/development-proposals"
 _TECHNICAL = "Версия 0.2.2. Сборки AMD64 и ARM64. Исправлена запятая."
-_PROBLEM = "После перезапуска Media Engine мог повторно отправить опубликованный пост."
-_CAUSE = "Очередь теряла сведения о подтверждённых отправках при остановке процесса."
-_SOLUTION = "Разработчики сохранили последнее подтверждение в базе данных."
+_GOAL = "Редакции нужно доставить пост в каждый канал один раз."
+_PROBLEM = "После перезапуска подписчики могли получить дубликат."
+_CAUSE = "Очередь Media Engine хранила подтверждения в памяти."
+_SOLUTION = "Разработчики стали записывать подтверждения в базу данных."
 _NEWS_TEXT = (
-    "Теперь после перезапуска обработчик читает из базы номер последней подтверждённой отправки. "
-    "Он продолжает выпуск со следующей записи. "
-    "Если первый канал уже получил пост, обработчик пропускает этот канал и переходит ко второму."
+    "После перезапуска обработчик читает из базы список каналов, которые уже получили пост. "
+    "Если первый канал подтвердил приём, обработчик пропускает его и сразу переходит ко второму."
 )
-_LESSON = "Состояние очереди должно пережить остановку обработчика."
-_ADVICE = (
-    "В тесте перезапустите обработчик между двумя отправками и проверьте, "
-    "что каждый канал получил пост один раз."
-)
-_IMPACT = f"{_LESSON} {_ADVICE}"
-_EFFECT = f"{_PROBLEM} {_CAUSE} {_SOLUTION} {_NEWS_TEXT}"
+_GAIN = "Редакция может продолжить выпуск без повторной рассылки."
+_REASON = "Проверка без перезапуска пропустит потерю подтверждений."
+_ADVICE = "Остановите обработчик между отправками и проверьте, что после запуска нет дублей."
+_IMPACT = f"{_REASON} {_ADVICE}"
+_EFFECT = f"{_GOAL} {_PROBLEM} {_CAUSE} {_SOLUTION} {_NEWS_TEXT} {_GAIN}"
 _ANALYSIS = frozenset({SourceOperation.MODEL, SourceOperation.STORE})
 
 
@@ -126,14 +124,17 @@ class _Provider:
             evidence_excerpt=self.quote,
             story=DevelopmentStory(
                 title="Выпуск выдерживает перезапуск",
+                goal=_GOAL,
                 problem=_PROBLEM,
                 cause=_CAUSE,
                 solution=_SOLUTION,
                 current_behavior=self.text,
-                lesson=_LESSON,
+                project_gain=_GAIN,
+                advice_reason=_REASON,
                 advice=_ADVICE,
                 cause_excerpt=_CAUSE,
                 solution_excerpt=_SOLUTION,
+                gain_excerpt=_GAIN,
             ),
         )
 
@@ -261,13 +262,13 @@ async def test_signed_tick_filters_ready_repositories_while_other_histories_are_
     assert draft.status_code == 200
     assert draft.json()["revisions"][0]["title"] == "Выпуск выдерживает перезапуск"
     assert draft.json()["revisions"][0]["text"].split("\n\n") == [
-        f"{_PROBLEM} {_CAUSE}",
+        f"{_GOAL} {_PROBLEM} {_CAUSE}",
         _SOLUTION,
-        _NEWS_TEXT,
+        f"{_NEWS_TEXT} {_GAIN}",
         _IMPACT,
     ]
-    assert provider.writes[0].prompt_version == "writer-v4"
-    assert all(request.prompt_version == "editor-v2" for request in provider.calls)
+    assert provider.writes[0].prompt_version == "writer-v5"
+    assert all(request.prompt_version == "editor-v3" for request in provider.calls)
     review = await client.get(f"/api/v1/content/{created['draft_id']}/review")
     assert not review.json()["original_decision"]
     async with database_sessions() as session:
@@ -486,14 +487,17 @@ async def test_writer_declines_a_count_without_a_documented_change(
 def test_development_story_requires_the_cause_fix_and_advice() -> None:
     story = dict(
         title="Выпуск после сбоя",
+        goal=_GOAL,
         problem=_PROBLEM,
         cause=_CAUSE,
         solution=_SOLUTION,
         current_behavior=_NEWS_TEXT,
-        lesson=_LESSON,
+        project_gain=_GAIN,
+        advice_reason=_REASON,
         advice=_ADVICE,
         cause_excerpt=_CAUSE,
         solution_excerpt=_SOLUTION,
+        gain_excerpt=_GAIN,
     )
     for field in story:
         incomplete = story.copy()
@@ -512,6 +516,21 @@ def test_development_story_requires_the_cause_fix_and_advice() -> None:
         )
         with pytest.raises(ValueError, match="Цитаты автора"):
             result.check(request)
+
+    unrelated = "У другого компонента уменьшился расход памяти."
+    request = DevelopmentNewsRequest(
+        Language.RU, "https://example.org", NOW, f"{_EFFECT} {unrelated}", "Выпуск", _EFFECT
+    )
+    result = DevelopmentNewsResult(
+        language=Language.RU,
+        assessment="significant",
+        evidence_excerpt=_EFFECT,
+        story=DevelopmentStory.model_validate(
+            {**story, "project_gain": unrelated, "gain_excerpt": unrelated}
+        ),
+    )
+    with pytest.raises(ValueError, match="отрывок редактора"):
+        result.check(request)
 
 
 @pytest.mark.postgres

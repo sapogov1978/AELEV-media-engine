@@ -47,7 +47,7 @@ async def test_development_caption_preserves_the_full_text_and_shortens_only_for
     _, title, text = original.strip().split("**")
     _, short_title, short = compact.strip().split("**")
     text, short = text.strip(), short.strip()
-    assert title == short_title and len(f"{title}\n\n{text}") == 801
+    assert title == short_title and len(f"{title}\n\n{text}") == 821
     assert len(text.split("\n\n")) == len(short.split("\n\n")) == 4
     assert preserves_story_paragraphs(MaterialKind.DEVELOPMENT, text, short)
     assert preserves_story_paragraphs(MaterialKind.DEVELOPMENT, text, short.replace("\n", "\r\n"))
@@ -108,7 +108,7 @@ async def test_development_caption_preserves_the_full_text_and_shortens_only_for
     assert all(item.text == text and item.title == title for item in items)
     assert [item.maximum for item in items] == [1024, 1024, 768]
     assert all(item.rendered.endswith(source + "\n\nDevelopment") for item in items)
-    assert [item.used for item in items] == [943, 945, 945]
+    assert [item.used for item in items] == [963, 965, 965]
     session.get.assert_awaited_once()
     saved = PublicationVariant(title=short_title, text=short)
     session.get.return_value = saved
@@ -116,7 +116,7 @@ async def test_development_caption_preserves_the_full_text_and_shortens_only_for
         session, draft, targets, routes, {language: full}, image, origin
     )
     assert proposed[:2] == items[:2]
-    assert proposed[2].state == "proposed" and proposed[2].used == 670
+    assert proposed[2].state == "proposed" and proposed[2].used == 688
     saved.approved_by = uuid4()
     approved = await destination_texts(
         session, draft, targets, routes, {language: full}, image, origin

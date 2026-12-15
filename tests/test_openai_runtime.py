@@ -547,6 +547,7 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             ]
             assert str(change.draft_id) not in str(data)
             assert "What went wrong" in str(values["instructions"])
+            assert "evidence of the gain" in str(values["instructions"])
             answer = dict(
                 action="PUBLISH",
                 reason="Что сохранится при обновлении переводчика.",
@@ -563,14 +564,15 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
             }
             assert "по умолчанию" in str(values["instructions"])
             assert "Keep evidence_excerpt verbatim" in str(values["instructions"])
-            assert values["schema_name"] == "aelev_development_news_v4"
+            assert values["schema_name"] == "aelev_development_news_v5"
             assert "unconfirmed_impact" in str(values["instructions"])
             answer = dict(
                 language="ru",
                 assessment="significant",
                 story=dict(
                     title="Как сохранить настройки при обновлении переводчика",
-                    problem="После обновления переводчик терял настройки оператора.",
+                    goal="Оператору важно обновить переводчик и сохранить свои настройки.",
+                    problem="При обновлении программа сбрасывала их.",
                     cause="Программа заменяла их значениями из общего файла.",
                     solution=(
                         "Разработчики ограничили область обновления. Теперь оно меняет только "
@@ -580,8 +582,9 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
                         "Если оператор уже выбрал своё значение, переводчик сохраняет его при "
                         "обновлении. Очередь заданий тоже сохраняется."
                     ),
-                    lesson=(
-                        "В конфигурации важно различать выбор пользователя и значения по умолчанию."
+                    project_gain="Оператору больше не приходится заново настраивать переводчик.",
+                    advice_reason=(
+                        "Тест со стандартными значениями пропустит сброс настроек пользователя."
                     ),
                     advice=(
                         "Перед обновлением измените одну настройку, а вторую оставьте без "
@@ -589,6 +592,7 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
                     ),
                     cause_excerpt=cause,
                     solution_excerpt=solution,
+                    gain_excerpt="Операторские overrides и очередь сохраняются.",
                 ),
                 evidence_excerpt=excerpt,
             )
@@ -615,8 +619,8 @@ async def test_development_editor_and_writer_use_separate_calls_and_accounting(
     async with database_sessions() as session:
         usage = await session.scalars(select(AiUsage).where(AiUsage.task == "development_news"))
         assert {item.prompt_version: item.actual_microusd for item in usage} == {
-            "editor-v2": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
+            "editor-v3": {"gpt-6.2-sol": 350, "gpt-6.3-astra": 1400, DEFAULT_MODEL: 18}[
                 editor_model
             ],
-            "writer-v4": 350,
+            "writer-v5": 350,
         }
