@@ -34,6 +34,7 @@ from aelev_media_engine.sources.service import (
     _require_available,
     _snapshot_allows,
     get_source,
+    removed_revision,
 )
 
 _EXTERNAL_LIFETIME = timedelta(days=14)
@@ -108,6 +109,7 @@ def _eligible_metadata(now: datetime, *, include_expired: bool = False) -> Selec
             SourceRevision.source_external_id == Source.external_id,
             SourceRevision.prepared_at.is_not(None),
             SourceRevision.deleted.is_(False),
+            ~removed_revision(),
             ~_newer_revision_exists(),
         )
     )
@@ -483,3 +485,21 @@ async def get_editorial_source_for_draft(
         if candidates[0].candidate_status != "accepted":
             raise SourceConflict("Сначала возьмите материал в работу.")
     return access.source
+
+
+def reviewable_observations(now: datetime, kind: SourceKind) -> Select[tuple[UUID, str, bool]]:
+    """Журнал включает старые даты. Разрешения проверяются и при сборе, и при просмотре."""
+    view = Source.permissions.contains(["view"]) & SourceHistory.settings["permissions"].contains(
+        ["view"]
+    )
+    return (
+        _eligible_metadata(now, include_expired=True)
+        .where(
+            Source.kind == kind,
+            (Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now),
+            Source.permissions.contains(["store", "model"]),
+            SourceHistory.settings["permissions"].contains(["store", "model"]),
+        )
+        .with_only_columns(SourceRevision.id, Source.display_name, view.label("can_view"))
+        .order_by(None)
+    )

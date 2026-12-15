@@ -14,6 +14,7 @@ from aelev_media_engine.api_docs import (
     json_request_body,
     read_json_request,
 )
+from aelev_media_engine.editorial.models import MaterialKind
 from aelev_media_engine.editorial.service import DraftConflict, DraftNotFound, get_draft_for_change
 from aelev_media_engine.job_models import JobState
 from aelev_media_engine.jobs import utc_now
@@ -31,7 +32,9 @@ from aelev_media_engine.publication.automatic_operator import (
     confirm_automatic_delivery,
     list_automatic_deliveries,
     reconcile_automatic_delivery,
+    retry_one_delivery,
     retry_rejected_deliveries,
+    retryable_intents,
 )
 from aelev_media_engine.publication.automatic_schedule import dispatch_publication_now
 from aelev_media_engine.publication.automatic_transport import (
@@ -54,6 +57,7 @@ from aelev_media_engine.publication.control_routes import (
     revoke_control_approval,
     start_new_control_test,
 )
+from aelev_media_engine.publication.control_transport import REJECTION_MESSAGES
 from aelev_media_engine.publication.control_worker import (
     CONTROL_DELIVERY_KIND,
     control_delivery_state,
@@ -92,7 +96,13 @@ from aelev_media_engine.publication.registry import (
     platform_views,
     update_platform,
 )
-from aelev_media_engine.publication.schedule import ScheduleNotFound, read_schedule, set_schedule
+from aelev_media_engine.publication.schedule import (
+    ScheduleNotFound,
+    ScheduleSummary,
+    read_schedule,
+    schedule_list,
+    set_schedule,
+)
 from aelev_media_engine.publication.schemas import (
     AccountURL,
     AdapterRequestView,
@@ -144,9 +154,16 @@ class ControlRoutePanelView(BaseModel):
 
 
 class AutomaticDeliveryPanelEntry(AutomaticDeliveryEntry):
+    rejection_message: str | None
+    can_retry: bool
     can_reconcile: bool
     can_verify_link: bool
     can_confirm: bool
+
+
+class CancelDestinationsInput(Input):
+    approval_id: UUID
+    destination_ids: frozenset[UUID] = Field(min_length=1)
 
 
 class ConfirmAutomaticInput(Input):
@@ -908,6 +925,59 @@ def build_publication_router(
             return await set_external_quota(session, principal, data, expected=expected)
 
     @router.get(
+        "/distribution/schedules",
+        tags=["distribution"],
+        summary="Показать расписания всех площадок",
+        responses=PAGE_RESPONSES,
+    )
+    async def schedules(
+        request: Request,
+        bearer: BearerCredentials,
+        report_total: RequestedTotal,
+        kind: MaterialKind | None = None,
+        search: Annotated[str | None, Query(max_length=120)] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 30,
+        offset: Annotated[int, Query(ge=0, le=2147483647)] = 0,
+    ) -> list[ScheduleSummary]:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
+            return await schedule_list(
+                session,
+                principal,
+                kind=kind,
+                search=search,
+                limit=limit,
+                offset=offset,
+                report_total=report_total,
+            )
+
+    @router.post(
+        "/distribution/{draft_id:uuid}/automatic/{intent_id:uuid}/retry",
+        tags=["distribution"],
+        status_code=204,
+        summary="Повторить одну отклонённую отправку",
+        openapi_extra=json_request_body(ConfirmAutomaticInput),
+    )
+    async def retry_delivery(
+        request: Request, bearer: BearerCredentials, draft_id: UUID, intent_id: UUID
+    ) -> Response:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, ConfirmAutomaticInput, invalid_detail="Проверьте номер попытки"
+            )
+            await retry_one_delivery(
+                session,
+                principal,
+                draft_id,
+                intent_id,
+                attempt_id=data.attempt_id,
+                send_number=data.send_number,
+            )
+        return Response(status_code=204)
+
+    @router.get(
         _SCHEDULE_PATH,
         tags=["distribution"],
         summary="Посмотреть расписание, срок актуальности и результаты отправок",
@@ -948,6 +1018,7 @@ def build_publication_router(
         async with editor(request, bearer, Action.MANAGE_PUBLICATIONS) as (session, principal):
             entries = await list_automatic_deliveries(session, principal, draft_id)
             adapters = await automatic_attempt_adapters(session, entries)
+            retryable = await retryable_intents(session, draft_id)
             result = []
             for entry in entries:
                 key = adapters.get(entry.attempt_id) if entry.attempt_id is not None else None
@@ -961,7 +1032,11 @@ def build_publication_router(
                 result.append(
                     AutomaticDeliveryPanelEntry(
                         **entry.model_dump(),
+                        rejection_message=REJECTION_MESSAGES.get(entry.rejection)
+                        if entry.rejection
+                        else None,
                         can_confirm=confirm,
+                        can_retry=entry.intent_id in retryable,
                         can_reconcile=available and entry.awaits_reconciliation and not confirm,
                         can_verify_link=(
                             available
@@ -1046,6 +1121,34 @@ def build_publication_router(
                     if key in automatic_adapter_keys and isinstance(adapter, PublicationURLVerifier)
                 ),
             )
+
+    @router.post(
+        "/distribution/{draft_id:uuid}/cancel-pending",
+        tags=["distribution"],
+        status_code=204,
+        summary="Отменить указанные отправки до начала выпуска",
+        openapi_extra=json_request_body(CancelDestinationsInput),
+    )
+    async def cancel_pending(
+        request: Request, bearer: BearerCredentials, draft_id: UUID
+    ) -> Response:
+        async with editor(request, bearer, Action.MANAGE_PUBLICATIONS, mutation=True) as (
+            session,
+            principal,
+        ):
+            data = await read_json_request(
+                request, CancelDestinationsInput, invalid_detail="Укажите согласование и каналы"
+            )
+            # При конфликте в любом канале общая транзакция откатит все отмены.
+            for destination_id in sorted(data.destination_ids):
+                await cancel_scheduled_automatic_destination(
+                    session,
+                    principal,
+                    draft_id,
+                    destination_id,
+                    expected_approval_id=data.approval_id,
+                )
+        return Response(status_code=204)
 
     @router.delete(
         "/distribution/{draft_id:uuid}/destinations/{destination_id:uuid}/automatic",

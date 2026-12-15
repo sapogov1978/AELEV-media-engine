@@ -170,6 +170,7 @@ async def _development_draft_ids(
         .where(
             Draft.kind == MaterialKind.DEVELOPMENT,
             Draft.source_revision_id.in_(revision_ids),
+            Draft.deleted_at.is_(None),
             Draft.archived_at.is_(None)
             | ~exists().where(
                 DevelopmentProposal.source_revision_id == Draft.source_revision_id,
@@ -335,7 +336,7 @@ async def read_external_queue(
                 .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
                 .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
                 .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
-                .where(Draft.kind == MaterialKind.EXTERNAL)
+                .where(Draft.kind == MaterialKind.EXTERNAL, Draft.deleted_at.is_(None))
                 .order_by(Draft.published_at.asc().nulls_last(), Draft.created_at, Draft.id)
                 .limit(limit)
                 .offset(offset)

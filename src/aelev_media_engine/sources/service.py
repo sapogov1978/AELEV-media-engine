@@ -76,7 +76,9 @@ def _append_history(
             credential_id=source.credential_id,
             action=action,
             occurred_at=now,
-            settings=_policy(source),
+            settings={**_policy(source), "unpublished_removed": True}
+            if action == "archived"
+            else _policy(source),
         )
     )
 
@@ -598,23 +600,24 @@ async def revoke_source_access(
     return source
 
 
-async def archive_source(
-    session: AsyncSession,
-    source_id: UUID,
-    principal: Principal,
-    *,
-    now: datetime | None = None,
-    kind: SourceKind | None = None,
-    expected_version: int | None = None,
-) -> Source:
-    authorize(principal, Action.MANAGE_SOURCES)
-    source = await get_source(session, source_id, lock=True, kind=kind)
-    if expected_version is not None and source.policy_version != expected_version:
-        raise SourceConflict("Источник изменился. Откройте карточку снова.")
-    if source.status != SourceStatus.ARCHIVED:
-        source.status = SourceStatus.ARCHIVED.value
-        _record_policy_change(session, source, "archived", principal, _now(now))
-    return source
+def removed_revision() -> Exists:
+    """При повторном подключении не возвращаем записи из удалённой подборки."""
+    history = aliased(SourceHistory)
+    return exists().where(
+        history.source_id == SourceRevision.source_id,
+        history.version > SourceRevision.source_version,
+        history.action == "archived",
+        history.settings["unpublished_removed"].as_boolean().is_(True),
+    )
+
+
+def draft_source_removed() -> Exists:
+    return (
+        select(SourceRevision.id)
+        .where(SourceRevision.id == Draft.source_revision_id, removed_revision())
+        .correlate(Draft)
+        .exists()
+    )
 
 
 async def _require_available(session: AsyncSession, source: Source, now: datetime) -> None:
@@ -666,6 +669,7 @@ async def require_source_permission(
                 SourceRevision.id == source_revision_id,
                 SourceRevision.source_id == source_id,
                 SourceRevision.deleted.is_(False),
+                ~removed_revision(),
                 ~_newer_revision_exists(),
             )
         )
@@ -758,10 +762,21 @@ async def _development_reobservations(
             )
         )
     )
+    removed = set(
+        await session.scalars(
+            select(SourceRevision.id).where(
+                SourceRevision.id.in_([item.id for item in reread.values()]), removed_revision()
+            )
+        )
+    )
     observations = []
     for event in records:
         previous = reread.get((event.external_id, event.revision))
-        if previous is not None and previous.id not in used_revisions:
+        if (
+            previous is not None
+            and previous.id not in used_revisions
+            and previous.id not in removed
+        ):
             _check_replay(previous, event, may_store=True)
             observed_revision = revision_digest("development-analysis", event.revision)
             event = event.model_copy(update={"revision": observed_revision})
@@ -958,7 +973,7 @@ async def read_source_revisions(
     if not can_view:
         rows = await session.scalars(
             select(SourceRevision)
-            .where(SourceRevision.source_id == source.id)
+            .where(SourceRevision.source_id == source.id, ~removed_revision())
             .options(defer(SourceRevision.title), defer(SourceRevision.text))
             .order_by(SourceRevision.observation_number.desc())
             .offset(offset)
@@ -973,7 +988,7 @@ async def read_source_revisions(
             (SourceRevision.source_id == SourceHistory.source_id)
             & (SourceRevision.source_version == SourceHistory.version),
         )
-        .where(SourceRevision.source_id == source.id)
+        .where(SourceRevision.source_id == source.id, ~removed_revision())
         .order_by(SourceRevision.observation_number.desc())
         .offset(offset)
         .limit(limit)
@@ -1023,6 +1038,7 @@ def current_development_revisions(sources: list[Source]) -> Select[tuple[SourceR
             Source.initial_completed_at.is_not(None),
             SourceHistory.settings["url"].as_string() == Source.url,
             SourceRevision.deleted.is_(False),
+            ~removed_revision(),
             ~_newer_revision_exists(),
         )
         .order_by(

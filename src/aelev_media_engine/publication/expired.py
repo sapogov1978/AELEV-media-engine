@@ -49,6 +49,7 @@ async def list_expired_posts(
                 ExternalPublicationPlan.draft_id.is_not(None),
             ),
             Draft.archived_at.is_(None),
+            Draft.deleted_at.is_(None),
             expired_unpublished(utc_now(), ranked=True),
         )
         .order_by(publication_deadline(ranked=True).desc(), Draft.id)

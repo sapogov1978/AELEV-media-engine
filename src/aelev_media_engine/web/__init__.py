@@ -31,7 +31,15 @@ _POST_HEADERS = {
         "img-src 'self'", "img-src 'self' blob:"
     ),
 }
-_SECTION_PATHS = {name: f"/manage/{name}" for group in MENU for name, _, _ in group}
+_WEB_MENU = (
+    *MENU[:-1],
+    (
+        ("selection", "Журнал отбора", Action.MANAGE_SOURCES),
+        ("system", "Состояние системы", Action.VIEW_OPERATIONAL_METRICS),
+    ),
+    MENU[-1],
+)
+_SECTION_PATHS = {name: f"/manage/{name}" for group in _WEB_MENU for name, _, _ in group}
 _SECTION_PATHS.update({name: f"/manage/settings/{name}" for name in SETTINGS_TABS})
 _SECTION_PATHS["adapter-requests"] = _SECTION_PATHS["platforms"]
 _LOGIN_PATH = "/manage/login"
@@ -42,10 +50,12 @@ _ASSETS = {
     "manage.js": (_ASSET_DIRECTORY / "manage.js", "text/javascript"),
     "pagination.js": (_ASSET_DIRECTORY / "pagination.js", "text/javascript"),
     "editorial.js": (_ASSET_DIRECTORY / "editorial.js", "text/javascript"),
+    "deliveries.js": (_ASSET_DIRECTORY / "deliveries.js", "text/javascript"),
     "distribution.js": (_ASSET_DIRECTORY / "distribution.js", "text/javascript"),
     "users.js": (_ASSET_DIRECTORY / "users.js", "text/javascript"),
     "profile.js": (_ASSET_DIRECTORY / "profile.js", "text/javascript"),
     "password-setup.js": (_ASSET_DIRECTORY / "password-setup.js", "text/javascript"),
+    "inspection.js": (_ASSET_DIRECTORY / "inspection.js", "text/javascript"),
     "sources.js": (_ASSET_DIRECTORY / "sources.js", "text/javascript"),
     "oauth-return.js": (_ASSET_DIRECTORY / "oauth-return.js", "text/javascript"),
     "platforms.js": (_ASSET_DIRECTORY / "platforms.js", "text/javascript"),
@@ -135,7 +145,7 @@ def build_web_router(sessions: async_sessionmaker[AsyncSession]) -> APIRouter:
                 for name, label, action in group
                 if (action is None or action in permissions) and (name != "settings" or tabs)
             }
-            for group in MENU
+            for group in _WEB_MENU
         ]
         sections = {name: label for group in menu for name, label in group.items()}
         active_menu = "settings" if section in SETTINGS_TABS else section or "overview"

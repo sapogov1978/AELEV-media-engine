@@ -1,5 +1,6 @@
+import { choices, stamp, inspectionList } from "./inspection.js";
 import { localList, pageList } from "./pagination.js";
-import { api, bindForm, button, element, externalLink, languageName } from "./ui.js";
+import { api, bindForm, button, element, externalLink, label, languageName } from "./ui.js";
 
 const metricNames = {
   views: "Просмотры",
@@ -185,7 +186,7 @@ async function loadAiSpending() {
   const report = await api("/analytics/ai-spending");
   const budget = Number(report.monthly_budget_usd);
   const spent = Number(report.estimated_spending_usd);
-  if (!report.enabled && !budget && !spent && !report.unpriced_calls) return;
+  document.querySelector("#ai-spending").append(spendingDetails());
   const usd = new Intl.NumberFormat("ru", {
     style: "currency", currency: "USD", maximumFractionDigits: 6,
   });
@@ -241,4 +242,45 @@ export async function mountReports() {
     loadReport().finally(() => { submit.disabled = false; }),
     history.load(),
   ]);
+}
+
+function spendingDetails() {
+  const panel = element("details");
+  panel.append(element("summary", "Детализация расходов"));
+  const month = element("input", undefined, { name: "on", type: "month", required: true, value: new Date().toISOString().slice(0, 7) });
+  const money = new Intl.NumberFormat("ru", { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+  const tasks = {
+    development_news: "Новости разработки", selection: "Отбор", translation: "Перевод",
+    shortening: "Сокращение", evidence: "Поиск доказательств", fact_check: "Проверка фактов",
+    forward_comment: "Комментарий",
+  };
+  const details = inspectionList({
+    title: "Детализация расходов", path: "/analytics/ai-spending/details",
+    fields: [label("Месяц по UTC", month),
+      label("Группировка", choices("group_by", { model: "По моделям и задачам", day: "По дням", call: "Отдельные запросы" })),
+      label("Модель", element("input", undefined, { name: "model", type: "search", maxLength: 128 })),
+      label("Код задачи", element("input", undefined, { name: "task", type: "search", maxLength: 64 }))],
+    render(item) {
+      const card = element("article", undefined, { className: "card stack" });
+      const text = tasks[item.task] ? tasks[item.task] + " · " + item.task : item.task;
+      const date = item.started_at ? stamp(item.started_at) : item.day;
+      card.append(element("h3", [date, text, item.model, item.prompt_version].filter(Boolean).join(" · ")),
+        element("p", "Запросов " + integer.format(item.calls) + " · Входных токенов " + integer.format(item.input_tokens) +
+          " · Выходных токенов " + integer.format(item.output_tokens)));
+      const cost = [];
+      if (item.calls > item.unpriced + item.cancelled + item.pending || item.actual_microusd)
+        cost.push("Расходы " + money.format(item.actual_microusd / 1000000));
+      if (item.pending) cost.push("Ожидают ответа " + item.pending);
+      if (item.reserved_microusd) cost.push("Резерв " + money.format(item.reserved_microusd / 1000000));
+      if (item.unpriced) cost.push("Без оценки стоимости " + item.unpriced);
+      if (item.cancelled) cost.push("Отменено " + item.cancelled);
+      card.append(element("p", cost.join(" · ")));
+      return card;
+    },
+  });
+  panel.append(details.panel);
+  panel.addEventListener("toggle", () => {
+    if (panel.open) void details.refresh();
+  });
+  return panel;
 }

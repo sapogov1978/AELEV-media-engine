@@ -36,8 +36,8 @@ from aelev_media_engine.publication.schemas import Target
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
 
 
-def _waiting_for_retry(platform_id: UUID) -> Select[tuple[UUID]]:
-    return (
+def _waiting_for_retry(platform_id: UUID | None = None) -> Select[tuple[UUID]]:
+    query = (
         select(Job.id)
         .join(
             AutomaticDeliveryIntent,
@@ -52,6 +52,7 @@ def _waiting_for_retry(platform_id: UUID) -> Select[tuple[UUID]]:
         .join(PublicationSchedule, PublicationSchedule.draft_id == AutomaticDeliveryIntent.draft_id)
         .where(
             Job.kind == AUTOMATIC_DELIVERY_KIND,
+            Draft.deleted_at.is_(None),
             Job.state == JobState.QUEUED,
             Job.payload["publication_url"].as_string().is_(None),
             ~Draft.excluded_development_channels.contains(array([Destination.id])),
@@ -62,8 +63,52 @@ def _waiting_for_retry(platform_id: UUID) -> Select[tuple[UUID]]:
             | (AutomaticDeliveryAttempt.retry_not_before <= utc_now()),
             AutomaticDeliveryIntent.cancelled_at.is_(None),
             PublicationSchedule.approval_id == AutomaticDeliveryIntent.approval_id,
-            Destination.platform_id == platform_id,
         )
+    )
+    return query.where(Destination.platform_id == platform_id) if platform_id else query
+
+
+async def retryable_intents(session: AsyncSession, draft_id: UUID) -> set[UUID]:
+    jobs = (
+        _waiting_for_retry()
+        .where(AutomaticDeliveryIntent.draft_id == draft_id, Job.available_at > utc_now())
+        .with_only_columns(AutomaticDeliveryIntent.id, maintain_column_froms=True)
+    )
+    return set(await session.scalars(jobs))
+
+
+async def retry_one_delivery(
+    session: AsyncSession,
+    principal: Principal,
+    draft_id: UUID,
+    intent_id: UUID,
+    *,
+    attempt_id: UUID,
+    send_number: int,
+) -> None:
+    await _check_draft(session, principal, draft_id)
+    now = utc_now()
+    eligible = _waiting_for_retry().where(
+        AutomaticDeliveryIntent.draft_id == draft_id,
+        AutomaticDeliveryIntent.id == intent_id,
+        AutomaticDeliveryAttempt.id == attempt_id,
+        AutomaticDeliveryAttempt.send_number == send_number,
+    )
+    updated = await session.scalar(
+        update(Job)
+        .where(Job.id.in_(eligible), Job.state == JobState.QUEUED, Job.available_at > now)
+        .values(available_at=now, updated_at=now)
+        .returning(Job.id)
+        .execution_options(synchronize_session=False)
+    )
+    if updated is None:
+        raise PublicationConflict("Повтор недоступен. Обновите сведения об отправке.")
+    record_audit(
+        session,
+        actor_id=principal.actor_id,
+        subject_id=intent_id,
+        action="publication.delivery_resumed",
+        now=now,
     )
 
 

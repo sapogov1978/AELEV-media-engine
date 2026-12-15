@@ -354,7 +354,7 @@ async def test_panel_tag_management_uses_editor_permissions_and_csrf(client: Asy
 async def test_panel_menu_and_post_approval_follow_roles(
     client: AsyncClient, database_sessions: Sessions
 ) -> None:
-    await create_owner(client)
+    owner = await create_owner(client)
     await login(client, "owner", _OWNER_PASSWORD)
     for role in ("administrator", "editor", "operator"):
         created = await client.post(
@@ -370,12 +370,14 @@ async def test_panel_menu_and_post_approval_follow_roles(
             ["overview"],
             [*common, "distribution"],
             ["reports", "settings"],
+            ["selection", "system"],
             ["profile"],
         ],
         "editor": [
             ["overview"],
             [*common, "distribution"],
             ["reports", "settings"],
+            ["selection", "system"],
             ["profile"],
         ],
         "operator": [["overview"], common, ["reports", "settings"], ["profile"]],
@@ -398,6 +400,8 @@ async def test_panel_menu_and_post_approval_follow_roles(
             "platforms",
             "distribution",
             "reports",
+            "selection",
+            "system",
             "adapter-requests",
             "languages",
             "users",
@@ -407,6 +411,29 @@ async def test_panel_menu_and_post_approval_follow_roles(
             assert response.status_code == (200 if section in visible else 403)
         assert (await client.get("/api/v1/sources/internal")).status_code == 200
         assert (await client.get("/api/v1/sources/external")).status_code == 200
+        audit = await client.get("/api/v1/system/audit")
+        assert audit.status_code == (200 if role == "administrator" else 403)
+        access = await client.get(f"/api/v1/auth/actors/{owner}/access")
+        assert access.status_code == (200 if role == "administrator" else 403)
+        if role != "administrator":
+            revoke = await client.delete(
+                f"/api/v1/auth/actors/{owner}/sessions", headers=csrf(client)
+            )
+            assert revoke.status_code == 403
+        if role == "operator":
+            source_path = f"/api/v1/sources/external/{owner}"
+            assert (await client.get(source_path + "/diagnostics")).status_code == 403
+            policy = await client.put(source_path + "/permissions", headers=csrf(client), json={})
+            assert policy.status_code == 403
+        for resource in (
+            "/system",
+            "/system/jobs",
+            "/system/errors",
+            "/distribution/schedules",
+            "/content/selection-journal?kind=external",
+        ):
+            result = await client.get("/api/v1" + resource)
+            assert result.status_code == (403 if role == "operator" else 200), result.text
         installed = await client.get("/api/v1/settings/installation")
         if role == "administrator":
             assert installed.status_code == 200 and not installed.json()["editable"]

@@ -1,3 +1,4 @@
+import { stamp, jobMessage } from "./inspection.js";
 import { pageList } from "./pagination.js";
 import {
   api, bindForm, button, can, chip, element, externalLink, form, label, records, showStatus, submitButton,
@@ -34,6 +35,8 @@ export async function mountSources(section) {
     if (!editable) return card;
 
     const editor = form();
+    const removalNotice = element("p", undefined, { className: "inline-error", hidden: true });
+    removalNotice.setAttribute("role", "alert");
     const url = element("input", undefined, {
       name: "url", type: external ? "text" : "url", value: source.url, maxLength: 2048, required: true,
     });
@@ -46,19 +49,28 @@ export async function mountSources(section) {
         showStatus(source.enabled ? "Источник выключен." : "Источник включён.");
       }),
       button("Удалить", async () => {
-        if (!window.confirm("Удалить источник из списка?")) return;
-        await api(sourcePath, "DELETE");
+        removalNotice.hidden = true;
+        try {
+          const preview = await api(sourcePath + "/removal");
+          if (preview.unconfirmed) throw new Error(preview.message);
+          if (!window.confirm(preview.message)) return;
+          await api(sourcePath + "?" + new URLSearchParams({ confirmation: preview.confirmation }), "DELETE");
+        } catch (error) {
+          removalNotice.textContent = error.message;
+          removalNotice.hidden = false;
+          return;
+        }
         await sources.load();
         showStatus("Источник удалён.");
       }, "quiet danger"),
     );
-    editor.append(label("Обновить адрес", url), buttons);
+    editor.append(label("Обновить адрес", url), buttons, removalNotice);
     bindForm(editor, async () => {
       await api(sourcePath, "PATCH", { url: url.value.trim() });
       await sources.load();
       showStatus("Адрес обновлён.");
     });
-    card.append(editor);
+    card.append(editor, sourceDiagnostics(sourcePath, source.display_name));
     return card;
   }
 
@@ -96,4 +108,76 @@ export async function mountSources(section) {
     showStatus(`${subject} «${saved.display_name}» добавлен.`);
   });
   await sources.load();
+}
+
+function sourceDiagnostics(path, name) {
+  const pane = element("div", undefined, { className: "stack" });
+  async function load() {
+    const data = await api(path + "/diagnostics");
+    const access = { unverified: "Нет подтверждения", public: "Открытый доступ", authorized: "Доступ по учётной записи",
+      revoked: "Доступ отозван", editor_provided: "Добавлено редактором" };
+    const state = { candidate: "Ожидает подключения", active: "Включён", paused: "Выключен", archived: "В архиве" };
+    const summary = element("section", undefined, { className: "stack" });
+    summary.append(element("h3", "Состояние источника"),
+      element("p", [data.adapter, state[data.status], access[data.access]].join(" · ")),
+      element("p", "Последнее чтение · " + stamp(data.last_read_at)),
+      element("p", "Последняя запись · " + stamp(data.latest_at)),
+      element("p", "Подготовлено записей " + data.prepared + " из " + data.revisions));
+    if (data.initial_completed_at) summary.append(element("p", "Начальный импорт завершён · " + stamp(data.initial_completed_at)));
+    if (data.poll_state) summary.append(element("p", "Последний опрос · " + jobMessage(data.poll_state, data.error)));
+    if (data.retry_at) summary.append(element("p", "Следующая попытка доступна с " + stamp(data.retry_at)));
+    const editor = form();
+    const group = element("fieldset", undefined, { className: "stack" });
+    group.append(element("legend", "Разрешения источника"));
+    function permission(key, title) {
+      const field = element("input", undefined, { type: "checkbox", name: key, checked: data.permissions.includes(key) });
+      group.append(label(title, field));
+      return field;
+    }
+    const view = permission("view", "Показывать содержимое редакции");
+    const store = permission("store", "Хранить текст");
+    const model = permission("model", "Передавать текст модели");
+    function sync() {
+      if (!store.checked) model.checked = false;
+      model.disabled = !store.checked;
+    }
+    store.addEventListener("change", sync);
+    if (!model.checked || store.checked) sync();
+    group.append(element("p", "Для автоматического отбора нужны хранение и передача модели. Новое разрешение не распространяется на уже собранные записи."));
+    editor.append(group);
+    const interval = element("input", undefined, {
+      name: "interval", type: "number", min: 1, max: 2147483647, step: 1,
+      value: data.poll_interval_seconds ?? "", placeholder: String(data.default_interval_seconds || ""),
+    });
+    if (data.default_interval_seconds) {
+      editor.append(label("Интервал опроса в секундах", interval),
+        element("small", "Пустое поле возвращает интервал адаптера · " + data.default_interval_seconds + " с."));
+    } else editor.append(element("p", "Для этого подключения нет периодического опроса."));
+    const controls = element("div", undefined, { className: "actions" });
+    controls.append(submitButton("Сохранить разрешения"), button("Обновить состояние", load));
+    const notice = element("p", undefined, { hidden: true });
+    notice.setAttribute("role", "status");
+    editor.append(controls, notice);
+    bindForm(editor, async () => {
+      if (model.checked && !data.permissions.includes("model") &&
+          !window.confirm("Разрешить передачу текста из «" + name + "» поставщику модели для автоматического отбора?")) return;
+      try {
+        const result = await api(path + "/permissions", "PUT", {
+          expected_version: data.version, view: view.checked, store: store.checked, model: model.checked,
+          poll_interval_seconds: interval.value ? Number(interval.value) : null,
+        });
+        data.version = result.version;
+        data.permissions = result.permissions;
+        notice.className = "";
+        notice.textContent = "Разрешения сохранены.";
+      } catch (error) {
+        notice.className = "inline-error";
+        notice.textContent = error.message;
+      }
+      notice.hidden = false;
+    });
+    pane.replaceChildren(summary, editor);
+  }
+  pane.append(button("Разрешения и диагностика", load));
+  return pane;
 }

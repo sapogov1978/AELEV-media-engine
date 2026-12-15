@@ -293,3 +293,15 @@ button.danger { color: #96343b; }
 #model-list-status:empty {
   display: none;
 }
+
+.inspection-filters, .inspection-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  align-items: end;
+  gap: .8rem;
+}
+.inspection-figures > div { padding: .9rem; background: #f3f6fc; border-radius: .6rem; }
+.inspection-figures strong { display: block; font-size: 1.5rem; color: #214b93; }
+.inline-error { color: #a12029; font-weight: 600; }
+.inspection-filters + div { min-width: 0; overflow-wrap: anywhere; }
+.inspection-filters select { width: 100%; }

@@ -1,3 +1,4 @@
+import { mountJournal, mountSystem } from "./inspection.js";
 import { action, api, bindForm, platformAccessAnchor } from "./ui.js";
 import { mountUsers } from "./users.js";
 import { mountProfile } from "./profile.js";
@@ -37,6 +38,8 @@ if (logout) {
 
 const pages = {
   overview: mountOverview,
+  selection: mountJournal,
+  system: mountSystem,
   posts: mountEditorial,
   distribution: mountDistribution,
   users: mountUsers,

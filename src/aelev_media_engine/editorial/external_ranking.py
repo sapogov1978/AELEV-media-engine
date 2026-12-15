@@ -26,6 +26,7 @@ from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
     SourcePermissionDenied,
+    removed_revision,
 )
 from aelev_media_engine.worker import (
     Handler,
@@ -104,6 +105,7 @@ async def _signals(session: AsyncSession, now: datetime) -> tuple[tuple[str, int
             Source.policy_version == EditorialSelection.policy_version,
             EditorialSelection.topic.is_not(None),
             SourceRevision.deleted.is_(False),
+            ~removed_revision(),
             SourceRevision.published_at >= now - timedelta(days=2),
             SourceRevision.published_at <= now,
         )

@@ -227,3 +227,29 @@ class SourceRevisionView(BaseModel):
     deleted: bool
     title: str | None = None
     text: str | None = None
+
+
+class SourcePolicyInput(InputModel):
+    expected_version: PolicyVersion
+    view: StrictBool
+    store: StrictBool
+    model: StrictBool
+    poll_interval_seconds: PollInterval | None
+
+
+class SourceDiagnostics(BaseModel):
+    version: int
+    adapter: str
+    access: SourceAccess
+    status: SourceStatus
+    permissions: list[SourceOperation]
+    poll_interval_seconds: int | None
+    default_interval_seconds: int | None
+    last_read_at: datetime | None
+    initial_completed_at: datetime | None
+    revisions: int
+    prepared: int
+    latest_at: datetime | None
+    poll_state: str | None
+    retry_at: datetime | None
+    error: str | None
