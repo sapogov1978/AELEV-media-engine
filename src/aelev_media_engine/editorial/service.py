@@ -25,6 +25,7 @@ from aelev_media_engine.editorial.models import (
     MaterialLanguage,
 )
 from aelev_media_engine.editorial.post_history import published_link_before_removal
+from aelev_media_engine.editorial.removal import discard_locked_drafts
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.pagination import ReportTotal, count_rows
@@ -574,16 +575,27 @@ async def _current_own_request(
     )
 
 
-async def has_release_approval(session: AsyncSession, draft: Draft) -> bool:
-    if await session.get(PublicationSchedule, draft.id) is not None:
-        return True
-    if draft.kind is not MaterialKind.OWN:
-        return False
-    request = await session.get(OwnReleaseRequest, draft.id)
-    return request is not None and await _current_own_request(session, draft, request)
+async def release_approved_ids(session: AsyncSession, drafts: list[Draft]) -> set[UUID]:
+    """Проверить передачу на выпуск для всей страницы, включая предыдущие версии."""
+    if not drafts:
+        return set()
+    by_id = {draft.id: draft for draft in drafts}
+    rows = await session.execute(
+        select(Draft.id, PublicationSchedule.approval_id, OwnReleaseRequest)
+        .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+        .outerjoin(OwnReleaseRequest, OwnReleaseRequest.draft_id == Draft.id)
+        .where(Draft.id.in_(by_id.keys()))
+    )
+    approved = set()
+    for draft_id, approval, request in rows.tuples():
+        if approval is not None or (
+            request is not None and await _current_own_request(session, by_id[draft_id], request)
+        ):
+            approved.add(draft_id)
+    return approved
 
 
-async def delete_own_draft(
+async def delete_draft(
     session: AsyncSession, principal: Principal, draft_id: UUID, *, version: int
 ) -> None:
     authorize(principal, Action.CREATE_CONTENT)
@@ -594,24 +606,12 @@ async def delete_own_draft(
         if version == draft.version - 1:
             return
         raise DraftNotFound("Черновик не найден")
-    if draft.kind is not MaterialKind.OWN:
-        raise DraftConflict("Удалить можно только собственный черновик")
     await ensure_draft_review_available(session, principal, draft_id)
     if draft.version != version:
         raise DraftConflict("Черновик изменился. Откройте его заново перед удалением.")
-    if await has_release_approval(session, draft):
+    if draft_id in await release_approved_ids(session, [draft]):
         raise DraftConflict("Пост уже передан на выпуск")
-    await session.execute(delete(OwnReleaseRequest).where(OwnReleaseRequest.draft_id == draft_id))
-    await session.execute(delete(DraftReviewSession).where(DraftReviewSession.draft_id == draft_id))
-    draft.deleted_at = utc_now()
-    draft.version += 1
-    record_audit(
-        session,
-        actor_id=principal.actor_id,
-        subject_id=draft_id,
-        action="editorial.draft_deleted",
-        now=draft.deleted_at,
-    )
+    await discard_locked_drafts(session, principal, {draft_id}, utc_now())
 
 
 async def request_editor_review(

@@ -35,6 +35,7 @@ from aelev_media_engine.sources.service import (
     _snapshot_allows,
     get_source,
     removed_revision,
+    revision_drafts_deleted,
 )
 
 _EXTERNAL_LIFETIME = timedelta(days=14)
@@ -263,6 +264,9 @@ async def list_editorial_sources(
         query = query.where(Source.kind == kind)
     if revision_id is not None:
         query = query.where(SourceRevision.id == revision_id)
+    else:
+        # Проверка доступа по ID не зависит от удалённых постов других редакторов.
+        query = query.where(~revision_drafts_deleted())
     # Только для внутренних источников _view дополнительно проверяет доказательство.
     if kind == SourceKind.EXTERNAL:
         if report_total:

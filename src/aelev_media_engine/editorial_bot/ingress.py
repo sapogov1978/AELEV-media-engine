@@ -197,7 +197,7 @@ async def _prepare_forward_in_background(
         if post is None:
             return
         draft = await find_forwarded_draft(session, principal, post)
-        if draft is None:
+        if draft is None or draft.deleted_at is not None:
             return
         open_draft = dialog_button(
             secret, principal.actor_id, "Открыть комментарий", "draft", draft.id
@@ -285,6 +285,8 @@ async def _handle_private_update(
         if post is None:
             return _reply(contact.user_id, "Не удалось определить источник пересылки.")
         draft = await find_forwarded_draft(session, principal, post)
+        if draft is not None and draft.deleted_at is not None:
+            return _reply(contact.user_id, "Черновик по этой пересылке уже удалён.")
         if draft is None:
             await enqueue_forward_preparation(session, post, now=now)
         preparation = await read_forward_preparation(session, post) if draft is None else None

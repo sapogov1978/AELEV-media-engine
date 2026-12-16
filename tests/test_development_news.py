@@ -648,6 +648,17 @@ async def test_news_links_changes_without_rewriting_or_repeating_a_draft(
     assert draft["source_revision_id"] == str(imported.records[0].revision_id)
     assert draft["version"] == 1
 
+    journal = "/api/v1/content/selection-journal?kind=development"
+    entries = (await client.get(journal)).json()
+    assert [item["draft_id"] for item in entries if item["draft_id"]] == [draft["id"]] * 2
+    removed = await client.delete(
+        f"/api/v1/content/{draft['id']}", headers=csrf(client), params={"version": draft["version"]}
+    )
+    assert removed.status_code == 204
+    await _tick(client)
+    assert (await client.get("/api/v1/content")).json() == []
+    assert (await client.get(journal)).json() == [item | {"draft_id": None} for item in entries]
+
 
 @pytest.mark.postgres
 async def test_news_response_outlives_batch_and_lease_without_a_duplicate(

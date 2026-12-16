@@ -66,12 +66,12 @@ from aelev_media_engine.editorial.service import (
     configure_material,
     create_draft,
     current_revisions,
-    delete_own_draft,
+    delete_draft,
     edit_draft,
     get_draft,
-    has_release_approval,
     list_draft_edits,
     list_drafts,
+    release_approved_ids,
     replay_sourced_draft,
     request_editor_review,
 )
@@ -82,6 +82,7 @@ from aelev_media_engine.security.access import (
     AuthorizationError,
     Principal,
     authorize,
+    permits,
 )
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.sources.editorial import (
@@ -219,6 +220,9 @@ class DraftSummary(BaseModel):
     created_at: datetime
     archived_at: datetime | None
     editor_requested_at: datetime | None
+    can_delete: bool = Field(
+        False, description="Роль и состояние выпуска допускают удаление черновика."
+    )
 
     @field_validator("release_languages", mode="before")
     @classmethod
@@ -298,14 +302,21 @@ async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal)
     revisions = await current_revisions(session, draft.id)
     original = next(item for item in revisions if item.language == draft.language)
     image = await get_draft_image(session, draft.id)
+    submitted = draft.id in await release_approved_ids(session, [draft])
     return DraftView(
         image=image_view(image) if image is not None else None,
         author_approved=draft.author_approved,
         available_release_languages=available_release_languages(draft),
-        has_release_approval=await has_release_approval(session, draft),
+        has_release_approval=submitted,
         can_edit=draft.archived_at is None and await can_edit_draft(session, principal, draft),
         **DraftSummary.model_validate(draft)
-        .model_copy(update={"title": original.title, "release_languages": release_languages(draft)})
+        .model_copy(
+            update={
+                "title": original.title,
+                "release_languages": release_languages(draft),
+                "can_delete": permits(principal, Action.CREATE_CONTENT) and not submitted,
+            }
+        )
         .model_dump(),
         revisions=[
             _revision_view(item, original.id)
@@ -385,9 +396,19 @@ def build_editorial_router(
                 release_approved=release_approved,
                 archived=archived,
             )
+            allowed = permits(principal, Action.CREATE_CONTENT)
+            submitted = (
+                await release_approved_ids(session, [draft for draft, _ in drafts])
+                if allowed
+                else set()
+            )
             return [
                 DraftSummary.model_validate(draft).model_copy(
-                    update={"title": title, "release_languages": release_languages(draft)}
+                    update={
+                        "title": title,
+                        "release_languages": release_languages(draft),
+                        "can_delete": allowed and draft.id not in submitted,
+                    }
                 )
                 for draft, title in drafts
             ]
@@ -738,8 +759,8 @@ def build_editorial_router(
     @router.delete(
         "/{draft_id:uuid}",
         status_code=204,
-        summary="Удалить собственный черновик",
-        description="Редактор или администратор удаляет собственный пост до передачи на выпуск.",
+        summary="Удалить черновик поста",
+        description="Редактор или администратор удаляет черновик до передачи на выпуск.",
     )
     async def remove_draft(
         draft_id: UUID,
@@ -748,7 +769,7 @@ def build_editorial_router(
         bearer: BearerCredentials,
     ) -> None:
         async with actor(request, bearer, mutation=True) as (session, principal):
-            await delete_own_draft(session, principal, draft_id, version=version)
+            await delete_draft(session, principal, draft_id, version=version)
 
     @router.get("/{draft_id:uuid}", summary="Открыть черновик")
     async def show_draft(request: Request, draft_id: UUID, bearer: BearerCredentials) -> DraftView:

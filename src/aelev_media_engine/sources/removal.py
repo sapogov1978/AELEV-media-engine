@@ -5,19 +5,18 @@ from hashlib import sha256
 from uuid import UUID
 
 from pydantic import BaseModel, computed_field
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aelev_media_engine.editorial.models import Draft, DraftReviewSession
+from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.editorial.removal import discard_locked_drafts
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
     AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.models import (
-    ExternalPublicationPlan,
     ManualDeliveryAttempt,
-    PublicationDaySlot,
     PublicationSchedule,
 )
 from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
@@ -174,31 +173,7 @@ async def archive_source(
             action="publication.automatic_cancelled",
             now=now,
         )
-    await session.execute(
-        delete(PublicationDaySlot)
-        .where(PublicationDaySlot.draft_id.in_(linked), PublicationDaySlot.started_at.is_(None))
-        .execution_options(synchronize_session=False)
-    )
-    if remove:
-        await session.execute(
-            delete(DraftReviewSession).where(DraftReviewSession.draft_id.in_(remove))
-        )
-        await session.execute(
-            delete(ExternalPublicationPlan).where(ExternalPublicationPlan.draft_id.in_(remove))
-        )
-        await session.execute(
-            update(Draft)
-            .where(Draft.id.in_(remove))
-            .values(deleted_at=now, version=Draft.version + 1)
-        )
-        for draft_id in remove:
-            record_audit(
-                session,
-                actor_id=principal.actor_id,
-                subject_id=draft_id,
-                action="editorial.draft_deleted",
-                now=now,
-            )
+    await discard_locked_drafts(session, principal, remove, now, release_slots_for=linked)
     source.status = SourceStatus.ARCHIVED.value
     _record_policy_change(session, source, "archived", principal, now)
     await session.flush()

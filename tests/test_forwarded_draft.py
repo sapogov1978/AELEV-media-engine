@@ -16,7 +16,7 @@ from test_editorial_bot_ingress import (
 )
 from test_editorial_bot_ingress import editorial_bot_client as editorial_bot_client
 from test_publication_targets import Sessions
-from test_security_api import _OWNER_PASSWORD, create_owner, login
+from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 
 from aelev_media_engine.editorial.models import Draft, Language, MaterialLanguage
 from aelev_media_engine.editorial.service import DraftConflict, ExternalMaterial
@@ -88,6 +88,24 @@ async def test_two_editors_keep_one_draft_for_a_forward(
         assert [draft.id for draft in drafts] == [created.id]
         for editor in editors:
             assert await find_forwarded_draft(session, editor, post) is drafts[0]
+
+    removed = await client.delete(
+        f"/api/v1/content/{created.id}", headers=csrf(client), params={"version": created.version}
+    )
+    assert removed.status_code == 204, removed.text
+    for params in ({}, {"without_draft": "true"}):
+        assert (await client.get(_INBOX, params=params)).json() == []
+    async with database_sessions.begin() as session:
+        with pytest.raises(DraftConflict, match="уже удалён"):
+            await make_forwarded_draft(
+                session,
+                editors[0],
+                post_id,
+                language=Language.RU,
+                text="Повторная попытка.",
+                material=material,
+                require_new=True,
+            )
 
 
 async def test_forward_comment_expires_from_original_publication_time(

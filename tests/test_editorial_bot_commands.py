@@ -118,6 +118,7 @@ async def test_operator_hands_off_an_external_draft_through_bot(
     queue = await chat.press(external, "Черновики")
     label = next(label for label in _bot_buttons(queue) if label.startswith("Разбор ликвидности"))
     card = await chat.press(queue, label)
+    assert "Удалить черновик" not in _bot_buttons(card)
     assert "Передать редактору" in _bot_buttons(card)
     assert "Согласовать комментарий" not in _bot_buttons(card)
     handed_off = await chat.press(card, "Передать редактору")
@@ -125,6 +126,58 @@ async def test_operator_hands_off_an_external_draft_through_bot(
     assert "Изменить текст" not in _bot_buttons(handed_off)
     path = f"/api/v1/content/{material.json()['id']}"
     assert (await client.get(path)).json()["editor_requested_at"] is not None
+
+
+async def test_bot_confirms_delete_for_the_displayed_version(
+    editorial_bot_client: AsyncClient,
+) -> None:
+    client = editorial_bot_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    await _actor(client, "editor", "editor", _EDITOR)
+    await login(client, "editor", _AUTHOR_PASSWORD)
+    title = "Расчёт комиссии"
+    result = await client.post(
+        "/api/v1/content/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "title": title,
+            "text": "Разбираем расчёт комиссии.",
+            "url": "https://research.test/fees",
+            "published_at": utc_now().isoformat(),
+        },
+    )
+    assert result.status_code == 201
+    path = f"/api/v1/content/{result.json()['id']}"
+    chat = EditorChat(client)
+    posts = await chat.press(await chat.type("/start"), "Посты")
+    group = await chat.press(posts, "Посты из внешних источников")
+    queue = await chat.press(group, "Черновики")
+    label = next(text for text in _bot_buttons(queue) if text.startswith(title))
+    card = await chat.press(queue, label)
+    confirm = await chat.press(card, "Удалить черновик")
+    assert title in confirm["text"]
+    card = await chat.press(confirm, "Отмена")
+    assert (await client.get(path)).status_code == 200
+    old = await chat.press(card, "Удалить черновик")
+    updated = await client.patch(
+        path,
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "version": result.json()["version"],
+            "text": "Обновлённый расчёт.",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    await chat.press(old, "Подтвердить удаление")
+    assert (await client.get(path)).status_code == 200
+    card = await chat.press(queue, label)
+    confirm = await chat.press(card, "Удалить черновик")
+    done = await chat.press(confirm, "Подтвердить удаление")
+    assert "Черновик удалён" in done["text"]
+    assert (await client.get(path)).status_code == 404
 
 
 _FORWARDED_TEXT = (

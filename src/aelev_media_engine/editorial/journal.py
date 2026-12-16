@@ -9,6 +9,7 @@ from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.development_news import DevelopmentProposal
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.selection_models import (
     EditorialCandidateDecision,
     EditorialSelection,
@@ -72,9 +73,11 @@ async def selection_log(
         base = base.where(visible.c.display_name.icontains(source, autoescape=True))
     if kind == SourceKind.DEVELOPMENT:
         p = DevelopmentProposal
+        linked_post = case((p.editor_action == "MERGE", p.merge_draft_id), else_=p.draft_id)
         query = (
             base.join(p, p.source_revision_id == rev.id)
             .join(Job, Job.id == p.job_id)
+            .outerjoin(Draft, (Draft.id == linked_post) & Draft.deleted_at.is_(None))
             .where(p.editor_action.is_not(None))
             .add_columns(
                 p.source_date.label("date"),
@@ -85,9 +88,7 @@ async def selection_log(
                 case((visible.c.can_view, p.editor_reason)).label("reason"),
                 p.policy_version,
                 case((p.decision.is_not(None), p.decision), else_=Job.state).label("result"),
-                case((p.editor_action == "MERGE", p.merge_draft_id), else_=p.draft_id).label(
-                    "draft_id"
-                ),
+                Draft.id.label("draft_id"),
             )
             .order_by(p.source_date.desc(), p.id)
         )

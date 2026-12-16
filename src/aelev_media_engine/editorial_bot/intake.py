@@ -252,19 +252,19 @@ async def list_forwarded_posts(
     report_total: ReportTotal | None = None,
 ) -> list[ForwardedPost]:
     authorize(principal, Action.PROCESS_INBOX)
-    statement = select(ForwardedPost)
-    if without_draft:
-        has_draft = (
-            select(Draft.id)
-            .where(
-                Draft.request_id == ForwardedPost.id,
-                Draft.source_url == ForwardedPost.url,
-                Draft.kind == MaterialKind.EXTERNAL,
-            )
-            .correlate(ForwardedPost)
-            .exists()
+    linked = (
+        select(Draft.id)
+        .where(
+            Draft.request_id == ForwardedPost.id,
+            Draft.source_url == ForwardedPost.url,
+            Draft.kind == MaterialKind.EXTERNAL,
         )
-        statement = statement.where(~has_draft)
+        .correlate(ForwardedPost)
+    )
+    # Удалённый черновик не возвращает пересылку во входящие.
+    if not without_draft:
+        linked = linked.where(Draft.deleted_at.is_not(None))
+    statement = select(ForwardedPost).where(~linked.exists())
     if report_total:
         report_total(await count_rows(session, statement))
     posts = await session.scalars(
@@ -337,6 +337,8 @@ async def make_forwarded_draft(
     if post is None:
         raise DraftNotFound("Пересылка не найдена")
     existing = await find_forwarded_draft(session, principal, post)
+    if existing is not None and existing.deleted_at is not None:
+        raise DraftConflict("Черновик по этой пересылке уже удалён.")
     if existing is None:
         _check_comment_source(post, utc_now())
         if (
@@ -483,6 +485,8 @@ def build_intake_router(
             draft = await find_forwarded_draft(session, principal, post)
             view = _post_view(post, now)
             if draft is not None:
+                if draft.deleted_at is not None:
+                    raise DraftConflict("Черновик по этой пересылке уже удалён.")
                 view.draft_id = draft.id
                 view.status = "ready"
             else:

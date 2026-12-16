@@ -39,6 +39,7 @@ from aelev_media_engine.sources.service import (
     active_development_sources,
     current_development_revisions,
     development_history_ready,
+    revision_drafts_deleted,
 )
 
 
@@ -143,6 +144,7 @@ def _can_prepare() -> ColumnElement[bool]:
 def _development_rows(sources: list[Source]) -> Select[_DevelopmentRow]:
     return (
         current_development_revisions(sources)
+        .where(~revision_drafts_deleted())
         .with_only_columns(
             SourceRevision.id,
             SourceRevision.url,

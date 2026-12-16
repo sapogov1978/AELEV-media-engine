@@ -197,8 +197,9 @@ async def _input(
         authorize(principal, Action.PROCESS_INBOX)
     except AuthorizationError:
         return "blocked"
-    if await find_forwarded_draft(session, principal, post) is not None:
-        return "ready"
+    existing = await find_forwarded_draft(session, principal, post)
+    if existing is not None:
+        return "ready" if existing.deleted_at is None else "unavailable"
     now = utc_now()
     deadline = external_expires_at(MaterialKind.EXTERNAL, post.published_at)
     if deadline is None or not post.published_at <= now < deadline:

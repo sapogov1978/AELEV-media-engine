@@ -240,6 +240,14 @@ async def test_post_columns_filter_sources_and_move_release_approvals(
     assert edited.status_code == 200, edited.text
     assert await listing("external", False) == [external]
     assert await listing("external", True) == []
+    # Передача прежней версии на выпуск защищает пост и после правки.
+    assert not edited.json()["can_delete"]
+    [row] = (await client.get(content, params={"source_group": "external"})).json()
+    assert not row["can_delete"]
+    removed = await client.delete(
+        f"{content}/{external}", headers=csrf(client), params={"version": row["version"]}
+    )
+    assert removed.status_code == 409
 
 
 async def test_news_releases_from_one_repository_before_an_older_source_finishes(

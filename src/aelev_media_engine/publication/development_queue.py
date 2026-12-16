@@ -36,6 +36,7 @@ from aelev_media_engine.sources.service import (
     current_development_revisions,
     lock_development_selection,
     removed_revision,
+    revision_drafts_deleted,
 )
 
 DEFAULT_DEVELOPMENT_TAG = "Development"
@@ -96,6 +97,7 @@ async def pending_development_news(
     operations = [SourceOperation.STORE.value, SourceOperation.MODEL.value]
     query = (
         current_development_revisions(sources)
+        .where(~revision_drafts_deleted())
         .with_only_columns(
             Draft.id,
             SourceRevision.id,

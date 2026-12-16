@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, and_, exists, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, Select, and_, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
@@ -608,6 +608,19 @@ def removed_revision() -> Exists:
         history.version > SourceRevision.source_version,
         history.action == "archived",
         history.settings["unpublished_removed"].as_boolean().is_(True),
+    )
+
+
+def revision_drafts_deleted() -> ColumnElement[bool]:
+    """Не возвращать ревизию в очередь после удаления её последнего рабочего поста."""
+    linked = (
+        select(Draft.id)
+        .where(Draft.source_revision_id == SourceRevision.id)
+        .correlate(SourceRevision)
+    )
+    return (
+        linked.where(Draft.deleted_at.is_not(None)).exists()
+        & ~linked.where(Draft.deleted_at.is_(None), Draft.archived_at.is_(None)).exists()
     )
 
 
