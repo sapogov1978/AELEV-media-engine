@@ -4,7 +4,8 @@ import { pageList } from "./pagination.js";
 const states = {
   queued: "В очереди", running: "Выполняется", dead_letter: "Попытки исчерпаны", succeeded: "Завершено",
   retry: "Назначен повтор", expired: "Истёк срок выполнения", draft_created: "Создан черновик",
-  author: "Автор готовит комментарий", review: "Литературный редактор проверяет текст",
+  pending: "Оригинал ожидает согласования", needs_editor: "Нужен новый замысел",
+  author: "Автор готовит пост", review: "Литературный редактор проверяет текст",
   insufficient_evidence: "Недостаточно подтверждений для комментария",
   duplicate: "Повтор темы", quality_rejected: "После трёх версий пост не прошёл проверку",
   technical_only: "Техническое изменение", already_prepared: "Уже подготовлено", unconfirmed_impact: "Недостаточно фактов для отдельного поста",
@@ -80,7 +81,7 @@ export function inspectionList({ title, path, fields = [], params = {}, render, 
 }
 
 const internal = { PUBLISH: "Отдельный пост", DIGEST: "В дайджест", MERGE: "Дополнить пост", SKIP: "Пропустить" };
-const external = { recommended: "Рекомендовано", excluded: "Не отобрано" };
+const external = { recommended: "Оригинал для редактора", excluded: "Не отобрано" };
 
 function storyQuality(quality) {
   const panel = element("details");
@@ -142,11 +143,11 @@ export async function mountJournal() {
   const sections = [];
   for (const [kind, title, options, hint] of [
     ["development", "Новости разработки", internal, "Дата относится к записи ченджлога. Решение дополнить пост не меняет его текст."],
-    ["external", "Внешние источники", external, "Дата относится к оценке модели. Журнал показывает только доступные решения. Рекомендации остаются в разделе «Посты»."],
+    ["external", "Внешние источники", external, "Дата относится к обработке оригинала. Согласуйте оригинал в разделе «Посты»."],
   ]) {
     const list = inspectionList({
       title, path: "/content/selection-journal", params: { kind },
-      fields: [label("Решение модели", choices("decision", { "": "Все решения", ...options })),
+      fields: [label(kind === "external" ? "Результат сбора" : "Решение модели", choices("decision", { "": "Все решения", ...options })),
         label("Название источника", element("input", undefined, { name: "source", type: "search", maxLength: 300 }))],
       render: selection, empty: "Нет решений по этим условиям.",
     });

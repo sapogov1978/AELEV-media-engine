@@ -11,7 +11,7 @@ from aelev_media_engine.source_adapters.contracts import (
     https_url,
     revision_digest,
 )
-from aelev_media_engine.source_adapters.markup import parse_html, published_time
+from aelev_media_engine.source_adapters.markup import check_page_title, parse_html, published_time
 
 PAGE_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 MAX_PAGE_BYTES = 1024 * 1024
@@ -29,10 +29,11 @@ async def read_web_page(
     fingerprint = hashlib.sha256(
         bytes([include_content]) + final_url.encode() + b"\x00" + body
     ).hexdigest()
-    if cursor == fingerprint:
-        return SourceBatch((), fingerprint)
     content_type = response.header("content-type") or "text/html"
     document = parse_html(_decode(body, content_type), include_text=include_content)
+    check_page_title(document.title)
+    if cursor == fingerprint:
+        return SourceBatch((), fingerprint)
     public_link = _same_origin_canonical(final_url, document.canonical)
     published_at = published_time(document.published)
     title = document.title

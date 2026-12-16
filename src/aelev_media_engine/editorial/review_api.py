@@ -127,6 +127,9 @@ class EditorialReviewView(BaseModel):
     draft_id: UUID
     version: int
     review_token: ReviewToken
+    source_approved: bool = Field(
+        description="Редактор согласовал оригинал до подготовки внешнего поста."
+    )
     original_language: Language
     include_fact_citations: bool
     stage: ReviewStage = Field(
@@ -175,6 +178,7 @@ def _review_view(snapshot: ReviewSnapshot) -> EditorialReviewView:
         draft_id=snapshot.draft.id,
         version=snapshot.draft.version,
         review_token=snapshot.review_token,
+        source_approved=snapshot.source_approved,
         original_language=snapshot.draft.language,
         include_fact_citations=snapshot.include_fact_citations,
         stage=snapshot.stage,

@@ -117,6 +117,9 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
     assert requested == [("mql5ru", None)]
 
     assert not await _source_revisions(database_sessions, str(source_id))
+    async with database_sessions.begin() as session:
+        registered_source = await session.get_one(Source, source_id)
+        registered_source.created_at = published_at
     channel_preview = SourcePreview(title=title)
     first_tick_headers = tick_headers(uuid4(), int(time()))
     first_tick = await source_client.post("/internal/tick", headers=first_tick_headers)

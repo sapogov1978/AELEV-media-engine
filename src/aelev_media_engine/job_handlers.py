@@ -14,7 +14,6 @@ from aelev_media_engine.editorial.fact_check import FactCheckProvider, build_fac
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND
 from aelev_media_engine.editorial.selection import (
     SELECTION_KIND,
-    SelectionProvider,
     build_selection_handler,
 )
 from aelev_media_engine.editorial.translation import TranslationProvider, build_translation_handler
@@ -45,8 +44,6 @@ def build_job_handlers(
     *,
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
-    selection_provider: SelectionProvider | None = None,
-    automatic_external: bool = False,
     development_documents: DocumentLoader | None = None,
 ) -> Mapping[str, JobHandler]:
     handlers = dict(JOB_HANDLERS)
@@ -59,8 +56,5 @@ def build_job_handlers(
             development_news_provider, documents=development_documents
         )
         handlers[RESELECT_NEWS_KIND] = handlers[DEVELOPMENT_NEWS_KIND]
-    if selection_provider is not None:
-        handlers[SELECTION_KIND] = build_selection_handler(
-            selection_provider, automatic=automatic_external
-        )
+    handlers[SELECTION_KIND] = build_selection_handler()
     return handlers

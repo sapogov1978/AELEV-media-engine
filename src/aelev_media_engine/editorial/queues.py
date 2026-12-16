@@ -323,7 +323,7 @@ async def read_external_queue(
     authorize(principal, Action.PROCESS_INBOX)
     now = utc_now()
     candidates = await list_editorial_sources(
-        session, limit=limit, offset=offset, kind=SourceKind.EXTERNAL
+        session, limit=limit, offset=offset, kind=SourceKind.EXTERNAL, with_original=True
     )
     rows = (
         (

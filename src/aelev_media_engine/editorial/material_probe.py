@@ -11,7 +11,7 @@ from aelev_media_engine.editorial.models import MaterialLanguage
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import ExternalRequestError, request_external
 from aelev_media_engine.source_adapters.contracts import https_url
-from aelev_media_engine.source_adapters.markup import parse_html
+from aelev_media_engine.source_adapters.markup import check_page_title, parse_html
 
 _TELEGRAM_POST = re.compile(r"/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31}/[1-9][0-9]{0,9})/?")
 _TELEGRAM_DOMAINS = {"t.me", "telegram.me"}
@@ -438,8 +438,13 @@ async def read_linked_article(url: str) -> LinkedArticle:
     body = await fetch_linked_article_page(url)
     if body is None:
         raise LinkedArticleUnavailable
+    return _parse_linked_article(url, body)
+
+
+def _parse_linked_article(url: str, body: str) -> LinkedArticle:
     try:
         page = parse_html(body, include_text=False)
+        check_page_title(page.title)
         if page.canonical and not same_article(url, urljoin(url, page.canonical)):
             raise LinkedArticleUnavailable
         reader = _ArticleProse()
@@ -511,3 +516,25 @@ async def inspect_material(
     ):
         detected = declared
     return article_url, detected
+
+
+async def resolve_public_article(url: str) -> tuple[str, LinkedArticle] | None:
+    """Получить статью без учётных данных. Транспорт проверяет каждый переход."""
+    try:
+        response = await request_external(
+            CredentialScope("material-language", "public-page", "read"),
+            https_url(url),
+            allowed_content_types=_HTML,
+            max_body_bytes=2 * 1024 * 1024,
+            max_redirects=4,
+            timeout_seconds=6,
+        )
+        if response.status_code != 200:
+            return None
+        final = https_url(response.url)
+        content = Message()
+        content["content-type"] = response.headers.get("content-type", "text/html")
+        body = response.body.decode(content.get_content_charset() or "utf-8-sig")
+        return final, _parse_linked_article(final, body)
+    except (ExternalRequestError, LookupError, ValueError, LinkedArticleUnavailable, TimeoutError):
+        return None

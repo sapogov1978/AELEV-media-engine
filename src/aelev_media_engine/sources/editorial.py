@@ -3,11 +3,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, and_, case, exists, func, select
+from sqlalchemy import ColumnElement, Select, and_, case, exists, func, null, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.selectable import Exists
 
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.selection_models import (
     CandidateDecision,
     EditorialCandidateDecision,
@@ -33,6 +34,7 @@ from aelev_media_engine.sources.service import (
     _newer_revision_exists,
     _require_available,
     _snapshot_allows,
+    connected_since,
     get_source,
     removed_revision,
     revision_drafts_deleted,
@@ -53,6 +55,13 @@ class EditorialSource:
     can_forward: bool
     selection_reason: str | None = None
     candidate_status: Literal["pending", "accepted"] | None = None
+    original_title: str | None = None
+    original_text: str | None = None
+    article_url: str | None = None
+    article_title: str | None = None
+    article_text: str | None = None
+    preparation_stage: str | None = None
+    preparation_feedback: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +147,7 @@ def _screenable_observation() -> ColumnElement[bool]:
 def _selection_eligible(now: datetime) -> ColumnElement[bool]:
     return and_(
         _screenable_observation(),
+        _original_publication_date() >= connected_since(),
         _original_publication_date() <= now,
         Source.permissions.contains([SourceOperation.STORE.value, SourceOperation.MODEL.value]),
     )
@@ -219,6 +229,7 @@ async def list_editorial_sources(
     kind: SourceKind | None = None,
     revision_id: UUID | None = None,
     report_total: ReportTotal | None = None,
+    with_original: bool = False,
 ) -> list[EditorialSource]:
     """Прочитать подходящие редакционные метаданные в одном снимке БД."""
     if limit <= 0 or offset < 0:
@@ -250,14 +261,38 @@ async def list_editorial_sources(
             & (EditorialCandidateDecision.policy_version == EditorialSelection.policy_version),
         )
         .where((Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now))
-        .add_columns(case((automatic, reason)), status)
+        .add_columns(
+            case((automatic, reason)),
+            status,
+            case((automatic & can_view, SourceRevision.title)) if with_original else null(),
+            case((automatic & can_view, SourceRevision.text)) if with_original else null(),
+            case((automatic & can_view, EditorialSelection.progress["article_url"].as_string())),
+            case((automatic & can_view, EditorialSelection.progress["article_title"].as_string()))
+            if with_original
+            else null(),
+            case((automatic & can_view, EditorialSelection.progress["article_text"].as_string()))
+            if with_original
+            else null(),
+            EditorialSelection.progress["stage"].as_string(),
+            case((automatic & can_view, EditorialSelection.progress["feedback"].as_string())),
+        )
     )
     query = query.where(
         (Source.kind == SourceKind.DEVELOPMENT)
         | (
             automatic
             & EditorialSelection.topic.is_not(None)
-            & EditorialSelection.progress.is_(None)
+            & (
+                EditorialSelection.progress.is_(None)
+                | (EditorialSelection.progress["stage"].as_string() == "pending")
+                | (
+                    (EditorialCandidateDecision.decision == "accepted")
+                    & EditorialSelection.progress["stage"]
+                    .as_string()
+                    .in_(("author", "review", "needs_editor"))
+                )
+            )
+            & ~exists().where(Draft.source_revision_id == SourceRevision.id)
             & EditorialCandidateDecision.decision.is_distinct_from("rejected")
         )
     )
@@ -281,7 +316,18 @@ async def list_editorial_sources(
     sources: list[EditorialSource] = []
     try:
         async for row in rows:
-            *metadata, selection_reason, candidate_status = row
+            (
+                *metadata,
+                selection_reason,
+                candidate_status,
+                title,
+                text,
+                article,
+                article_title,
+                article_text,
+                stage,
+                feedback,
+            ) = row
             item = _view(tuple(metadata), adapters)
             if item is None:
                 continue
@@ -292,7 +338,18 @@ async def list_editorial_sources(
                 offset -= 1
                 continue
             sources.append(
-                replace(item, selection_reason=selection_reason, candidate_status=candidate_status)
+                replace(
+                    item,
+                    selection_reason=selection_reason,
+                    candidate_status=candidate_status,
+                    original_title=title,
+                    original_text=text,
+                    article_url=article,
+                    article_title=article_title,
+                    article_text=article_text,
+                    preparation_stage=stage,
+                    preparation_feedback=feedback,
+                )
             )
             if len(sources) == limit and not report_total:
                 break
@@ -448,25 +505,50 @@ async def decide_external_candidate(
     principal: Principal,
     revision_id: UUID,
     decision: CandidateDecision,
+    *,
+    brief: str | None = None,
 ) -> EditorialCandidateDecision:
     authorize(principal, Action.PROCESS_INBOX)
     access = await _locked_editorial_source(
         session, revision_id, operations=(SourceOperation.STORE, SourceOperation.MODEL)
     )
     key = (revision_id, access.policy_version)
-    selection = await session.get(EditorialSelection, key)
+    selection = await session.get(EditorialSelection, key, with_for_update=True)
     if (
         access.source.kind is not SourceKind.EXTERNAL
         or selection is None
         or selection.topic is None
-        or selection.progress is not None
     ):
-        raise SourceConflict("Материал ещё не отобран по темам редакции")
+        raise SourceConflict("Этот оригинал недоступен для согласования.")
+    from aelev_media_engine.editorial.external_preparation import start_preparation
+
     previous = await session.get(EditorialCandidateDecision, key)
     if previous is not None:
         if previous.decision != decision:
             raise SourceConflict("По этой версии кандидата уже принято решение")
+        if brief is not None:
+            if decision != "accepted" or previous.editor_id != principal.actor_id:
+                raise SourceConflict("Изменить задание может редактор, который принял оригинал.")
+            if (selection.progress or {}).get("stage") != "needs_editor":
+                if (selection.progress or {}).get("brief") == brief:
+                    return previous
+                raise SourceConflict("Сейчас новое задание не требуется.")
+            await start_preparation(session, selection, brief=brief)
         return previous
+    if (
+        brief is not None
+        or (selection.progress or {}).get("stage", "pending") != "pending"
+        or not await session.scalar(
+            eligible_selection_revisions(utc_now()).where(SourceRevision.id == revision_id)
+        )
+        or await session.scalar(select(Draft.id).where(Draft.source_revision_id == revision_id))
+        or await session.scalar(
+            select(EditorialCandidateDecision.revision_id).where(
+                EditorialCandidateDecision.revision_id == revision_id
+            )
+        )
+    ):
+        raise SourceConflict("Материал больше не ожидает решения.")
     candidate = EditorialCandidateDecision(
         revision_id=revision_id,
         policy_version=access.policy_version,
@@ -475,6 +557,13 @@ async def decide_external_candidate(
         decided_at=utc_now(),
     )
     session.add(candidate)
+    if decision == "accepted":
+        await start_preparation(session, selection)
+    elif selection.progress is not None:
+        selection.progress = {
+            "stage": "rejected",
+            "identity": (selection.progress or {}).get("identity"),
+        }
     return candidate
 
 
@@ -487,6 +576,7 @@ async def get_editorial_source_for_draft(
         )
         key = (revision_id, access.policy_version)
         selection = await session.get(EditorialSelection, key)
+        consent = await session.get(EditorialCandidateDecision, key)
         if (
             access.source.kind != SourceKind.EXTERNAL
             or selection is None
@@ -495,7 +585,8 @@ async def get_editorial_source_for_draft(
             or not selection.progress
             or selection.progress.get("stage") != "review"
             or selection.draft_id is not None
-            or await session.get(EditorialCandidateDecision, key) is not None
+            or consent is None
+            or consent.decision != "accepted"
         ):
             raise SourceConflict("Автоматическая подготовка этой записи недоступна.")
         return access.source
@@ -507,7 +598,9 @@ async def get_editorial_source_for_draft(
         if not candidates:
             raise SourceConflict("Материал недоступен в рекомендациях.")
         if candidates[0].candidate_status != "accepted":
-            raise SourceConflict("Сначала возьмите материал в работу.")
+            raise SourceConflict("Сначала согласуйте оригинал.")
+        if candidates[0].preparation_stage is not None:
+            raise SourceConflict("Для этого оригинала требуется литературная проверка.")
     return access.source
 
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.jobs import Lease, utc_now
@@ -33,6 +34,7 @@ from aelev_media_engine.sources.schemas import (
     SourceDraft,
     SourceImportBatch,
     SourceImportEvent,
+    SourceKind,
     SourceOperation,
     SourceStatus,
 )
@@ -40,6 +42,7 @@ from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
     SourcePermissionDenied,
+    connected_since,
     get_source,
     import_source_batch,
     revoke_source_access,
@@ -213,7 +216,17 @@ def _snapshot(source: Source) -> SourceSnapshot:
 
 
 async def _import_read(session: AsyncSession, snapshot: SourceSnapshot, batch: SourceBatch) -> None:
-    records = tuple(SourceImportEvent.model_validate(record.as_event()) for record in batch.records)
+    since = await session.scalar(
+        select(connected_since())
+        .select_from(Source)
+        .where(Source.id == snapshot.id, Source.kind == SourceKind.EXTERNAL)
+    )
+    # Даже пустая после фильтрации порция сохраняет проверенный курсор.
+    records = tuple(
+        SourceImportEvent.model_validate(record.as_event())
+        for record in batch.records
+        if since is None or record.published_at is None or record.published_at >= since
+    )
     # Все части снимка используют исходный курсор. Последняя часть меняет его.
     checkpoint = (snapshot.cursor, batch.next_cursor) if batch.advance_cursor else None
     for offset in range(0, max(len(records), 1), 100):

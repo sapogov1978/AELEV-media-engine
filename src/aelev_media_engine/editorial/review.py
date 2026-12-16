@@ -6,7 +6,7 @@ from enum import StrEnum
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import ColumnElement, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.fact_check_jobs import FACT_CHECK_KIND, fact_check_on_request
@@ -77,6 +77,7 @@ class ReviewSnapshot:
     original_decision: EditorialReview | None
     decision: EditorialReview | None
     review_token: str
+    source_approved: bool = False
 
     @property
     def include_fact_citations(self) -> bool:
@@ -311,17 +312,51 @@ def _matches(
     return None
 
 
+def approved_source_clause() -> ColumnElement[bool]:
+    """Связать согласованную ревизию и черновик по обеим частям ключа решения."""
+    from aelev_media_engine.editorial.selection_models import (
+        EditorialCandidateDecision,
+        EditorialSelection,
+    )
+
+    return (
+        select(EditorialSelection.revision_id)
+        .join(EditorialCandidateDecision)
+        .where(
+            EditorialSelection.draft_id == Draft.id,
+            EditorialSelection.revision_id == Draft.source_revision_id,
+            EditorialCandidateDecision.decision == "accepted",
+        )
+        .correlate(Draft)
+        .exists()
+    )
+
+
+async def approved_source(session: AsyncSession, draft: Draft) -> bool:
+    if draft.kind is not MaterialKind.EXTERNAL or draft.source_revision_id is None:
+        return False
+    return bool(
+        await session.scalar(
+            select(approved_source_clause()).select_from(Draft).where(Draft.id == draft.id)
+        )
+    )
+
+
 def _review_snapshot(
     draft: Draft,
     languages: dict[Language, LanguageReview],
     latest: dict[ReviewStage, EditorialReview],
+    *,
+    source_approved: bool = False,
 ) -> ReviewSnapshot:
     original_decision = _matches(
         latest.get(ReviewStage.ORIGINAL),
         (languages[draft.language],),
         match_reports=not draft.author_approved,
     )
-    decision = _matches(latest.get(ReviewStage.LOCALIZED), languages.values())
+    decision = _matches(
+        latest.get(ReviewStage.LOCALIZED), languages.values(), match_reports=not source_approved
+    )
     if decision is not None and decision.draft_version != draft.version:
         decision = None
     if (
@@ -333,8 +368,10 @@ def _review_snapshot(
         original_decision = None
         decision = None
     stage = ReviewStage.ORIGINAL
-    if decision is not None or (
-        original_decision is not None and original_decision.decision is ReviewDecision.ACCEPTED
+    if (
+        source_approved
+        or decision is not None
+        or (original_decision is not None and original_decision.decision is ReviewDecision.ACCEPTED)
     ):
         stage = ReviewStage.LOCALIZED
     return ReviewSnapshot(
@@ -344,16 +381,25 @@ def _review_snapshot(
         original_decision,
         decision,
         _review_token(draft, stage, languages, original_decision, decision),
+        source_approved,
     )
 
 
 async def _snapshot(
-    session: AsyncSession, draft: Draft, latest: dict[ReviewStage, EditorialReview]
+    session: AsyncSession,
+    draft: Draft,
+    latest: dict[ReviewStage, EditorialReview],
+    *,
+    pinned_reports: list[str] | None = None,
 ) -> ReviewSnapshot:
     revisions = await current_revisions(session, draft.id)
+    reports_query = select(FactCheckReport)
+    if pinned_reports is not None:
+        reports_query = reports_query.where(
+            FactCheckReport.id.in_(UUID(value) for value in pinned_reports)
+        )
     records = await session.scalars(
-        select(FactCheckReport)
-        .where(
+        reports_query.where(
             FactCheckReport.draft_id == draft.id,
             FactCheckReport.revision_id.in_(revision.id for revision in revisions),
         )
@@ -393,7 +439,24 @@ async def _snapshot(
             report,
             check_pending=language == draft.language and own_check is not None,
         )
-    return _review_snapshot(draft, languages, latest)
+    return _review_snapshot(
+        draft, languages, latest, source_approved=await approved_source(session, draft)
+    )
+
+
+async def for_publication(session: AsyncSession, review: ReviewSnapshot) -> ReviewSnapshot:
+    """Поздний отчёт виден редактору. В пост входят только согласованные ссылки."""
+    final = review.decision
+    if (
+        not review.source_approved
+        or final is None
+        or final.decision != ReviewDecision.ACCEPTED
+        or _pinned_ids(review.languages.values())[1] == final.report_ids
+    ):
+        return review
+    return await _snapshot(
+        session, review.draft, {ReviewStage.LOCALIZED: final}, pinned_reports=final.report_ids
+    )
 
 
 async def get_review(
@@ -408,6 +471,18 @@ async def current_translation_approval(
 ) -> bool:
     """Проверить право задачи в транзакции, удерживающей замок черновика."""
     latest = await _latest_decisions(session, draft.id)
+    if await approved_source(session, draft):
+        final = latest.get(ReviewStage.LOCALIZED)
+        if approval_id == draft.source_revision_id:
+            return final is None or final.draft_version != draft.version
+        if (
+            not final
+            or final.id != approval_id
+            or final.decision is not ReviewDecision.ACCEPTED
+            or not final.confirmed_explicitly
+        ):
+            return False
+        return (await _snapshot(session, draft, latest)).decision is not None
     original = latest.get(ReviewStage.ORIGINAL)
     if (
         original is None
@@ -459,6 +534,8 @@ def _check_decision(
         )
     ):
         raise DraftConflict("Подготовьте заголовки на языках выпуска")
+    if snapshot.source_approved:
+        return
     if states & {LanguageReviewState.PENDING, LanguageReviewState.FAILED}:
         raise DraftConflict("Устраните ошибки и дождитесь завершения проверки фактов")
     if (
@@ -561,12 +638,18 @@ async def decide_review(
             await enqueue_translations(
                 session, draft, original.revision, current, approval_id=stored.id, now=now
             )
+    if snapshot.source_approved and ranked_external and decision is ReviewDecision.ACCEPTED:
+        from aelev_media_engine.publication.external_planning import queue_external
+
+        await queue_external(session, draft, stored, now)
     if decision is ReviewDecision.ACCEPTED:
         from aelev_media_engine.publication.variants import prepare_review_variants
 
         await prepare_review_variants(session, draft.id, stored.id)
     latest[stored.stage] = stored
-    return _review_snapshot(draft, snapshot.languages, latest)
+    return _review_snapshot(
+        draft, snapshot.languages, latest, source_approved=snapshot.source_approved
+    )
 
 
 async def set_release_languages(
@@ -604,6 +687,17 @@ async def set_release_languages(
         )
         return draft
     original = snapshot.languages[draft.language].revision
+    if snapshot.source_approved and original is not None and draft.source_revision_id:
+        await enqueue_translations(
+            session,
+            draft,
+            original,
+            await current_revisions(session, draft_id),
+            approval_id=draft.source_revision_id,
+            now=utc_now(),
+            added_languages=set(ordered) - set(previous),
+        )
+        return draft
     approval = snapshot.original_decision
     if (
         original is not None

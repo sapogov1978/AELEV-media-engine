@@ -14,6 +14,7 @@ from aelev_media_engine.source_adapters.contracts import (
     SourceRecord,
     SourceUnavailable,
     checked_body,
+    https_url,
     revision_digest,
 )
 from aelev_media_engine.source_adapters.markup import published_time
@@ -64,6 +65,7 @@ class _Preview(HTMLParser):
         self.texts: dict[int, str] = {}
         self._text_depth = 0
         self._parts: list[str] = []
+        self._links: dict[str, None] = {}
         self.stub = False
         self._saw_stub_page = False
         self._history = False
@@ -99,17 +101,30 @@ class _Preview(HTMLParser):
             self._start_div(classes, fields.get("data-post"))
         if tag == "a" and "tme_messages_more" in classes and "data-before" in fields:
             before = _post_id(fields.get("data-before") or "")
-            if self.before is not None or urljoin(
-                TELEGRAM_PUBLIC_ORIGIN, fields.get("href") or ""
-            ) != _preview_url(self.username, before):
+            previous = urljoin(TELEGRAM_PUBLIC_ORIGIN, fields.get("href") or "")
+            if (
+                self.before is not None
+                or not previous.isascii()
+                or previous.lower() != _preview_url(self.username, before)
+            ):
                 raise SourceAdapterError("Некорректная ссылка на предыдущую страницу Telegram")
             self.before = before
         if self._post is None:
             return
+        if self._text_depth and tag == "a" and self.include_content:
+            try:
+                target = https_url(fields.get("href") or "")
+                if urlsplit(target).hostname not in {"t.me", "telegram.me"}:
+                    self._links[target] = None
+            except SourceAdapterError:
+                pass
         if self._text_depth and tag == "br":
             self._parts.append("\n")
         if tag == "a" and "tgme_widget_message_date" in classes:
-            if fields.get("href") != _post_url(self.username, self._post):
+            # Регистр имени канала не влияет на то, какому сообщению принадлежит дата.
+            expected = _post_url(self.username, self._post)
+            link = fields.get("href") or ""
+            if not link.isascii() or link.lower() != expected:
                 raise SourceAdapterError("Дата Telegram относится к другому посту")
             self._date_link = True
         if tag == "time" and self._date_link:
@@ -122,7 +137,12 @@ class _Preview(HTMLParser):
     def _start_div(self, classes: list[str], data_post: str | None) -> None:
         if "tgme_widget_message" in classes:
             username, separator, identifier = (data_post or "").partition("/")
-            if not separator or username.lower() != self.username or self._post is not None:
+            if (
+                not separator
+                or not username.isascii()
+                or username.lower() != self.username
+                or self._post is not None
+            ):
                 raise SourceAdapterError("Карточка Telegram не соответствует каналу")
             self._post = _post_id(identifier)
             self._time = None
@@ -159,6 +179,10 @@ class _Preview(HTMLParser):
                     raise SourceAdapterError("Неполная или повторная карточка Telegram")
                 self.posts[self._post] = self._time
                 text = "".join(self._parts).replace("\x00", "").strip()
+                for target in self._links:
+                    if target not in text:
+                        text = f"{text}\n{target}".strip()
+                self._links.clear()
                 if text:
                     if len(text) > 100_000:
                         raise SourceAdapterError("Слишком длинный текст публикации Telegram")
@@ -179,8 +203,10 @@ class _Preview(HTMLParser):
             raise SourceUnavailable("Публичный предпросмотр Telegram недоступен")
         canonical = urlsplit(urljoin(TELEGRAM_PUBLIC_ORIGIN, self.canonical))
         if (
-            final_url != requested
-            or (canonical.scheme, canonical.netloc, canonical.path)
+            not final_url.isascii()
+            or final_url.lower() != requested
+            or not canonical.path.isascii()
+            or (canonical.scheme, canonical.netloc, canonical.path.lower())
             != ("https", "t.me", f"/s/{self.username}")
             or not self.posts
             or self._post is not None

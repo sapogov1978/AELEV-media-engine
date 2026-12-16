@@ -1,15 +1,22 @@
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Annotated, Protocol
+from hashlib import sha256
+from typing import Annotated
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import StringConstraints
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
+from aelev_media_engine.editorial.forward_model_policy import linked_article_source_policy
+from aelev_media_engine.editorial.material_probe import _article_identity, resolve_public_article
 from aelev_media_engine.editorial.models import Draft
-from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.editorial.selection_models import (
+    EditorialCandidateDecision,
+    EditorialSelection,
+)
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import Lease, enqueue, utc_now
 from aelev_media_engine.sources.editorial import (
@@ -17,7 +24,7 @@ from aelev_media_engine.sources.editorial import (
     eligible_selection_revisions,
 )
 from aelev_media_engine.sources.models import Source, SourceRevision
-from aelev_media_engine.sources.schemas import Label, SourceKind, SourceOperation
+from aelev_media_engine.sources.schemas import SourceAccess, SourceKind, SourceOperation
 from aelev_media_engine.sources.service import (
     SourceConflict,
     SourceNotFound,
@@ -26,14 +33,11 @@ from aelev_media_engine.sources.service import (
 from aelev_media_engine.worker import (
     Handler,
     InvalidJobPayload,
-    LostLease,
     PreparedHandler,
-    RetryJob,
 )
 
 SELECTION_KIND = "editorial.selection"
 _TEXT_LIMIT = 12_000
-_MODEL_ADMISSION = "selection.model_admitted"
 _REQUIRED_OPERATIONS = (SourceOperation.STORE, SourceOperation.MODEL)
 
 type SelectionTopic = Annotated[
@@ -42,38 +46,11 @@ type SelectionTopic = Annotated[
 
 
 @dataclass(frozen=True, slots=True)
-class SelectionRequest:
-    topics: tuple[SelectionTopic, ...]
+class _Input:
     title: str | None = field(repr=False)
     text: str | None = field(repr=False)
-
-
-class SelectionResult(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        frozen=True,
-        strict=True,
-        hide_input_in_errors=True,
-        revalidate_instances="always",
-    )
-
-    topic: SelectionTopic | None
-    reason: Label = Field(repr=False)
-
-
-class SelectionProvider(Protocol):
-    @property
-    def selection_topics(self) -> tuple[SelectionTopic, ...]: ...
-
-    async def select_external(
-        self, request: SelectionRequest, admit: ModelAdmission
-    ) -> SelectionResult | None: ...
-
-
-@dataclass(frozen=True, slots=True)
-class _Input:
-    request: SelectionRequest
     deadline: datetime
+    article_link: str | None
 
 
 async def enqueue_due_selection(session: AsyncSession, now: datetime, limit: int) -> None:
@@ -83,8 +60,9 @@ async def enqueue_due_selection(session: AsyncSession, now: datetime, limit: int
         Job.idempotency_key == func.concat(SourceRevision.id, ":", Source.policy_version),
     )
     linked = exists().where(Draft.source_revision_id == SourceRevision.id)
+    decided = exists().where(EditorialCandidateDecision.revision_id == SourceRevision.id)
     rows = await session.execute(
-        eligible_selection_revisions(now).where(~queued, ~linked).limit(limit)
+        eligible_selection_revisions(now).where(~queued, ~linked, ~decided).limit(limit)
     )
     for revision_id, policy_version in rows:
         await enqueue(
@@ -112,9 +90,7 @@ def _job_payload(lease: Lease) -> tuple[UUID, int]:
         raise InvalidJobPayload("Недопустимый идентификатор ревизии") from None
 
 
-async def _input(
-    session: AsyncSession, revision_id: UUID, policy: int, topics: tuple[SelectionTopic, ...]
-) -> _Input | None:
+async def _input(session: AsyncSession, revision_id: UUID, policy: int) -> _Input | None:
     try:
         access = await _locked_editorial_source(
             session, revision_id, operations=_REQUIRED_OPERATIONS
@@ -129,87 +105,143 @@ async def _input(
         or source.published_at is None
         or source.published_at > now
         or source.expires_at is None
+        or not await session.scalar(
+            eligible_selection_revisions(now).where(SourceRevision.id == revision_id)
+        )
         or await session.get(EditorialSelection, (revision_id, policy)) is not None
+        or await session.scalar(
+            select(exists().where(EditorialCandidateDecision.revision_id == revision_id))
+        )
         or await session.scalar(select(exists().where(Draft.source_revision_id == revision_id)))
     ):
         return None
     deadline = min(source.expires_at, access.credential_expires_at or source.expires_at)
     if deadline <= now:
         return None
-    title, text = (
+    title, text, adapter, access_mode = (
         await session.execute(
-            select(SourceRevision.title, SourceRevision.text).where(
-                SourceRevision.id == revision_id
-            )
+            select(SourceRevision.title, SourceRevision.text, Source.adapter, Source.access)
+            .join(Source, Source.id == SourceRevision.source_id)
+            .where(SourceRevision.id == revision_id)
         )
     ).one()
     if title is None and text is None:
         return None
-    return _Input(SelectionRequest(topics, title, text[:_TEXT_LIMIT] if text else None), deadline)
+    link = None
+    if access_mode == SourceAccess.PUBLIC:
+        if adapter == "rss":
+            link = source.url
+        elif adapter == "telegram":
+            links = {u.rstrip(".,!;)]") for u in re.findall(r"https://[^\s<>]+", text or "")}
+            if len(links) == 1:
+                candidate = links.pop()
+                try:
+                    if urlsplit(candidate).hostname not in {
+                        "t.me",
+                        "telegram.me",
+                        "youtu.be",
+                        "www.youtube.com",
+                        "youtube.com",
+                    }:
+                        _article_identity(candidate)
+                        link = candidate
+                except ValueError:
+                    pass
+    return _Input(title, text[:_TEXT_LIMIT] if text else None, deadline, link)
 
 
 async def _skip_selection(_session: AsyncSession, _lease: Lease) -> None:
     pass
 
 
-def build_selection_handler(
-    provider: SelectionProvider, *, automatic: bool = False
-) -> PreparedHandler:
-    topics = provider.selection_topics
+def _identity(url: str | None, text: str) -> str:
+    if url is not None:
+        value = repr(_article_identity(url))
+    else:
+        value = " ".join(text.casefold().split())
+    return sha256(value.encode()).hexdigest()
+
+
+async def _duplicate(session: AsyncSession, identity: str, text: str) -> bool:
+    # Одновременные опросы разных источников должны создать одного кандидата.
+    await session.execute(select(func.pg_advisory_xact_lock(0x41454C4556445550)))
+    allowed = eligible_selection_revisions(utc_now()).subquery()
+    matches = (
+        select(EditorialSelection.progress["identity"].as_string(), SourceRevision.text)
+        .join(SourceRevision, SourceRevision.id == EditorialSelection.revision_id)
+        .join(
+            allowed,
+            (allowed.c.id == EditorialSelection.revision_id)
+            & (allowed.c.policy_version == EditorialSelection.policy_version),
+        )
+        .where(EditorialSelection.topic.is_not(None))
+    )
+    if await session.scalar(
+        select(
+            matches.where(EditorialSelection.progress["identity"].as_string() == identity).exists()
+        )
+    ):
+        return True
+    words = set(re.findall(r"\w+", text.casefold()))
+    if len(words) < 16:
+        return False
+    rows = await session.execute(matches.order_by(EditorialSelection.created_at.desc()).limit(500))
+    for _, other in rows:
+        if other:
+            previous = set(re.findall(r"\w+", other.casefold()))
+            if len(previous & words) / len(previous | words) >= 0.93:
+                return True
+    return False
+
+
+def build_selection_handler() -> PreparedHandler:
+    """Показать оригинал редактору без обращения к поставщику модели."""
 
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
         revision, policy = _job_payload(lease)
         async with sessions.begin() as session:
-            original = await _input(session, revision, policy, topics)
+            original = await _input(session, revision, policy)
         if original is None:
             return _skip_selection
-
-        admitted = False
-
-        async def admit() -> bool:
-            nonlocal admitted
-            async with sessions.begin() as session:
-                if await _input(session, revision, policy, topics) != original:
-                    return False
-                admitted = await record_model_admission(
-                    session, lease, action=_MODEL_ADMISSION, expires_at=original.deadline
-                )
-                return admitted
-
-        remaining = (lease.expires_at - utc_now()).total_seconds()
-        if remaining <= 0:
-            raise LostLease
-        try:
-            received = await provider.select_external(original.request, admit)
-        except (LostLease, RetryJob):
-            raise
-        except Exception:
-            raise RuntimeError("Поставщик автоматического отбора недоступен") from None
-        if received is None or not admitted:
-            return _skip_selection
-        try:
-            result = SelectionResult.model_validate(received)
-        except ValidationError:
-            raise RuntimeError("Недопустимый результат автоматического отбора") from None
-        if result.topic is not None and result.topic not in topics:
-            raise RuntimeError("Тема отсутствует в редакционном списке")
+        article = (
+            await resolve_public_article(original.article_link) if original.article_link else None
+        )
 
         async def apply(session: AsyncSession, _lease: Lease) -> None:
-            if await _input(session, revision, policy, topics) != original:
+            if await _input(session, revision, policy) != original:
                 return
-            row = EditorialSelection(
-                revision_id=revision,
-                policy_version=policy,
-                topic=result.topic,
-                reason=result.reason,
-                created_at=utc_now(),
+            link = original.article_link
+            material: dict[str, object] = {}
+            if (
+                article is not None
+                and await linked_article_source_policy(session, article[0]) is not None
+            ):
+                link, doc = article
+                material = {
+                    "article_url": link,
+                    "article_title": doc.title[:300],
+                    "article_text": doc.text,
+                }
+            content = original.text or original.title or ""
+            identity = _identity(link, content)
+            duplicate = await _duplicate(session, identity, content)
+            session.add(
+                EditorialSelection(
+                    revision_id=revision,
+                    policy_version=policy,
+                    created_at=utc_now(),
+                    topic=None if duplicate else "Внешний материал",
+                    reason="Повтор публикации."
+                    if duplicate
+                    else "Оригинал из подключённого источника.",
+                    progress={
+                        "stage": "duplicate" if duplicate else "pending",
+                        "identity": identity,
+                        **({} if duplicate else material),
+                    },
+                )
             )
-            session.add(row)
-            if automatic and row.topic is not None and original.request.text:
-                from aelev_media_engine.editorial.external_preparation import start_preparation
-
-                await start_preparation(session, row)
 
         return apply
 
-    return PreparedHandler(prepare, wait_for_result=True)
+    return PreparedHandler(prepare)

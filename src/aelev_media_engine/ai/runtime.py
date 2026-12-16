@@ -100,8 +100,6 @@ def build_configured_job_handlers(
             development_news_provider=(
                 development_news_provider if development_news_provider is not None else configured
             ),
-            selection_provider=configured,
-            automatic_external=configured is not None,
             development_documents=partial(
                 document_context, _github_web_reader("development", _transport())
             )

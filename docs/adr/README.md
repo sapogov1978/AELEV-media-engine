@@ -66,6 +66,7 @@
 | [0065](20261216-0065-external-draft-preparation.md) | Автоматическая подготовка постов из внешних источников | Принят. Уточняет [0013](20261203-0013-telegram-public-preview.md). Частично заменяет [0014](20261203-0014-external-candidate-decision.md) и [0062](20261215-0062-external-recommendations-only.md). Порядок подключения заменён в [0066](20261216-0066-external-source-registration.md) |
 | [0066](20261216-0066-external-source-registration.md) | Подключение внешнего источника по адресу | Принят. Частично заменяет [0013](20261203-0013-telegram-public-preview.md) и [0065](20261216-0065-external-draft-preparation.md). Управление обработкой заменено в [0067](20261216-0067-external-source-processing.md) |
 | [0067](20261216-0067-external-source-processing.md) | Автоматическая обработка ранее подключённых внешних источников | Принят. Частично заменяет [0066](20261216-0066-external-source-registration.md) |
+| [0068](20261216-0068-external-original-approval.md) | Два решения редактора по внешнему посту | Принят. Частично заменяет [0040](20261207-0040-explicit-original-approval.md), [0043](20261207-0043-ranked-external-release.md), [0062](20261215-0062-external-recommendations-only.md), [0065](20261216-0065-external-draft-preparation.md), [0067](20261216-0067-external-source-processing.md). |
 
 ## Полностью заменённые решения
 

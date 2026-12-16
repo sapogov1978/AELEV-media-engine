@@ -25,6 +25,7 @@ from aelev_media_engine.editorial.material_probe import (
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
 from aelev_media_engine.editorial.models import Language, MaterialKind
 from aelev_media_engine.editorial.service import ExternalMaterial, external_expires_at
+from aelev_media_engine.editorial.story_quality import RelatedStory
 from aelev_media_engine.editorial_bot.intake import (
     ForwardedDraftExists,
     find_forwarded_draft,
@@ -81,6 +82,13 @@ class ForwardCommentRequest:
     telegram_text: str | None = field(default=None, repr=False)
     editorial_reason: str | None = field(default=None, repr=False)
     feedback: str | None = field(default=None, repr=False)
+    strategy: str | None = None
+    previous_comment: str | None = field(default=None, repr=False)
+    related: tuple[RelatedStory, ...] = field(default=(), repr=False)
+
+
+class InvalidComment(ValueError):
+    """Автору требуется исправить текст по конкретному замечанию."""
 
 
 class ForwardCommentResult(BaseModel):
