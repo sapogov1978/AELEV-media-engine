@@ -653,6 +653,12 @@ class _Dialog:
             [snapshot.languages[draft.language]] if original else snapshot.languages.values()
         )
         states = {item.state for item in languages}
+        if snapshot.source_approved:
+            states -= {
+                LanguageReviewState.PENDING,
+                LanguageReviewState.FAILED,
+                LanguageReviewState.WARNING,
+            }
         actions = []
         if external and draft.material_language is None:
             actions.append(self.button("Указать язык оригинала", "material", draft.id))
@@ -665,7 +671,13 @@ class _Dialog:
             warning = LanguageReviewState.WARNING in states and not draft.author_approved
             operation = "warn" if warning else "accept"
             if external:
-                label = "Согласовать комментарий" if original else "Согласовать тексты"
+                label = (
+                    "Согласовать к публикации"
+                    if snapshot.source_approved
+                    else "Согласовать комментарий"
+                    if original
+                    else "Согласовать тексты"
+                )
                 actions.extend(
                     self.button(caption, action, draft.id, choice, version=snapshot.review_token)
                     for choice, action, caption in (
@@ -1238,21 +1250,37 @@ class _Dialog:
                 limit=1,
                 kind=SourceKind.EXTERNAL,
                 revision_id=target,
+                with_original=True,
             )
             if not candidates:
                 return self.message("Материал больше недоступен во входящих.")
             candidate = candidates[0]
-            if candidate.selection_reason:
+            if candidate.original_title:
+                label += "\n\n" + candidate.original_title
+            if candidate.original_text:
+                label += "\n\n" + candidate.original_text[:1800]
+            if candidate.article_title and candidate.article_title != candidate.original_title:
+                label += "\n\n" + candidate.article_title
+            if candidate.selection_reason and not candidate.preparation_stage:
                 label += "\n\n" + candidate.selection_reason
             if candidate.candidate_status == "pending":
                 rows = [
                     [
-                        self.button("Взять в работу", "take", target),
+                        self.button("Согласовать оригинал", "take", target),
                         self.button("Отклонить", "skip", target),
                     ]
                 ]
+            elif candidate.preparation_stage:
+                rows = []
+                label += "\n\n" + (
+                    "Задайте новый замысел в веб-редакторе."
+                    if candidate.preparation_stage == "needs_editor"
+                    else "Оригинал согласован. Идёт подготовка поста."
+                )
             else:
                 rows = [[self.button("Написать комментарий", "comments", target)]]
+            if candidate.article_url and candidate.article_url != url:
+                rows.insert(0, [{"text": "Открыть статью", "url": candidate.article_url}])
         if url:
             rows.insert(0, [{"text": "Открыть оригинал", "url": url}])
         rows.append([self.button("К входящим", "incoming")])
@@ -1518,8 +1546,8 @@ class _Dialog:
             )
             if name == "take":
                 return self.message(
-                    "Материал взят в работу.",
-                    [self.button("Написать комментарий", "comments", target)],
+                    "Оригинал согласован. После подготовки согласуйте пост к публикации.",
+                    [self.button("К входящим", "incoming")],
                 )
             return self.message("Материал отклонён.", [self.button("К входящим", "incoming")])
         if name == "commentf":

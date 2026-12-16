@@ -261,8 +261,15 @@ class InboxItem(BaseModel):
     published_at: datetime | None
     expires_at: datetime | None
     can_forward: bool
+    original_title: str | None = None
+    original_text: str | None = None
+    article_url: str | None = None
+    article_title: str | None = None
+    article_text: str | None = None
+    preparation_stage: str | None = None
+    preparation_feedback: str | None = None
     selection_reason: str | None = Field(
-        description="Причина рекомендации. Показывает, что читатель может узнать из материала."
+        description="Результат обработки оригинала или причина прежней рекомендации."
     )
     candidate_status: Literal["pending", "accepted"] | None = Field(
         description="Ожидается решение редактора или подготовка разрешена."
@@ -272,8 +279,15 @@ class InboxItem(BaseModel):
 class CandidateDecisionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
+    brief: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1500,
+        pattern=r"\S",
+        description="Новый замысел после исчерпания попыток.",
+    )
     decision: CandidateDecision = Field(
-        description="accepted — взять в подготовку, rejected — убрать из рекомендаций."
+        description="accepted — согласовать оригинал и запустить подготовку, rejected — отклонить."
     )
 
 
@@ -577,13 +591,18 @@ def build_editorial_router(
         async with actor(request, bearer) as (session, principal):
             authorize(principal, Action.PROCESS_INBOX)
             rows = await list_editorial_sources(
-                session, limit=limit, offset=offset, report_total=report_total, kind=kind
+                session,
+                limit=limit,
+                offset=offset,
+                report_total=report_total,
+                kind=kind,
+                with_original=True,
             )
             return [InboxItem.model_validate(item) for item in rows]
 
     @router.put(
         "/inbox/{source_revision_id:uuid}/decision",
-        summary="Принять решение по отобранному внешнему материалу",
+        summary="Согласовать оригинал для подготовки поста или отклонить его",
         openapi_extra=json_request_body(
             CandidateDecisionInput, examples={"accept": {"value": {"decision": "accepted"}}}
         ),
@@ -596,7 +615,11 @@ def build_editorial_router(
                 request, CandidateDecisionInput, invalid_detail="Выберите решение по кандидату"
             )
             decision = await decide_external_candidate(
-                session, principal, source_revision_id, data.decision
+                session,
+                principal,
+                source_revision_id,
+                data.decision,
+                brief=data.brief.strip() if data.brief else None,
             )
             return CandidateDecisionView(
                 revision_id=decision.revision_id,

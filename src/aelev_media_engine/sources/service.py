@@ -680,6 +680,17 @@ async def _require_available(session: AsyncSession, source: Source, now: datetim
         raise SourcePermissionDenied("Доступ к источнику недоступен")
 
 
+def connected_since() -> ColumnElement[datetime]:
+    """Последнее подключение. Пауза, смена интервала и переименование его не меняют."""
+    restored = (
+        select(func.max(SourceHistory.occurred_at))
+        .where(SourceHistory.source_id == Source.id, SourceHistory.action == "restored")
+        .correlate(Source)
+        .scalar_subquery()
+    )
+    return func.coalesce(restored, Source.created_at)
+
+
 def _check_version(source: Source, expected_version: int | None) -> None:
     if expected_version is not None and source.policy_version != expected_version:
         raise SourceConflict("Правила источника изменились с начала синхронизации")

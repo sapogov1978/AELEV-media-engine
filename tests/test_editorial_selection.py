@@ -45,7 +45,6 @@ from aelev_media_engine.worker import run_batch
 pytestmark = pytest.mark.postgres
 _TOPIC = "Исследования ликвидности"
 _METHOD = "Автор сравнивает спред и глубину стакана в спокойные часы и после открытия."
-_REASON = "Показывает, как сравнить ликвидность в разные часы."
 _STORE = frozenset({SourceOperation.STORE, SourceOperation.VIEW})
 _PERMISSIONS = _STORE | {SourceOperation.MODEL}
 _INBOX = "/api/v1/content/inbox"
@@ -87,6 +86,7 @@ async def _observe(
             url=f"https://{name}.example.test/",
         ),
         principal=editor,
+        now=utc_now() - timedelta(days=2),
     )
     await update_source(
         session,
@@ -111,17 +111,6 @@ def _event(name: str, *, days_old: int | None = 1) -> SourceImportEvent:
     )
 
 
-def _result(*, model: str, topic: str | None) -> ResponsesResult:
-    return ResponsesResult(
-        model=model,
-        data={"topic": topic, "reason": _REASON},
-        input_tokens=100,
-        output_tokens=25,
-        sources=(),
-        web_search_calls=0,
-    )
-
-
 @pytest.mark.usefixtures("daily_backup_done")
 @pytest.mark.parametrize("remove_post", [False, True])
 async def test_signed_tick_only_admits_screened_external_sources(
@@ -134,35 +123,16 @@ async def test_signed_tick_only_admits_screened_external_sources(
     # Рекомендации прежней версии сохраняют ручное решение при миграции.
     # Здесь воспроизводим старую запись без задания автору.
     async def legacy_selection(session: AsyncSession, row: EditorialSelection) -> None:
-        assert row.topic == _TOPIC
+        row.progress = None
 
     monkeypatch.setattr(
         "aelev_media_engine.editorial.external_preparation.start_preparation", legacy_selection
     )
-    calls: list[str] = []
 
-    async def request(
-        _instance: OpenAIResponses,
-        *,
-        model: str,
-        input_text: str,
-        instructions: str,
-        schema_name: str,
-        schema: dict[str, object],
-        web_search: bool,
-        **_options: object,
-    ) -> ResponsesResult:
-        assert schema_name == "aelev_editorial_selection_v1" and not web_search
-        assert schema["required"] == ["topic", "reason"]
-        assert "Do not infer that the newsroom uses those ideas." in instructions
-        assert "what readers can learn from the material" in instructions
-        assert "one complete sentence of at most 160 characters" in instructions
-        payload = json.loads(input_text)
-        assert payload["topics"] == [_TOPIC]
-        calls.append(payload["text"])
-        return _result(model=model, topic=None if payload["text"] == "routine" else _TOPIC)
+    async def fail(*_args: object, **kwargs: object) -> ResponsesResult:
+        raise AssertionError("Вызов модели до согласования оригинала")
 
-    monkeypatch.setattr(OpenAIResponses, "request_structured", request)
+    monkeypatch.setattr(OpenAIResponses, "request_structured", fail)
     editor = await editor_principal(selection_client, database_sessions)
     async with database_sessions.begin() as session:
         source_id, inbox = await _observe(
@@ -171,7 +141,7 @@ async def test_signed_tick_only_admits_screened_external_sources(
             "allowed",
             (
                 _event("relevant").model_copy(update={"text": _METHOD}),
-                _event("routine"),
+                _event("routine", days_old=3),
                 _event("undated", days_old=None),
                 _event("expired", days_old=15),
             ),
@@ -210,27 +180,34 @@ async def test_signed_tick_only_admits_screened_external_sources(
         await selection_client.post(from_source, headers=headers, json=draft(inbox[0]))
     ).status_code == 409
     selected = await _tick(selection_client)
-    assert selected["succeeded"] == 3 and selected["failed"] == 0
-    assert set(calls) == {_METHOD, "routine", "restricted-view"}
+    assert selected["succeeded"] == 2 and selected["failed"] == 0
+    async with database_sessions() as session:
+        assert await session.scalar(select(AiUsage)) is None
     journal = "/api/v1/content/selection-journal"
     log = await selection_client.get(journal, params={"kind": "external", "include_total": True})
     assert log.status_code == 200, log.text
-    assert log.headers["X-Total-Count"] == "3"
-    assert sorted(x["decision"] for x in log.json()) == ["excluded", "recommended", "recommended"]
+    assert log.headers["X-Total-Count"] == "2"
+    assert sorted(x["decision"] for x in log.json()) == ["recommended", "recommended"]
     [hidden] = [x for x in log.json() if x["source"] == "restricted-view"]
     assert hidden["url"] is hidden["title"] is hidden["reason"] is None
     excluded = await selection_client.get(
         journal, params={"kind": "external", "decision": "excluded", "source": "ALLOW"}
     )
-    assert [x["reason"] for x in excluded.json()] == [_REASON]
+    assert excluded.json() == []
     assert (await selection_client.post(journal, headers=headers, json={})).status_code == 405
+    with pytest.raises(AssertionError, match="Откат удалит историю подготовки"):
+        run_cli(migrated_schema, "alembic", "downgrade", "0019_editorial_selection")
+    # У записей прежней версии не было истории автоматической подготовки.
+    async with database_sessions.begin() as session:
+        for selection in await session.scalars(select(EditorialSelection)):
+            selection.progress = None
     run_cli(migrated_schema, "alembic", "downgrade", "0019_editorial_selection")
     run_cli(migrated_schema, "alembic", "upgrade", "head")
     visible = await selection_client.get(_INBOX)
     assert visible.status_code == 200, visible.text
     assert {item["id"]: item["selection_reason"] for item in visible.json()} == {
-        inbox[0]: _REASON,
-        private_result[0]: f"Материал относится к теме «{_TOPIC}».",
+        inbox[0]: "Оригинал из подключённого источника.",
+        private_result[0]: "Материал относится к теме «Внешний материал».",
     }
     assert all(item["candidate_status"] == "pending" for item in visible.json())
     queue_url = "/api/v1/content/external"
@@ -247,7 +224,9 @@ async def test_signed_tick_only_admits_screened_external_sources(
         assert denied.status_code == 409, denied.text
         assert denied.json()["detail"] == "Материал недоступен в рекомендациях."
     assert (await _tick(selection_client))["claimed"] == 0
-    assert len(calls) == 3
+    assert all(
+        not item["original_text"] for item in visible.json() if item["id"] == private_result[0]
+    )
 
     async def decide(revision_id: str, decision: str) -> Response:
         return await selection_client.put(
@@ -282,7 +261,7 @@ async def test_signed_tick_only_admits_screened_external_sources(
     assert prepared_draft.status_code == 201, prepared_draft.text
     assert prepared_draft.json()["revisions"][0]["text"] == draft(inbox[0])["text"]
     selected_queue = (await selection_client.get(queue_url)).json()
-    assert selected_queue["candidates"] == listed
+    assert selected_queue["candidates"] == []
     [item] = selected_queue["items"]
     assert item["draft_id"] == prepared_draft.json()["id"]
     assert (item["state"], item["source_revision_id"]) == ("review_pending", inbox[0])
@@ -356,6 +335,14 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
             session, editor, "policy-change", (_event("relevant"),), permissions=_PERMISSIONS
         )
     assert (await run_batch(database_sessions, build_job_handlers(None))).succeeded == 1
+    assert (await _tick(selection_client))["succeeded"] == 1
+    [original] = (await selection_client.get(_INBOX)).json()
+    decision = await selection_client.put(
+        f"{_INBOX}/{original['id']}/decision",
+        headers=csrf(selection_client),
+        json={"decision": "accepted"},
+    )
+    assert decision.status_code == 200
     calls = 0
 
     async def revoke() -> None:
@@ -398,7 +385,14 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
         nonlocal calls
         calls += 1
         await revoke()
-        return _result(model=model, topic=_TOPIC)
+        return ResponsesResult(
+            model=model,
+            data={"title": None, "text": None, "evidence_excerpt": None},
+            input_tokens=100,
+            output_tokens=25,
+            sources=(),
+            web_search_calls=0,
+        )
 
     monkeypatch.setattr(AiBudget, "reserve", reserve_then_change_policy)
     monkeypatch.setattr(OpenAIResponses, "request_structured", request)
@@ -411,13 +405,48 @@ async def test_selection_discards_old_policy_and_only_bills_sent_request(
     else:
         assert calls == 1 and visible.json() == []
     async with database_sessions() as session:
-        assert await session.scalar(select(EditorialSelection)) is None
+        assert await session.scalar(select(EditorialSelection)) is not None
         audit = await session.scalar(
-            select(SecurityAudit.id).where(SecurityAudit.action == "selection.model_admitted")
+            select(SecurityAudit.id).where(
+                SecurityAudit.action == "external_preparation.model_admitted"
+            )
         )
-        usage = await session.scalar(select(AiUsage).where(AiUsage.task == "selection"))
-        assert usage is not None and usage.prompt_version == "v3"
+        usage = await session.scalar(select(AiUsage).where(AiUsage.task == "forward_comment"))
+        assert usage is not None and usage.prompt_version == "external-author-v2"
         if phase == "before_request":
             assert audit is None and usage.status == AiUsageState.CANCELLED
         else:
             assert audit is not None and usage.status == AiUsageState.SETTLED
+
+
+@pytest.mark.usefixtures("daily_backup_done")
+async def test_repeated_originals_do_not_start_paid_work(
+    selection_client: AsyncClient, database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    editor = await editor_principal(selection_client, database_sessions)
+    async with database_sessions.begin() as session:
+        for name in ("one", "two"):
+            await _observe(
+                session,
+                editor,
+                name,
+                (_event(name).model_copy(update={"text": _METHOD}),),
+                permissions=_PERMISSIONS,
+            )
+    assert (await run_batch(database_sessions, build_job_handlers(None))).succeeded == 2
+    assert (await _tick(selection_client))["succeeded"] == 2
+    [candidate] = (await selection_client.get(_INBOX)).json()
+    denied = await selection_client.put(
+        f"{_INBOX}/{candidate['id']}/decision",
+        headers=csrf(selection_client),
+        json={"decision": "rejected"},
+    )
+    assert denied.status_code == 200
+    assert (await _tick(selection_client))["claimed"] == 0
+    async with database_sessions() as session:
+        rows = await session.scalars(select(EditorialSelection))
+        assert sorted(str((row.progress or {}).get("stage")) for row in rows) == [
+            "duplicate",
+            "rejected",
+        ]
+        assert await session.scalar(select(AiUsage)) is None

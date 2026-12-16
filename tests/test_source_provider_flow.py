@@ -560,7 +560,8 @@ async def test_telegram_inbox_uses_observed_forwarding_protection_after_upgrade(
     assert detail.json()["attribution"] == "forward"
 
     await receive(405, {**post, "edit_date": date + 1}, kind="edited_channel_post")
-    await tick(1)
+    # Новая ревизия и две карточки оригиналов без вызовов модели.
+    await tick(3)
     restored = (await observed())[f"{source_url}/25"]
     assert restored.can_forward
     assert restored.id != initial.id

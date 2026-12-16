@@ -18,6 +18,7 @@ from aelev_media_engine.editorial.review import (
     LanguageReviewState,
     ReviewSnapshot,
     decide_review,
+    for_publication,
     get_review,
     set_release_languages,
 )
@@ -427,6 +428,7 @@ async def _preview(
     automatic_adapter_keys: Set[str],
     automatic_adapters: Mapping[str, AutomaticDeliveryAdapter] | None = None,
 ) -> PublicationPreview:
+    review = await for_publication(session, review)
     draft = review.draft
     plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
     selected_languages = release_languages(draft)

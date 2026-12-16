@@ -896,6 +896,19 @@ async def edit_draft(
     draft.version += 1
     await session.flush()
     await enqueue_fact_check(session, draft, revision)
+    if is_original and draft.kind is MaterialKind.EXTERNAL and draft.source_revision_id:
+        from aelev_media_engine.editorial.review import approved_source
+        from aelev_media_engine.editorial.translation_jobs import enqueue_translations
+
+        if await approved_source(session, draft):
+            await enqueue_translations(
+                session,
+                draft,
+                revision,
+                await current_revisions(session, draft.id),
+                approval_id=draft.source_revision_id,
+                now=utc_now(),
+            )
     return draft
 
 

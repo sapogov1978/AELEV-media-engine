@@ -18,16 +18,19 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import create_engine, create_sessions
 from aelev_media_engine.editorial import material_probe
-from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.editorial.selection_models import (
+    EditorialCandidateDecision,
+    EditorialSelection,
+)
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND, enqueue_daily_backup
 from aelev_media_engine.security.access import Principal, principal_for_actor
 from aelev_media_engine.security.models import Actor
-from aelev_media_engine.security.sessions import CSRF_COOKIE, CSRF_HEADER
 from aelev_media_engine.setup_db import _migrate
 from aelev_media_engine.source_adapters.contracts import Fetch, SourceBatch, SourceUnavailable
 from aelev_media_engine.source_adapters.telegram import sources as telegram_sources
+from aelev_media_engine.sources.models import Source, SourceRevision
 
 
 def github_repository_html(
@@ -191,7 +194,13 @@ async def accept_screened_candidate(
     revision_id: UUID,
     policy_version: int,
 ) -> None:
+    """Воспроизвести согласование до перехода на автоматическую подготовку."""
+    editor = await editor_principal(client, sessions)
     async with sessions.begin() as session:
+        revision = await session.get_one(SourceRevision, revision_id)
+        source = await session.get_one(Source, revision.source_id)
+        if revision.published_at and revision.published_at < source.created_at:
+            source.created_at = revision.published_at
         session.add(
             EditorialSelection(
                 revision_id=revision_id,
@@ -201,9 +210,13 @@ async def accept_screened_candidate(
                 created_at=utc_now(),
             )
         )
-    response = await client.put(
-        f"/api/v1/content/inbox/{revision_id}/decision",
-        headers={CSRF_HEADER: client.cookies[CSRF_COOKIE]},
-        json={"decision": "accepted"},
-    )
-    assert response.status_code == 200, response.text
+        await session.flush()
+        session.add(
+            EditorialCandidateDecision(
+                revision_id=revision_id,
+                policy_version=policy_version,
+                editor_id=editor.actor_id,
+                decision="accepted",
+                decided_at=utc_now(),
+            )
+        )

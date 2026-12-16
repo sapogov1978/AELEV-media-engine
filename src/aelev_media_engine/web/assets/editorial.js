@@ -480,7 +480,8 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
     area.append(actions(button("Обновить состояние", () => { requireSaved(); return refresh(); })));
   }
   if (!canDecide || (draft.author_approved && !original)) return area;
-  const ready = versions.every(([, item]) => ["optional", "passed", "warning"].includes(item.state))
+  const ready = versions.every(([, item]) => ["optional", "passed", "warning"].includes(item.state)
+    || review.source_approved && ["pending", "failed"].includes(item.state))
     && (draft.kind !== "external" || draft.material_language && draft.available_release_languages.length);
   const warning = versions.some(([, item]) => item.state === "warning");
   const node = form();
@@ -509,7 +510,7 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
     requireSaved();
     citationMode.value = String(citations);
     citationMode.dispatchEvent(new Event("change"));
-    if (!warning || !citations || draft.author_approved) return save(citations, null);
+    if (!warning || !citations || draft.author_approved || review.source_approved) return save(citations, null);
     node.hidden = false;
     reason.value = "";
     reason.focus();
@@ -519,9 +520,9 @@ function reviewControls(draft, review, refresh, versions, canDecide, requireSave
     if (!explanation) throw new Error("Укажите причину решения.");
     return save(true, explanation);
   });
-  const accept = button(draft.kind === "own" && original ? "Согласовать оригинал" : "Согласовано",
+  const accept = button(review.source_approved ? "Согласовать к публикации" : draft.kind === "own" && original ? "Согласовать оригинал" : "Согласовано",
     () => apply(true), "primary");
-  const without = button("Согласовано без фактчекинга", () => apply(false));
+  const without = button(review.source_approved ? "Согласовать без ссылок фактчекинга" : "Согласовано без фактчекинга", () => apply(false));
   accept.disabled = without.disabled = !ready;
   accept.hidden = approved && review.include_fact_citations;
   without.hidden = approved && !review.include_fact_citations;
@@ -1123,7 +1124,7 @@ export async function mountEditorial(initialPost) {
   let source = "internal";
   const pages = new Map();
   const searches = { internal: "", external: "" };
-  const intakeState = { open: false };
+  const intakeState = { open: true };
   let reviewSession;
   let timer;
   const sourceLookups = new Map();
@@ -1686,7 +1687,7 @@ export async function mountEditorial(initialPost) {
     source = group;
     searches[group] = searchText;
     const intake = canReadForwards
-      ? externalSourceIntake(openFromList, profile, pages, intakeState, active) : null;
+      ? externalSourceIntake(openFromList, profile, pages, intakeState, active, drafts.load) : null;
     if (intake) left.append(intake.panel);
     board.append(left, right);
     area.replaceChildren(tabs(group), ...(forwardForm ? [forwardForm] : []), searchForm, board);
@@ -1720,24 +1721,48 @@ export async function mountEditorial(initialPost) {
   } else await list();
 }
 
-function externalSourceIntake(openDraft, profile, pages, state, active) {
+function externalSourceIntake(openDraft, profile, pages, state, active, refreshDrafts) {
   const area = element("div", undefined, { className: "source-materials-list stack" });
   area.setAttribute("aria-live", "polite");
   const panel = disclosure("Материалы из источников", area);
   const visible = () => active() && panel.isConnected;
   const items = pageList({
-    title: "Отобранные материалы", key: "editorial", pages, path: "/content/inbox",
-    params: { kind: "external" }, active: visible, empty: "Отобранных материалов пока нет.",
+    title: "Оригиналы из источников", key: "editorial", pages, path: "/content/inbox",
+    params: { kind: "external" }, active: visible, empty: "Новых оригиналов пока нет.",
     render: (rows) => rows.map((item) => {
       const row = card(item.source_name);
+      if (item.published_at) row.append(element("small", timeText(item.published_at)));
+      if (item.original_title) row.append(element("h4", item.original_title));
       row.append(externalLink(item.url));
-      if (item.selection_reason) row.append(copy(item.selection_reason));
+      if (item.original_text) {
+        row.append(copy(item.original_text.slice(0, 420)));
+        if (item.original_text.length > 420) row.append(disclosure("Весь оригинал", copy(item.original_text)));
+      }
+      if (item.article_url && item.article_url !== item.url) row.append(externalLink(item.article_url));
+      if (item.article_text && item.article_text !== item.original_text) {
+        row.append(disclosure(item.article_title || "Текст статьи", copy(item.article_text)));
+      }
+      if (item.selection_reason && !item.preparation_stage) row.append(copy(item.selection_reason));
       if (item.candidate_status === "pending") {
         const decide = async (decision) => {
           await api(`/content/inbox/${encodeURIComponent(item.id)}/decision`, "PUT", { decision });
           if (visible()) await items.load();
         };
-        row.append(actions(button("Взять в работу", () => decide("accepted")), button("Отклонить", () => decide("rejected"))));
+        row.append(copy("После согласования начнётся подготовка поста с помощью ИИ. Для публикации потребуется ваше решение."),
+          actions(button("Согласовать оригинал", () => decide("accepted"), "primary"), button("Отклонить", () => decide("rejected"))));
+      } else if (item.preparation_stage === "needs_editor") {
+        const node = form();
+        const brief = element("textarea", undefined, { name: "brief", required: true, maxLength: 1500 });
+        node.append(label("Новый замысел поста", brief), submitButton("Написать по новому заданию"));
+        bindForm(node, async () => {
+          if (!brief.value.trim()) throw new Error("Укажите новый замысел.");
+          await api(`/content/inbox/${encodeURIComponent(item.id)}/decision`, "PUT",
+            { decision: "accepted", brief: brief.value.trim() });
+          if (visible()) await items.load();
+        });
+        row.append(copy("Оригинал согласован. Подготовка приостановлена."), copy(item.preparation_feedback || ""), node);
+      } else if (item.preparation_stage) {
+        row.append(copy(item.preparation_stage === "review" ? "Литературная проверка" : "Автор готовит пост"));
       } else if (item.candidate_status === "accepted") {
         row.append(textForm("Написать комментарий", "Сохранить и проверить", profile, async (body, _node, key) => {
           const draft = await api("/content/from-source", "POST", { ...body, source_revision_id: item.id },
@@ -1754,7 +1779,8 @@ function externalSourceIntake(openDraft, profile, pages, state, active) {
     state.open = panel.open;
     if (panel.open && !area.childElementCount) void action(null, async () => {
       await items.load();
-      if (visible()) area.replaceChildren(items.root);
+      if (visible()) area.replaceChildren(actions(button("Обновить оригиналы и черновики",
+        () => Promise.all([items.load(), refreshDrafts()]))), items.root);
     });
   });
   panel.open = state.open;

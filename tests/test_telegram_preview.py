@@ -227,7 +227,11 @@ async def test_preview_collects_only_the_permitted_message_text_or_caption() -> 
     plain = await read_telegram_preview(_Fetch(_response(html)), "mql5ru")
     assert all(r.text is None and r.title is None for r in plain.records)
     records = await read_telegram_preview(_Fetch(_response(html)), "mql5ru", include_content=True)
-    assert [r.text for r in records.records] == ["Книга & метод\nСм. отчёт", "Подпись", None]
+    assert [r.text for r in records.records] == [
+        "Книга & метод\nСм. отчёт\nhttps://example.org",
+        "Подпись",
+        None,
+    ]
     restored = await read_telegram_preview(
         _Fetch(_response(html)), "mql5ru", include_content=True, cursor=plain.next_cursor
     )
@@ -239,3 +243,9 @@ async def test_preview_collects_only_the_permitted_message_text_or_caption() -> 
         _Fetch(_response(html)), "mql5ru", include_content=True, cursor=records.next_cursor
     )
     assert not replay.records
+
+
+async def test_mixed_case_post_link_preserves_verified_channel_identity() -> None:
+    body = _page(89, older=89).body.decode().replace("mql5ru", "Mql5RU")
+    batch = await read_telegram_preview(_Fetch(_response(body)), "mql5ru", include_content=True)
+    assert batch.records[0].url == "https://t.me/mql5ru/89"

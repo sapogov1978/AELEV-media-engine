@@ -145,9 +145,19 @@ async def _prepare_translations(
 
 
 async def _import_waiting_approvals(session: AsyncSession, now: datetime, limit: int) -> None:
+    from aelev_media_engine.editorial.review import approved_source_clause
+
     latest = (
         select(EditorialReview.id)
-        .where(EditorialReview.draft_id == Draft.id, EditorialReview.stage == ReviewStage.ORIGINAL)
+        .where(
+            EditorialReview.draft_id == Draft.id,
+            or_(
+                EditorialReview.stage == ReviewStage.ORIGINAL,
+                (EditorialReview.stage == ReviewStage.LOCALIZED)
+                & (EditorialReview.draft_version == Draft.version)
+                & approved_source_clause(),
+            ),
+        )
         .order_by(EditorialReview.created_at.desc(), EditorialReview.id.desc())
         .limit(1)
         .correlate(Draft)
@@ -275,11 +285,14 @@ async def reserve_urgent_external(
         ExternalPublicationPlan, draft.id, with_for_update=True, populate_existing=True
     )
     if plan is None:
+        from aelev_media_engine.editorial.review import approved_source
+
+        stage = (
+            ReviewStage.LOCALIZED if await approved_source(session, draft) else ReviewStage.ORIGINAL
+        )
         original_id = await session.scalar(
             select(EditorialReview.id)
-            .where(
-                EditorialReview.draft_id == draft.id, EditorialReview.stage == ReviewStage.ORIGINAL
-            )
+            .where(EditorialReview.draft_id == draft.id, EditorialReview.stage == stage)
             .order_by(EditorialReview.created_at.desc(), EditorialReview.id.desc())
             .limit(1)
         )

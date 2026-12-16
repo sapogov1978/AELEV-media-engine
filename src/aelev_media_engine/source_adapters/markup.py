@@ -114,3 +114,16 @@ def published_time(value: str | None) -> datetime | None:
         return result.astimezone(UTC) if result.utcoffset() is not None else None
     except (ValueError, OverflowError):
         return None
+
+
+def check_page_title(title: str | None) -> None:
+    if (title or "").strip(" !.").casefold() in {
+        "pristup je blokiran",
+        "access denied",
+        "access blocked",
+        "request blocked",
+        "доступ запрещён",
+        "доступ заблокирован",
+        "attention required! | cloudflare",
+    }:
+        raise SourceAdapterError("Сайт вернул страницу блокировки вместо публикации")

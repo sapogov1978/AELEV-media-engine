@@ -122,10 +122,14 @@ async def translation_input(
     if access is not None and access.source.kind.value != draft.kind.value:
         return None
     plan = await session.get(ExternalPublicationPlan, draft.id, populate_existing=True)
-    if plan is not None and (
-        plan.original_review_id != approval_id
-        or plan.slot_until is None
-        or plan.slot_until <= utc_now()
+    if (
+        plan is not None
+        and approval_id != source_revision_id
+        and (
+            plan.original_review_id != approval_id
+            or plan.slot_until is None
+            or plan.slot_until <= utc_now()
+        )
     ):
         return None
     deadlines = [

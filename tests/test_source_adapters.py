@@ -434,3 +434,11 @@ async def test_public_page_keeps_configured_identity_and_unknown_publication_tim
 async def test_public_fetch_reports_lost_access(status: int) -> None:
     with pytest.raises(SourceUnavailable):
         await read_web_page(Responses(AdapterResponse(status, {}, b"", PAGE_URL)), PAGE_URL)
+
+
+async def test_denial_page_with_status_200_is_not_an_article() -> None:
+    body = b"<html><title>Pristup je blokiran!</title><p>Access denied</p></html>"
+    with pytest.raises(SourceAdapterError, match="блокировки"):
+        await read_web_page(
+            Responses(AdapterResponse(200, {}, body, PAGE_URL)), PAGE_URL, include_content=True
+        )
