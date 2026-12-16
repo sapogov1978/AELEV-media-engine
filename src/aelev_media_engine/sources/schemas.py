@@ -229,12 +229,15 @@ class SourceRevisionView(BaseModel):
     text: str | None = None
 
 
-class SourcePolicyInput(InputModel):
+class SourcePollingInput(InputModel):
     expected_version: PolicyVersion
+    poll_interval_seconds: PollInterval | None
+
+
+class SourcePolicyInput(SourcePollingInput):
     view: StrictBool
     store: StrictBool
     model: StrictBool
-    poll_interval_seconds: PollInterval | None
 
 
 class SourceDiagnostics(BaseModel):

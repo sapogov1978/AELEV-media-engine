@@ -10,6 +10,7 @@ from aelev_media_engine.source_adapters.runtime import DEFAULT_POLL_SECONDS, sou
 from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import SourceAccess, SourceStatus
+from aelev_media_engine.sources.service import enable_external_analysis
 
 _TERMINAL_STATES = (JobState.SUCCEEDED, JobState.DEAD_LETTER)
 
@@ -67,6 +68,12 @@ async def enqueue_due_polls(session: AsyncSession, now: datetime, limit: int) ->
         if observed_at is not None and observed_at + timedelta(seconds=seconds) > now:
             continue
 
+        enable_external_analysis(
+            session,
+            source,
+            now,
+            cursor_is_content_hash=adapters[source.adapter].cursor_is_content_hash,
+        )
         job = await enqueue(
             session,
             kind=SOURCE_REFRESH_KIND,

@@ -160,7 +160,14 @@ async def test_source_sections_mount_crud_and_enable_switch() -> None:
         expected[root] = {"get", "post"}
         expected[root + "/{source_id}"] = {"get", "patch", "delete"}
         expected[root + "/{source_id}/diagnostics"] = {"get"}
-        expected[root + "/{source_id}/permissions"] = {"put"}
+        settings = "permissions" if section == "internal" else "polling"
+        config_path = root + "/{source_id}/" + settings
+        expected[config_path] = {"put"}
+        payload = paths[config_path]["put"]["requestBody"]["content"]["application/json"]["schema"]
+        fields = {"expected_version", "poll_interval_seconds"}
+        if section == "internal":
+            fields.update(("view", "store", "model"))
+        assert set(payload["properties"]) == set(payload["required"]) == fields
         expected[root + "/{source_id}/removal"] = {"get"}
         removal = paths[root + "/{source_id}"]["delete"]
         assert "409" in removal["responses"]

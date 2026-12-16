@@ -105,6 +105,7 @@ class SourceAdapter:
     public_development_address: Callable[[str], bool] | None = None
     repository_prefix: Callable[[str, str], str] | None = None
     original_photo: OriginalPhotoReader | None = None
+    cursor_is_content_hash: bool = False
 
 
 def source_adapters() -> dict[str, SourceAdapter]:

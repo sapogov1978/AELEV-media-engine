@@ -91,7 +91,7 @@ export async function mountSources(section) {
       await sources.load();
       showStatus("Адрес обновлён.");
     });
-    card.append(editor, sourceDiagnostics(sourcePath, source.display_name));
+    card.append(editor, sourceDiagnostics(sourcePath, source.display_name, external));
     return card;
   }
 
@@ -132,7 +132,7 @@ export async function mountSources(section) {
   await sources.load();
 }
 
-function sourceDiagnostics(path, name) {
+function sourceDiagnostics(path, name, external) {
   const pane = element("div", undefined, { className: "stack" });
   async function load() {
     const data = await api(path + "/diagnostics");
@@ -145,15 +145,15 @@ function sourceDiagnostics(path, name) {
       element("p", "Последнее чтение · " + stamp(data.last_read_at)),
       element("p", "Последняя запись · " + stamp(data.latest_at)),
       element("p", "Подготовлено записей " + data.prepared + " из " + data.revisions));
-    if (data.status === "active" && !(data.permissions.includes("model") && data.permissions.includes("store"))) {
+    if (!external && data.status === "active" && !(data.permissions.includes("model") && data.permissions.includes("store"))) {
       summary.append(element("p", "Автоматический отбор выключен. Разрешите хранение и передачу текста модели для новых записей."));
     }
     if (data.initial_completed_at) summary.append(element("p", "Начальный импорт завершён · " + stamp(data.initial_completed_at)));
     if (data.poll_state) summary.append(element("p", "Последний опрос · " + jobMessage(data.poll_state, data.error)));
     if (data.retry_at) summary.append(element("p", "Следующая попытка доступна с " + stamp(data.retry_at)));
     const editor = form();
-    const { group, view, store, model } = permissionFields(data.permissions);
-    editor.append(group);
+    const policy = external ? null : permissionFields(data.permissions);
+    if (policy) editor.append(policy.group);
     const interval = element("input", undefined, {
       name: "interval", type: "number", min: 1, max: 2147483647, step: 1,
       value: data.poll_interval_seconds ?? "", placeholder: String(data.default_interval_seconds || ""),
@@ -163,22 +163,29 @@ function sourceDiagnostics(path, name) {
         element("small", "Пустое поле возвращает интервал адаптера · " + data.default_interval_seconds + " с."));
     } else editor.append(element("p", "Для этого подключения нет периодического опроса."));
     const controls = element("div", undefined, { className: "actions" });
-    controls.append(submitButton("Сохранить разрешения"), button("Обновить состояние", load));
+    if (policy || data.default_interval_seconds) {
+      controls.append(submitButton(external ? "Сохранить интервал" : "Сохранить разрешения"));
+    }
+    controls.append(button("Обновить состояние", load));
     const notice = element("p", undefined, { hidden: true });
     notice.setAttribute("role", "status");
     editor.append(controls, notice);
     bindForm(editor, async () => {
-      if (model.checked && !data.permissions.includes("model") &&
+      if (policy?.model.checked && !data.permissions.includes("model") &&
           !window.confirm("Разрешить передачу текста из «" + name + "» поставщику модели для отбора и подготовки черновиков?")) return;
       try {
-        const result = await api(path + "/permissions", "PUT", {
-          expected_version: data.version, view: view.checked, store: store.checked, model: model.checked,
+        const settings = {
+          expected_version: data.version,
           poll_interval_seconds: interval.value ? Number(interval.value) : null,
+        };
+        if (policy) Object.assign(settings, {
+          view: policy.view.checked, store: policy.store.checked, model: policy.model.checked,
         });
+        const result = await api(path + (external ? "/polling" : "/permissions"), "PUT", settings);
         data.version = result.version;
         data.permissions = result.permissions;
         notice.className = "";
-        notice.textContent = "Разрешения сохранены.";
+        notice.textContent = external ? "Интервал сохранён." : "Разрешения сохранены.";
       } catch (error) {
         notice.className = "inline-error";
         notice.textContent = error.message;
@@ -187,6 +194,6 @@ function sourceDiagnostics(path, name) {
     });
     pane.replaceChildren(summary, editor);
   }
-  pane.append(button("Разрешения и диагностика", load));
+  pane.append(button(external ? "Диагностика и опрос" : "Разрешения и диагностика", load));
   return pane;
 }

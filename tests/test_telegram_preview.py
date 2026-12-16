@@ -228,7 +228,12 @@ async def test_preview_collects_only_the_permitted_message_text_or_caption() -> 
     assert all(r.text is None and r.title is None for r in plain.records)
     records = await read_telegram_preview(_Fetch(_response(html)), "mql5ru", include_content=True)
     assert [r.text for r in records.records] == ["Книга & метод\nСм. отчёт", "Подпись", None]
-    assert records.next_cursor == plain.next_cursor
+    restored = await read_telegram_preview(
+        _Fetch(_response(html)), "mql5ru", include_content=True, cursor=plain.next_cursor
+    )
+    assert restored.records == records.records
+    assert restored.next_cursor == records.next_cursor != plain.next_cursor
+    assert not restored.initial_complete
     assert plain.records[0].revision != records.records[0].revision
     replay = await read_telegram_preview(
         _Fetch(_response(html)), "mql5ru", include_content=True, cursor=records.next_cursor

@@ -233,7 +233,7 @@ def _cursor_anchors(username: str, cursor: str | None) -> dict[int, datetime]:
         if len(cursor) > 1024:
             raise ValueError
         channel, *items = cursor.split("|", maxsplit=_ANCHORS + 1)
-        if channel != f"v1:{username}" or not 1 <= len(items) <= _ANCHORS:
+        if channel not in {f"v1:{username}", f"v2:{username}"} or not 1 <= len(items) <= _ANCHORS:
             raise ValueError
         anchors: dict[int, datetime] = {}
         for item in items:
@@ -288,7 +288,10 @@ async def read_telegram_preview(
         raise SourceAdapterError("Не найдено пересечение с курсором Telegram за ограниченный опрос")
 
     records = []
-    high_water = max(anchors, default=0)
+    # Старый курсор фиксировал номера сообщений даже при чтении без текста.
+    # Сначала проверяем пересечение по датам, затем один раз читаем доступные тексты.
+    reread = include_content and cursor is not None and cursor.startswith("v1:")
+    high_water = 0 if reread else max(anchors, default=0)
     for number, date in sorted(posts.items()):
         if number > high_water:
             url = _post_url(username, number)
@@ -306,8 +309,9 @@ async def read_telegram_preview(
             )
     latest = anchors | posts
     known = sorted(latest, reverse=True)[:_ANCHORS]
+    version = "v2" if include_content else "v1"
     next_cursor = "|".join(
-        [f"v1:{username}", *(f"{key}={latest[key].isoformat()}" for key in known)]
+        [f"{version}:{username}", *(f"{key}={latest[key].isoformat()}" for key in known)]
     )
     return SourceBatch(
         tuple(records),
