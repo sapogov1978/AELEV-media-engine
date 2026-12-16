@@ -67,9 +67,8 @@ from aelev_media_engine.security.access import (
     AuthorizationError,
     Principal,
     authorize,
-    principal_for_actor,
+    current_editor,
 )
-from aelev_media_engine.security.models import Actor
 from aelev_media_engine.sources.editorial import (
     EditorialSourceAccess,
     get_editorial_source_for_model,
@@ -493,19 +492,6 @@ async def _previous_changes(session: AsyncSession, revision_id: UUID) -> tuple[P
     )
 
 
-async def _current_editor(session: AsyncSession, actor_id: UUID) -> Principal:
-    actor = await session.scalar(
-        select(Actor)
-        .where(Actor.id == actor_id, Actor.enabled.is_(True))
-        .with_for_update(read=True)
-    )
-    if actor is None:
-        raise AuthorizationError("Ответственный редактор недоступен")
-    principal = await principal_for_actor(session, actor)
-    authorize(principal, Action.PROCESS_INBOX)
-    return principal
-
-
 async def _queue_proposal(
     session: AsyncSession,
     evidence: _ModelInput,
@@ -555,7 +541,7 @@ async def queue_development_proposal(
 ) -> DevelopmentProposal:
     authorize(principal, Action.PROCESS_INBOX)
     evidence = await _model_input(session, revision_id)
-    current = await _current_editor(session, principal.actor_id)
+    current = await current_editor(session, principal.actor_id)
     return await _queue_proposal(session, evidence, current, language, automatic=False)
 
 
@@ -591,7 +577,7 @@ async def enqueue_next_development_proposal(session: AsyncSession) -> None:
         )
         if owner_id is not None:
             try:
-                owners[source.id] = await _current_editor(session, owner_id)
+                owners[source.id] = await current_editor(session, owner_id)
             except AuthorizationError:
                 continue
     if not owners:
@@ -726,7 +712,7 @@ def build_development_news_handler(
             revision_id = proposal.source_revision_id
             try:
                 evidence = await _model_input(session, revision_id)
-                await _current_editor(session, proposal.actor_id)
+                await current_editor(session, proposal.actor_id)
             except (SourceConflict, SourceNotFound, SourcePermissionDenied, AuthorizationError):
                 return _set_unavailable
             existing = await _existing_draft(session, revision_id, reselect=reselect)
@@ -818,7 +804,7 @@ def build_development_news_handler(
             if review_request:
                 await lock_development_selection(session)
             current = await _model_input(session, revision_id)
-            editor = await _current_editor(session, proposal.actor_id)
+            editor = await current_editor(session, proposal.actor_id)
             if current != evidence or await _previous_changes(session, revision_id) != previous:
                 raise RetryJob(utc_now())
             if (

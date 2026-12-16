@@ -648,6 +648,17 @@ async def test_news_links_changes_without_rewriting_or_repeating_a_draft(
     assert draft["source_revision_id"] == str(imported.records[0].revision_id)
     assert draft["version"] == 1
 
+    journal = "/api/v1/content/selection-journal?kind=development"
+    entries = (await client.get(journal)).json()
+    assert [item["draft_id"] for item in entries if item["draft_id"]] == [draft["id"]] * 2
+    removed = await client.delete(
+        f"/api/v1/content/{draft['id']}", headers=csrf(client), params={"version": draft["version"]}
+    )
+    assert removed.status_code == 204
+    await _tick(client)
+    assert (await client.get("/api/v1/content")).json() == []
+    assert (await client.get(journal)).json() == [item | {"draft_id": None} for item in entries]
+
 
 @pytest.mark.postgres
 async def test_news_response_outlives_batch_and_lease_without_a_duplicate(
@@ -942,6 +953,84 @@ def _rating(mark: int, *, repeat: int | None = None) -> StoryReview:
         duplicate_of=repeat,
         feedback="Покажите, что произойдёт при перезапуске.",
     )
+
+
+@pytest.mark.postgres
+async def test_reselection_recovers_expired_second_author_without_restarting_the_story(
+    editorial: tuple[AsyncClient, _Provider], database_sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    from aelev_media_engine.editorial.development_news import RESELECT_NEWS_KIND
+    from aelev_media_engine.editorial.reselection import reselect_news, run_reselection_revision
+    from aelev_media_engine.editorial.service import DraftConflict
+    from aelev_media_engine.job_models import AttemptState
+    from aelev_media_engine.sources.service import SOURCE_REVISION_KIND, prepare_source_revision
+
+    client, provider = editorial
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        source = await _source(session, editor, 1)
+        imported = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=source.id,
+                records=(_event(source, _EFFECT, days_ago=1, name="resume"),),
+                initial_complete=True,
+                advance_cursor=True,
+                next_cursor="done",
+            ),
+        )
+    revision = imported.records[0].revision_id
+    await run_batch(database_sessions, {SOURCE_REVISION_KIND: prepare_source_revision})
+    batch = uuid4()
+    async with database_sessions.begin() as session:
+        await reselect_news(session, editor, {revision}, batch_id=batch)
+    handler = build_job_handlers(None, development_news_provider=provider)[RESELECT_NEWS_KIND]
+    with pytest.raises(DraftConflict, match="этому запуску"):
+        await run_reselection_revision(database_sessions, handler, revision, batch_id=uuid4())
+
+    offset = timedelta()
+    lock = asyncio.Lock()
+    provider.marks = [_rating(84), _rating(85)]
+
+    async def suspend() -> None:
+        nonlocal offset
+        if len(provider.writes) == 2 and not lock.locked():
+            # Второй обработчик не может забрать запрос, пока автор ждёт ответ.
+            other = await run_batch(database_sessions, {RESELECT_NEWS_KIND: handler}, max_jobs=1)
+            assert other.claimed == 0
+            # Во время второго ответа автора компьютер спал дольше срока аренды.
+            offset = timedelta(minutes=8)
+            provider.before_reply = None
+
+    provider.before_reply = suspend
+    async with asyncio.timeout(10):
+        decision = await run_reselection_revision(
+            database_sessions,
+            handler,
+            revision,
+            batch_id=batch,
+            clock=lambda: utc_now() + offset,
+            review_lock=lock,
+        )
+    assert decision == "draft_created"
+    assert (
+        await run_reselection_revision(database_sessions, handler, revision, batch_id=batch)
+        == decision
+    )
+    assert len(provider.calls) == 1
+    assert len(provider.writes) == 3 and provider.writes[1] == provider.writes[2]
+    assert len(provider.reviews) == 2
+    assert len((await client.get("/api/v1/content")).json()) == 1
+    async with database_sessions() as session:
+        states = list(
+            await session.scalars(
+                select(JobAttempt.state)
+                .join(Job, Job.id == JobAttempt.job_id)
+                .where(Job.kind == RESELECT_NEWS_KIND, Job.idempotency_key.startswith("author:2:"))
+                .order_by(JobAttempt.number)
+            )
+        )
+    assert states == [AttemptState.EXPIRED, AttemptState.SUCCEEDED]
 
 
 async def _queue_story(

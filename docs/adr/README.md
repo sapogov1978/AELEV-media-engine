@@ -16,7 +16,7 @@
 | [0010](20261201-0010-automatic-publication-integrations.md) | Подготовка и проверка интеграций отправки | Принят. Границу движка и адаптеров определяет [0024](20261204-0024-platform-independent-engine.md). Подготовку нового адаптера и подключение готового определяет [0025](20261204-0025-automatic-only-publication.md) |
 | [0011](20261202-0011-translation-after-editorial-approval.md) | Автоматические переводы после согласования оригинала | Принят. Языки выпуска внешнего материала определяет [0028](20261205-0028-external-material-language.md). Настройку языков определяет [0042](20261207-0042-editorial-languages.md) Для внешнего поста перевод начинается после назначения времени выпуска по [0043](20261207-0043-ranked-external-release.md). Для собственного поста действует [0057](20261208-0057-own-release-translations.md). |
 | [0012](20261203-0012-publication-destinations.md) | Выбор площадок для отдельной публикации | Принят. Выбор назначений и маршрутов уточняет [0025](20261204-0025-automatic-only-publication.md) Новости разработки выходят на всех подключённых площадках по [0053](20261208-0053-development-platform-history.md). |
-| [0013](20261203-0013-telegram-public-preview.md) | Публичный предпросмотр Telegram | Принят |
+| [0013](20261203-0013-telegram-public-preview.md) | Публичный предпросмотр Telegram | Принят. Порядок подключения заменён в [0066](20261216-0066-external-source-registration.md) |
 | [0014](20261203-0014-external-candidate-decision.md) | Тематический отбор и допуск внешнего кандидата к подготовке | Принят. Критерии отбора уточняет [0022](20261204-0022-external-editorial-reader-value.md). Отдельный список ручного разбора отменяет [0062](20261215-0062-external-recommendations-only.md) |
 | [0015](20261203-0015-published-posts-and-source-updates.md) | Изменения источников после выпуска | Принят. Приёмку внешнего поста в Telegram уточняет [0020](20261204-0020-telegram-external-post-with-link.md) |
 | [0017](20261203-0017-configurable-external-daily-limit.md) | Настраиваемый суточный лимит внешних материалов | Принят |
@@ -63,6 +63,8 @@
 | [0062](20261215-0062-external-recommendations-only.md) | Допуск внешнего материала из источника к подготовке черновика | Принят. Частично заменяет [0014](20261203-0014-external-candidate-decision.md) |
 | [0063](20261215-0063-publication-photo.md) | Обязательное фото и длина новости разработки | Принят. Дополняет [0021](20261204-0021-telegram-original-photo.md) и [0056](20261208-0056-destination-text.md) |
 | [0064](20261215-0064-story-review.md) | Литературная проверка новости разработки | Принят |
+| [0065](20261216-0065-external-draft-preparation.md) | Автоматическая подготовка постов из внешних источников | Принят. Уточняет [0013](20261203-0013-telegram-public-preview.md). Частично заменяет [0014](20261203-0014-external-candidate-decision.md) и [0062](20261215-0062-external-recommendations-only.md). Порядок подключения заменён в [0066](20261216-0066-external-source-registration.md) |
+| [0066](20261216-0066-external-source-registration.md) | Подключение внешнего источника по адресу | Принят. Частично заменяет [0013](20261203-0013-telegram-public-preview.md) и [0065](20261216-0065-external-draft-preparation.md) |
 
 ## Полностью заменённые решения
 

@@ -151,6 +151,36 @@ async def test_expired_attempt_is_reclaimed_with_new_token(sessions: Sessions) -
 
 
 @pytest.mark.postgres
+async def test_expired_attempt_precedes_older_queue_without_bypassing_priority(
+    sessions: Sessions,
+) -> None:
+    interrupted = await put_job(sessions, "interrupted")
+    claim = await take_job(sessions)
+    assert isinstance(claim, Lease)
+    older = await put_job(sessions, "waiting", available_at=NOW - timedelta(hours=3))
+    async with sessions.begin() as session:
+        urgent = await enqueue(
+            session, kind="test.urgent", idempotency_key="urgent", payload={}, now=NOW
+        )
+        first = await claim_next(
+            session,
+            now=claim.expires_at,
+            lease_for=LEASE_DURATION,
+            kinds={KIND, "test.urgent"},
+            background_kinds={KIND},
+        )
+        assert isinstance(first, Lease) and first.job_id == urgent.id
+    # В следующую короткую порцию помещается только одна попытка.
+    recovered = await take_job(sessions, now=claim.expires_at)
+    assert isinstance(recovered, Lease)
+    assert recovered.job_id == interrupted and recovered.token != claim.token
+    assert await job_state(sessions, older) == JobState.QUEUED
+    async with sessions.begin() as session:
+        assert not await succeed(session, claim, now=claim.expires_at)
+        assert await succeed(session, recovered, now=claim.expires_at)
+
+
+@pytest.mark.postgres
 async def test_lease_loss_cancels_pending_preparation_without_overwriting_a_new_attempt(
     sessions: Sessions,
 ) -> None:
@@ -259,3 +289,31 @@ async def test_permanent_job_failure_is_not_retried(sessions: Sessions) -> None:
     result = await run_batch(sessions, {KIND: invalid}, clock=lambda: NOW)
     assert result.failed == result.claimed == 1
     assert await job_state(sessions, job_id) == JobState.DEAD_LETTER
+
+
+@pytest.mark.postgres
+async def test_short_tick_reads_sources_before_bulk_reselection(sessions: Sessions) -> None:
+    from aelev_media_engine.editorial.development_news import RESELECT_NEWS_KIND
+    from aelev_media_engine.scheduling import BACKGROUND_KINDS
+    from aelev_media_engine.source_sync import SOURCE_REFRESH_KIND
+
+    handled = []
+
+    async def record(session: AsyncSession, lease: Lease) -> None:
+        handled.append(lease.kind)
+
+    async with sessions.begin() as session:
+        for kind, when in [
+            (RESELECT_NEWS_KIND, NOW - timedelta(hours=4)),
+            (SOURCE_REFRESH_KIND, NOW),
+        ]:
+            await enqueue(session, kind=kind, idempotency_key="single", payload={}, now=when)
+    for _ in range(2):
+        await run_batch(
+            sessions,
+            {SOURCE_REFRESH_KIND: record, RESELECT_NEWS_KIND: record},
+            background_kinds=BACKGROUND_KINDS,
+            max_jobs=1,
+            clock=lambda: NOW,
+        )
+    assert handled == [SOURCE_REFRESH_KIND, RESELECT_NEWS_KIND]

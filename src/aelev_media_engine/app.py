@@ -14,7 +14,6 @@ from aelev_media_engine.ai.runtime import build_configured_job_handlers
 from aelev_media_engine.ai.settings import OpenAISettings
 from aelev_media_engine.analytics.api import build_analytics_router
 from aelev_media_engine.analytics.audience import AudienceOverview
-from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND
 from aelev_media_engine.api_docs import install_api_docs
 from aelev_media_engine.config import Settings
 from aelev_media_engine.db import check_schema, create_engine, create_sessions
@@ -41,14 +40,13 @@ from aelev_media_engine.editorial_bot.ingress import build_editorial_bot_router
 from aelev_media_engine.editorial_bot.settings import EditorialBotSettings
 from aelev_media_engine.inbound import InboundSettings, build_inbound_router
 from aelev_media_engine.operations.api import build_operations_router
-from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.operations.monitoring import build_monitoring_router
 from aelev_media_engine.publication.api import build_publication_router
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.publication.control_transport import ControlDeliveryAdapter
 from aelev_media_engine.publication.publisher_runtime import configure_publication_runtime
 from aelev_media_engine.publication.variant_jobs import ShorteningProvider
-from aelev_media_engine.scheduling import schedule_for
+from aelev_media_engine.scheduling import BACKGROUND_KINDS, schedule_for
 from aelev_media_engine.security.accounts import build_accounts_router
 from aelev_media_engine.security.api import build_security_router
 from aelev_media_engine.setup_config import SetupStore
@@ -136,7 +134,7 @@ def create_app(
                     max_jobs=inbound.tick_max_jobs,
                     max_seconds=inbound.tick_max_seconds,
                     schedule_due=schedule,
-                    background_kinds=frozenset((METRICS_COLLECTION_KIND, BACKUP_JOB_KIND)),
+                    background_kinds=BACKGROUND_KINDS,
                 )
             except SQLAlchemyError:
                 logger.warning("Фоновый процесс ждёт подключения к базе")

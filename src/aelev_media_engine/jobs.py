@@ -120,13 +120,18 @@ async def claim_next(
         raise ValueError("Аренда должна иметь положительный срок")
     ready = (Job.state == JobState.QUEUED) & (Job.available_at <= now)
     expired = (Job.state == JobState.RUNNING) & (Job.lease_expires_at <= now)
-    due_at = case((Job.state == JobState.RUNNING, Job.lease_expires_at), else_=Job.available_at)
     priority = case((Job.kind.in_(background_kinds), 1), else_=0)
     statement = select(Job).where(Job.kind.in_(kinds), ready | expired, *job_filters)
     if job_ids is not None:
         statement = statement.where(Job.id.in_(job_ids))
     job = await session.scalar(
-        statement.order_by(priority, due_at, Job.id).limit(1).with_for_update(skip_locked=True)
+        # В пределах приоритета сначала восстанавливаем прерванные попытки.
+        # У ожидающих задач срок аренды всегда NULL (ck_jobs_lease_state).
+        statement.order_by(
+            priority, Job.lease_expires_at.asc().nulls_last(), Job.available_at, Job.id
+        )
+        .limit(1)
+        .with_for_update(skip_locked=True)
     )
     if job is None:
         return None

@@ -207,16 +207,17 @@ async def test_source_crud_is_scoped_in_api(
     assert (await source_client.post(external, headers=headers, json=feed)).status_code == 422
     feed = {"url": feed["url"]}
     created = await source_client.post(external, headers=headers, json=feed)
-    assert created.status_code == 201 and not created.json()["enabled"]
+    assert created.status_code == 201 and created.json()["enabled"]
     assert set(created.json()) == {"id", "url", "enabled", "display_name"}
     page = await source_client.post(
         external, headers=headers, json={"url": "news.example.test/analysis"}
     )
-    assert page.status_code == 201 and not page.json()["enabled"]
+    assert page.status_code == 201 and page.json()["enabled"]
     async with database_sessions() as session:
         assert (await get_source(session, UUID(page.json()["id"]))).adapter == "web"
         item = await get_source(session, UUID(created.json()["id"]))
-        assert item.adapter == "rss" and item.access == "public" and not item.permissions
+        assert item.adapter == "rss" and item.access == "public"
+        assert set(item.permissions) == {"view", "store", "model"}
     page_path = f"{external}/{page.json()['id']}"
     token = (await source_client.get(page_path + "/removal")).json()["confirmation"]
     removed_page = await source_client.delete(
@@ -257,7 +258,7 @@ async def test_source_crud_is_scoped_in_api(
 
     external_url = f"{external}/{external_id}"
     access = await source_client.patch(external_url, headers=headers, json=feed)
-    assert access.status_code == 200 and not access.json()["enabled"]
+    assert access.status_code == 200 and access.json()["enabled"]
     other = await source_client.patch(
         external_url, headers=headers, json={"url": "https://news.example.test/different.xml"}
     )
@@ -293,7 +294,7 @@ async def test_source_crud_is_scoped_in_api(
         ).status_code == 404
         repository_calls = len(calls)
         restored = await source_client.post(root, headers=headers, json=draft)
-        assert restored.status_code == 201 and not restored.json()["enabled"]
+        assert restored.status_code == 201 and restored.json()["enabled"] is (root == external)
         assert restored.json()["id"] == path.rsplit("/", 1)[1]
         if root == internal:
             assert len(calls) > repository_calls
@@ -377,7 +378,7 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     post = {
         "message_id": 25,
         "date": 1_796_128_000,
-        "text": "Выдержка недоступна для хранения",
+        "text": "Текст сообщения после подтверждения доступа",
         "chat": {"id": -1001234567890, "type": "channel", "username": "testchan"},
     }
     payload = {"update_id": 201, "channel_post": post}
@@ -407,7 +408,7 @@ async def test_telegram_webhook_imports_and_worker_prepares_selected_channel(
     assert current.url == "https://t.me/testchan/25"
     assert current.published_at == datetime.fromtimestamp(1_796_128_000, UTC)
     assert current.prepared_at is not None
-    assert current.text is None
+    assert current.text == post["text"]
 
     edited_post = {**post, "edit_date": 1_796_128_005}
     edit = await source_client.post(
@@ -974,8 +975,7 @@ async def test_legacy_rss_media_type_is_registered_and_polled(
     candidate = await source_client.post(SOURCE_API, headers=headers, json={"url": feed_url})
     assert candidate.status_code == 201, candidate.text
     source_id = candidate.json()["id"]
-    assert candidate.json()["enabled"] is False
-    await _enable(source_client, source_id, headers)
+    assert candidate.json()["enabled"] is True
 
     result = await source_client.post("/internal/tick", headers=tick_headers(uuid4(), int(time())))
     assert result.status_code == 200 and result.json()["succeeded"] == 2, result.text
@@ -984,7 +984,7 @@ async def test_legacy_rss_media_type_is_registered_and_polled(
     assert len(revisions) == 1
     assert revisions[0].external_id == "news-01"
     assert revisions[0].prepared_at is not None
-    assert revisions[0].text is None
+    assert revisions[0].text == "Article text"
 
 
 @pytest.mark.postgres

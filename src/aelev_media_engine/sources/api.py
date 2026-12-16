@@ -164,7 +164,9 @@ async def discover_source(
 
 
 async def register_discovered_source(
-    session: AsyncSession, source: DiscoveredSource, principal: Principal
+    session: AsyncSession,
+    source: DiscoveredSource,
+    principal: Principal,
 ) -> Source:
     if source.kind is SourceKind.DEVELOPMENT:
         saved = await register_source(

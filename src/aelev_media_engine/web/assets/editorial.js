@@ -1184,6 +1184,44 @@ export async function mountEditorial(initialPost) {
     }
   }
 
+  function addDelete(controls, draft, afterDelete, { notice, inCard } = {}) {
+    if (!draft.can_delete) return;
+    const current = generation;
+    const error = copy("");
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    controls.append(button(inCard ? "Удалить черновик" : "Удалить", async () => {
+      if (current !== generation) return;
+      const title = draft.title ? `«${draft.title}»` : "без заголовка";
+      if (!window.confirm(`Удалить черновик ${title} и все его переводы?\n\n` +
+          "Приложение отменит отправки, которые ещё не начались. Прежние публикации сохранятся.")) return;
+      error.hidden = true;
+      try {
+        await api(`/content/${encodeURIComponent(draft.id)}?version=${draft.version}`, "DELETE");
+      } catch (cause) {
+        error.textContent = cause.message || "Не удалось удалить черновик.";
+        error.hidden = false;
+        return;
+      }
+      if (current !== generation) return;
+      // Сервер уже закрыл сеанс вместе с черновиком.
+      if (reviewSession?.id === draft.id) reviewSession = undefined;
+      const url = new URL(location.href);
+      if (url.searchParams.get("post") === draft.id) {
+        url.searchParams.delete("post");
+        history.replaceState(history.state, "", url);
+      }
+      await afterDelete();
+      if (notice) {
+        notice.textContent = "Черновик удалён.";
+        notice.hidden = false;
+        notice.focus();
+      } else {
+        showStatus("Черновик удалён.");
+      }
+    }, "danger"), error);
+  }
+
   async function renderDraft(id, current, tryClaim, onClose, focus) {
     const encoded = encodeURIComponent(id);
     const draftPath = `/content/${encoded}`;
@@ -1324,6 +1362,11 @@ export async function mountEditorial(initialPost) {
     shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
       canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired, preview?.external_plan));
     const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);
+    if (editable && draft.can_delete) {
+      const removal = actions();
+      addDelete(removal, draft, backToPosts, { inCard: true });
+      shownPreview.area.append(removal);
+    }
     const panels = own ? [tabs("own"), shownPreview.area, info, factReport] : [info, factReport, shownPreview.area];
     if (preview) {
       const afterApproval = own ? compose : () => list();
@@ -1338,11 +1381,13 @@ export async function mountEditorial(initialPost) {
         showStatus("Черновик передан редактору.");
       })));
     }
-    panels.push(actions(button("Назад к списку", () => {
+    const navigation = actions(button("Назад к списку", () => {
       if (!editor.dirty() || window.confirm("Отменить несохранённые правки и вернуться к списку?")) {
         return backToPosts();
       }
-    })));
+    }));
+    if (draft.archived_at) addDelete(navigation, draft, backToPosts, { inCard: true });
+    panels.push(navigation);
     panels.push(editHistory(draftPath, pages, () => current === generation));
     area.replaceChildren(...panels);
     if (own && focus) focusPostSection(focus);
@@ -1447,19 +1492,7 @@ export async function mountEditorial(initialPost) {
       render: (drafts) => drafts.map((draft) => {
         const row = actions(element("strong", draft.title || "Черновик без заголовка"),
           button("Открыть черновик", () => open(draft.id, true, compose)));
-        if (can("create_content")) row.append(button("Удалить", async () => {
-          const title = draft.title ? `«${draft.title}»` : "без заголовка";
-          if (!window.confirm(`Удалить черновик ${title}?`)) return;
-          try {
-            await api(`/content/${encodeURIComponent(draft.id)}?version=${draft.version}`, "DELETE");
-            notice.textContent = "Черновик удалён.";
-            await ownPosts.load();
-          } catch (error) {
-            notice.textContent = error.message || "Не удалось удалить черновик.";
-          }
-          notice.hidden = false;
-          notice.focus();
-        }, "danger"));
+        addDelete(row, draft, () => ownPosts.load(), { notice });
         return row;
       }),
     });
@@ -1557,9 +1590,9 @@ export async function mountEditorial(initialPost) {
       empty: "Архив пуст.",
       render: (items) => items.map((item) => {
         const row = card(item.title || "Пост без заголовка");
-        row.append(copy(timeText(item.archived_at)), actions(
-          button("Открыть пост", () => open(item.id, false, expired)),
-        ));
+        const controls = actions(button("Открыть пост", () => open(item.id, false, expired)));
+        addDelete(controls, item, () => archive.load());
+        row.append(copy(timeText(item.archived_at)), controls);
         return row;
       }),
     });
@@ -1602,8 +1635,13 @@ export async function mountEditorial(initialPost) {
       badge.dataset.reviewId = item.id;
       row.append(badge, copy(info));
       if (item.editor_requested_at && !approved) row.append(copy("Передано редактору"));
-      row.append(actions(button(approved ? "Открыть пост" : "Открыть черновик",
-        () => openFromList(item.id))));
+      const controls = actions(button(approved ? "Открыть пост" : "Открыть черновик",
+        () => openFromList(item.id)));
+      if (!approved) addDelete(controls, item, async () => {
+        await Promise.all([drafts.load(), item.source_revision_id && intake?.refresh()]);
+        await update();
+      });
+      row.append(controls);
       return row;
     }
     function posts(title, approved, empty) {
@@ -1647,7 +1685,9 @@ export async function mountEditorial(initialPost) {
     if (!active()) return;
     source = group;
     searches[group] = searchText;
-    if (canReadForwards) left.append(externalSourceIntake(openFromList, profile, pages, intakeState, active));
+    const intake = canReadForwards
+      ? externalSourceIntake(openFromList, profile, pages, intakeState, active) : null;
+    if (intake) left.append(intake.panel);
     board.append(left, right);
     area.replaceChildren(tabs(group), ...(forwardForm ? [forwardForm] : []), searchForm, board);
     let updating = false;
@@ -1718,5 +1758,5 @@ function externalSourceIntake(openDraft, profile, pages, state, active) {
     });
   });
   panel.open = state.open;
-  return panel;
+  return { panel, refresh: () => panel.open && visible() && items.load() };
 }

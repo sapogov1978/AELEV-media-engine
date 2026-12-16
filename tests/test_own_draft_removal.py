@@ -6,13 +6,18 @@ from conftest import run_cli
 from httpx import AsyncClient
 from sqlalchemy import func, select
 from test_editorial_api import _editorial_token
+from test_editorial_translation import _accept_original
 from test_own_release_translations import ReleaseFixture, _prepare_post
 from test_own_release_translations import release_client as release_client
 from test_publication_targets import Sessions, _choose
 from test_security_api import csrf
 
 from aelev_media_engine.config import Settings
+from aelev_media_engine.editorial.models import Draft
+from aelev_media_engine.editorial.review_models import EditorialReview
 from aelev_media_engine.jobs import utc_now
+from aelev_media_engine.publication.external_planning import queue_external
+from aelev_media_engine.publication.models import ExternalPublicationPlan
 from aelev_media_engine.security.models import SecurityAudit
 
 pytestmark = pytest.mark.postgres
@@ -183,21 +188,42 @@ async def test_release_and_delete_are_serialized(
     assert (await client.get(path)).status_code == (200 if requested.is_success else 404)
 
 
-async def test_external_drafts_use_their_editorial_workflow(release_client: ReleaseFixture) -> None:
+async def test_external_draft_deletion_releases_plan_after_original_approval(
+    release_client: ReleaseFixture, database_sessions: Sessions
+) -> None:
     client, _, _ = release_client
     created = await client.post(
         _CONTENT + "/external",
         headers=csrf(client),
         json={
             "language": "ru",
+            "material_language": "en",
             "text": "Комментарий редакции.",
             "url": "https://source.example/post",
             "published_at": utc_now().isoformat(),
         },
     )
     assert created.status_code == 201, created.text
-    path = f"{_CONTENT}/{created.json()['id']}"
-    assert (
-        await client.delete(path, params={"version": 1}, headers=csrf(client))
-    ).status_code == 409
-    assert (await client.get(path)).status_code == 200
+    draft_id = UUID(created.json()["id"])
+    path = f"{_CONTENT}/{draft_id}"
+    review_id = await _accept_original(client, database_sessions, path)
+    async with database_sessions.begin() as session:
+        draft = await session.get_one(Draft, draft_id)
+        original = await session.get_one(EditorialReview, review_id)
+        assert await queue_external(session, draft, original, utc_now()) is not None
+    operator = await _editorial_token(client, "inbox-reader", "operator")
+    editor = await _editorial_token(client, "inbox-editor", "editor")
+    assert not (await client.get(path, headers=operator)).json()["can_delete"]
+    for headers, expected in ((operator, False), (editor, True)):
+        [row] = (
+            await client.get(_CONTENT, params={"source_group": "external"}, headers=headers)
+        ).json()
+        assert row["can_delete"] is expected
+    params = {"version": (await client.get(path)).json()["version"]}
+    assert (await client.delete(path, params=params, headers=operator)).status_code == 403
+    assert (await client.delete(path, params=params, headers=editor)).status_code == 204
+    assert (await client.get(path)).status_code == 404
+    assert (await client.get(_CONTENT, params={"source_group": "external"})).json() == []
+    async with database_sessions() as session:
+        assert await session.get(ExternalPublicationPlan, draft_id) is None
+        assert await session.get(EditorialReview, review_id) is not None

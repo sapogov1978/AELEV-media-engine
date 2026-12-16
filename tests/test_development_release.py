@@ -232,6 +232,11 @@ async def test_post_columns_filter_sources_and_move_release_approvals(
     assert schedule.status_code == 200 and schedule.json()["approval_id"] == approved["id"]
 
     current = await client.get(f"{content}/{external}")
+    assert not current.json()["can_delete"]
+    blocked = await client.delete(
+        f"{content}/{external}", headers=csrf(client), params={"version": current.json()["version"]}
+    )
+    assert blocked.status_code == 409
     edited = await client.patch(
         f"{content}/{external}",
         headers=csrf(client),
@@ -240,6 +245,14 @@ async def test_post_columns_filter_sources_and_move_release_approvals(
     assert edited.status_code == 200, edited.text
     assert await listing("external", False) == [external]
     assert await listing("external", True) == []
+    assert edited.json()["can_delete"]
+    [row] = (await client.get(content, params={"source_group": "external"})).json()
+    assert row["can_delete"]
+    removed = await client.delete(
+        f"{content}/{external}", headers=csrf(client), params={"version": row["version"]}
+    )
+    assert removed.status_code == 204
+    assert await listing("external", False) == []
 
 
 async def test_news_releases_from_one_repository_before_an_older_source_finishes(

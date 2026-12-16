@@ -68,10 +68,16 @@ async def test_bot_manages_each_source_registry(
     await chat.press(menu, "Добавить источник")
     added = await chat.type(address)
     assert address in added["text"]
-    assert "Выключен" in added["text"]
     [record] = (await client.get(backend)).json()
-    assert record["enabled"] is False
+    assert record["enabled"] is (section == "external")
     assert lookups == [address]
+    if section == "external":
+        assert "Включён" in added["text"]
+        assert "Разрешить анализ" not in _bot_buttons(added)
+        policy = await client.get(f"{backend}/{record['id']}/diagnostics")
+        assert set(policy.json()["permissions"]) == {"view", "store", "model"}
+        added = await chat.press(added, "Выключить")
+    assert "Выключен" in added["text"]
 
     deleting = await chat.press(added, "Удалить")
     assert "все его неопубликованные материалы?" in deleting["text"]
@@ -97,7 +103,7 @@ async def test_bot_manages_each_source_registry(
     await chat.press(disabled, "Изменить адрес")
     edited = await chat.type(address)
     assert "Адрес сохранён" in edited["text"]
-    assert (await client.get(backend)).json() == [record]
+    assert (await client.get(backend)).json() == [{**record, "enabled": False}]
     assert lookups == [address, address]
 
     listing = await chat.press(edited, "К списку")

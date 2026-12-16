@@ -33,7 +33,9 @@ async def test_telegram_source_preview_is_read_only_and_registration_saves_the_t
     latest_url = f"{channel_url}/123"
     requests = []
 
-    async def preview(_fetch: Fetch, username: str, *, cursor: str | None) -> SourceBatch:
+    async def preview(
+        _fetch: Fetch, username: str, *, cursor: str | None, include_content: bool
+    ) -> SourceBatch:
         requests.append((username, cursor))
         return SourceBatch(
             (),
@@ -62,7 +64,7 @@ async def test_telegram_source_preview_is_read_only_and_registration_saves_the_t
     assert added.status_code == 201, added.text
     record = added.json()
     assert record["display_name"] == title and record["url"] == channel_url
-    assert record["enabled"] is False
+    assert record["enabled"] is True
     assert (await source_client.get(path)).json() == [record]
 
     title = "Новое название MQL5"
@@ -90,7 +92,9 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
     )
     requested: list[tuple[str, str | None]] = []
 
-    async def preview(_fetch: Fetch, username: str, *, cursor: str | None) -> SourceBatch:
+    async def preview(
+        _fetch: Fetch, username: str, *, cursor: str | None, include_content: bool
+    ) -> SourceBatch:
         requested.append((username, cursor))
         if cursor == checkpoint:
             raise SourceUnavailable("Предпросмотр больше недоступен")
@@ -107,22 +111,12 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
     assert registered.json() == {
         "id": str(source_id),
         "url": "https://t.me/mql5ru",
-        "enabled": False,
+        "enabled": True,
         "display_name": "@mql5ru",
     }
     assert requested == [("mql5ru", None)]
 
-    disabled_tick = await source_client.post(
-        "/internal/tick", headers=tick_headers(uuid4(), int(time()))
-    )
-    assert disabled_tick.status_code == 200 and disabled_tick.json()["claimed"] == 0
-    assert requested == [("mql5ru", None)]
     assert not await _source_revisions(database_sessions, str(source_id))
-
-    enabled = await source_client.put(
-        f"{source_url}/enabled", headers=headers, json={"enabled": True}
-    )
-    assert enabled.status_code == 200 and enabled.json()["enabled"]
     channel_preview = SourcePreview(title=title)
     first_tick_headers = tick_headers(uuid4(), int(time()))
     first_tick = await source_client.post("/internal/tick", headers=first_tick_headers)
@@ -130,7 +124,7 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
     assert first_tick.json()["claimed"] == first_tick.json()["succeeded"] == 2
     assert requested == [("mql5ru", None), ("mql5ru", None)]
     refreshed = (await source_client.get(source_url)).json()
-    assert refreshed == {**enabled.json(), "display_name": title}
+    assert refreshed == {**registered.json(), "display_name": title}
 
     (only_revision,) = await _source_revisions(database_sessions, str(source_id))
     assert only_revision.source_id == source_id

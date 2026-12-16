@@ -46,6 +46,7 @@ def build_job_handlers(
     fact_check_provider: FactCheckProvider | None = None,
     development_news_provider: DevelopmentNewsProvider | None = None,
     selection_provider: SelectionProvider | None = None,
+    automatic_external: bool = False,
     development_documents: DocumentLoader | None = None,
 ) -> Mapping[str, JobHandler]:
     handlers = dict(JOB_HANDLERS)
@@ -59,5 +60,7 @@ def build_job_handlers(
         )
         handlers[RESELECT_NEWS_KIND] = handlers[DEVELOPMENT_NEWS_KIND]
     if selection_provider is not None:
-        handlers[SELECTION_KIND] = build_selection_handler(selection_provider)
+        handlers[SELECTION_KIND] = build_selection_handler(
+            selection_provider, automatic=automatic_external
+        )
     return handlers

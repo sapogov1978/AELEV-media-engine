@@ -1,11 +1,18 @@
-"""Повторный отбор по явному списку ревизий. Вызывающий код управляет транзакцией."""
+"""Постановка и обработка повторного отбора по явному списку ревизий."""
 
+import asyncio
+from contextlib import nullcontext
+from datetime import timedelta
 from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.editorial.development_news import RESELECT_NEWS_KIND, DevelopmentProposal
+from aelev_media_engine.editorial.development_news import (
+    RESELECT_NEWS_KIND,
+    Decision,
+    DevelopmentProposal,
+)
 from aelev_media_engine.editorial.language_settings import read_language_settings
 from aelev_media_engine.editorial.models import Draft, DraftImage, DraftRevision
 from aelev_media_engine.editorial.review import decide_review, get_review
@@ -21,6 +28,7 @@ from aelev_media_engine.sources.service import (
     current_development_revisions,
     lock_development_selection,
 )
+from aelev_media_engine.worker import Clock, JobHandler, run_batch
 
 
 async def reselect_news(
@@ -178,3 +186,52 @@ async def reselect_news(
     )
     await session.flush()
     return len(eligible)
+
+
+async def run_reselection_revision(
+    sessions: async_sessionmaker[AsyncSession],
+    handler: JobHandler,
+    revision_id: UUID,
+    *,
+    batch_id: UUID,
+    review_lock: asyncio.Lock | None = None,
+    clock: Clock = utc_now,
+) -> Decision | None:
+    """Довести одну запись существующего запуска до решения. При исчерпании попыток вернуть None."""
+    request_id = str(uuid5(batch_id, str(revision_id)))
+    current = (
+        select(DevelopmentProposal.decision, Job)
+        .join(Job, Job.id == DevelopmentProposal.job_id)
+        .where(
+            DevelopmentProposal.source_revision_id == revision_id,
+            Job.kind == RESELECT_NEWS_KIND,
+            Job.payload["request_id"].as_string() == request_id,
+        )
+    )
+    while True:
+        async with sessions() as session:
+            row = (await session.execute(current)).tuples().one_or_none()
+        if row is None:
+            raise DraftConflict("Запись не относится к этому запуску повторного отбора")
+        decision, job = row
+        if decision is not None or job.state == JobState.DEAD_LETTER:
+            return decision
+        if job.state == JobState.SUCCEEDED:
+            raise DraftConflict("Нет решения или следующего задания повторного отбора")
+
+        # Состояние running сохраняется после потери аренды. Только claim_next
+        # под блокировкой определяет, можно ли начать следующую попытку.
+        lock = review_lock if job.idempotency_key.startswith("review:") else None
+        async with lock or nullcontext():
+            result = await run_batch(
+                sessions,
+                {RESELECT_NEWS_KIND: handler},
+                job_ids=[job.id],
+                max_jobs=1,
+                max_seconds=60,
+                lease_for=timedelta(seconds=120),
+                clock=clock,
+            )
+        if not result.claimed and not result.exhausted:
+            # Другой обработчик занят этой записью или ещё не наступил срок повтора.
+            await asyncio.sleep(4)

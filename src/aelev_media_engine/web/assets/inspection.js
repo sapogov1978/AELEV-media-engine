@@ -4,6 +4,8 @@ import { pageList } from "./pagination.js";
 const states = {
   queued: "В очереди", running: "Выполняется", dead_letter: "Попытки исчерпаны", succeeded: "Завершено",
   retry: "Назначен повтор", expired: "Истёк срок выполнения", draft_created: "Создан черновик",
+  author: "Автор готовит комментарий", review: "Литературный редактор проверяет текст",
+  insufficient_evidence: "Недостаточно подтверждений для комментария",
   duplicate: "Повтор темы", quality_rejected: "После трёх версий пост не прошёл проверку",
   technical_only: "Техническое изменение", already_prepared: "Уже подготовлено", unconfirmed_impact: "Недостаточно фактов для отдельного поста",
   unavailable: "Материал недоступен", accepted: "Редактор принял", rejected: "Редактор отклонил",
@@ -15,6 +17,7 @@ const failures = {
 const names = {
   "sources.refresh": "Чтение источника", "sources.prepare_revision": "Подготовка записи",
   "editorial.development_news": "Новость разработки", "editorial.reselect_development_news": "Повторный отбор новости",
+  "editorial.external_preparation": "Подготовка внешнего поста",
   "editorial.selection": "Отбор внешнего материала", "editorial.translate": "Перевод",
   "editorial.fact_check": "Проверка фактов", "editorial.bot_digest": "Дайджест",
   "publication.automatic_delivery": "Публикация", "publication.control_delivery": "Контрольная отправка",
@@ -126,6 +129,9 @@ function selection(item) {
     href: "/manage/posts?post=" + encodeURIComponent(item.draft_id),
   }));
   if (item.quality) box.append(storyQuality(item.quality));
+  if (item.external_scores?.length) {
+    box.append(element("p", "Оценки версий из 100 · " + item.external_scores.join(" → ")));
+  }
   if (item.url) box.append(externalLink(item.url));
   if (item.policy_version) box.append(element("small", "Версия разрешений " + item.policy_version));
   return box;

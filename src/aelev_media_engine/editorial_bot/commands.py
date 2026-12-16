@@ -52,6 +52,9 @@ from aelev_media_engine.editorial.service import (
     DraftNotFound,
     can_edit_draft,
     configure_material,
+    current_original_titles,
+    delete_draft,
+    draft_release_states,
     get_draft,
     get_draft_for_edit,
     request_editor_review,
@@ -481,11 +484,20 @@ class _Dialog:
         if editable and (handoff := await self.handoff_button(draft)) is not None:
             rows.append([handoff])
         rows.extend(report_controls(self, snapshot))
+        if remove := await self.delete_button(draft):
+            rows.append([remove])
         rows.append([self.button("Завершить обзор", "endreview", draft_id)])
         heading = f"{title or 'Черновик без заголовка'}\n{kind}\n\n{statuses}"
         if draft.editor_requested_at is not None:
             heading += "\nПередано редактору"
         return self.message(f"{notice}\n\n{heading}" if notice else heading, *rows)
+
+    async def delete_button(self, draft: Draft) -> dict[str, JsonValue] | None:
+        if not permits(self.principal, Action.CREATE_CONTENT):
+            return None
+        if (await draft_release_states(self.session, [draft]))[draft.id].deletion_blocker:
+            return None
+        return self.button("Удалить черновик", "askdelete", draft.id, version=str(draft.version))
 
     async def handoff_button(self, draft: Draft) -> dict[str, JsonValue] | None:
         if (
@@ -613,6 +625,8 @@ class _Dialog:
                     actions.append(self.button("Язык и ссылка", "material", draft_id))
                 if (handoff := await self.handoff_button(draft)) is not None:
                     actions.append(handoff)
+            if remove := await self.delete_button(draft):
+                tools.append([remove])
         tools.append([self.button("Завершить обзор", "endreview", draft_id)])
         return self.pages(
             draft_id,
@@ -1200,6 +1214,8 @@ class _Dialog:
             if post is None:
                 return self.message("Пересылка больше недоступна.")
             draft = await find_forwarded_draft(self.session, self.principal, post)
+            if draft is not None and draft.deleted_at is not None:
+                return self.message("Черновик по этой пересылке уже удалён.")
             if draft is None:
                 await enqueue_forward_preparation(self.session, post, now=self.now)
             return forwarded_card(
@@ -1432,6 +1448,8 @@ class _Dialog:
             "matpick",
             "editlang",
             "handoff",
+            "askdelete",
+            "deldraft",
         }:
             return await self.draft_callback(action, supplied)
         if not self.verifies(action, supplied):
@@ -1575,6 +1593,29 @@ class _Dialog:
     async def draft_callback(self, action: DialogAction, supplied: str) -> TelegramAnswer:
         name, target, position = action.operation, action.target, action.position
         assert target is not None
+        if name in {"askdelete", "deldraft"}:
+            authorize(self.principal, Action.CREATE_CONTENT)
+            draft = await get_draft(self.session, self.principal, target, lock=False)
+            version = str(draft.version)
+            if not self.verifies(action, supplied, version):
+                return self.stale(target)
+            if name == "askdelete":
+                release = (await draft_release_states(self.session, [draft]))[target]
+                if release.deletion_blocker:
+                    return self.message(release.deletion_blocker)
+                titles = await current_original_titles(self.session, {target})
+                title = titles.get(target)
+                label = f"«{title}»" if title else "без заголовка"
+                return self.message(
+                    f"Удалить черновик {label} и все его переводы?\n\n"
+                    "Приложение отменит отправки, которые ещё не начались. "
+                    "Прежние публикации сохранятся.",
+                    [self.button("Подтвердить удаление", "deldraft", target, version=version)],
+                    [self.button("Отмена", "draft", target)],
+                )
+            await delete_draft(self.session, self.principal, target, version=draft.version)
+            await self.clear()
+            return self.message("Черновик удалён.", [self.button("К черновикам", "drafts")])
         if name == "handoff":
             draft = await get_draft(self.session, self.principal, target, lock=False)
             if not self.verifies(action, supplied, str(draft.version)):

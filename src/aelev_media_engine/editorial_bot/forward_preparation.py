@@ -79,6 +79,8 @@ class ForwardCommentRequest:
     title: str | None = field(default=None, repr=False)
     article_url: str | None = None
     telegram_text: str | None = field(default=None, repr=False)
+    editorial_reason: str | None = field(default=None, repr=False)
+    feedback: str | None = field(default=None, repr=False)
 
 
 class ForwardCommentResult(BaseModel):
@@ -197,8 +199,9 @@ async def _input(
         authorize(principal, Action.PROCESS_INBOX)
     except AuthorizationError:
         return "blocked"
-    if await find_forwarded_draft(session, principal, post) is not None:
-        return "ready"
+    existing = await find_forwarded_draft(session, principal, post)
+    if existing is not None:
+        return "ready" if existing.deleted_at is None else "unavailable"
     now = utc_now()
     deadline = external_expires_at(MaterialKind.EXTERNAL, post.published_at)
     if deadline is None or not post.published_at <= now < deadline:

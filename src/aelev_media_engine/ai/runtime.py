@@ -10,6 +10,10 @@ from aelev_media_engine.ai.editorial import OpenAIEditorialProvider
 from aelev_media_engine.ai.responses import OpenAIResponses
 from aelev_media_engine.ai.settings import HOSTED_ENDPOINTS, OpenAISettings
 from aelev_media_engine.editorial.development_news import DevelopmentNewsProvider
+from aelev_media_engine.editorial.external_preparation import (
+    EXTERNAL_PREPARATION_KIND,
+    build_external_preparation_handler,
+)
 from aelev_media_engine.editorial.external_ranking import (
     RANKING_KIND,
     ExternalRankingProvider,
@@ -97,6 +101,7 @@ def build_configured_job_handlers(
                 development_news_provider if development_news_provider is not None else configured
             ),
             selection_provider=configured,
+            automatic_external=configured is not None,
             development_documents=partial(
                 document_context, _github_web_reader("development", _transport())
             )
@@ -104,6 +109,10 @@ def build_configured_job_handlers(
             else None,
         )
     )
+    if configured is not None:
+        handlers[EXTERNAL_PREPARATION_KIND] = build_external_preparation_handler(
+            configured, image_storage=image_storage
+        )
     shortener = shortening_provider if shortening_provider is not None else configured
     if shortener is not None:
         handlers[VARIANT_JOB] = build_shortening_handler(shortener)

@@ -9,6 +9,7 @@ from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.development_news import DevelopmentProposal
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.selection_models import (
     EditorialCandidateDecision,
     EditorialSelection,
@@ -40,6 +41,7 @@ class QualityEntry(BaseModel):
 
 class SelectionEntry(BaseModel):
     quality: QualityEntry | None = None
+    external_scores: list[float] | None = None
     source: str
     date: datetime | None
     title: str | None
@@ -72,9 +74,11 @@ async def selection_log(
         base = base.where(visible.c.display_name.icontains(source, autoescape=True))
     if kind == SourceKind.DEVELOPMENT:
         p = DevelopmentProposal
+        linked_post = case((p.editor_action == "MERGE", p.merge_draft_id), else_=p.draft_id)
         query = (
             base.join(p, p.source_revision_id == rev.id)
             .join(Job, Job.id == p.job_id)
+            .outerjoin(Draft, (Draft.id == linked_post) & Draft.deleted_at.is_(None))
             .where(p.editor_action.is_not(None))
             .add_columns(
                 p.source_date.label("date"),
@@ -85,9 +89,7 @@ async def selection_log(
                 case((visible.c.can_view, p.editor_reason)).label("reason"),
                 p.policy_version,
                 case((p.decision.is_not(None), p.decision), else_=Job.state).label("result"),
-                case((p.editor_action == "MERGE", p.merge_draft_id), else_=p.draft_id).label(
-                    "draft_id"
-                ),
+                Draft.id.label("draft_id"),
             )
             .order_by(p.source_date.desc(), p.id)
         )
@@ -99,6 +101,8 @@ async def selection_log(
         selected = case((e.topic.is_not(None), "recommended"), else_="excluded")
         query = (
             base.join(e, e.revision_id == rev.id)
+            .outerjoin(Draft, (Draft.id == e.draft_id) & Draft.deleted_at.is_(None))
+            .outerjoin(Job, Job.id == e.preparation_job_id)
             .outerjoin(c, (c.revision_id == e.revision_id) & (c.policy_version == e.policy_version))
             .add_columns(
                 e.created_at.label("date"),
@@ -106,7 +110,13 @@ async def selection_log(
                 case((visible.c.can_view, e.reason)).label("reason"),
                 e.topic,
                 e.policy_version,
-                c.decision.label("result"),
+                case((visible.c.can_view, e.progress["scores"])).label("external_scores"),
+                case(
+                    (Job.state == "dead_letter", "dead_letter"),
+                    (e.progress.is_not(None), e.progress["stage"].as_string()),
+                    else_=c.decision,
+                ).label("result"),
+                Draft.id.label("draft_id"),
             )
             .order_by(e.created_at.desc(), e.revision_id, e.policy_version.desc())
         )

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, and_, exists, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, Select, and_, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
@@ -35,6 +35,7 @@ SOURCE_CREDENTIAL_OPERATION = "source.read"
 _DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
 _EXTERNAL_REGISTRATION_LOCK = 0x4145_4C45_5654_454C
 _DEVELOPMENT_ANALYSIS = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
+_EDITORIAL_PERMISSIONS = _DEVELOPMENT_ANALYSIS | {SourceOperation.VIEW}
 
 
 class SourceNotFound(LookupError):
@@ -283,8 +284,16 @@ async def register_external_source(
     if known is not None:
         # Сохраняем ID канала или ранее настроенного источника при повторном добавлении.
         draft = draft.model_copy(update={"external_id": known.external_id})
+    else:
+        known = await session.scalar(
+            select(Source)
+            .where(Source.adapter == draft.adapter, Source.external_id == draft.external_id)
+            .with_for_update()
+        )
+    # Повтор добавления сохраняет остановку источника и изменения редактора.
+    existing = known is not None and known.status != SourceStatus.ARCHIVED
     source = await register_source(session, draft, principal=principal, restore_archived=True)
-    return await _record_external_access(
+    source = await _record_external_access(
         session,
         source,
         draft,
@@ -292,6 +301,20 @@ async def register_external_source(
         publicly_readable=publicly_readable,
         verified_title=verified_title,
     )
+    if existing:
+        return source
+    source = await update_source(
+        session,
+        source.id,
+        SourceUpdate(permissions=_EDITORIAL_PERMISSIONS),
+        principal,
+        kind=SourceKind.EXTERNAL,
+    )
+    if source.access == SourceAccess.PUBLIC:
+        source = await set_source_enabled(
+            session, source.id, True, principal, kind=SourceKind.EXTERNAL
+        )
+    return source
 
 
 async def reconfigure_external_source(
@@ -565,9 +588,7 @@ async def reconfigure_internal_source(
         url=draft.url, display_name=draft.display_name, access=SourceAccess.PUBLIC
     )
     if source.access == SourceAccess.UNVERIFIED and not source.permissions:
-        update = update.model_copy(
-            update={"permissions": _DEVELOPMENT_ANALYSIS | {SourceOperation.VIEW}}
-        )
+        update = update.model_copy(update={"permissions": _EDITORIAL_PERMISSIONS})
     return await update_source(
         session,
         source_id,
@@ -608,6 +629,19 @@ def removed_revision() -> Exists:
         history.version > SourceRevision.source_version,
         history.action == "archived",
         history.settings["unpublished_removed"].as_boolean().is_(True),
+    )
+
+
+def revision_drafts_deleted() -> ColumnElement[bool]:
+    """Не возвращать ревизию в очередь после удаления её последнего рабочего поста."""
+    linked = (
+        select(Draft.id)
+        .where(Draft.source_revision_id == SourceRevision.id)
+        .correlate(SourceRevision)
+    )
+    return (
+        linked.where(Draft.deleted_at.is_not(None)).exists()
+        & ~linked.where(Draft.deleted_at.is_(None), Draft.archived_at.is_(None)).exists()
     )
 
 

@@ -123,12 +123,22 @@ def _result(*, model: str, topic: str | None) -> ResponsesResult:
 
 
 @pytest.mark.usefixtures("daily_backup_done")
+@pytest.mark.parametrize("remove_post", [False, True])
 async def test_signed_tick_only_admits_screened_external_sources(
+    remove_post: bool,
     selection_client: AsyncClient,
     database_sessions: async_sessionmaker[AsyncSession],
     migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Рекомендации прежней версии сохраняют ручное решение при миграции.
+    # Здесь воспроизводим старую запись без задания автору.
+    async def legacy_selection(session: AsyncSession, row: EditorialSelection) -> None:
+        assert row.topic == _TOPIC
+
+    monkeypatch.setattr(
+        "aelev_media_engine.editorial.external_preparation.start_preparation", legacy_selection
+    )
     calls: list[str] = []
 
     async def request(
@@ -295,6 +305,19 @@ async def test_signed_tick_only_admits_screened_external_sources(
         version = revised.json()["version"]
     [item] = (await selection_client.get(queue_url)).json()["items"]
     assert item["title"] == "Заголовок новой редакции"
+    if remove_post:
+        removed = await selection_client.delete(
+            draft_url, headers=headers, params={"version": version}
+        )
+        assert removed.status_code == 204, removed.text
+        page = await selection_client.get(
+            _INBOX, params={"kind": "external", "include_total": True}
+        )
+        assert page.headers["X-Total-Count"] == "0"
+        assert page.json() == []
+        queue = (await selection_client.get(queue_url)).json()
+        assert queue["items"] == queue["candidates"] == []
+        return
 
     async with database_sessions.begin() as session:
         await update_source(session, source_id, SourceUpdate(permissions=_STORE), editor)

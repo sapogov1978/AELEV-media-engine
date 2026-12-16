@@ -25,7 +25,10 @@ from aelev_media_engine.sources.api import (
     update_discovered_source,
 )
 from aelev_media_engine.sources.removal import archive_source, removal_preview
-from aelev_media_engine.sources.schemas import SourceAddress, SourceKind
+from aelev_media_engine.sources.schemas import (
+    SourceAddress,
+    SourceKind,
+)
 from aelev_media_engine.sources.service import (
     get_registered_source,
     list_registered_sources,

@@ -156,12 +156,43 @@ WHERE schemaname = 'aelev_media' AND tablename <> 'alembic_version'
 GRANT SELECT, INSERT, UPDATE ON aelev_media.publication_external_plan TO aelev_media_app;
 ```
 
+Для удаления черновиков и источников приложение освобождает места в медиаплане. Если роль приложения получила только указанные выше права, разрешите ей удалять записи плана. PostgreSQL проверяет это право даже при отсутствии записей для черновика. Запрос после `GRANT` должен вернуть `true`.
+
+```sql
+GRANT DELETE ON aelev_media.publication_external_plan TO aelev_media_app;
+SELECT has_table_privilege('aelev_media_app', 'aelev_media.publication_external_plan', 'DELETE');
+```
+
 После миграции `0078_development_cover` выдайте роли приложения права на чтение и замену обложки. Для отдельной роли резервного копирования выполните также вторую команду.
 
 ```sql
 GRANT SELECT, UPDATE ON aelev_media.editorial_development_cover TO aelev_media_app;
 GRANT SELECT ON aelev_media.editorial_development_cover TO aelev_media_backup;
 ```
+
+Для автоматической подготовки внешних постов примените миграцию `0080_external_preparation` перед запуском новой версии. Она добавляет три поля в `editorial_selections`. Существующие рекомендации сохраняются. Если роль приложения имеет только `SELECT` и `INSERT` для этой таблицы, владелец схемы разрешает изменение только новых полей.
+
+```sql
+GRANT UPDATE (progress, preparation_job_id, draft_id) ON aelev_media.editorial_selections TO aelev_media_app;
+```
+
+Перед выкладкой проверьте права роли приложения. Запрос должен вернуть три строки со значением `true` в столбце `can_update`.
+
+```sql
+SELECT column_name,
+       has_column_privilege('aelev_media_app', 'aelev_media.editorial_selections',
+                            column_name, 'UPDATE') AS can_update
+FROM information_schema.columns
+WHERE table_schema = 'aelev_media' AND table_name = 'editorial_selections'
+  AND column_name IN ('progress', 'preparation_job_id', 'draft_id')
+ORDER BY column_name;
+```
+
+После появления данных подготовки миграция блокирует откат схемы. Для возврата предыдущего приложения сохраните новые поля и задания.
+
+Обновление сохраняет настройки существующих внешних источников. Для проверки откройте **Внешние источники → Разрешения и диагностика** в карточке источника. Для автоматического отбора нужны опрос, хранение текста и передача модели. При добавлении нового доступного источника приложение включает их автоматически. [Подключение источника](source-registry.md#интерфейс-редактора)
+
+Для проверки удаления без изменения данных откройте **Посты**. Найдите черновик, который редактор изменил после публикации. Нажмите **Удалить** возле заголовка. В окне подтверждения проверьте заголовок и нажмите **Отмена**. Убедитесь, что черновик остался в списке, а прежняя публикация доступна в ленте.
 
 Перед запуском литературной проверки примените миграцию `0079_story_review`. Она добавляет столбец в таблицу `editorial_development_proposals`. Существующие права на таблицу сохраняются. После записи данных проверки откат миграции заблокирован. [Настройки трёх моделей](integrations.md)
 

@@ -24,6 +24,8 @@ from aelev_media_engine.editorial.models import (
     MaterialKind,
     MaterialLanguage,
 )
+from aelev_media_engine.editorial.post_history import published_link_before_removal
+from aelev_media_engine.editorial.removal import discard_locked_drafts, unconfirmed_delivery
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.pagination import ReportTotal, count_rows
@@ -44,6 +46,7 @@ from aelev_media_engine.security.access import (
 )
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.sources.schemas import WebURL
+from aelev_media_engine.sources.service import draft_source_removed
 
 MAX_DRAFT_TEXT = 100_000
 MAX_DRAFT_TITLE = 300
@@ -220,7 +223,11 @@ def check_external_freshness(
 
 
 async def _resolve_origin(
-    session: AsyncSession, origin: DraftOrigin, *, now: datetime
+    session: AsyncSession,
+    origin: DraftOrigin,
+    *,
+    now: datetime,
+    preparation_job_id: UUID | None = None,
 ) -> DraftOrigin:
     if origin.source_revision_id is None:
         check_external_freshness(origin.kind, origin.published_at, now)
@@ -228,7 +235,9 @@ async def _resolve_origin(
 
     from aelev_media_engine.sources.editorial import get_editorial_source_for_draft
 
-    source = await get_editorial_source_for_draft(session, origin.source_revision_id)
+    source = await get_editorial_source_for_draft(
+        session, origin.source_revision_id, preparation_job_id=preparation_job_id
+    )
     if source.kind != origin.kind.value:
         raise DraftConflict("Вид материала отличается от вида источника")
     published = as_utc(source.published_at) if source.published_at is not None else None
@@ -390,6 +399,7 @@ async def create_draft(
     image_storage: ImageStorage | None = None,
     author_approved: bool = False,
     _material_verified: bool = False,
+    _preparation_job_id: UUID | None = None,
     _working_languages: tuple[Language, ...] | None = None,
 ) -> Draft:
     action = Action.CREATE_CONTENT if origin.kind is MaterialKind.OWN else Action.PROCESS_INBOX
@@ -414,7 +424,7 @@ async def create_draft(
         raise DraftConflict("Добавьте язык текста в настройки редакции")
 
     now = utc_now()
-    origin = await _resolve_origin(session, origin, now=now)
+    origin = await _resolve_origin(session, origin, now=now, preparation_job_id=_preparation_job_id)
     material = origin.material
     if (
         origin.kind is MaterialKind.EXTERNAL
@@ -572,16 +582,62 @@ async def _current_own_request(
     )
 
 
-async def has_release_approval(session: AsyncSession, draft: Draft) -> bool:
-    if await session.get(PublicationSchedule, draft.id) is not None:
-        return True
-    if draft.kind is not MaterialKind.OWN:
-        return False
-    request = await session.get(OwnReleaseRequest, draft.id)
-    return request is not None and await _current_own_request(session, draft, request)
+def _current_approval_time() -> ColumnElement[datetime]:
+    # Для списка черновиков и удаления используем одно условие согласования текущей версии.
+    return (
+        select(PublicationApproval.created_at)
+        .join(PublicationSchedule, PublicationSchedule.approval_id == PublicationApproval.id)
+        .where(
+            PublicationSchedule.draft_id == Draft.id,
+            PublicationApproval.draft_id == Draft.id,
+            PublicationApproval.draft_version == Draft.version,
+            PublicationApproval.editor_active(),
+        )
+        .correlate(Draft)
+        .scalar_subquery()
+    )
 
 
-async def delete_own_draft(
+@dataclass(frozen=True)
+class DraftReleaseState:
+    has_release_approval: bool
+    deletion_blocker: str | None
+
+
+async def draft_release_states(
+    session: AsyncSession, drafts: list[Draft]
+) -> dict[UUID, DraftReleaseState]:
+    if not drafts:
+        return {}
+    by_id = {draft.id: draft for draft in drafts}
+    rows = await session.execute(
+        select(
+            Draft.id,
+            PublicationSchedule.approval_id,
+            OwnReleaseRequest,
+            _current_approval_time(),
+            unconfirmed_delivery(),
+        )
+        .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+        .outerjoin(OwnReleaseRequest, OwnReleaseRequest.draft_id == Draft.id)
+        .where(Draft.id.in_(by_id.keys()))
+    )
+    states = {}
+    for draft_id, approval, request, current, unconfirmed in rows.tuples():
+        pending = request is not None and await _current_own_request(
+            session, by_id[draft_id], request
+        )
+        blocker = None
+        if current is not None or pending:
+            blocker = "Пост уже передан на выпуск"
+        elif unconfirmed:
+            blocker = "Дождитесь подтверждения отправки предыдущей версии в медиаплане."
+        # Запись в расписании прежней версии ограничивает архивирование и передачу редактору.
+        states[draft_id] = DraftReleaseState(approval is not None or pending, blocker)
+    return states
+
+
+async def delete_draft(
     session: AsyncSession, principal: Principal, draft_id: UUID, *, version: int
 ) -> None:
     authorize(principal, Action.CREATE_CONTENT)
@@ -592,24 +648,13 @@ async def delete_own_draft(
         if version == draft.version - 1:
             return
         raise DraftNotFound("Черновик не найден")
-    if draft.kind is not MaterialKind.OWN:
-        raise DraftConflict("Удалить можно только собственный черновик")
     await ensure_draft_review_available(session, principal, draft_id)
     if draft.version != version:
         raise DraftConflict("Черновик изменился. Откройте его заново перед удалением.")
-    if await has_release_approval(session, draft):
-        raise DraftConflict("Пост уже передан на выпуск")
-    await session.execute(delete(OwnReleaseRequest).where(OwnReleaseRequest.draft_id == draft_id))
-    await session.execute(delete(DraftReviewSession).where(DraftReviewSession.draft_id == draft_id))
-    draft.deleted_at = utc_now()
-    draft.version += 1
-    record_audit(
-        session,
-        actor_id=principal.actor_id,
-        subject_id=draft_id,
-        action="editorial.draft_deleted",
-        now=draft.deleted_at,
-    )
+    state = (await draft_release_states(session, [draft]))[draft_id]
+    if state.deletion_blocker:
+        raise DraftConflict(state.deletion_blocker)
+    await discard_locked_drafts(session, principal, {draft_id}, utc_now())
 
 
 async def request_editor_review(
@@ -661,6 +706,10 @@ async def list_drafts(
         Draft.archived_at.is_not(None) if archived else Draft.archived_at.is_(None),
     )
     authorize(principal, Action.READ_CONTENT)
+    if not archived and source_group != "own":
+        statement = statement.where(~draft_source_removed())
+        if source_group != "internal":
+            statement = statement.where(~published_link_before_removal())
     if source_group == "external":
         statement = statement.where(Draft.kind == MaterialKind.EXTERNAL)
     elif source_group == "internal":
@@ -681,18 +730,7 @@ async def list_drafts(
         )
     )
     if release_approved is not None:
-        approved_at = (
-            select(PublicationApproval.created_at)
-            .join(PublicationSchedule, PublicationSchedule.approval_id == PublicationApproval.id)
-            .where(
-                PublicationSchedule.draft_id == Draft.id,
-                PublicationApproval.draft_id == Draft.id,
-                PublicationApproval.draft_version == Draft.version,
-                PublicationApproval.editor_active(),
-            )
-            .correlate(Draft)
-            .scalar_subquery()
-        )
+        approved_at = _current_approval_time()
         release_time: ColumnElement[datetime] = approved_at
         if check_pending:
             statement = statement.outerjoin(

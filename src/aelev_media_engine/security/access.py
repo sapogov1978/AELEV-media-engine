@@ -74,6 +74,19 @@ async def principal_for_actor(session: AsyncSession, actor: Actor) -> Principal:
     return Principal(actor.id, actor.login, actor.telegram_user_id, frozenset(roles))
 
 
+async def current_editor(session: AsyncSession, actor_id: UUID) -> Principal:
+    actor = await session.scalar(
+        select(Actor)
+        .where(Actor.id == actor_id, Actor.enabled.is_(True))
+        .with_for_update(read=True)
+    )
+    if actor is None:
+        raise AuthorizationError("Ответственный редактор недоступен")
+    principal = await principal_for_actor(session, actor)
+    authorize(principal, Action.PROCESS_INBOX)
+    return principal
+
+
 async def resolve_telegram_actor(
     session: AsyncSession, telegram_user_id: int, *, lock: bool = False
 ) -> Principal | None:

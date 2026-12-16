@@ -209,3 +209,28 @@ async def test_preview_respects_retry_after(value: str) -> None:
         assert 180 <= (retry_at - now).total_seconds() < 181
     else:
         assert retry_at == datetime(2098, 1, 1, tzinfo=UTC)
+
+
+async def test_preview_collects_only_the_permitted_message_text_or_caption() -> None:
+    page = _page(100, 101, 102)
+    html = (
+        page.body.decode()
+        .replace(
+            "<span>1 views</span>",
+            '<div class="tgme_widget_message_text js-message_text">Книга &amp; '
+            '<b>метод</b><br/>См. <a href="https://example.org">отчёт</a>'
+            "<script>secret()</script></div>",
+            1,
+        )
+        .replace("<span>1 views</span>", '<div class="tgme_widget_message_text">Подпись</div>', 1)
+    )
+    plain = await read_telegram_preview(_Fetch(_response(html)), "mql5ru")
+    assert all(r.text is None and r.title is None for r in plain.records)
+    records = await read_telegram_preview(_Fetch(_response(html)), "mql5ru", include_content=True)
+    assert [r.text for r in records.records] == ["Книга & метод\nСм. отчёт", "Подпись", None]
+    assert records.next_cursor == plain.next_cursor
+    assert plain.records[0].revision != records.records[0].revision
+    replay = await read_telegram_preview(
+        _Fetch(_response(html)), "mql5ru", include_content=True, cursor=records.next_cursor
+    )
+    assert not replay.records

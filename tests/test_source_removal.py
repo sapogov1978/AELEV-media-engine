@@ -1,4 +1,4 @@
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -192,6 +192,17 @@ async def test_source_removal_preserves_confirmed_release_and_stops_pending(
     response = await client.delete(path, headers=csrf(client), params=params)
     assert response.status_code == 204, response.text
     assert (await client.get(released)).json() == history
+    for approved in (True, False):
+        listing = await client.get(
+            "/api/v1/content",
+            params={
+                "source_group": "internal",
+                "release_approved": approved,
+                "include_total": True,
+            },
+        )
+        assert listing.headers["X-Total-Count"] == "0"
+        assert listing.json() == []
     assert (await client.get(pending)).status_code == 404
     assert len((await client.get("/api/v1/distribution/schedules")).json()) == 1
     plan = await client.get("/api/v1/content/media-plan", params={"platform_id": platform["id"]})
@@ -253,6 +264,7 @@ async def test_partial_release_keeps_one_publication_and_cancels_two_languages(
     now += timedelta(hours=3)
     await _dispatch_due_publications(database_sessions, publisher, now)
     assert len(publisher.sent) == 1
+    assert (await client.get("/api/v1/content?source_group=internal")).json() == []
     history = (await client.get(routes)).json()
     assert {row["intent_id"] for row in history} == {row["intent_id"] for row in before}
     schedule = await client.get(routes.removesuffix("automatic") + "schedule")
@@ -268,3 +280,109 @@ async def test_partial_release_keeps_one_publication_and_cancels_two_languages(
         == 1
     )
     assert sum(bool(entry["cancelled_at"]) for entry in history) == 1
+
+
+@pytest.mark.parametrize("complete", [True, False])
+async def test_removed_channel_hides_only_fully_published_telegram_links(
+    complete: bool,
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_editorial_images import ImageStorageFixture, _png
+    from test_publication_media_plan import _deliver, _plan, _schedule, _set_clock
+    from test_publication_targets import _approve_texts
+
+    from aelev_media_engine.editorial.images import attach_image
+
+    client, publisher = development_publication
+    now = (utc_now() - timedelta(days=2)).replace(hour=12, minute=0)
+    _set_clock(monkeypatch, lambda: now)
+    platform = await _register(client, _platform("Приёмка", "oneoff"))
+    await _qualify_fixture_routes(database_sessions, platform)
+    content = "/api/v1/content"
+
+    async def add(number: int) -> str:
+        result = await client.post(
+            content + "/external",
+            headers=csrf(client),
+            json={
+                "language": "ru",
+                "material_language": "en",
+                "text": f"Отдельный материал {number}.",
+                "url": f"https://t.me/market_news/{number}",
+                "published_at": (now - timedelta(hours=2)).isoformat(),
+            },
+        )
+        assert result.status_code == 201, result.text
+        return str(result.json()["id"])
+
+    async def listing() -> list[str]:
+        response = await client.get(
+            content,
+            params={"source_group": "external", "release_approved": False, "include_total": True},
+        )
+        assert response.status_code == 200, response.text
+        ids = [item["id"] for item in response.json()]
+        assert int(response.headers["X-Total-Count"]) == len(ids)
+        return ids
+
+    sent = await add(215)
+    await _approve_texts(client, database_sessions, sent)
+    await _schedule(client, sent, platform)
+    plan = (await client.get(_plan(platform))).json()
+    [entry] = [row for day in plan["days"] for row in day["entries"] if row["draft_id"] == sent]
+    now = datetime.fromisoformat(entry["scheduled_at"])
+    await _deliver(database_sessions, publisher, lambda: now)
+    now += timedelta(minutes=1)
+    await _deliver(database_sessions, publisher, lambda: now, max_jobs=20 if complete else 1)
+    feed = (await client.get(content + "/feed")).json()["posts"]
+    assert len(feed) == (3 if complete else 1)
+    principal = await editor_principal(client, database_sessions)
+
+    async def replace_image(color: str) -> None:
+        async with database_sessions.begin() as session:
+            draft = await session.get_one(Draft, UUID(sent))
+            await attach_image(
+                session,
+                ImageStorageFixture(),
+                draft,
+                version=draft.version,
+                actor_id=principal.actor_id,
+                content=_png(color),
+                media_type="image/png",
+            )
+
+    await replace_image("blue")
+    now += timedelta(minutes=1)
+    waiting = await add(216)
+
+    async def remove_channel(username: str) -> None:
+        async with database_sessions.begin() as session:
+            source = await register_source(
+                session,
+                SourceDraft(
+                    adapter="telegram",
+                    external_id="@" + username,
+                    display_name=username,
+                    url="https://t.me/" + username,
+                ),
+                principal=principal,
+            )
+        path = f"/api/v1/sources/external/{source.id}"
+        preview = (await client.get(path + "/removal")).json()
+        assert preview["unpublished"] == preview["published"] == 0
+        response = await client.delete(
+            path, headers=csrf(client), params={"confirmation": preview["confirmation"]}
+        )
+        assert response.status_code == 204, response.text
+
+    await remove_channel("marketxnews")
+    assert set(await listing()) == {sent, waiting}
+    await remove_channel("market_news")
+    assert set(await listing()) == ({waiting} if complete else {sent, waiting})
+    assert (await client.get(content + "/feed")).json()["posts"] == feed
+    assert (await client.get(content + "/" + sent)).status_code == 200
+    assert (await client.get(content + "/inbox?kind=external")).json() == []
+    await replace_image("red")
+    assert set(await listing()) == {sent, waiting}

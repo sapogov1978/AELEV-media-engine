@@ -168,10 +168,10 @@ async def test_source_sections_mount_crud_and_enable_switch() -> None:
         toggle = root + "/{source_id}/enabled"
         expected[toggle] = {"put"}
         body = paths[root]["post"]["requestBody"]["content"]["application/json"]["schema"]
-        assert not {"kind", "enabled"}.intersection(body["properties"])
+        assert set(body["properties"]) == {"url"}
         patch = paths[root + "/{source_id}"]["patch"]["requestBody"]["content"]["application/json"]
         assert not {"status", "enabled"}.intersection(patch["schema"]["properties"])
-        assert set(body["properties"]) == set(patch["schema"]["properties"]) == {"url"}
+        assert set(patch["schema"]["properties"]) == {"url"}
         assert body["required"] == patch["schema"]["required"] == ["url"]
         for endpoint in (root, root + "/{source_id}", toggle):
             assert all(op["tags"] == [f"{section}-sources"] for op in paths[endpoint].values())
