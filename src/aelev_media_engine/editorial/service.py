@@ -223,7 +223,11 @@ def check_external_freshness(
 
 
 async def _resolve_origin(
-    session: AsyncSession, origin: DraftOrigin, *, now: datetime
+    session: AsyncSession,
+    origin: DraftOrigin,
+    *,
+    now: datetime,
+    preparation_job_id: UUID | None = None,
 ) -> DraftOrigin:
     if origin.source_revision_id is None:
         check_external_freshness(origin.kind, origin.published_at, now)
@@ -231,7 +235,9 @@ async def _resolve_origin(
 
     from aelev_media_engine.sources.editorial import get_editorial_source_for_draft
 
-    source = await get_editorial_source_for_draft(session, origin.source_revision_id)
+    source = await get_editorial_source_for_draft(
+        session, origin.source_revision_id, preparation_job_id=preparation_job_id
+    )
     if source.kind != origin.kind.value:
         raise DraftConflict("Вид материала отличается от вида источника")
     published = as_utc(source.published_at) if source.published_at is not None else None
@@ -393,6 +399,7 @@ async def create_draft(
     image_storage: ImageStorage | None = None,
     author_approved: bool = False,
     _material_verified: bool = False,
+    _preparation_job_id: UUID | None = None,
     _working_languages: tuple[Language, ...] | None = None,
 ) -> Draft:
     action = Action.CREATE_CONTENT if origin.kind is MaterialKind.OWN else Action.PROCESS_INBOX
@@ -417,7 +424,7 @@ async def create_draft(
         raise DraftConflict("Добавьте язык текста в настройки редакции")
 
     now = utc_now()
-    origin = await _resolve_origin(session, origin, now=now)
+    origin = await _resolve_origin(session, origin, now=now, preparation_job_id=_preparation_job_id)
     material = origin.material
     if (
         origin.kind is MaterialKind.EXTERNAL

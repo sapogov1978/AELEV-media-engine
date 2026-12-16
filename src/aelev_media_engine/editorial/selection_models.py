@@ -3,6 +3,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, String
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aelev_media_engine.db import Base
@@ -22,6 +23,9 @@ class EditorialSelection(Base):
     topic: Mapped[str | None] = mapped_column(String(160))
     reason: Mapped[str] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    progress: Mapped[dict[str, object] | None] = mapped_column(JSONB(none_as_null=True))
+    preparation_job_id: Mapped[UUID | None] = mapped_column(ForeignKey("jobs.id"))
+    draft_id: Mapped[UUID | None] = mapped_column(ForeignKey("editorial_drafts.id"))
 
 
 type CandidateDecision = Literal["accepted", "rejected"]

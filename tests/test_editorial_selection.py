@@ -131,6 +131,14 @@ async def test_signed_tick_only_admits_screened_external_sources(
     migrated_schema: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Рекомендации прежней версии сохраняют ручное решение при миграции.
+    # Здесь воспроизводим старую запись без задания автору.
+    async def legacy_selection(session: AsyncSession, row: EditorialSelection) -> None:
+        assert row.topic == _TOPIC
+
+    monkeypatch.setattr(
+        "aelev_media_engine.editorial.external_preparation.start_preparation", legacy_selection
+    )
     calls: list[str] = []
 
     async def request(

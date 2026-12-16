@@ -4,6 +4,27 @@ import {
   api, bindForm, button, can, chip, element, externalLink, form, label, records, showStatus, submitButton,
 } from "./ui.js";
 
+function permissionFields(permissions = []) {
+  const group = element("fieldset", undefined, { className: "stack" });
+  group.append(element("legend", "Разрешения источника"));
+  function permission(key, title) {
+    const field = element("input", undefined, { type: "checkbox", name: key, checked: permissions.includes(key) });
+    group.append(label(title, field));
+    return field;
+  }
+  const view = permission("view", "Показывать содержимое редакции");
+  const store = permission("store", "Хранить текст");
+  const model = permission("model", "Передавать текст модели");
+  function sync() {
+    if (!store.checked) model.checked = false;
+    model.disabled = !store.checked;
+  }
+  store.addEventListener("change", sync);
+  if (!model.checked || store.checked) sync();
+  group.append(element("p", "Для отбора и подготовки черновиков разрешите хранить тексты и передавать их поставщику модели. Разрешения действуют для новых записей."));
+  return { group, view, store, model };
+}
+
 function showPreview(panel, preview) {
   panel.replaceChildren(element("strong", preview.display_name), externalLink(preview.url));
   if (preview.description) panel.append(element("p", preview.description));
@@ -94,18 +115,29 @@ export async function mountSources(section) {
     if (external && checked?.input !== input) {
       const preview = await api(`${path}/preview`, "POST", { url: input });
       if (address.value.trim() !== input) return;
-      checked = { input, url: preview.url };
       showPreview(previewPanel, preview);
+      const policy = permissionFields();
+      const enabled = element("input", undefined, { type: "checkbox", disabled: !preview.publicly_readable });
+      previewPanel.append(policy.group, label("Включить опрос после добавления", enabled));
+      checked = { input, url: preview.url, policy, enabled };
       submit.textContent = "Добавить";
       return;
     }
-    const saved = await api(path, "POST", { url: external ? checked.url : input });
+    const body = { url: external ? checked.url : input };
+    if (external) {
+      const { view, store, model } = checked.policy;
+      if (model.checked && !window.confirm("Разрешить передачу новых текстов из «" + body.url +
+          "» поставщику модели для отбора и подготовки черновиков?")) return;
+      Object.assign(body, { view: view.checked, store: store.checked, model: model.checked, enabled: checked.enabled.checked });
+    }
+    const saved = await api(path, "POST", body);
     node.reset();
     if (external) clearPreview();
     node.closest("details").open = false;
     await sources.load();
     const subject = external ? "Источник" : "Репозиторий";
-    showStatus(`${subject} «${saved.display_name}» добавлен.`);
+    const state = external ? (saved.enabled ? " Опрос включён." : " Опрос выключен.") : "";
+    showStatus(`${subject} «${saved.display_name}» добавлен.` + state);
   });
   await sources.load();
 }
@@ -123,27 +155,14 @@ function sourceDiagnostics(path, name) {
       element("p", "Последнее чтение · " + stamp(data.last_read_at)),
       element("p", "Последняя запись · " + stamp(data.latest_at)),
       element("p", "Подготовлено записей " + data.prepared + " из " + data.revisions));
+    if (data.status === "active" && !(data.permissions.includes("model") && data.permissions.includes("store"))) {
+      summary.append(element("p", "Автоматический отбор выключен. Разрешите хранение и передачу текста модели для новых записей."));
+    }
     if (data.initial_completed_at) summary.append(element("p", "Начальный импорт завершён · " + stamp(data.initial_completed_at)));
     if (data.poll_state) summary.append(element("p", "Последний опрос · " + jobMessage(data.poll_state, data.error)));
     if (data.retry_at) summary.append(element("p", "Следующая попытка доступна с " + stamp(data.retry_at)));
     const editor = form();
-    const group = element("fieldset", undefined, { className: "stack" });
-    group.append(element("legend", "Разрешения источника"));
-    function permission(key, title) {
-      const field = element("input", undefined, { type: "checkbox", name: key, checked: data.permissions.includes(key) });
-      group.append(label(title, field));
-      return field;
-    }
-    const view = permission("view", "Показывать содержимое редакции");
-    const store = permission("store", "Хранить текст");
-    const model = permission("model", "Передавать текст модели");
-    function sync() {
-      if (!store.checked) model.checked = false;
-      model.disabled = !store.checked;
-    }
-    store.addEventListener("change", sync);
-    if (!model.checked || store.checked) sync();
-    group.append(element("p", "Для автоматического отбора нужны хранение и передача модели. Новое разрешение не распространяется на уже собранные записи."));
+    const { group, view, store, model } = permissionFields(data.permissions);
     editor.append(group);
     const interval = element("input", undefined, {
       name: "interval", type: "number", min: 1, max: 2147483647, step: 1,
@@ -160,7 +179,7 @@ function sourceDiagnostics(path, name) {
     editor.append(controls, notice);
     bindForm(editor, async () => {
       if (model.checked && !data.permissions.includes("model") &&
-          !window.confirm("Разрешить передачу текста из «" + name + "» поставщику модели для автоматического отбора?")) return;
+          !window.confirm("Разрешить передачу текста из «" + name + "» поставщику модели для отбора и подготовки черновиков?")) return;
       try {
         const result = await api(path + "/permissions", "PUT", {
           expected_version: data.version, view: view.checked, store: store.checked, model: model.checked,

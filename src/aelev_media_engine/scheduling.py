@@ -7,6 +7,7 @@ from aelev_media_engine.analytics.contracts import MetricsProvider
 from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND, enqueue_due_metrics
 from aelev_media_engine.editorial.development_news import (
     DEVELOPMENT_NEWS_KIND,
+    RESELECT_NEWS_KIND,
     enqueue_next_development_proposal,
 )
 from aelev_media_engine.editorial.external_ranking import RANKING_KIND
@@ -25,6 +26,9 @@ from aelev_media_engine.publication.external_planning import assign_external_slo
 from aelev_media_engine.publication.own_release import prepare_due_own_releases
 from aelev_media_engine.source_polling import enqueue_due_polls
 from aelev_media_engine.worker import JobHandler, ScheduleDue
+
+# Массовый повторный отбор не должен занимать порцию до опроса источников.
+BACKGROUND_KINDS = frozenset((METRICS_COLLECTION_KIND, BACKUP_JOB_KIND, RESELECT_NEWS_KIND))
 
 
 def schedule_for(

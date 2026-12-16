@@ -24,6 +24,7 @@ _JOB_KINDS = (
     "editorial.development_news",
     "editorial.reselect_development_news",
     "editorial.selection",
+    "editorial.external_preparation",
     "editorial.translate",
     "editorial.fact_check",
     "publication.automatic_delivery",

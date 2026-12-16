@@ -33,7 +33,9 @@ async def test_telegram_source_preview_is_read_only_and_registration_saves_the_t
     latest_url = f"{channel_url}/123"
     requests = []
 
-    async def preview(_fetch: Fetch, username: str, *, cursor: str | None) -> SourceBatch:
+    async def preview(
+        _fetch: Fetch, username: str, *, cursor: str | None, include_content: bool
+    ) -> SourceBatch:
         requests.append((username, cursor))
         return SourceBatch(
             (),
@@ -90,7 +92,9 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
     )
     requested: list[tuple[str, str | None]] = []
 
-    async def preview(_fetch: Fetch, username: str, *, cursor: str | None) -> SourceBatch:
+    async def preview(
+        _fetch: Fetch, username: str, *, cursor: str | None, include_content: bool
+    ) -> SourceBatch:
         requested.append((username, cursor))
         if cursor == checkpoint:
             raise SourceUnavailable("Предпросмотр больше недоступен")

@@ -20,15 +20,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import ClientDisconnect
 
 from aelev_media_engine.analytics.contracts import MetricsProvider
-from aelev_media_engine.analytics.jobs import METRICS_COLLECTION_KIND
 from aelev_media_engine.inbound_adapters.discovery import inbound_adapter_modules
 from aelev_media_engine.inbound_models import InboundEvent, InboundProvider, InboundTickBatch
 from aelev_media_engine.job_handlers import JOB_HANDLERS
 from aelev_media_engine.jobs import Lease, as_utc, utc_now
-from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
 from aelev_media_engine.publication.automatic_transport import AutomaticDeliveryAdapter
 from aelev_media_engine.runtime_environment import runtime_environment
-from aelev_media_engine.scheduling import schedule_for
+from aelev_media_engine.scheduling import BACKGROUND_KINDS, schedule_for
 from aelev_media_engine.worker import BatchProgress, Clock, JobHandler, run_batch
 
 TICK_TIMESTAMP = re.compile(r"[0-9]{1,12}")
@@ -180,7 +178,7 @@ def build_inbound_router(
                 clock=clock,
                 schedule_due=schedule_due,
                 checkpoint=checkpoint,
-                background_kinds=frozenset((METRICS_COLLECTION_KIND, BACKUP_JOB_KIND)),
+                background_kinds=BACKGROUND_KINDS,
             )
             if result.timed_out:
                 async with sessions.begin() as session:

@@ -52,7 +52,7 @@ def _post_url(username: str, post_id: int) -> str:
 
 
 class _Preview(HTMLParser):
-    def __init__(self, username: str) -> None:
+    def __init__(self, username: str, *, include_content: bool) -> None:
         super().__init__(convert_charrefs=True)
         self.username = username
         self.canonical = ""
@@ -60,6 +60,10 @@ class _Preview(HTMLParser):
         self.description: str | None = None
         self.before: int | None = None
         self.posts: dict[int, datetime] = {}
+        self.include_content = include_content
+        self.texts: dict[int, str] = {}
+        self._text_depth = 0
+        self._parts: list[str] = []
         self.stub = False
         self._saw_stub_page = False
         self._history = False
@@ -102,6 +106,8 @@ class _Preview(HTMLParser):
             self.before = before
         if self._post is None:
             return
+        if self._text_depth and tag == "br":
+            self._parts.append("\n")
         if tag == "a" and "tgme_widget_message_date" in classes:
             if fields.get("href") != _post_url(self.username, self._post):
                 raise SourceAdapterError("Дата Telegram относится к другому посту")
@@ -120,8 +126,22 @@ class _Preview(HTMLParser):
                 raise SourceAdapterError("Карточка Telegram не соответствует каналу")
             self._post = _post_id(identifier)
             self._time = None
+        elif self._post is not None and data_post:
+            raise SourceAdapterError("Вложенная карточка Telegram")
         if self._post is not None:
             self._card_depth += 1
+            if (
+                self.include_content
+                and "tgme_widget_message_text" in classes
+                and not self._text_depth
+            ):
+                self._text_depth = self._card_depth
+                if self._parts:
+                    self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._text_depth and not self._ignored:
+            self._parts.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         if self._ignored:
@@ -131,11 +151,19 @@ class _Preview(HTMLParser):
         if tag == "a":
             self._date_link = False
         if tag == "div" and self._card_depth:
+            if self._text_depth == self._card_depth:
+                self._text_depth = 0
             self._card_depth -= 1
             if self._card_depth == 0:
                 if self._post is None or self._time is None or self._post in self.posts:
                     raise SourceAdapterError("Неполная или повторная карточка Telegram")
                 self.posts[self._post] = self._time
+                text = "".join(self._parts).replace("\x00", "").strip()
+                if text:
+                    if len(text) > 100_000:
+                        raise SourceAdapterError("Слишком длинный текст публикации Telegram")
+                    self.texts[self._post] = text
+                self._parts.clear()
                 self._post = None
         if tag == "section":
             self._history = False
@@ -174,7 +202,9 @@ def _retry_at(response: AdapterResponse) -> datetime | None:
         return None
 
 
-async def _read_page(fetch: Fetch, username: str, before: int | None) -> _Preview:
+async def _read_page(
+    fetch: Fetch, username: str, before: int | None, *, include_content: bool
+) -> _Preview:
     response = await fetch(
         _preview_url(username, before), headers={"Accept": "text/html"}, max_bytes=_MAX_PAGE_BYTES
     )
@@ -184,7 +214,7 @@ async def _read_page(fetch: Fetch, username: str, before: int | None) -> _Previe
     content_type = (response.header("content-type") or "text/html").split(";", 1)[0]
     if content_type.strip().lower() != "text/html":
         raise SourceAdapterError("Ожидается HTML предпросмотра Telegram")
-    page = _Preview(username)
+    page = _Preview(username, include_content=include_content)
     try:
         page.feed(body.decode("utf-8-sig"))
         page.close()
@@ -219,18 +249,19 @@ def _cursor_anchors(username: str, cursor: str | None) -> dict[int, datetime]:
 
 
 async def read_telegram_preview(
-    fetch: Fetch, username: str, *, cursor: str | None = None
+    fetch: Fetch, username: str, *, cursor: str | None = None, include_content: bool = False
 ) -> SourceBatch:
     username = username.lower()
     if telegram_channel_address(f"{TELEGRAM_PUBLIC_ORIGIN}/{username}") != username:
         raise SourceAdapterError("Ожидается имя публичного канала Telegram")
     anchors = _cursor_anchors(username, cursor)
     posts: dict[int, datetime] = {}
+    texts: dict[int, str] = {}
     preview = None
     before = None
     for _ in range(_MAX_PAGES):
         try:
-            page = await _read_page(fetch, username, before)
+            page = await _read_page(fetch, username, before, include_content=include_content)
         except SourceUnavailable as error:
             if before is None:
                 raise
@@ -247,6 +278,7 @@ async def read_telegram_preview(
         if any(anchors[number] != page.posts[number] for number in common):
             raise SourceAdapterError("Предпросмотр Telegram не совпадает с историей источника")
         posts.update(page.posts)
+        texts.update(page.texts)
         if not anchors or common:
             break
         before = page.before
@@ -260,10 +292,14 @@ async def read_telegram_preview(
     for number, date in sorted(posts.items()):
         if number > high_water:
             url = _post_url(username, number)
+            text = texts.get(number)
             records.append(
                 SourceRecord(
                     external_id=f"@{username}:{number}",
-                    revision=revision_digest(url, date.isoformat()),
+                    revision=revision_digest(url, date.isoformat(), text)
+                    if text
+                    else revision_digest(url, date.isoformat()),
+                    text=text,
                     url=url,
                     published_at=date,
                 )

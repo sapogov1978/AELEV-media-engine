@@ -77,7 +77,7 @@ def isolated_material_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def unavailable_telegram_preview(monkeypatch: pytest.MonkeyPatch) -> None:
     async def unavailable(
-        _fetch: Fetch, _username: str, *, cursor: str | None = None
+        _fetch: Fetch, _username: str, *, cursor: str | None = None, include_content: bool = False
     ) -> SourceBatch:
         raise SourceUnavailable("Публичный предпросмотр недоступен")
 

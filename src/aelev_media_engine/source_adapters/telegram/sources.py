@@ -51,12 +51,13 @@ def _find_address(address: str) -> SourceDraft | None:
 
 
 async def _read_preview(
-    transport: SourceTransport, username: str, *, cursor: str | None
+    transport: SourceTransport, username: str, *, cursor: str | None, include_content: bool = False
 ) -> SourceBatch:
     return await read_telegram_preview(
         transport.fetch_for("telegram", f"@{username}", TELEGRAM_PUBLIC_ORIGIN, _WEB_CONTENT_TYPES),
         username,
         cursor=cursor,
+        include_content=include_content,
     )
 
 
@@ -66,7 +67,9 @@ async def _read(
     username = telegram_channel_address(source.url)
     if username is None or source.external_id != f"@{username}":
         raise SourceAdapterError("Ожидается подтверждённый адрес предпросмотра Telegram")
-    return await _read_preview(transport, username, cursor=source.cursor)
+    return await _read_preview(
+        transport, username, cursor=source.cursor, include_content=source.may_store
+    )
 
 
 async def _probe_address(draft: SourceDraft, transport: SourceTransport) -> bool | SourcePreview:

@@ -257,6 +257,7 @@ async def list_editorial_sources(
         | (
             automatic
             & EditorialSelection.topic.is_not(None)
+            & EditorialSelection.progress.is_(None)
             & EditorialCandidateDecision.decision.is_distinct_from("rejected")
         )
     )
@@ -458,6 +459,7 @@ async def decide_external_candidate(
         access.source.kind is not SourceKind.EXTERNAL
         or selection is None
         or selection.topic is None
+        or selection.progress is not None
     ):
         raise SourceConflict("Материал ещё не отобран по темам редакции")
     previous = await session.get(EditorialCandidateDecision, key)
@@ -477,8 +479,26 @@ async def decide_external_candidate(
 
 
 async def get_editorial_source_for_draft(
-    session: AsyncSession, revision_id: UUID
+    session: AsyncSession, revision_id: UUID, *, preparation_job_id: UUID | None = None
 ) -> EditorialSource:
+    if preparation_job_id is not None:
+        access = await _locked_editorial_source(
+            session, revision_id, operations=(SourceOperation.STORE, SourceOperation.MODEL)
+        )
+        key = (revision_id, access.policy_version)
+        selection = await session.get(EditorialSelection, key)
+        if (
+            access.source.kind != SourceKind.EXTERNAL
+            or selection is None
+            or selection.topic is None
+            or selection.preparation_job_id != preparation_job_id
+            or not selection.progress
+            or selection.progress.get("stage") != "review"
+            or selection.draft_id is not None
+            or await session.get(EditorialCandidateDecision, key) is not None
+        ):
+            raise SourceConflict("Автоматическая подготовка этой записи недоступна.")
+        return access.source
     access = await _locked_editorial_source(session, revision_id)
     if access.source.kind is SourceKind.EXTERNAL:
         candidates = await list_editorial_sources(

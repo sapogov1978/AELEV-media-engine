@@ -163,6 +163,14 @@ GRANT SELECT, UPDATE ON aelev_media.editorial_development_cover TO aelev_media_a
 GRANT SELECT ON aelev_media.editorial_development_cover TO aelev_media_backup;
 ```
 
+Для автоматической подготовки внешних постов примените миграцию `0080_external_preparation` перед запуском новой версии. Она добавляет три поля в `editorial_selections`. Существующие рекомендации сохраняются. Если роль приложения имеет только `SELECT` и `INSERT` для этой таблицы, владелец схемы разрешает изменение только новых полей.
+
+```sql
+GRANT UPDATE (progress, preparation_job_id, draft_id) ON aelev_media.editorial_selections TO aelev_media_app;
+```
+
+После появления данных подготовки миграция блокирует откат схемы. Для возврата предыдущего приложения сохраните новые поля и задания.
+
 Перед запуском литературной проверки примените миграцию `0079_story_review`. Она добавляет столбец в таблицу `editorial_development_proposals`. Существующие права на таблицу сохраняются. После записи данных проверки откат миграции заблокирован. [Настройки трёх моделей](integrations.md)
 
 После миграции `0059_environment_installation` дайте роли веб-сервиса доступ на чтение таблицы настроек. Для сохранения настроек разрешите изменение двух полей.

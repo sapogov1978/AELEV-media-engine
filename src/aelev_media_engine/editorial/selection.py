@@ -1,4 +1,3 @@
-import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Protocol
@@ -9,6 +8,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.editorial.model_admission import ModelAdmission, record_model_admission
+from aelev_media_engine.editorial.models import Draft
 from aelev_media_engine.editorial.selection_models import EditorialSelection
 from aelev_media_engine.job_models import Job
 from aelev_media_engine.jobs import Lease, enqueue, utc_now
@@ -82,7 +82,10 @@ async def enqueue_due_selection(session: AsyncSession, now: datetime, limit: int
         Job.kind == SELECTION_KIND,
         Job.idempotency_key == func.concat(SourceRevision.id, ":", Source.policy_version),
     )
-    rows = await session.execute(eligible_selection_revisions(now).where(~queued).limit(limit))
+    linked = exists().where(Draft.source_revision_id == SourceRevision.id)
+    rows = await session.execute(
+        eligible_selection_revisions(now).where(~queued, ~linked).limit(limit)
+    )
     for revision_id, policy_version in rows:
         await enqueue(
             session,
@@ -127,6 +130,7 @@ async def _input(
         or source.published_at > now
         or source.expires_at is None
         or await session.get(EditorialSelection, (revision_id, policy)) is not None
+        or await session.scalar(select(exists().where(Draft.source_revision_id == revision_id)))
     ):
         return None
     deadline = min(source.expires_at, access.credential_expires_at or source.expires_at)
@@ -148,7 +152,9 @@ async def _skip_selection(_session: AsyncSession, _lease: Lease) -> None:
     pass
 
 
-def build_selection_handler(provider: SelectionProvider) -> PreparedHandler:
+def build_selection_handler(
+    provider: SelectionProvider, *, automatic: bool = False
+) -> PreparedHandler:
     topics = provider.selection_topics
 
     async def prepare(sessions: async_sessionmaker[AsyncSession], lease: Lease) -> Handler:
@@ -174,8 +180,7 @@ def build_selection_handler(provider: SelectionProvider) -> PreparedHandler:
         if remaining <= 0:
             raise LostLease
         try:
-            async with asyncio.timeout(min(remaining, 20.0)):
-                received = await provider.select_external(original.request, admit)
+            received = await provider.select_external(original.request, admit)
         except (LostLease, RetryJob):
             raise
         except Exception:
@@ -192,16 +197,19 @@ def build_selection_handler(provider: SelectionProvider) -> PreparedHandler:
         async def apply(session: AsyncSession, _lease: Lease) -> None:
             if await _input(session, revision, policy, topics) != original:
                 return
-            session.add(
-                EditorialSelection(
-                    revision_id=revision,
-                    policy_version=policy,
-                    topic=result.topic,
-                    reason=result.reason,
-                    created_at=utc_now(),
-                )
+            row = EditorialSelection(
+                revision_id=revision,
+                policy_version=policy,
+                topic=result.topic,
+                reason=result.reason,
+                created_at=utc_now(),
             )
+            session.add(row)
+            if automatic and row.topic is not None and original.request.text:
+                from aelev_media_engine.editorial.external_preparation import start_preparation
+
+                await start_preparation(session, row)
 
         return apply
 
-    return PreparedHandler(prepare)
+    return PreparedHandler(prepare, wait_for_result=True)

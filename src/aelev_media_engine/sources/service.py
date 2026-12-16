@@ -266,6 +266,8 @@ async def register_external_source(
     *,
     publicly_readable: bool,
     verified_title: str | None = None,
+    permissions: frozenset[SourceOperation] = frozenset(),
+    enabled: bool = False,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
@@ -283,8 +285,20 @@ async def register_external_source(
     if known is not None:
         # Сохраняем ID канала или ранее настроенного источника при повторном добавлении.
         draft = draft.model_copy(update={"external_id": known.external_id})
+    elif permissions or enabled:
+        known = await session.scalar(
+            select(Source)
+            .where(Source.adapter == draft.adapter, Source.external_id == draft.external_id)
+            .with_for_update()
+        )
+    existing = known is not None and known.status != SourceStatus.ARCHIVED
+    if known is not None and existing and (permissions or enabled):
+        if set(known.permissions) != permissions or enabled != (
+            known.status == SourceStatus.ACTIVE
+        ):
+            raise SourceConflict("Источник уже подключён. Измените разрешения в его карточке.")
     source = await register_source(session, draft, principal=principal, restore_archived=True)
-    return await _record_external_access(
+    source = await _record_external_access(
         session,
         source,
         draft,
@@ -292,6 +306,21 @@ async def register_external_source(
         publicly_readable=publicly_readable,
         verified_title=verified_title,
     )
+    if existing:
+        return source
+    if permissions:
+        source = await update_source(
+            session,
+            source.id,
+            SourceUpdate(permissions=permissions),
+            principal,
+            kind=SourceKind.EXTERNAL,
+        )
+    if enabled:
+        source = await set_source_enabled(
+            session, source.id, True, principal, kind=SourceKind.EXTERNAL
+        )
+    return source
 
 
 async def reconfigure_external_source(

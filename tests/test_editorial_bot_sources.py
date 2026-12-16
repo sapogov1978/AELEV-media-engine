@@ -73,6 +73,15 @@ async def test_bot_manages_each_source_registry(
     assert record["enabled"] is False
     assert lookups == [address]
 
+    if section == "external":
+        assert "поставщику модели" in added["text"]
+        consent = await chat.press(added, "Разрешить анализ")
+        assert "Анализ новых записей разрешён" in consent["text"]
+        assert "устарела" in (await chat.press(added, "Разрешить анализ"))["text"]
+        added = consent
+        policy = await client.get(f"{backend}/{record['id']}/diagnostics")
+        assert set(policy.json()["permissions"]) == {"store", "model"}
+
     deleting = await chat.press(added, "Удалить")
     assert "все его неопубликованные материалы?" in deleting["text"]
     assert "Постов к удалению — 0" in deleting["text"]

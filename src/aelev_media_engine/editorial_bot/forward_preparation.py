@@ -79,6 +79,8 @@ class ForwardCommentRequest:
     title: str | None = field(default=None, repr=False)
     article_url: str | None = None
     telegram_text: str | None = field(default=None, repr=False)
+    editorial_reason: str | None = field(default=None, repr=False)
+    feedback: str | None = field(default=None, repr=False)
 
 
 class ForwardCommentResult(BaseModel):
