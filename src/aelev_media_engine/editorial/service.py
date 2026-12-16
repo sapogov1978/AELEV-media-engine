@@ -24,6 +24,7 @@ from aelev_media_engine.editorial.models import (
     MaterialKind,
     MaterialLanguage,
 )
+from aelev_media_engine.editorial.post_history import published_link_before_removal
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.pagination import ReportTotal, count_rows
@@ -44,6 +45,7 @@ from aelev_media_engine.security.access import (
 )
 from aelev_media_engine.security.models import Actor
 from aelev_media_engine.sources.schemas import WebURL
+from aelev_media_engine.sources.service import draft_source_removed
 
 MAX_DRAFT_TEXT = 100_000
 MAX_DRAFT_TITLE = 300
@@ -661,6 +663,10 @@ async def list_drafts(
         Draft.archived_at.is_not(None) if archived else Draft.archived_at.is_(None),
     )
     authorize(principal, Action.READ_CONTENT)
+    if not archived and source_group != "own":
+        statement = statement.where(~draft_source_removed())
+        if source_group != "internal":
+            statement = statement.where(~published_link_before_removal())
     if source_group == "external":
         statement = statement.where(Draft.kind == MaterialKind.EXTERNAL)
     elif source_group == "internal":
