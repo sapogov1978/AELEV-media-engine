@@ -121,3 +121,147 @@ async def test_remove_archived_post_does_not_remove_its_replacement(
     assert (await client.get(f"{_CONTENT}/{replacement}")).status_code == 200
     queue = (await client.get(_CONTENT + "/development")).json()
     assert queue["blocked_by"]["draft_id"] == replacement
+
+
+async def test_delete_new_draft_without_archiving_keeps_published_version(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta
+
+    from test_publication_media_plan import (
+        _deliver,
+        _external,
+        _plan,
+        _register_platform,
+        _schedule,
+        _set_clock,
+    )
+
+    client, publisher = development_publication
+    now = (utc_now() - timedelta(days=2)).replace(hour=12, minute=0)
+    _set_clock(monkeypatch, lambda: now)
+    platform = await _register_platform(client, database_sessions, "Канал", "revised")
+    draft_id = await _external(client, database_sessions, "order-book", now - timedelta(hours=2))
+    path = f"{_CONTENT}/{draft_id}"
+    await _schedule(client, draft_id, platform)
+    original = (await client.get(path)).json()
+    assert not original["can_delete"]
+    plan = (await client.get(_plan(platform))).json()
+    [entry] = [row for day in plan["days"] for row in day["entries"] if row["draft_id"] == draft_id]
+    now = datetime.fromisoformat(entry["scheduled_at"])
+    await _deliver(database_sessions, publisher, lambda: now)
+    now += timedelta(minutes=1)
+    await _deliver(database_sessions, publisher, lambda: now)
+    published = (await client.get(_CONTENT + "/feed")).json()["posts"]
+    assert len(published) == len(publisher.sent) == 3
+    title = "Новая версия анализа"
+    edited = await client.patch(
+        path,
+        headers=csrf(client),
+        json={
+            "version": original["version"],
+            "language": "ru",
+            "title": title,
+            "text": "Новая редакция текста.",
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["can_delete"]
+    async with _editor_page(client) as page:
+        await page.get_by_role("button", name="Посты из внешних источников").click()
+        drafts = page.locator("#post-drafts")
+        await pw.expect(drafts.get_by_text(title)).to_be_visible()
+        await pw.expect(drafts.get_by_role("button", name="Удалить", exact=True)).to_be_visible()
+        await drafts.get_by_role("button", name="Открыть черновик").click()
+        page.once("dialog", lambda dialog: dialog.accept())
+        await page.locator("#post-preview").get_by_role("button", name="Удалить черновик").click()
+        await pw.expect(drafts.get_by_text("Черновиков пока нет.")).to_be_visible()
+    assert (await client.get(path)).status_code == 404
+    archived = (await client.get(_CONTENT, params={"archived": True})).json()
+    assert all(item["id"] != draft_id for item in archived)
+    async with database_sessions() as session:
+        draft = await session.get_one(Draft, UUID(draft_id))
+        assert draft.deleted_at is not None and draft.archived_at is None
+    assert (await client.get(_CONTENT + "/feed")).json()["posts"] == published
+    now += timedelta(hours=1)
+    await _deliver(database_sessions, publisher, lambda: now)
+    assert len(publisher.sent) == len(published)
+
+
+async def test_edited_draft_waits_for_receipt_and_cancels_only_unsent_targets(
+    development_publication: tuple[AsyncClient, PublicationFixturePublisher],
+    database_sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, timedelta
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import select, update
+    from test_development_release import _dispatch_due_publications, _schedule_news
+    from test_publication_media_plan import _register_platform
+    from test_publication_targets import PUBLICATION_FIXTURE_KEY
+
+    from aelev_media_engine.job_models import Job
+    from aelev_media_engine.publication import automatic_worker, media_plan
+    from aelev_media_engine.publication.automatic_models import AutomaticDeliveryIntent
+    from aelev_media_engine.publication.automatic_schedule import enqueue_due_automatic_deliveries
+
+    client, publisher = development_publication
+    platform = await _register_platform(client, database_sessions, "Переводы", "versions")
+    _, revisions = await _news(client, database_sessions, 0)
+    await _schedule_news(client, database_sessions, revisions[0], platform["name"])
+    [post] = (await client.get(_CONTENT, params={"source_group": "internal"})).json()
+    path = f"{_CONTENT}/{post['id']}"
+    now = (
+        utc_now()
+        .astimezone(ZoneInfo("Europe/Belgrade"))
+        .replace(hour=14, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
+    for module in (automatic_worker, media_plan):
+        monkeypatch.setattr(module, "utc_now", lambda: now)
+    async with database_sessions.begin() as session:
+        await enqueue_due_automatic_deliveries(
+            session, now, 30, adapter_keys={PUBLICATION_FIXTURE_KEY}
+        )
+    await _dispatch_due_publications(database_sessions, publisher, now, max_jobs=1)
+    assert len(publisher.sent) == 1
+    edited = await client.patch(
+        path,
+        headers=csrf(client),
+        json={"version": post["version"], "language": "ru", "text": "Дополнение после выпуска."},
+    )
+    assert edited.status_code == 200, edited.text
+    assert not edited.json()["can_delete"]
+    params = {"version": edited.json()["version"]}
+    waiting = await client.delete(path, headers=csrf(client), params=params)
+    assert waiting.status_code == 409 and "подтверждения отправки" in waiting.text
+    async with database_sessions.begin() as session:
+        await session.execute(
+            update(Job)
+            .where(Job.kind == automatic_worker.AUTOMATIC_DELIVERY_KIND, Job.attempts == 0)
+            .values(available_at=now + timedelta(hours=1))
+        )
+    now += timedelta(minutes=1)
+    await _dispatch_due_publications(database_sessions, publisher, now, max_jobs=1)
+    assert (await client.get(path)).json()["can_delete"]
+    removed = await client.delete(path, headers=csrf(client), params=params)
+    assert removed.status_code == 204, removed.text
+    async with database_sessions() as session:
+        targets = (
+            await session.scalars(
+                select(AutomaticDeliveryIntent).where(
+                    AutomaticDeliveryIntent.draft_id == UUID(post["id"])
+                )
+            )
+        ).all()
+        assert len(targets) == 3
+        assert {row.destination_id for row in targets if row.cancelled_at is None} == {
+            publisher.sent[0].destination_id
+        }
+    now += timedelta(hours=2)
+    await _dispatch_due_publications(database_sessions, publisher, now)
+    assert len(publisher.sent) == 1
+    assert len((await client.get(_CONTENT + "/feed")).json()["posts"]) == 1

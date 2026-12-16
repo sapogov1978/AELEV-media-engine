@@ -54,9 +54,9 @@ from aelev_media_engine.editorial.service import (
     configure_material,
     current_original_titles,
     delete_draft,
+    draft_release_states,
     get_draft,
     get_draft_for_edit,
-    release_approved_ids,
     request_editor_review,
 )
 from aelev_media_engine.editorial.tags import MAX_DRAFT_TAGS, TagSelection, set_draft_tags
@@ -495,7 +495,7 @@ class _Dialog:
     async def delete_button(self, draft: Draft) -> dict[str, JsonValue] | None:
         if not permits(self.principal, Action.CREATE_CONTENT):
             return None
-        if draft.id in await release_approved_ids(self.session, [draft]):
+        if (await draft_release_states(self.session, [draft]))[draft.id].deletion_blocker:
             return None
         return self.button("Удалить черновик", "askdelete", draft.id, version=str(draft.version))
 
@@ -1600,13 +1600,16 @@ class _Dialog:
             if not self.verifies(action, supplied, version):
                 return self.stale(target)
             if name == "askdelete":
-                if target in await release_approved_ids(self.session, [draft]):
-                    return self.message("Пост уже передан на выпуск.")
+                release = (await draft_release_states(self.session, [draft]))[target]
+                if release.deletion_blocker:
+                    return self.message(release.deletion_blocker)
                 titles = await current_original_titles(self.session, {target})
                 title = titles.get(target)
                 label = f"«{title}»" if title else "без заголовка"
                 return self.message(
-                    f"Удалить черновик {label}? Приложение удалит все языковые версии.",
+                    f"Удалить черновик {label} и все его переводы?\n\n"
+                    "Приложение отменит отправки, которые ещё не начались. "
+                    "Прежние публикации сохранятся.",
                     [self.button("Подтвердить удаление", "deldraft", target, version=version)],
                     [self.button("Отмена", "draft", target)],
                 )

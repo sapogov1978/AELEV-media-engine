@@ -67,11 +67,11 @@ from aelev_media_engine.editorial.service import (
     create_draft,
     current_revisions,
     delete_draft,
+    draft_release_states,
     edit_draft,
     get_draft,
     list_draft_edits,
     list_drafts,
-    release_approved_ids,
     replay_sourced_draft,
     request_editor_review,
 )
@@ -302,19 +302,20 @@ async def _draft_view(session: AsyncSession, draft: Draft, principal: Principal)
     revisions = await current_revisions(session, draft.id)
     original = next(item for item in revisions if item.language == draft.language)
     image = await get_draft_image(session, draft.id)
-    submitted = draft.id in await release_approved_ids(session, [draft])
+    release = (await draft_release_states(session, [draft]))[draft.id]
     return DraftView(
         image=image_view(image) if image is not None else None,
         author_approved=draft.author_approved,
         available_release_languages=available_release_languages(draft),
-        has_release_approval=submitted,
+        has_release_approval=release.has_release_approval,
         can_edit=draft.archived_at is None and await can_edit_draft(session, principal, draft),
         **DraftSummary.model_validate(draft)
         .model_copy(
             update={
                 "title": original.title,
                 "release_languages": release_languages(draft),
-                "can_delete": permits(principal, Action.CREATE_CONTENT) and not submitted,
+                "can_delete": permits(principal, Action.CREATE_CONTENT)
+                and release.deletion_blocker is None,
             }
         )
         .model_dump(),
@@ -397,17 +398,17 @@ def build_editorial_router(
                 archived=archived,
             )
             allowed = permits(principal, Action.CREATE_CONTENT)
-            submitted = (
-                await release_approved_ids(session, [draft for draft, _ in drafts])
+            states = (
+                await draft_release_states(session, [draft for draft, _ in drafts])
                 if allowed
-                else set()
+                else {}
             )
             return [
                 DraftSummary.model_validate(draft).model_copy(
                     update={
                         "title": title,
                         "release_languages": release_languages(draft),
-                        "can_delete": allowed and draft.id not in submitted,
+                        "can_delete": allowed and states[draft.id].deletion_blocker is None,
                     }
                 )
                 for draft, title in drafts
@@ -760,7 +761,10 @@ def build_editorial_router(
         "/{draft_id:uuid}",
         status_code=204,
         summary="Удалить черновик поста",
-        description="Редактор или администратор удаляет черновик до передачи на выпуск.",
+        description=(
+            "Редактор или администратор удаляет черновик без архивирования. "
+            "Прежние публикации сохраняются."
+        ),
     )
     async def remove_draft(
         draft_id: UUID,

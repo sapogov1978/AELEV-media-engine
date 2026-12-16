@@ -1193,7 +1193,8 @@ export async function mountEditorial(initialPost) {
     controls.append(button(inCard ? "Удалить черновик" : "Удалить", async () => {
       if (current !== generation) return;
       const title = draft.title ? `«${draft.title}»` : "без заголовка";
-      if (!window.confirm(`Удалить черновик ${title}? Все языковые версии будут удалены.`)) return;
+      if (!window.confirm(`Удалить черновик ${title} и все его переводы?\n\n` +
+          "Приложение отменит отправки, которые ещё не начались. Прежние публикации сохранятся.")) return;
       error.hidden = true;
       try {
         await api(`/content/${encodeURIComponent(draft.id)}?version=${draft.version}`, "DELETE");
@@ -1361,6 +1362,11 @@ export async function mountEditorial(initialPost) {
     shownPreview.area.append(reviewControls(draft, review, refresh, visibleVersions,
       canDecide, requireSaved, shownPreview.citationMode, preview?.approval?.current, expired, preview?.external_plan));
     const backToPosts = onClose || (draft.archived_at ? expired : own ? compose : list);
+    if (editable && draft.can_delete) {
+      const removal = actions();
+      addDelete(removal, draft, backToPosts, { inCard: true });
+      shownPreview.area.append(removal);
+    }
     const panels = own ? [tabs("own"), shownPreview.area, info, factReport] : [info, factReport, shownPreview.area];
     if (preview) {
       const afterApproval = own ? compose : () => list();
@@ -1380,7 +1386,7 @@ export async function mountEditorial(initialPost) {
         return backToPosts();
       }
     }));
-    if (editable || draft.archived_at) addDelete(navigation, draft, backToPosts, { inCard: true });
+    if (draft.archived_at) addDelete(navigation, draft, backToPosts, { inCard: true });
     panels.push(navigation);
     panels.push(editHistory(draftPath, pages, () => current === generation));
     area.replaceChildren(...panels);

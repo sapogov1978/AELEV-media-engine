@@ -25,7 +25,7 @@ from aelev_media_engine.editorial.models import (
     MaterialLanguage,
 )
 from aelev_media_engine.editorial.post_history import published_link_before_removal
-from aelev_media_engine.editorial.removal import discard_locked_drafts
+from aelev_media_engine.editorial.removal import discard_locked_drafts, unconfirmed_delivery
 from aelev_media_engine.editorial.translation_jobs import TranslationJob
 from aelev_media_engine.jobs import as_utc, utc_now
 from aelev_media_engine.pagination import ReportTotal, count_rows
@@ -582,24 +582,59 @@ async def _current_own_request(
     )
 
 
-async def release_approved_ids(session: AsyncSession, drafts: list[Draft]) -> set[UUID]:
-    """Проверить передачу на выпуск для всей страницы, включая предыдущие версии."""
+def _current_approval_time() -> ColumnElement[datetime]:
+    # Для списка черновиков и удаления используем одно условие согласования текущей версии.
+    return (
+        select(PublicationApproval.created_at)
+        .join(PublicationSchedule, PublicationSchedule.approval_id == PublicationApproval.id)
+        .where(
+            PublicationSchedule.draft_id == Draft.id,
+            PublicationApproval.draft_id == Draft.id,
+            PublicationApproval.draft_version == Draft.version,
+            PublicationApproval.editor_active(),
+        )
+        .correlate(Draft)
+        .scalar_subquery()
+    )
+
+
+@dataclass(frozen=True)
+class DraftReleaseState:
+    has_release_approval: bool
+    deletion_blocker: str | None
+
+
+async def draft_release_states(
+    session: AsyncSession, drafts: list[Draft]
+) -> dict[UUID, DraftReleaseState]:
     if not drafts:
-        return set()
+        return {}
     by_id = {draft.id: draft for draft in drafts}
     rows = await session.execute(
-        select(Draft.id, PublicationSchedule.approval_id, OwnReleaseRequest)
+        select(
+            Draft.id,
+            PublicationSchedule.approval_id,
+            OwnReleaseRequest,
+            _current_approval_time(),
+            unconfirmed_delivery(),
+        )
         .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
         .outerjoin(OwnReleaseRequest, OwnReleaseRequest.draft_id == Draft.id)
         .where(Draft.id.in_(by_id.keys()))
     )
-    approved = set()
-    for draft_id, approval, request in rows.tuples():
-        if approval is not None or (
-            request is not None and await _current_own_request(session, by_id[draft_id], request)
-        ):
-            approved.add(draft_id)
-    return approved
+    states = {}
+    for draft_id, approval, request, current, unconfirmed in rows.tuples():
+        pending = request is not None and await _current_own_request(
+            session, by_id[draft_id], request
+        )
+        blocker = None
+        if current is not None or pending:
+            blocker = "Пост уже передан на выпуск"
+        elif unconfirmed:
+            blocker = "Дождитесь подтверждения отправки предыдущей версии в медиаплане."
+        # Запись в расписании прежней версии ограничивает архивирование и передачу редактору.
+        states[draft_id] = DraftReleaseState(approval is not None or pending, blocker)
+    return states
 
 
 async def delete_draft(
@@ -616,8 +651,9 @@ async def delete_draft(
     await ensure_draft_review_available(session, principal, draft_id)
     if draft.version != version:
         raise DraftConflict("Черновик изменился. Откройте его заново перед удалением.")
-    if draft_id in await release_approved_ids(session, [draft]):
-        raise DraftConflict("Пост уже передан на выпуск")
+    state = (await draft_release_states(session, [draft]))[draft_id]
+    if state.deletion_blocker:
+        raise DraftConflict(state.deletion_blocker)
     await discard_locked_drafts(session, principal, {draft_id}, utc_now())
 
 
@@ -694,18 +730,7 @@ async def list_drafts(
         )
     )
     if release_approved is not None:
-        approved_at = (
-            select(PublicationApproval.created_at)
-            .join(PublicationSchedule, PublicationSchedule.approval_id == PublicationApproval.id)
-            .where(
-                PublicationSchedule.draft_id == Draft.id,
-                PublicationApproval.draft_id == Draft.id,
-                PublicationApproval.draft_version == Draft.version,
-                PublicationApproval.editor_active(),
-            )
-            .correlate(Draft)
-            .scalar_subquery()
-        )
+        approved_at = _current_approval_time()
         release_time: ColumnElement[datetime] = approved_at
         if check_pending:
             statement = statement.outerjoin(

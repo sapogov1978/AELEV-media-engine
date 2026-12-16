@@ -5,21 +5,20 @@ from hashlib import sha256
 from uuid import UUID
 
 from pydantic import BaseModel, computed_field
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.models import Draft
-from aelev_media_engine.editorial.removal import discard_locked_drafts
+from aelev_media_engine.editorial.removal import discard_locked_drafts, unconfirmed_delivery
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.publication.automatic_models import (
     AutomaticDeliveryAttempt,
-    AutomaticDeliveryIntent,
 )
 from aelev_media_engine.publication.models import (
     ManualDeliveryAttempt,
     PublicationSchedule,
 )
-from aelev_media_engine.security.access import Action, Principal, authorize, record_audit
+from aelev_media_engine.security.access import Action, Principal, authorize
 from aelev_media_engine.sources.models import Source, SourceRevision
 from aelev_media_engine.sources.schemas import SourceKind, SourceStatus
 from aelev_media_engine.sources.service import SourceConflict, _record_policy_change, get_source
@@ -78,12 +77,6 @@ async def _snapshot(
         select(a.id).where(a.draft_id == Draft.id, a.state == "published").exists()
         | select(m.id).where(m.draft_id == Draft.id, m.state == "published").exists()
     )
-    started = (
-        select(a.id)
-        .where(a.draft_id == Draft.id, a.state.in_(("reserved", "accepted", "unknown")))
-        .exists()
-        | select(m.id).where(m.draft_id == Draft.id, m.state == "started").exists()
-    )
     rows = await session.execute(
         select(
             Draft.id,
@@ -92,7 +85,7 @@ async def _snapshot(
             PublicationSchedule.approval_id,
             PublicationSchedule.scheduled_at,
             published.label("published"),
-            started.label("started"),
+            unconfirmed_delivery().label("started"),
         )
         .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
         .where(linked)
@@ -147,33 +140,7 @@ async def archive_source(
         .join(SourceRevision, Draft.source_revision_id == SourceRevision.id)
         .where(SourceRevision.source_id == source_id)
     )
-    # В том числе отменяем оставшиеся языковые версии уже опубликованных постов.
-    intent = AutomaticDeliveryIntent
-    cancelled = await session.scalars(
-        update(intent)
-        .where(
-            intent.draft_id.in_(linked),
-            intent.cancelled_at.is_(None),
-            ~select(AutomaticDeliveryAttempt.id)
-            .where(
-                AutomaticDeliveryAttempt.intent_id == intent.id,
-                AutomaticDeliveryAttempt.state != "absent",
-            )
-            .exists(),
-        )
-        .values(cancelled_at=now)
-        .returning(intent.id)
-        .execution_options(synchronize_session=False)
-    )
-    for intent_id in cancelled:
-        record_audit(
-            session,
-            actor_id=principal.actor_id,
-            subject_id=intent_id,
-            action="publication.automatic_cancelled",
-            now=now,
-        )
-    await discard_locked_drafts(session, principal, remove, now, release_slots_for=linked)
+    await discard_locked_drafts(session, principal, remove, now, cancel_pending_for=linked)
     source.status = SourceStatus.ARCHIVED.value
     _record_policy_change(session, source, "archived", principal, now)
     await session.flush()
