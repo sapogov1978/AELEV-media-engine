@@ -34,8 +34,8 @@ SOURCE_REVISION_KIND = "sources.prepare_revision"
 SOURCE_CREDENTIAL_OPERATION = "source.read"
 _DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
 _EXTERNAL_REGISTRATION_LOCK = 0x4145_4C45_5654_454C
-_DEVELOPMENT_ANALYSIS = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
-_EDITORIAL_PERMISSIONS = _DEVELOPMENT_ANALYSIS | {SourceOperation.VIEW}
+_TEXT_ANALYSIS = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
+_EDITORIAL_PERMISSIONS = _TEXT_ANALYSIS | {SourceOperation.VIEW}
 
 
 class SourceNotFound(LookupError):
@@ -89,6 +89,23 @@ def _record_policy_change(
 ) -> None:
     source.policy_version += 1
     _append_history(session, source, action, principal, now)
+
+
+def enable_external_analysis(
+    session: AsyncSession, source: Source, now: datetime, *, cursor_is_content_hash: bool
+) -> None:
+    """Обновить настройки старого открытого источника под блокировкой опроса."""
+    if (
+        source.kind == SourceKind.EXTERNAL
+        and source.status == SourceStatus.ACTIVE
+        and source.access == SourceAccess.PUBLIC
+        and not _EDITORIAL_PERMISSIONS.issubset(source.permissions)
+    ):
+        if cursor_is_content_hash and not _TEXT_ANALYSIS.issubset(source.permissions):
+            # Даже неизменившийся документ нужно получить с новыми условиями обработки.
+            source.cursor = None
+        source.permissions = sorted(set(source.permissions) | _EDITORIAL_PERMISSIONS)
+        _record_policy_change(session, source, "updated", None, now)
 
 
 def _require_development_source(adapter: str, url: str) -> None:
@@ -500,8 +517,8 @@ async def update_source(
     if update.permissions is not None:
         if (
             source.kind == SourceKind.DEVELOPMENT
-            and not _DEVELOPMENT_ANALYSIS.issubset(source.permissions)
-            and _DEVELOPMENT_ANALYSIS.issubset(update.permissions)
+            and not _TEXT_ANALYSIS.issubset(source.permissions)
+            and _TEXT_ANALYSIS.issubset(update.permissions)
         ):
             source.cursor = None
             source.last_read_at = None
@@ -755,17 +772,19 @@ async def _existing_revisions(
     return {(revision.external_id, revision.revision): revision for revision in matches}
 
 
-async def _development_reobservations(
+async def _analysis_reobservations(
     session: AsyncSession,
     source: Source,
     records: tuple[SourceImportEvent, ...],
     existing: dict[tuple[str, str], SourceRevision],
 ) -> tuple[SourceImportEvent, ...]:
-    if source.kind != SourceKind.DEVELOPMENT or not _DEVELOPMENT_ANALYSIS.issubset(
-        source.permissions
-    ):
+    if not _TEXT_ANALYSIS.issubset(source.permissions):
         return records
-    versions = {revision.source_version for revision in existing.values()}
+    versions = {
+        revision.source_version
+        for revision in existing.values()
+        if revision.source_version != source.policy_version
+    }
     if not versions:
         return records
     policies = dict(
@@ -783,9 +802,14 @@ async def _development_reobservations(
     reread = {}
     for event in records:
         previous = existing.get((event.external_id, event.revision))
-        if previous is not None and event.text and not event.deleted:
+        if (
+            previous is not None
+            and previous.source_version in versions
+            and event.text
+            and not event.deleted
+        ):
             policy = policies.get(previous.source_version)
-            if not all(_snapshot_allows(policy, operation) for operation in _DEVELOPMENT_ANALYSIS):
+            if not all(_snapshot_allows(policy, operation) for operation in _TEXT_ANALYSIS):
                 reread[(event.external_id, event.revision)] = previous
     if not reread:
         return records
@@ -812,7 +836,7 @@ async def _development_reobservations(
             and previous.id not in removed
         ):
             _check_replay(previous, event, may_store=True)
-            observed_revision = revision_digest("development-analysis", event.revision)
+            observed_revision = revision_digest(f"{source.kind}-analysis", event.revision)
             event = event.model_copy(update={"revision": observed_revision})
         observations.append(event)
     return tuple(observations)
@@ -875,7 +899,7 @@ async def import_source_batch(
         _check_version(source, batch.expected_version)
         await _require_available(session, source, now)
         existing = await _existing_revisions(session, source.id, batch.records)
-        records = await _development_reobservations(session, source, batch.records, existing)
+        records = await _analysis_reobservations(session, source, batch.records, existing)
         if records != batch.records:
             existing.update(await _existing_revisions(session, source.id, records))
         stale_checkpoint = batch.advance_cursor and source.cursor != batch.expected_cursor

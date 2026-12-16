@@ -28,6 +28,7 @@ async def _read(
 SOURCE_ADAPTER = SourceAdapter(
     key="rss",
     read=_read,
+    cursor_is_content_hash=True,
     content_types=FEED_CONTENT_TYPES,
     probe_content=read_feed,
 )

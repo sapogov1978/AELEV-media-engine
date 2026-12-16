@@ -655,28 +655,3 @@ async def test_cli_sets_specific_development_analysis_permission(
         assert current.policy_version == version + 1
         audit = await session.get(SourceHistory, (source.id, current.policy_version))
         assert audit is not None and audit.actor_id == principal.actor_id
-
-
-@pytest.mark.postgres
-async def test_cli_sets_external_analysis_for_the_registered_address(
-    migrated_schema: Settings,
-    editor_client: AsyncClient,
-    database_sessions: async_sessionmaker[AsyncSession],
-) -> None:
-    source = await _register(editor_client, database_sessions, "editorial-feed")
-    await _confirm(editor_client, database_sessions, source.id, SourceOperation.VIEW)
-    response = run_cli(
-        migrated_schema,
-        "aelev_media_engine",
-        "source-analysis",
-        "external",
-        source.url,
-        "--editor",
-        "owner",
-        "--allow",
-    )
-    assert json.loads(response)["analysis_allowed"] is True
-    async with database_sessions() as session:
-        current = await get_source(session, source.id)
-        assert current.status == SourceStatus.ACTIVE
-        assert set(current.permissions) == {"view", "store", "model"}

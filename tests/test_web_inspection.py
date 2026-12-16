@@ -13,7 +13,6 @@ from aelev_media_engine.ai.budget import AiUsage
 from aelev_media_engine.job_models import AttemptState, Job, JobAttempt, JobState
 from aelev_media_engine.jobs import utc_now
 from aelev_media_engine.operations.backup_job import BACKUP_JOB_KIND
-from aelev_media_engine.sources.schemas import SourceOperation
 
 pytestmark = pytest.mark.postgres
 type Sessions = async_sessionmaker[AsyncSession]
@@ -25,51 +24,38 @@ async def _owner(client: AsyncClient) -> str:
     return owner
 
 
-async def test_sources_grant_is_explicit_versioned_and_not_retroactive(
+async def test_external_diagnostics_only_edit_poll_interval(
     editorial_client: AsyncClient, database_sessions: Sessions
 ) -> None:
     client = editorial_client
     await _owner(client)
     source = await _register(client, database_sessions, "reports")
-    await _confirm(
-        client, database_sessions, source.id, SourceOperation.STORE, SourceOperation.VIEW
-    )
+    await _confirm(client, database_sessions, source.id)
     base = f"/api/v1/sources/external/{source.id}"
     before = (await client.get(base + "/diagnostics")).json()
-    assert "model" not in before["permissions"]
-    body = {
-        "expected_version": before["version"],
-        "store": True,
-        "model": True,
-        "view": True,
-        "poll_interval_seconds": 360,
-    }
-    assert (await client.put(base + "/permissions", json=body)).status_code == 403
+    body = {"expected_version": before["version"], "poll_interval_seconds": 360}
+    assert (await client.put(base + "/polling", json=body)).status_code == 403
     assert (
-        await client.put(base + "/permissions", headers=csrf(client), json={**body, "store": False})
+        await client.put(base + "/polling", headers=csrf(client), json={**body, "model": False})
     ).status_code == 422
+    assert (
+        await client.put(base + "/permissions", headers=csrf(client), json=body)
+    ).status_code == 404
     async with _editor_page(client) as page:
         await page.goto(str(client.base_url.join("/manage/external-sources")))
         await page.locator("summary.source-summary").first.click()
-        await page.get_by_role("button", name="Разрешения и диагностика").click()
-        model = page.get_by_label("Передавать текст модели")
-        await pw.expect(model).not_to_be_checked()
-        await model.check()
+        await page.get_by_role("button", name="Диагностика и опрос").click()
         await page.get_by_label("Интервал опроса в секундах").fill("360")
-        save = page.get_by_role("button", name="Сохранить разрешения")
-        page.once("dialog", lambda dialog: dialog.dismiss())
-        await save.click()
-        await pw.expect(save).to_be_enabled()
-        assert (await client.get(base + "/diagnostics")).json() == before
-        page.once("dialog", lambda dialog: dialog.accept())
-        await save.click()
-        await pw.expect(page.get_by_text("Разрешения сохранены.")).to_be_visible()
+        await pw.expect(page.locator("details.card input[type=checkbox]")).to_have_count(0)
+        await pw.expect(
+            page.get_by_text("Автоматический отбор выключен", exact=False)
+        ).to_have_count(0)
+        await page.get_by_role("button", name="Сохранить интервал").click()
+        await pw.expect(page.get_by_text("Интервал сохранён.")).to_be_visible()
     after = (await client.get(base + "/diagnostics")).json()
     assert after["version"] == before["version"] + 1
-    assert "model" in after["permissions"] and after["poll_interval_seconds"] == 360
-    assert (
-        await client.put(base + "/permissions", headers=csrf(client), json=body)
-    ).status_code == 409
+    assert after["poll_interval_seconds"] == 360
+    assert (await client.put(base + "/polling", headers=csrf(client), json=body)).status_code == 409
 
 
 async def test_recovered_backup_keeps_attempt_and_current_state(

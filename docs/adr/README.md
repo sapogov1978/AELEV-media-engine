@@ -64,7 +64,8 @@
 | [0063](20261215-0063-publication-photo.md) | Обязательное фото и длина новости разработки | Принят. Дополняет [0021](20261204-0021-telegram-original-photo.md) и [0056](20261208-0056-destination-text.md) |
 | [0064](20261215-0064-story-review.md) | Литературная проверка новости разработки | Принят |
 | [0065](20261216-0065-external-draft-preparation.md) | Автоматическая подготовка постов из внешних источников | Принят. Уточняет [0013](20261203-0013-telegram-public-preview.md). Частично заменяет [0014](20261203-0014-external-candidate-decision.md) и [0062](20261215-0062-external-recommendations-only.md). Порядок подключения заменён в [0066](20261216-0066-external-source-registration.md) |
-| [0066](20261216-0066-external-source-registration.md) | Подключение внешнего источника по адресу | Принят. Частично заменяет [0013](20261203-0013-telegram-public-preview.md) и [0065](20261216-0065-external-draft-preparation.md) |
+| [0066](20261216-0066-external-source-registration.md) | Подключение внешнего источника по адресу | Принят. Частично заменяет [0013](20261203-0013-telegram-public-preview.md) и [0065](20261216-0065-external-draft-preparation.md). Управление обработкой заменено в [0067](20261216-0067-external-source-processing.md) |
+| [0067](20261216-0067-external-source-processing.md) | Автоматическая обработка ранее подключённых внешних источников | Принят. Частично заменяет [0066](20261216-0066-external-source-registration.md) |
 
 ## Полностью заменённые решения
 

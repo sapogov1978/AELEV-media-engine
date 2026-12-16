@@ -7,7 +7,6 @@ from getpass import GetPassWarning
 from math import isfinite
 from pathlib import Path
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from aelev_media_engine.adapters.discovery import adapter_modules
@@ -35,15 +34,11 @@ from aelev_media_engine.setup_state import (
 from aelev_media_engine.setup_web import installation_ai_settings
 from aelev_media_engine.source_adapters.contracts import SourceAdapterError
 from aelev_media_engine.source_sync import (
-    canonical_external_source_address,
     internal_repository_address,
 )
-from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.schemas import (
-    SourceAccess,
     SourceKind,
     SourceOperation,
-    SourceStatus,
     SourceUpdate,
 )
 from aelev_media_engine.sources.service import (
@@ -104,24 +99,8 @@ async def _source_analysis(
 ) -> None:
     async with sessions.begin() as session:
         principal = await command_editor(session, args.editor, Action.MANAGE_SOURCES)
-        if args.section == "internal":
-            owner, name, url = internal_repository_address(args.url)
-            source = await find_confirmed_repository(session, owner, name, lock=True)
-        else:
-            url = canonical_external_source_address(args.url)
-            matches = await session.scalars(
-                select(Source)
-                .where(
-                    Source.kind == SourceKind.EXTERNAL,
-                    Source.status != SourceStatus.ARCHIVED,
-                    Source.access.in_((SourceAccess.PUBLIC, SourceAccess.AUTHORIZED)),
-                    Source.url == url,
-                )
-                .limit(2)
-                .with_for_update()
-            )
-            rows = matches.all()
-            source = rows[0] if len(rows) == 1 else None
+        owner, name, url = internal_repository_address(args.url)
+        source = await find_confirmed_repository(session, owner, name, lock=True)
         if source is None:
             raise SourceNotFound("Укажите адрес подключённого и проверенного источника")
         permissions = {SourceOperation(permission) for permission in source.permissions}
@@ -218,10 +197,8 @@ def main() -> None:
     worker.add_argument("--lease-seconds", type=int, default=60)
     probe = commands.add_parser("enqueue-probe", help="Поставить в очередь проверку базы")
     probe.add_argument("--key", required=True)
-    policy = commands.add_parser(
-        "source-analysis", help="Настроить допуск к анализу материалов источника"
-    )
-    policy.add_argument("section", choices=("internal", "external"))
+    policy = commands.add_parser("source-analysis", help="Настроить анализ внутреннего источника")
+    policy.add_argument("section", choices=("internal",))
     policy.add_argument("url")
     policy.add_argument("--editor", required=True, help="Логин редактора для журнала")
     permission = policy.add_mutually_exclusive_group(required=True)

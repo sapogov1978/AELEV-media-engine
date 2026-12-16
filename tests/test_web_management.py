@@ -423,7 +423,7 @@ async def test_panel_menu_and_post_approval_follow_roles(
         if role == "operator":
             source_path = f"/api/v1/sources/external/{owner}"
             assert (await client.get(source_path + "/diagnostics")).status_code == 403
-            policy = await client.put(source_path + "/permissions", headers=csrf(client), json={})
+            policy = await client.put(source_path + "/polling", headers=csrf(client), json={})
             assert policy.status_code == 403
         for resource in (
             "/system",

@@ -47,6 +47,7 @@ from aelev_media_engine.sources.schemas import (
     SourceKind,
     SourceOperation,
     SourcePolicyInput,
+    SourcePollingInput,
     SourceStatus,
     SourceUpdate,
     SourceView,
@@ -254,7 +255,7 @@ def build_source_router(
             source = await get_registered_source(session, source_id, kind)
             return source_view(source)
 
-    @router.get("/{source_id:uuid}/diagnostics", summary="Проверить чтение и разрешения источника")
+    @router.get("/{source_id:uuid}/diagnostics", summary="Проверить состояние источника")
     async def diagnostics(
         request: Request, source_id: UUID, bearer: BearerCredentials
     ) -> SourceDiagnostics:
@@ -262,44 +263,41 @@ def build_source_router(
             authorize(principal, Action.MANAGE_SOURCES)
             return await diagnose(session, await get_registered_source(session, source_id, kind))
 
+    settings_input = SourcePolicyInput if internal else SourcePollingInput
+
     @router.put(
-        "/{source_id:uuid}/permissions",
-        summary="Изменить разрешения и интервал опроса",
-        openapi_extra=json_request_body(SourcePolicyInput),
+        "/{source_id:uuid}/permissions" if internal else "/{source_id:uuid}/polling",
+        summary="Изменить разрешения и интервал опроса" if internal else "Изменить интервал опроса",
+        openapi_extra=json_request_body(settings_input),
     )
-    async def permissions(
+    async def change_settings(
         request: Request, source_id: UUID, bearer: BearerCredentials
     ) -> SourceDiagnostics:
         async with actor(request, bearer, mutation=True) as (session, principal):
             data = await read_json_request(
-                request, SourcePolicyInput, invalid_detail="Проверьте разрешения и интервал опроса"
+                request, settings_input, invalid_detail="Проверьте настройки источника"
             )
-            if data.model and not data.store:
-                raise HTTPException(422, "Для передачи модели разрешите хранение текста")
             previous = await get_source(session, source_id, kind=kind, lock=True)
             if previous.status == SourceStatus.ARCHIVED:
                 raise SourceNotFound("Источник не найден")
             if previous.policy_version != data.expected_version:
-                raise SourceConflict("Разрешения изменились. Откройте настройки источника заново.")
-            allowed = {
-                op
-                for op, enabled in (
-                    (SourceOperation.VIEW, data.view),
-                    (SourceOperation.STORE, data.store),
-                    (SourceOperation.MODEL, data.model),
-                    (SourceOperation.REUSE, SourceOperation.REUSE in previous.permissions),
+                raise SourceConflict("Настройки изменились. Откройте карточку источника заново.")
+            update = SourceUpdate(poll_interval_seconds=data.poll_interval_seconds)
+            if isinstance(data, SourcePolicyInput):
+                if data.model and not data.store:
+                    raise HTTPException(422, "Для передачи модели разрешите хранение текста")
+                allowed = frozenset(
+                    op
+                    for op, enabled in (
+                        (SourceOperation.VIEW, data.view),
+                        (SourceOperation.STORE, data.store),
+                        (SourceOperation.MODEL, data.model),
+                        (SourceOperation.REUSE, SourceOperation.REUSE in previous.permissions),
+                    )
+                    if enabled
                 )
-                if enabled
-            }
-            source = await update_source(
-                session,
-                source_id,
-                SourceUpdate(
-                    permissions=frozenset(allowed), poll_interval_seconds=data.poll_interval_seconds
-                ),
-                principal,
-                kind=kind,
-            )
+                update = update.model_copy(update={"permissions": allowed})
+            source = await update_source(session, source_id, update, principal, kind=kind)
             await session.flush()
             return await diagnose(session, source)
 

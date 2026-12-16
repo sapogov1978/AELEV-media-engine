@@ -38,6 +38,7 @@ SOURCE_ADAPTER = SourceAdapter(
     key="web",
     original_photo=OriginalPhotoReader(accepts_photo_address, read_original_photo),
     read=_read,
+    cursor_is_content_hash=True,
     content_types=PAGE_CONTENT_TYPES,
     probe_content=read_web_page,
     read_evidence=_read_evidence,
