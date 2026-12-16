@@ -113,25 +113,6 @@ class SourceAddress(InputModel):
     ]
 
 
-class ExternalSourceAddress(SourceAddress):
-    view: StrictBool = False
-    store: StrictBool = False
-    model: StrictBool = False
-    enabled: StrictBool = False
-
-    @property
-    def permissions(self) -> frozenset[SourceOperation]:
-        return frozenset(
-            op
-            for op, allowed in (
-                (SourceOperation.VIEW, self.view),
-                (SourceOperation.STORE, self.store),
-                (SourceOperation.MODEL, self.model),
-            )
-            if allowed
-        )
-
-
 class SourceEnabledUpdate(InputModel):
     enabled: bool
 

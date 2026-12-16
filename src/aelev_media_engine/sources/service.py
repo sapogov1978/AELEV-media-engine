@@ -35,6 +35,7 @@ SOURCE_CREDENTIAL_OPERATION = "source.read"
 _DEVELOPMENT_SELECTION_LOCK = 0x4145_4C45_5653_5243
 _EXTERNAL_REGISTRATION_LOCK = 0x4145_4C45_5654_454C
 _DEVELOPMENT_ANALYSIS = frozenset({SourceOperation.STORE, SourceOperation.MODEL})
+_EDITORIAL_PERMISSIONS = _DEVELOPMENT_ANALYSIS | {SourceOperation.VIEW}
 
 
 class SourceNotFound(LookupError):
@@ -266,8 +267,6 @@ async def register_external_source(
     *,
     publicly_readable: bool,
     verified_title: str | None = None,
-    permissions: frozenset[SourceOperation] = frozenset(),
-    enabled: bool = False,
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
@@ -285,18 +284,14 @@ async def register_external_source(
     if known is not None:
         # Сохраняем ID канала или ранее настроенного источника при повторном добавлении.
         draft = draft.model_copy(update={"external_id": known.external_id})
-    elif permissions or enabled:
+    else:
         known = await session.scalar(
             select(Source)
             .where(Source.adapter == draft.adapter, Source.external_id == draft.external_id)
             .with_for_update()
         )
+    # Повтор добавления сохраняет остановку источника и изменения редактора.
     existing = known is not None and known.status != SourceStatus.ARCHIVED
-    if known is not None and existing and (permissions or enabled):
-        if set(known.permissions) != permissions or enabled != (
-            known.status == SourceStatus.ACTIVE
-        ):
-            raise SourceConflict("Источник уже подключён. Измените разрешения в его карточке.")
     source = await register_source(session, draft, principal=principal, restore_archived=True)
     source = await _record_external_access(
         session,
@@ -308,15 +303,14 @@ async def register_external_source(
     )
     if existing:
         return source
-    if permissions:
-        source = await update_source(
-            session,
-            source.id,
-            SourceUpdate(permissions=permissions),
-            principal,
-            kind=SourceKind.EXTERNAL,
-        )
-    if enabled:
+    source = await update_source(
+        session,
+        source.id,
+        SourceUpdate(permissions=_EDITORIAL_PERMISSIONS),
+        principal,
+        kind=SourceKind.EXTERNAL,
+    )
+    if source.access == SourceAccess.PUBLIC:
         source = await set_source_enabled(
             session, source.id, True, principal, kind=SourceKind.EXTERNAL
         )
@@ -594,9 +588,7 @@ async def reconfigure_internal_source(
         url=draft.url, display_name=draft.display_name, access=SourceAccess.PUBLIC
     )
     if source.access == SourceAccess.UNVERIFIED and not source.permissions:
-        update = update.model_copy(
-            update={"permissions": _DEVELOPMENT_ANALYSIS | {SourceOperation.VIEW}}
-        )
+        update = update.model_copy(update={"permissions": _EDITORIAL_PERMISSIONS})
     return await update_source(
         session,
         source_id,

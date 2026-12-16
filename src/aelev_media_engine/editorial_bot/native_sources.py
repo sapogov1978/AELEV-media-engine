@@ -28,14 +28,11 @@ from aelev_media_engine.sources.removal import archive_source, removal_preview
 from aelev_media_engine.sources.schemas import (
     SourceAddress,
     SourceKind,
-    SourceOperation,
-    SourceUpdate,
 )
 from aelev_media_engine.sources.service import (
     get_registered_source,
     list_registered_sources,
     set_source_enabled,
-    update_source,
 )
 
 if TYPE_CHECKING:
@@ -157,26 +154,6 @@ def _source_card(
         [dialog.button("К списку", section.listing)],
     ]
     text = f"{source.display_name}\n{view.url}\n\n{status}"
-    if section.kind == SourceKind.EXTERNAL and not {
-        SourceOperation.MODEL,
-        SourceOperation.STORE,
-    }.issubset(source.permissions):
-        text += (
-            "\n\nРазрешить хранить новые тексты и передавать их поставщику "
-            "модели для отбора и подготовки черновиков?"
-        )
-        rows.insert(
-            0,
-            [
-                dialog.button(
-                    "Разрешить анализ",
-                    "msanalysis",
-                    source.id,
-                    section.number,
-                    version=str(source.policy_version),
-                )
-            ],
-        )
     if not permits(dialog.principal, _manage(section)):
         rows = rows[-1:]
     return dialog.message(f"{notice}\n\n{text}" if notice else text, *rows)
@@ -295,19 +272,6 @@ async def _source_action(
                 now=dialog.now,
             )
             return await open_section(dialog, section.name, notice="Источник удалён.")
-        case "msanalysis" if section.kind == SourceKind.EXTERNAL:
-            permissions = frozenset(map(SourceOperation, source.permissions)) | {
-                SourceOperation.STORE,
-                SourceOperation.MODEL,
-            }
-            saved = await update_source(
-                dialog.session,
-                target,
-                SourceUpdate(permissions=permissions),
-                dialog.principal,
-                kind=section.kind,
-            )
-            return _source_card(dialog, section, saved, notice="Анализ новых записей разрешён.")
         case "msenable" | "msdisable":
             enabled = action.operation == "msenable"
             saved = await set_source_enabled(

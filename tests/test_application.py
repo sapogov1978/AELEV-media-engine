@@ -168,9 +168,7 @@ async def test_source_sections_mount_crud_and_enable_switch() -> None:
         toggle = root + "/{source_id}/enabled"
         expected[toggle] = {"put"}
         body = paths[root]["post"]["requestBody"]["content"]["application/json"]["schema"]
-        optional = {"view", "store", "model", "enabled"} if section == "external" else set()
-        assert set(body["properties"]) == {"url"} | optional
-        assert all(body["properties"][key]["default"] is False for key in optional)
+        assert set(body["properties"]) == {"url"}
         patch = paths[root + "/{source_id}"]["patch"]["requestBody"]["content"]["application/json"]
         assert not {"status", "enabled"}.intersection(patch["schema"]["properties"])
         assert set(patch["schema"]["properties"]) == {"url"}

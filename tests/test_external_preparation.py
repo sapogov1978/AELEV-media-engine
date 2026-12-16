@@ -67,19 +67,15 @@ async def test_telegram_to_reviewed_external_draft(
 ) -> None:
     client = selection_client
     headers = csrf(client)
-    body = {"url": _URL, "enabled": True, "model": True, "view": True}
-    assert (await client.post(_PATH, headers=headers, json=body)).status_code == 422
-    assert (await client.get(_PATH)).json() == []
-    body["store"] = True
+    body = {"url": _URL}
     added = await client.post(_PATH, headers=headers, json=body)
     assert added.status_code == 201, added.text
     assert added.json()["enabled"] is True
     path = f"{_PATH}/{added.json()['id']}"
     diagnostics = (await client.get(path + "/diagnostics")).json()
     assert set(diagnostics["permissions"]) == {"view", "store", "model"}
-    assert (
-        await client.post(_PATH, headers=headers, json={**body, "model": False})
-    ).status_code == 409
+    assert (await client.post(_PATH, headers=headers, json=body)).json() == added.json()
+    assert (await client.get(path + "/diagnostics")).json()["version"] == diagnostics["version"]
     calls = []
 
     async def respond(
@@ -208,3 +204,33 @@ async def test_telegram_to_reviewed_external_draft(
     assert replay.claimed == 0 and len(calls) == 5
     with pytest.raises(AssertionError, match="Откат удалит историю подготовки"):
         run_cli(migrated_schema, "alembic", "downgrade", "0079_story_review")
+
+
+@pytest.mark.usefixtures("channel")
+async def test_adding_again_preserves_pause_and_custom_permissions(
+    selection_client: AsyncClient,
+) -> None:
+    client = selection_client
+    headers = csrf(client)
+    added = await client.post(_PATH, headers=headers, json={"url": "@mql5ru"})
+    assert added.status_code == 201 and added.json()["enabled"]
+    path = f"{_PATH}/{added.json()['id']}"
+    paused = await client.put(path + "/enabled", headers=headers, json={"enabled": False})
+    assert paused.status_code == 200 and not paused.json()["enabled"]
+    current = (await client.get(path + "/diagnostics")).json()
+    changed = await client.put(
+        path + "/permissions",
+        headers=headers,
+        json={
+            "expected_version": current["version"],
+            "view": True,
+            "store": True,
+            "model": False,
+            "poll_interval_seconds": 600,
+        },
+    )
+    assert changed.status_code == 200
+    again = await client.post(_PATH, headers=headers, json={"url": _URL})
+    assert again.status_code == 201 and again.json() == paused.json()
+    assert (await client.get(path + "/diagnostics")).json() == changed.json()
+    assert (await _tick(client))["claimed"] == 0

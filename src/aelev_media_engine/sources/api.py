@@ -38,7 +38,6 @@ from aelev_media_engine.sources.diagnostics import diagnose
 from aelev_media_engine.sources.models import Source
 from aelev_media_engine.sources.removal import RemovalPreview, archive_source, removal_preview
 from aelev_media_engine.sources.schemas import (
-    ExternalSourceAddress,
     ExternalSourcePreview,
     SourceAccess,
     SourceAddress,
@@ -168,8 +167,6 @@ async def register_discovered_source(
     session: AsyncSession,
     source: DiscoveredSource,
     principal: Principal,
-    *,
-    options: ExternalSourceAddress | None = None,
 ) -> Source:
     if source.kind is SourceKind.DEVELOPMENT:
         saved = await register_source(
@@ -183,8 +180,6 @@ async def register_discovered_source(
         source.draft,
         principal,
         publicly_readable=source.publicly_readable,
-        permissions=options.permissions if options else frozenset(),
-        enabled=bool(options and options.enabled),
         verified_title=source.preview.title if source.preview is not None else None,
     )
 
@@ -318,7 +313,6 @@ def build_source_router(
         }
     )
     address_body = json_request_body(SourceAddress, examples=examples)
-    registration = SourceAddress if internal else ExternalSourceAddress
     if not internal:
 
         @router.post(
@@ -361,25 +355,20 @@ def build_source_router(
         status_code=201,
         name="register_repository" if internal else "register",
         summary="Добавить репозиторий" if internal else "Добавить внешний источник",
-        openapi_extra=json_request_body(registration, examples=examples),
+        openapi_extra=address_body,
         responses=rate_limit_responses if internal else None,
     )
     async def register(request: Request, bearer: BearerCredentials) -> SourceView:
         async with actor(request, bearer, mutation=True) as (session, _):
             address = await read_json_request(
-                request, registration, invalid_detail=_INVALID_REQUEST
+                request, SourceAddress, invalid_detail=_INVALID_REQUEST
             )
-            options = address if isinstance(address, ExternalSourceAddress) else None
-            if options and options.model and not options.store:
-                raise HTTPException(422, "Для передачи модели разрешите хранение текста")
             existing = await confirmed_source_at(session, kind, address.url)
             if existing is not None:
                 return source_view(existing)
         discovered = await discover_source(sessions, kind, address.url)
         async with actor(request, bearer, mutation=True) as (session, principal):
-            source = await register_discovered_source(
-                session, discovered, principal, options=options
-            )
+            source = await register_discovered_source(session, discovered, principal)
             return source_view(source)
 
     @router.patch(

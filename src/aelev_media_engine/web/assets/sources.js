@@ -116,21 +116,11 @@ export async function mountSources(section) {
       const preview = await api(`${path}/preview`, "POST", { url: input });
       if (address.value.trim() !== input) return;
       showPreview(previewPanel, preview);
-      const policy = permissionFields();
-      const enabled = element("input", undefined, { type: "checkbox", disabled: !preview.publicly_readable });
-      previewPanel.append(policy.group, label("Включить опрос после добавления", enabled));
-      checked = { input, url: preview.url, policy, enabled };
+      checked = { input, url: preview.url };
       submit.textContent = "Добавить";
       return;
     }
-    const body = { url: external ? checked.url : input };
-    if (external) {
-      const { view, store, model } = checked.policy;
-      if (model.checked && !window.confirm("Разрешить передачу новых текстов из «" + body.url +
-          "» поставщику модели для отбора и подготовки черновиков?")) return;
-      Object.assign(body, { view: view.checked, store: store.checked, model: model.checked, enabled: checked.enabled.checked });
-    }
-    const saved = await api(path, "POST", body);
+    const saved = await api(path, "POST", { url: external ? checked.url : input });
     node.reset();
     if (external) clearPreview();
     node.closest("details").open = false;
