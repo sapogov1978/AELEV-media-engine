@@ -21,6 +21,7 @@ from aelev_media_engine.security.access import Action, AuthorizationError, Princ
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.security.egress import ExternalRequestError
 from aelev_media_engine.source_adapters.contracts import (
+    FeedFormatError,
     SourceAdapterError,
     SourcePreview,
     SourceRateLimited,
@@ -124,6 +125,8 @@ async def _resolve_external(url: str) -> tuple[str, ExternalSourceResolution]:
         raise HTTPException(404, str(error)) from None
     except SourceRateLimited:
         raise HTTPException(503, "Источник ограничил запросы. Попробуйте позже.") from None
+    except FeedFormatError as error:
+        raise HTTPException(422, str(error)) from None
     except SourceAdapterError:
         raise HTTPException(422, "Укажите адрес доступной страницы, ленты или канала") from None
     except ExternalRequestError as error:
@@ -206,6 +209,62 @@ async def update_discovered_source(
         expected_version=expected_version,
         publicly_readable=source.publicly_readable,
         verified_title=source.preview.title if source.preview is not None else None,
+    )
+
+
+def needs_public_recheck(source: Source) -> bool:
+    """Повторить проверку только для кандидата, который допускает публичный предпросмотр."""
+    if (
+        source.kind != SourceKind.EXTERNAL
+        or source.status != SourceStatus.CANDIDATE
+        or source.access != SourceAccess.UNVERIFIED
+    ):
+        return False
+    adapter = source_adapters().get(source.adapter)
+    return bool(adapter and adapter.accepts_public_probe and adapter.accepts_public_probe(source))
+
+
+async def check_before_enabling(source: Source) -> ExternalSourceResolution:
+    _, result = await _resolve_external(source.url)
+    if not result.publicly_readable:
+        raise SourceConflict(
+            "Публичный предпросмотр канала недоступен. Повторите включение позже "
+            "или дождитесь сообщения от подключённого бота."
+        )
+    if (
+        result.draft.adapter != source.adapter
+        or result.draft.external_id != source.external_id
+        or result.draft.url != source.url
+    ):
+        raise SourceConflict("Адрес или имя канала изменились. Проверьте адрес источника.")
+    return result
+
+
+async def enable_checked_source(
+    session: AsyncSession,
+    source_id: UUID,
+    principal: Principal,
+    checked: ExternalSourceResolution,
+    *,
+    expected_version: int,
+) -> Source:
+    source = await reconfigure_external_source(
+        session,
+        source_id,
+        checked.draft.url,
+        checked.draft,
+        principal,
+        expected_version=expected_version,
+        publicly_readable=checked.publicly_readable,
+        verified_title=checked.preview.title if checked.preview else None,
+    )
+    return await set_source_enabled(
+        session,
+        source_id,
+        True,
+        principal,
+        kind=SourceKind.EXTERNAL,
+        expected_version=source.policy_version,
     )
 
 
@@ -394,7 +453,11 @@ def build_source_router(
     @router.put(
         "/{source_id:uuid}/enabled",
         summary="Включить или выключить источник",
-        description="Включение требует подтверждённого доступа.",
+        description=(
+            "Включение требует подтверждённого доступа."
+            if internal
+            else "Для канала Telegram без подтверждения приложение повторяет проверку по имени."
+        ),
         openapi_extra=json_request_body(
             SourceEnabledUpdate,
             examples={
@@ -410,10 +473,28 @@ def build_source_router(
             data = await read_json_request(
                 request, SourceEnabledUpdate, invalid_detail=_INVALID_REQUEST
             )
-            source = await set_source_enabled(
-                session, source_id, data.enabled, principal, kind=kind
+            pending = (
+                await get_registered_source(session, source_id, kind)
+                if data.enabled and not internal
+                else None
             )
-            return source_view(source)
+            if pending is None or not needs_public_recheck(pending):
+                return source_view(
+                    await set_source_enabled(session, source_id, data.enabled, principal, kind=kind)
+                )
+            version = pending.policy_version
+
+        # Не удерживаем транзакцию во время запроса к провайдеру.
+        try:
+            checked = await check_before_enabling(pending)
+        except SourceConflict as error:
+            raise HTTPException(409, str(error)) from None
+        async with actor(request, bearer, mutation=True) as (session, principal):
+            return source_view(
+                await enable_checked_source(
+                    session, source_id, principal, checked, expected_version=version
+                )
+            )
 
     @router.get(
         "/{source_id:uuid}/removal", summary="Проверить материалы перед удалением источника"

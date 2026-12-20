@@ -51,6 +51,7 @@ class _Input:
     text: str | None = field(repr=False)
     deadline: datetime
     article_link: str | None
+    original_loaded: bool
 
 
 async def enqueue_due_selection(session: AsyncSession, now: datetime, limit: int) -> None:
@@ -147,7 +148,13 @@ async def _input(session: AsyncSession, revision_id: UUID, policy: int) -> _Inpu
                         link = candidate
                 except ValueError:
                     pass
-    return _Input(title, text[:_TEXT_LIMIT] if text else None, deadline, link)
+    return _Input(
+        title,
+        text[:_TEXT_LIMIT] if text else None,
+        deadline,
+        link,
+        original_loaded=source.published_day is not None,
+    )
 
 
 async def _skip_selection(_session: AsyncSession, _lease: Lease) -> None:
@@ -204,7 +211,9 @@ def build_selection_handler() -> PreparedHandler:
         if original is None:
             return _skip_selection
         article = (
-            await resolve_public_article(original.article_link) if original.article_link else None
+            await resolve_public_article(original.article_link)
+            if original.article_link and not original.original_loaded
+            else None
         )
 
         async def apply(session: AsyncSession, _lease: Lease) -> None:

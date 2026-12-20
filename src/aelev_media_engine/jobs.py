@@ -17,6 +17,8 @@ class IdempotencyConflict(ValueError):
 
 class Failure(StrEnum):
     HANDLER_ERROR = "handler_error"
+    FEED_HTML = "feed_html"
+    FEED_XML = "feed_xml"
     INVALID_PAYLOAD = "invalid_payload"
     LEASE_EXPIRED = "lease_expired"
     DEFERRED = "deferred"
@@ -219,9 +221,12 @@ async def fail(
     if failure is Failure.DEFERRED and job.max_attempts < 2_147_483_647:
         # История захватов остаётся последовательной, а отложенная работа не тратит лимит.
         job.max_attempts += 1
-    can_retry = (
-        failure in {Failure.HANDLER_ERROR, Failure.DEFERRED} and job.attempts < job.max_attempts
-    )
+    can_retry = job.attempts < job.max_attempts and failure in {
+        Failure.HANDLER_ERROR,
+        Failure.DEFERRED,
+        Failure.FEED_HTML,
+        Failure.FEED_XML,
+    }
     attempt_state = AttemptState.RETRY if can_retry else AttemptState.DEAD_LETTER
     await _finish_attempt(session, job, now, attempt_state, failure)
     job.updated_at = now

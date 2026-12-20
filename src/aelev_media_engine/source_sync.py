@@ -7,11 +7,12 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.jobs import Lease, utc_now
+from aelev_media_engine.jobs import Failure, Lease, utc_now
 from aelev_media_engine.security.credentials import CredentialScope
 from aelev_media_engine.security.egress import request_external
 from aelev_media_engine.source_adapters.contracts import (
     AdapterResponse,
+    FeedFormatError,
     Fetch,
     SourceAdapterError,
     SourceBatch,
@@ -149,6 +150,16 @@ async def resolve_external_source(address: str) -> ExternalSourceResolution:
         return AdapterResponse(response.status_code, response.headers, response.body, resolved)
 
     key, probe = probes[response.content_type]
+    if key == "web":
+        for candidate in adapters.values():
+            match = candidate.matches_page
+            if (
+                match
+                and candidate.probe_content
+                and (match(address, response.body) or match(resolved, response.body))
+            ):
+                key, probe = candidate.key, candidate.probe_content
+                break
     await probe(fetched, resolved)
     return ExternalSourceResolution(
         SourceDraft(
@@ -276,6 +287,9 @@ async def prepare_source_refresh(
             batch = await _read_public_source(snapshot, sessions=sessions)
     except SourceUnavailable:
         batch = None
+    except FeedFormatError as error:
+        failure = Failure.FEED_HTML if error.html else Failure.FEED_XML
+        raise RetryJob(utc_now(), failure=failure) from None
     except SourceRateLimited as error:
         if error.retry_at is not None:
             raise RetryJob(error.retry_at) from None

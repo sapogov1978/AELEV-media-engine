@@ -18,8 +18,11 @@ from aelev_media_engine.editorial.tags import (
 from aelev_media_engine.editorial_bot.menu import SECTIONS
 from aelev_media_engine.security.access import Action, authorize, permits
 from aelev_media_engine.sources.api import (
+    check_before_enabling,
     confirmed_source_at,
     discover_source,
+    enable_checked_source,
+    needs_public_recheck,
     register_discovered_source,
     source_view,
     update_discovered_source,
@@ -274,6 +277,12 @@ async def _source_action(
             return await open_section(dialog, section.name, notice="Источник удалён.")
         case "msenable" | "msdisable":
             enabled = action.operation == "msenable"
+            if enabled and needs_public_recheck(source):
+                checked = await check_before_enabling(source)
+                saved = await enable_checked_source(
+                    dialog.session, target, dialog.principal, checked, expected_version=int(current)
+                )
+                return _source_card(dialog, section, saved)
             saved = await set_source_enabled(
                 dialog.session,
                 target,

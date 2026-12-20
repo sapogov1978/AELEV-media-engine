@@ -83,11 +83,11 @@ export function pageChoices(group, title, choices) {
 export function pageList({ title, path, key = path, pages = new Map(), params = {}, render, empty,
   active = () => true, onPage }) {
   const root = element("div", undefined, { className: "post-list", tabIndex: -1 });
-  const query = new URLSearchParams(params).toString();
   let request = 0;
 
   async function load(number, focus = false) {
     const current = ++request;
+    const query = new URLSearchParams(typeof params === "function" ? params() : params).toString();
     const saved = pages.get(key);
     const page = number ?? (saved?.query === query ? saved.page : 1);
     const args = new URLSearchParams(query);

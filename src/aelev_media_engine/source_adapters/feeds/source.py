@@ -5,6 +5,7 @@ from urllib.parse import urljoin
 from xml.etree import ElementTree as ET
 
 from aelev_media_engine.source_adapters.contracts import (
+    FeedFormatError,
     Fetch,
     SourceAdapterError,
     SourceBatch,
@@ -71,10 +72,15 @@ async def read_feed(
 
 
 def _parse(body: bytes) -> ET.Element:
+    start = body.removeprefix(b"\xef\xbb\xbf").lstrip()[:32].lower()
+    if start.startswith((b"<html", b"<!doctype html")):
+        raise FeedFormatError(html=True)
     try:
         return ET.fromstring(body, parser=ET.XMLParser(target=_FeedTree()))
-    except (ET.ParseError, ValueError, LookupError) as error:
-        raise SourceAdapterError("Источник вернул некорректную XML-ленту") from error
+    except ET.ParseError as error:
+        raise FeedFormatError(position=error.position) from error
+    except (ValueError, LookupError) as error:
+        raise FeedFormatError() from error
 
 
 def _base(url: str, node: ET.Element) -> str:

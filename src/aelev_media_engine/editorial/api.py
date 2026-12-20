@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -86,7 +86,9 @@ from aelev_media_engine.security.access import (
 )
 from aelev_media_engine.security.api import BearerCredentials, require_api_session
 from aelev_media_engine.sources.editorial import (
+    InboxSource,
     decide_external_candidate,
+    external_inbox_sources,
     get_editorial_source,
     list_editorial_sources,
 )
@@ -261,6 +263,7 @@ class InboxItem(BaseModel):
     published_at: datetime | None
     expires_at: datetime | None
     can_forward: bool
+    published_day: date | None = None
     original_title: str | None = None
     original_text: str | None = None
     article_url: str | None = None
@@ -578,6 +581,12 @@ def build_editorial_router(
         async with actor(request, bearer) as (session, principal):
             return await read_external_queue(session, principal, limit=limit, offset=offset)
 
+    @router.get("/inbox/sources", summary="Число видимых внешних оригиналов по источникам")
+    async def inbox_sources(request: Request, bearer: BearerCredentials) -> list[InboxSource]:
+        async with actor(request, bearer) as (session, principal):
+            authorize(principal, Action.PROCESS_INBOX)
+            return await external_inbox_sources(session)
+
     @router.get("/inbox", summary="Кандидаты из источников", responses=PAGE_RESPONSES)
     async def inbox(
         request: Request,
@@ -586,6 +595,7 @@ def build_editorial_router(
         limit: PageSize = 30,
         offset: PageOffset = 0,
         kind: SourceKind | None = None,
+        source_id: UUID | None = None,
         view: Annotated[Literal["editorial"], Query(include_in_schema=False)] = "editorial",
     ) -> list[InboxItem]:
         async with actor(request, bearer) as (session, principal):
@@ -596,6 +606,7 @@ def build_editorial_router(
                 offset=offset,
                 report_total=report_total,
                 kind=kind,
+                source_id=source_id,
                 with_original=True,
             )
             return [InboxItem.model_validate(item) for item in rows]

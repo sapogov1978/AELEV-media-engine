@@ -11,12 +11,18 @@ from conftest import editor_principal
 from httpx import AsyncClient
 from pydantic import JsonValue, SecretStr
 from sqlalchemy import func, select
+from test_development_news import _EFFECT, _source
+from test_development_news import _event as _development_event
+from test_development_release import _draft_news
 from test_editorial_api import editorial_client as editorial_client
 from test_editorial_selection import _PERMISSIONS, _event, _observe
 from test_publication_targets import Sessions
-from test_security_api import _OWNER_PASSWORD, _TELEGRAM_USER, create_owner, login
+from test_security_api import _OWNER_PASSWORD, _TELEGRAM_USER, create_owner, csrf, login
 
-from aelev_media_engine.editorial.selection_models import EditorialSelection
+from aelev_media_engine.editorial.selection_models import (
+    EditorialCandidateDecision,
+    EditorialSelection,
+)
 from aelev_media_engine.editorial_bot.dialog_keys import DialogAction
 from aelev_media_engine.editorial_bot.digest import (
     DIGEST_KIND,
@@ -37,8 +43,8 @@ from aelev_media_engine.security import egress
 from aelev_media_engine.security.models import Actor, ActorRole, Role, SecurityAudit
 from aelev_media_engine.sources.editorial import EditorialSource
 from aelev_media_engine.sources.models import Source
-from aelev_media_engine.sources.schemas import SourceKind
-from aelev_media_engine.sources.service import set_source_enabled
+from aelev_media_engine.sources.schemas import SourceImportBatch, SourceKind
+from aelev_media_engine.sources.service import import_source_batch, set_source_enabled
 from aelev_media_engine.worker import run_batch
 
 pytestmark = pytest.mark.postgres
@@ -254,12 +260,107 @@ async def test_digest_uses_current_candidates_and_alerts_urgent_topic_once(
     assert urgent_revision_id is not None
     assert daily_action == DialogAction("incoming", None)
     assert urgent_action == DialogAction("candidate", urgent_revision_id)
-    assert daily.index("Срочно · urgent") < daily.index("ordinary")
+    assert daily == (
+        "Подборка редакции\n\n"
+        "Оригиналы на согласовании — 2\n"
+        "Новости разработки на проверке — 0\n"
+        "Внешние черновики на проверке — 0"
+    )
     assert "urgent" in urgent and "ordinary" not in urgent
     assert all("revoked" not in text and "Причина" not in text for text, _ in captured)
     assert all("https://" not in text for text, _ in captured)
     await _schedule(database_sessions, settings, now)
     assert (await run_batch(database_sessions, handlers, clock=lambda: now)).claimed == 0
+
+
+async def test_daily_totals_cover_all_pages_and_exclude_originals_in_progress(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(client, database_sessions)
+    now = utc_now()
+    settings = DigestSettings(token=_TOKEN, at=time(0))
+    messages: list[str] = []
+
+    async def send(_token: SecretStr, _chat_id: int, text: str) -> DigestSendResult:
+        messages.append(text)
+        return DigestSendResult("sent")
+
+    await _schedule(database_sessions, settings, now)
+    async with database_sessions.begin() as session:
+        source_id, ids = await _observe(
+            session,
+            editor,
+            "same-source",
+            tuple(_event(str(i)) for i in range(38)),
+            permissions=_PERMISSIONS,
+        )
+        source = await session.get_one(Source, source_id)
+        for index, revision in enumerate(ids):
+            stage = {0: "author", 1: "rejected", 2: "duplicate"}.get(index, "pending")
+            session.add(
+                EditorialSelection(
+                    revision_id=UUID(revision),
+                    policy_version=source.policy_version,
+                    topic=None if stage == "duplicate" else "Материал",
+                    reason="Оригинал",
+                    created_at=now,
+                    progress={"stage": stage},
+                )
+            )
+        await session.flush()
+        for index in range(2):
+            session.add(
+                EditorialCandidateDecision(
+                    revision_id=UUID(ids[index]),
+                    policy_version=source.policy_version,
+                    decision="accepted" if index == 0 else "rejected",
+                    editor_id=editor.actor_id,
+                    decided_at=now,
+                )
+            )
+        # Первая новость с черновиком находится за пределами старой выборки из 30 записей.
+        repo = await _source(session, editor, 0)
+        batch = await import_source_batch(
+            session,
+            SourceImportBatch(
+                source_id=repo.id,
+                records=tuple(
+                    _development_event(repo, _EFFECT, days_ago=31 - i, name=f"item-{i}")
+                    for i in range(31)
+                ),
+                advance_cursor=True,
+                next_cursor="done",
+                initial_complete=True,
+            ),
+        )
+    await run_batch(database_sessions, build_job_handlers(None), max_jobs=80)
+    await _draft_news(client, batch.records[-1].revision_id)
+    response = await client.post(
+        "/api/v1/content/external",
+        headers=csrf(client),
+        json={
+            "language": "ru",
+            "url": "https://papers.example.test/article",
+            "title": "Исследование",
+            "text": "Комментарий редактора.",
+            "published_at": (now - timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert response.status_code == 201, response.text
+    page = await client.get("/api/v1/content/inbox?kind=external&limit=1&include_total=true")
+    assert page.headers["X-Total-Count"] == "36"
+    handlers = {DIGEST_KIND: build_digest_handler(settings, sender=send, clock=lambda: now)}
+    result = await run_batch(database_sessions, handlers, clock=lambda: now)
+    assert result.succeeded == 1
+    assert messages == [
+        "Подборка редакции\n\n"
+        "Оригиналы на согласовании — 35\n"
+        "Новости разработки на проверке — 1\n"
+        "Внешние черновики на проверке — 1"
+    ]
 
 
 async def test_rate_limit_delays_all_editors_and_unknown_send_is_not_retried(

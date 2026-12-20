@@ -174,3 +174,31 @@ async def test_bot_manages_tags_with_shared_web_registry_and_rejects_stale_actio
     removed = await chat.press(current, "Да, удалить")
     assert "Хештег удалён" in removed["text"]
     assert (await client.get(path)).status_code == 404
+
+
+async def test_bot_rechecks_public_channel_when_enabling_candidate(
+    editorial_bot_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = editorial_bot_client
+    chat = await _linked_editor(client)
+    address = "https://t.me/briefs"
+    lookups = 0
+
+    async def external(url: str) -> ExternalSourceResolution:
+        nonlocal lookups
+        assert url == address
+        lookups += 1
+        return ExternalSourceResolution(
+            SourceDraft(adapter="telegram", external_id="@briefs", display_name="@briefs", url=url),
+            lookups == 2,
+        )
+
+    monkeypatch.setattr(sources_api, "resolve_external_source", external)
+    menu = await chat.type("/external_sources")
+    await chat.press(menu, "Добавить источник")
+    added = await chat.type(address)
+    assert "Выключен" in added["text"]
+    enabled = await chat.press(added, "Включить")
+    assert "Включён" in enabled["text"] and lookups == 2
+    [source] = (await client.get("/api/v1/sources/external")).json()
+    assert source["enabled"] and source["url"] == address
