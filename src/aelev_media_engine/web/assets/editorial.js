@@ -1124,7 +1124,7 @@ export async function mountEditorial(initialPost) {
   let source = "internal";
   const pages = new Map();
   const searches = { internal: "", external: "" };
-  const intakeState = { open: true };
+  const intakeState = { open: true, sourceId: "", sourceName: "" };
   let reviewSession;
   let timer;
   const sourceLookups = new Map();
@@ -1726,12 +1726,38 @@ function externalSourceIntake(openDraft, profile, pages, state, active, refreshD
   area.setAttribute("aria-live", "polite");
   const panel = disclosure("Материалы из источников", area);
   const visible = () => active() && panel.isConnected;
+  const filter = select("source_id", { "": "Все источники" }, "");
+  let request = 0;
+  async function loadSources() {
+    const current = ++request;
+    const sources = await api("/content/inbox/sources");
+    if (current !== request || !visible()) return;
+    const total = sources.reduce((sum, source) => sum + source.total, 0);
+    filter.replaceChildren(element("option", `Все источники · ${total}`, { value: "" }));
+    if (state.sourceId && !sources.some((source) => source.id === state.sourceId)) {
+      sources.push({ id: state.sourceId, name: state.sourceName, total: 0 });
+    }
+    for (const source of sources) {
+      const option = element("option", `${source.name} · ${source.total}`, { value: source.id });
+      option.dataset.name = source.name;
+      filter.append(option);
+    }
+    filter.value = state.sourceId;
+  }
+  filter.addEventListener("change", () => void action(filter, async () => {
+    state.sourceId = filter.value;
+    state.sourceName = filter.selectedOptions[0].dataset.name || "";
+    items.root.replaceChildren();
+    await items.load(1);
+  }));
   const items = pageList({
     title: "Оригиналы из источников", key: "editorial", pages, path: "/content/inbox",
-    params: { kind: "external" }, active: visible, empty: "Новых оригиналов пока нет.",
+    params: () => state.sourceId ? { kind: "external", source_id: state.sourceId } : { kind: "external" },
+    active: visible, empty: "Новых оригиналов пока нет.",
     render: (rows) => rows.map((item) => {
       const row = card(item.source_name);
-      if (item.published_at) row.append(element("small", timeText(item.published_at)));
+      if (item.published_day) row.append(element("small", item.published_day.split("-").reverse().join(".")));
+      else if (item.published_at) row.append(element("small", timeText(item.published_at)));
       if (item.original_title) row.append(element("h4", item.original_title));
       row.append(externalLink(item.url));
       if (item.original_text) {
@@ -1746,7 +1772,7 @@ function externalSourceIntake(openDraft, profile, pages, state, active, refreshD
       if (item.candidate_status === "pending") {
         const decide = async (decision) => {
           await api(`/content/inbox/${encodeURIComponent(item.id)}/decision`, "PUT", { decision });
-          if (visible()) await items.load();
+          if (visible()) await refresh();
         };
         row.append(copy("После согласования начнётся подготовка поста с помощью ИИ. Для публикации потребуется ваше решение."),
           actions(button("Согласовать оригинал", () => decide("accepted"), "primary"), button("Отклонить", () => decide("rejected"))));
@@ -1758,7 +1784,7 @@ function externalSourceIntake(openDraft, profile, pages, state, active, refreshD
           if (!brief.value.trim()) throw new Error("Укажите новый замысел.");
           await api(`/content/inbox/${encodeURIComponent(item.id)}/decision`, "PUT",
             { decision: "accepted", brief: brief.value.trim() });
-          if (visible()) await items.load();
+          if (visible()) await refresh();
         });
         row.append(copy("Оригинал согласован. Подготовка приостановлена."), copy(item.preparation_feedback || ""), node);
       } else if (item.preparation_stage) {
@@ -1774,15 +1800,17 @@ function externalSourceIntake(openDraft, profile, pages, state, active, refreshD
     }),
   });
 
+  const refresh = () => Promise.all([items.load(), loadSources()]);
   panel.addEventListener("toggle", () => {
     if (!active()) return;
     state.open = panel.open;
-    if (panel.open && !area.childElementCount) void action(null, async () => {
-      await items.load();
-      if (visible()) area.replaceChildren(actions(button("Обновить оригиналы и черновики",
-        () => Promise.all([items.load(), refreshDrafts()]))), items.root);
-    });
+    if (panel.open && !area.childElementCount) {
+      area.replaceChildren(label("Источник оригиналов", filter),
+        actions(button("Обновить оригиналы и черновики", () => Promise.all([refresh(), refreshDrafts()]))),
+        items.root);
+      void action(null, refresh);
+    }
   });
   panel.open = state.open;
-  return { panel, refresh: () => panel.open && visible() && items.load() };
+  return { panel, refresh: () => panel.open && visible() && refresh() };
 }

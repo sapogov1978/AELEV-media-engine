@@ -3,10 +3,21 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import pytest
+from conftest import editor_principal
 from httpx import AsyncClient
 from test_editorial_api import editorial_client as editorial_client
+from test_editorial_selection import _PERMISSIONS, _event, _observe
+from test_publication_targets import Sessions
 from test_security_api import _OWNER_PASSWORD, create_owner, csrf, login
 from test_web_own_release import _editor_page, pw
+
+from aelev_media_engine.editorial.selection import (
+    SELECTION_KIND,
+    build_selection_handler,
+    enqueue_due_selection,
+)
+from aelev_media_engine.job_handlers import build_job_handlers
+from aelev_media_engine.worker import run_batch
 
 pytestmark = pytest.mark.postgres
 
@@ -190,3 +201,55 @@ async def test_post_tabs_and_nested_lists_page_independently(editorial_client: A
         await click("Найти")
         await _expect_single_page(pager("Лента"), "5 записей")
         assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+async def test_external_original_filter_includes_sources_beyond_first_page(
+    editorial_client: AsyncClient, database_sessions: Sessions
+) -> None:
+    client = editorial_client
+    await create_owner(client)
+    await login(client, "owner", _OWNER_PASSWORD)
+    editor = await editor_principal(client, database_sessions)
+    async with database_sessions.begin() as session:
+        rare, _ = await _observe(
+            session, editor, "rare", (_event("rare-article"),), permissions=_PERMISSIONS
+        )
+        await _observe(
+            session,
+            editor,
+            "frequent",
+            tuple(_event(f"news-{i}") for i in range(13)),
+            permissions=_PERMISSIONS,
+        )
+    await run_batch(database_sessions, build_job_handlers(None))
+    await run_batch(
+        database_sessions,
+        {SELECTION_KIND: build_selection_handler()},
+        schedule_due=enqueue_due_selection,
+    )
+    response = await client.get("/api/v1/content/inbox/sources")
+    assert response.status_code == 200, response.text
+    assert [(v["name"], v["total"]) for v in response.json()] == [("frequent", 13), ("rare", 1)]
+    url = f"/api/v1/content/inbox?kind=external&source_id={rare}&include_total=true"
+    filtered = await client.get(url + "&offset=1")
+    assert filtered.headers["X-Total-Count"] == "1" and filtered.json() == []
+    async with _editor_page(client) as page:
+        await page.get_by_role("button", name="Посты из внешних источников").click()
+        control = page.get_by_label("Источник оригиналов")
+        await pw.expect(control.locator("option")).to_have_text(
+            ["Все источники · 14", "frequent · 13", "rare · 1"]
+        )
+        cards = page.locator(".source-materials-list .card")
+        await pw.expect(cards).to_have_count(12)
+        await pw.expect(cards.get_by_text("rare-article", exact=True)).to_have_count(0)
+        await control.select_option(str(rare))
+        await pw.expect(cards).to_have_count(1)
+        await pw.expect(cards).to_contain_text("rare-article")
+        await cards.get_by_role("button", name="Отклонить").click()
+        await pw.expect(cards).to_have_count(0)
+        await pw.expect(control).to_have_value(str(rare))
+        await pw.expect(control.locator("option")).to_have_text(
+            ["Все источники · 13", "frequent · 13", "rare · 0"]
+        )
+        await control.select_option("")
+        await pw.expect(cards).to_have_count(12)

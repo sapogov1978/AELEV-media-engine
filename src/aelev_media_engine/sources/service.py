@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, Select, and_, exists, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, Select, and_, case, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
@@ -56,6 +56,7 @@ def _now(value: datetime | None) -> datetime:
 
 def _policy(source: Source) -> dict[str, object]:
     return {
+        "adapter": source.adapter,
         "display_name": source.display_name,
         "url": source.url,
         "access": source.access,
@@ -277,6 +278,51 @@ async def _require_credential(
         raise SourcePermissionDenied("Учётная запись источника недоступна")
 
 
+async def _correct_feed_adapter(
+    session: AsyncSession, source: Source, draft: SourceDraft, principal: Principal
+) -> None:
+    # Исправляем только тип чтения того же публичного адреса под блокировкой реестра.
+    if (
+        source.adapter != "web"
+        or draft.adapter != "rss"
+        or source.url != draft.url
+        or source.external_id != draft.external_id
+        or source.access != SourceAccess.PUBLIC
+        or source.credential_id is not None
+    ):
+        raise SourceConflict("Это другой источник. Добавьте его отдельной записью.")
+    if await session.scalar(
+        select(
+            exists().where(
+                Source.adapter == draft.adapter,
+                (Source.external_id == draft.external_id) | (Source.url == draft.url),
+            )
+        )
+    ):
+        raise SourceConflict("Эта лента уже зарегистрирована")
+    source.adapter = draft.adapter
+    source.cursor = None
+    source.last_read_at = None
+    source.initial_completed_at = None
+    source.poll_job_id = None
+    _record_policy_change(session, source, "web_to_rss", principal, utc_now())
+
+
+def _same_public_archive(source: Source, draft: SourceDraft) -> bool:
+    if (
+        source.adapter != draft.adapter
+        or source.external_id != draft.external_id
+        or source.access != SourceAccess.PUBLIC
+        or source.url == draft.url
+    ):
+        return False
+    adapter = source_adapters().get(source.adapter)
+    if not adapter or not adapter.find_address or not adapter.daily_archives:
+        return False
+    current = adapter.find_address(source.url)
+    return current is not None and current.url == draft.url
+
+
 async def register_external_source(
     session: AsyncSession,
     draft: SourceDraft,
@@ -287,18 +333,25 @@ async def register_external_source(
 ) -> Source:
     authorize(principal, Action.MANAGE_SOURCES)
     await session.execute(select(func.pg_advisory_xact_lock(_EXTERNAL_REGISTRATION_LOCK)))
+    same_adapter = Source.adapter == draft.adapter
+    candidate = same_adapter
+    if publicly_readable and draft.adapter in {"web", "rss"}:
+        candidate = same_adapter | and_(
+            Source.adapter.in_(("web", "rss")), Source.status != SourceStatus.ARCHIVED
+        )
     known = await session.scalar(
         select(Source)
-        .where(
-            Source.kind == SourceKind.EXTERNAL,
-            Source.adapter == draft.adapter,
-            Source.url == draft.url,
-        )
-        .order_by(Source.status == SourceStatus.ARCHIVED, Source.created_at)
+        .where(Source.kind == SourceKind.EXTERNAL, candidate, Source.url == draft.url)
+        .order_by(Source.status == SourceStatus.ARCHIVED, same_adapter.desc(), Source.created_at)
         .limit(1)
         .with_for_update()
     )
     if known is not None:
+        if known.adapter != draft.adapter:
+            if known.adapter == "rss":
+                raise SourceConflict("Этот адрес уже подключён как лента. Проверьте ответ сайта.")
+            await _correct_feed_adapter(session, known, draft, principal)
+            return known
         # Сохраняем ID канала или ранее настроенного источника при повторном добавлении.
         draft = draft.model_copy(update={"external_id": known.external_id})
     else:
@@ -309,6 +362,8 @@ async def register_external_source(
         )
     # Повтор добавления сохраняет остановку источника и изменения редактора.
     existing = known is not None and known.status != SourceStatus.ARCHIVED
+    if known is not None and existing and _same_public_archive(known, draft):
+        return known
     source = await register_source(session, draft, principal=principal, restore_archived=True)
     source = await _record_external_access(
         session,
@@ -352,6 +407,11 @@ async def reconfigure_external_source(
         raise SourceNotFound("Источник не найден")
     if source.policy_version != expected_version:
         raise SourceConflict("Источник изменился во время проверки. Повторите запрос.")
+    if _same_public_archive(source, draft):
+        return source
+    if publicly_readable and source.adapter != draft.adapter and source.url == address:
+        await _correct_feed_adapter(session, source, draft, principal)
+        return source
     adapter = source_adapters().get(source.adapter)
     binding_required = adapter.binding_required_after_revoke if adapter is not None else None
     recheck = binding_required is not None and source.access == SourceAccess.REVOKED
@@ -688,7 +748,17 @@ def connected_since() -> ColumnElement[datetime]:
         .correlate(Source)
         .scalar_subquery()
     )
-    return func.coalesce(restored, Source.created_at)
+    since = func.coalesce(restored, Source.created_at)
+    # Архив без времени публикации сравнивает календарные дни в часовом поясе издателя.
+    dates = [
+        (
+            and_(Source.adapter == adapter.key, Source.external_id == identity),
+            func.date_trunc("day", since, zone),
+        )
+        for adapter in source_adapters().values()
+        for identity, zone in adapter.daily_archives
+    ]
+    return case(*dates, else_=since) if dates else since
 
 
 def _check_version(source: Source, expected_version: int | None) -> None:

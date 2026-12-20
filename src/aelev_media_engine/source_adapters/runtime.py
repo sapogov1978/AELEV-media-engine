@@ -106,6 +106,9 @@ class SourceAdapter:
     repository_prefix: Callable[[str, str], str] | None = None
     original_photo: OriginalPhotoReader | None = None
     cursor_is_content_hash: bool = False
+    matches_page: Callable[[str, bytes], bool] | None = None
+    # Идентификатор архива с полными оригиналами и часовой пояс исходной даты.
+    daily_archives: tuple[tuple[str, str], ...] = ()
 
 
 def source_adapters() -> dict[str, SourceAdapter]:

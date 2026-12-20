@@ -1,7 +1,8 @@
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement, Select, and_, case, exists, func, null, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +54,7 @@ class EditorialSource:
     published_at: datetime | None
     expires_at: datetime | None
     can_forward: bool
+    published_day: date | None = None
     selection_reason: str | None = None
     candidate_status: Literal["pending", "accepted"] | None = None
     original_title: str | None = None
@@ -206,12 +208,16 @@ def _view(
             expires_at = published_at + _EXTERNAL_LIFETIME
         except OverflowError:
             expires_at = datetime.max.replace(tzinfo=UTC)
+    zone = dict(adapter.daily_archives).get(source.external_id) if adapter else None
     return EditorialSource(
         id=revision_id,
         kind=kind,
         url=link,
         source_name=source_name,
         published_at=published_at,
+        published_day=published_at.astimezone(ZoneInfo(zone)).date()
+        if zone and published_at
+        else None,
         expires_at=expires_at,
         can_forward=kind == SourceKind.EXTERNAL
         and telegram_protected_content is False
@@ -221,12 +227,84 @@ def _view(
     )
 
 
+def _inbox_metadata(now: datetime, *, revision_id: UUID | None = None) -> Select[_Metadata]:
+    """Общие условия для списка материалов и счётчика бота."""
+    query = (
+        _eligible_metadata(now)
+        .outerjoin(
+            EditorialSelection,
+            (EditorialSelection.revision_id == SourceRevision.id)
+            & (EditorialSelection.policy_version == Source.policy_version),
+        )
+        .outerjoin(
+            EditorialCandidateDecision,
+            (EditorialCandidateDecision.revision_id == EditorialSelection.revision_id)
+            & (EditorialCandidateDecision.policy_version == EditorialSelection.policy_version),
+        )
+        .where((Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now))
+    )
+    if revision_id is not None:
+        query = query.where(SourceRevision.id == revision_id)
+    else:
+        # Проверка доступа по ID не зависит от удалённых постов других редакторов.
+        query = query.where(~revision_drafts_deleted())
+    return query.where(
+        (Source.kind == SourceKind.DEVELOPMENT)
+        | (
+            _selection_eligible(now)
+            & EditorialSelection.topic.is_not(None)
+            & (
+                EditorialSelection.progress.is_(None)
+                | (EditorialSelection.progress["stage"].as_string() == "pending")
+                | (
+                    (EditorialCandidateDecision.decision == "accepted")
+                    & EditorialSelection.progress["stage"]
+                    .as_string()
+                    .in_(("author", "review", "needs_editor"))
+                )
+            )
+            & ~exists().where(Draft.source_revision_id == SourceRevision.id)
+            & EditorialCandidateDecision.decision.is_distinct_from("rejected")
+        )
+    )
+
+
+async def count_pending_originals(session: AsyncSession, now: datetime) -> int:
+    """Посчитать доступные оригиналы, по которым редактор ещё не принял решение."""
+    query = _inbox_metadata(now).where(
+        Source.kind == SourceKind.EXTERNAL,
+        EditorialCandidateDecision.decision.is_(None),
+    )
+    return await count_rows(session, query)
+
+
+@dataclass(frozen=True, slots=True)
+class InboxSource:
+    id: UUID
+    name: str
+    total: int
+
+
+async def external_inbox_sources(session: AsyncSession) -> list[InboxSource]:
+    """Сгруппировать видимые оригиналы до выбора страницы и источника."""
+    query = (
+        _inbox_metadata(utc_now())
+        .where(Source.kind == SourceKind.EXTERNAL)
+        .with_only_columns(Source.id, Source.display_name, func.count())
+        .group_by(Source.id, Source.display_name)
+        .order_by(None)
+        .order_by(Source.display_name, Source.id)
+    )
+    return [InboxSource(*row) for row in await session.execute(query)]
+
+
 async def list_editorial_sources(
     session: AsyncSession,
     *,
     limit: int,
     offset: int = 0,
     kind: SourceKind | None = None,
+    source_id: UUID | None = None,
     revision_id: UUID | None = None,
     report_total: ReportTotal | None = None,
     with_original: bool = False,
@@ -248,61 +326,25 @@ async def list_editorial_sources(
         (EditorialCandidateDecision.decision == "accepted", "accepted"),
         else_="pending",
     )
-    query = (
-        _eligible_metadata(now)
-        .outerjoin(
-            EditorialSelection,
-            (EditorialSelection.revision_id == SourceRevision.id)
-            & (EditorialSelection.policy_version == Source.policy_version),
-        )
-        .outerjoin(
-            EditorialCandidateDecision,
-            (EditorialCandidateDecision.revision_id == EditorialSelection.revision_id)
-            & (EditorialCandidateDecision.policy_version == EditorialSelection.policy_version),
-        )
-        .where((Source.access != SourceAccess.AUTHORIZED) | _available_credential_exists(now))
-        .add_columns(
-            case((automatic, reason)),
-            status,
-            case((automatic & can_view, SourceRevision.title)) if with_original else null(),
-            case((automatic & can_view, SourceRevision.text)) if with_original else null(),
-            case((automatic & can_view, EditorialSelection.progress["article_url"].as_string())),
-            case((automatic & can_view, EditorialSelection.progress["article_title"].as_string()))
-            if with_original
-            else null(),
-            case((automatic & can_view, EditorialSelection.progress["article_text"].as_string()))
-            if with_original
-            else null(),
-            EditorialSelection.progress["stage"].as_string(),
-            case((automatic & can_view, EditorialSelection.progress["feedback"].as_string())),
-        )
-    )
-    query = query.where(
-        (Source.kind == SourceKind.DEVELOPMENT)
-        | (
-            automatic
-            & EditorialSelection.topic.is_not(None)
-            & (
-                EditorialSelection.progress.is_(None)
-                | (EditorialSelection.progress["stage"].as_string() == "pending")
-                | (
-                    (EditorialCandidateDecision.decision == "accepted")
-                    & EditorialSelection.progress["stage"]
-                    .as_string()
-                    .in_(("author", "review", "needs_editor"))
-                )
-            )
-            & ~exists().where(Draft.source_revision_id == SourceRevision.id)
-            & EditorialCandidateDecision.decision.is_distinct_from("rejected")
-        )
+    query = _inbox_metadata(now, revision_id=revision_id).add_columns(
+        case((automatic, reason)),
+        status,
+        case((automatic & can_view, SourceRevision.title)) if with_original else null(),
+        case((automatic & can_view, SourceRevision.text)) if with_original else null(),
+        case((automatic & can_view, EditorialSelection.progress["article_url"].as_string())),
+        case((automatic & can_view, EditorialSelection.progress["article_title"].as_string()))
+        if with_original
+        else null(),
+        case((automatic & can_view, EditorialSelection.progress["article_text"].as_string()))
+        if with_original
+        else null(),
+        EditorialSelection.progress["stage"].as_string(),
+        case((automatic & can_view, EditorialSelection.progress["feedback"].as_string())),
     )
     if kind is not None:
         query = query.where(Source.kind == kind)
-    if revision_id is not None:
-        query = query.where(SourceRevision.id == revision_id)
-    else:
-        # Проверка доступа по ID не зависит от удалённых постов других редакторов.
-        query = query.where(~revision_drafts_deleted())
+    if source_id is not None:
+        query = query.where(Source.id == source_id)
     # Только для внутренних источников _view дополнительно проверяет доказательство.
     if kind == SourceKind.EXTERNAL:
         if report_total:

@@ -55,9 +55,10 @@ class LostLease(RuntimeError):
 
 
 class RetryJob(RuntimeError):
-    def __init__(self, retry_at: datetime) -> None:
+    def __init__(self, retry_at: datetime, *, failure: Failure = Failure.HANDLER_ERROR) -> None:
         super().__init__("Поставщик отложил повтор задачи")
         self.retry_at = retry_at
+        self.failure = failure
 
 
 class DeferJob(RetryJob):
@@ -244,7 +245,7 @@ async def _run_claim(
         failure = Failure.DEFERRED
         retry_at = error.retry_at
     except RetryJob as error:
-        failure = Failure.HANDLER_ERROR
+        failure = error.failure
         retry_at = error.retry_at
     except Exception as error:
         if settling_progress:
