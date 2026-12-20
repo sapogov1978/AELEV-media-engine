@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, exists, func, select
+from sqlalchemy import ColumnElement, Nullable, Select, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aelev_media_engine.editorial.development_news import (
@@ -15,7 +15,7 @@ from aelev_media_engine.editorial.development_news import (
 )
 from aelev_media_engine.editorial.models import Draft, MaterialKind
 from aelev_media_engine.editorial.review import get_review
-from aelev_media_engine.editorial.review_models import ReviewDecision
+from aelev_media_engine.editorial.review_models import EditorialReview, ReviewDecision
 from aelev_media_engine.editorial.service import current_original_titles, external_expires_at
 from aelev_media_engine.job_models import Job, JobState
 from aelev_media_engine.jobs import utc_now
@@ -189,7 +189,12 @@ async def _development_draft_ids(
 
 
 async def _development_item(
-    session: AsyncSession, principal: Principal, row: _DevelopmentRow, draft_ids: list[UUID]
+    session: AsyncSession,
+    principal: Principal,
+    row: _DevelopmentRow,
+    draft_ids: list[UUID],
+    *,
+    unreviewed: frozenset[UUID] = frozenset(),
 ) -> QueueEntry:
     (
         revision_id,
@@ -209,6 +214,9 @@ async def _development_item(
         state = QueueState.DATE_UNKNOWN
     elif draft_ids:
         for draft_id in draft_ids:
+            if draft_id in unreviewed:
+                state = QueueState.REVIEW_PENDING
+                break
             state = await _review_state(session, principal, draft_id)
             if state is not QueueState.REJECTED:
                 break
@@ -282,6 +290,8 @@ async def _external_item(
     now: datetime,
     started_at: datetime | None,
     requeued_at: datetime | None,
+    *,
+    unreviewed: frozenset[UUID] = frozenset(),
 ) -> QueueEntry:
     if draft.source_revision_id is not None and (
         source is None or source.kind is not SourceKind.EXTERNAL or source.url != draft.source_url
@@ -303,6 +313,8 @@ async def _external_item(
         state = QueueState.FUTURE
     elif expires_at is not None and expires_at <= now:
         state = QueueState.EXPIRED
+    elif draft.id in unreviewed:
+        state = QueueState.REVIEW_PENDING
     else:
         state = await _review_state(session, principal, draft.id)
     return QueueEntry(
@@ -317,42 +329,40 @@ async def _external_item(
     )
 
 
-async def read_external_queue(
-    session: AsyncSession, principal: Principal, *, limit: int, offset: int
-) -> ExternalQueue:
-    authorize(principal, Action.PROCESS_INBOX)
-    now = utc_now()
-    candidates = await list_editorial_sources(
-        session, limit=limit, offset=offset, kind=SourceKind.EXTERNAL, with_original=True
-    )
-    rows = (
-        (
-            await session.execute(
-                select(
-                    Draft,
-                    ExternalRelease.started_at,
-                    func.coalesce(
-                        ExternalPublicationPlan.requeued_at, PublicationSchedule.requeued_at
-                    ),
-                )
-                .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
-                .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
-                .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
-                .where(Draft.kind == MaterialKind.EXTERNAL, Draft.deleted_at.is_(None))
-                .order_by(Draft.published_at.asc().nulls_last(), Draft.created_at, Draft.id)
-                .limit(limit)
-                .offset(offset)
-            )
+type _ExternalRow = tuple[Draft, datetime | None, datetime | None]
+
+
+def _external_rows() -> Select[_ExternalRow]:
+    return (
+        select(
+            Draft,
+            Nullable(ExternalRelease.started_at),
+            Nullable(
+                func.coalesce(ExternalPublicationPlan.requeued_at, PublicationSchedule.requeued_at)
+            ),
         )
-        .tuples()
-        .all()
+        .outerjoin(ExternalRelease, ExternalRelease.draft_id == Draft.id)
+        .outerjoin(PublicationSchedule, PublicationSchedule.draft_id == Draft.id)
+        .outerjoin(ExternalPublicationPlan, ExternalPublicationPlan.draft_id == Draft.id)
+        .where(Draft.kind == MaterialKind.EXTERNAL, Draft.deleted_at.is_(None))
+        .order_by(Draft.published_at.asc().nulls_last(), Draft.created_at, Draft.id)
     )
+
+
+async def _external_items(
+    session: AsyncSession,
+    principal: Principal,
+    rows: list[_ExternalRow],
+    now: datetime,
+    *,
+    unreviewed: frozenset[UUID] = frozenset(),
+) -> list[QueueEntry]:
     sources = await editorial_sources_by_id(
         session,
         {draft.source_revision_id for draft, _, _ in rows if draft.source_revision_id is not None},
         now=now,
     )
-    items = [
+    return [
         await _external_item(
             session,
             principal,
@@ -361,8 +371,68 @@ async def read_external_queue(
             now,
             started_at,
             requeued_at,
+            unreviewed=unreviewed,
         )
         for draft, started_at, requeued_at in rows
     ]
+
+
+async def count_pending_reviews(
+    session: AsyncSession, principal: Principal, now: datetime
+) -> tuple[int, int]:
+    """Учитывать все черновики на проверке, независимо от страницы очереди."""
+    authorize(principal, Action.PROCESS_INBOX)
+    authorize(principal, Action.READ_CONTENT)
+    active_draft = Draft.deleted_at.is_(None) & Draft.archived_at.is_(None)
+    # Для черновиков без решений не нужно читать все переводы и отчёты по одному.
+    unreviewed = frozenset(
+        await session.scalars(
+            select(Draft.id).where(
+                active_draft,
+                Draft.kind.in_((MaterialKind.DEVELOPMENT, MaterialKind.EXTERNAL)),
+                ~exists().where(EditorialReview.draft_id == Draft.id),
+            )
+        )
+    )
+    development = _development_rows(await active_development_sources(session)).where(
+        DevelopmentRelease.started_at.is_(None),
+        SourceRevision.published_at.is_not(None),
+        exists().where(
+            Draft.kind == MaterialKind.DEVELOPMENT,
+            Draft.source_revision_id == SourceRevision.id,
+            active_draft,
+        ),
+    )
+    rows = (await session.execute(development)).tuples().all()
+    drafts = await _development_draft_ids(session, [row[0] for row in rows])
+    waiting = 0
+    for row in rows:
+        item = await _development_item(
+            session, principal, row, drafts.get(row[0], []), unreviewed=unreviewed
+        )
+        if item.state is QueueState.REVIEW_PENDING:
+            waiting += 1
+
+    external = _external_rows().where(ExternalRelease.started_at.is_(None), active_draft)
+    items = await _external_items(
+        session,
+        principal,
+        list((await session.execute(external)).tuples()),
+        now,
+        unreviewed=unreviewed,
+    )
+    return waiting, sum(item.state is QueueState.REVIEW_PENDING for item in items)
+
+
+async def read_external_queue(
+    session: AsyncSession, principal: Principal, *, limit: int, offset: int
+) -> ExternalQueue:
+    authorize(principal, Action.PROCESS_INBOX)
+    now = utc_now()
+    candidates = await list_editorial_sources(
+        session, limit=limit, offset=offset, kind=SourceKind.EXTERNAL, with_original=True
+    )
+    rows = await session.execute(_external_rows().limit(limit).offset(offset))
+    items = await _external_items(session, principal, list(rows.tuples()), now)
     titled_items = await _with_queue_titles(session, items)
     return ExternalQueue(await read_external_quota(session, principal), candidates, titled_items)

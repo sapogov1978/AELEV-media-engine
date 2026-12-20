@@ -178,3 +178,91 @@ async def test_telegram_preview_source_polls_without_bot_and_preserves_cursor_on
         assert source.cursor == checkpoint
         assert source.display_name == title
     assert await _source_revisions(database_sessions, str(source_id)) == [only_revision]
+
+
+@pytest.mark.postgres
+async def test_enabling_telegram_candidate_rechecks_preview_without_re_registration(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    async def preview(
+        _fetch: Fetch, username: str, *, cursor: str | None, include_content: bool
+    ) -> SourceBatch:
+        nonlocal calls
+        assert username == "briefs" and cursor is None and not include_content
+        calls += 1
+        if calls <= 2:
+            raise SourceUnavailable("Канал пока недоступен")
+        return SourceBatch((), None, preview=SourcePreview(title="Сводка дня"))
+
+    monkeypatch.setattr(telegram_sources, "read_telegram_preview", preview)
+    headers = await _editor(source_client)
+    path = "/api/v1/sources/external"
+    response = await source_client.post(path, headers=headers, json={"url": "@briefs"})
+    record = response.json()
+    assert response.status_code == 201 and record["enabled"] is False
+    source_id = UUID(record["id"])
+    async with database_sessions() as session:
+        initial = await session.get_one(Source, source_id)
+        registered, version = initial.created_at, initial.policy_version
+
+    switch = f"{path}/{source_id}/enabled"
+    unconfirmed = await source_client.put(switch, headers=headers, json={"enabled": True})
+    assert unconfirmed.status_code == 409 and "Повторите включение" in unconfirmed.text
+    async with database_sessions() as session:
+        pending = await session.get_one(Source, source_id)
+        assert pending.policy_version == version and pending.access == SourceAccess.UNVERIFIED
+    for enabled in (True, True, False, True):
+        saved = await source_client.put(switch, headers=headers, json={"enabled": enabled})
+        assert saved.status_code == 200, saved.text
+        assert saved.json() == {**record, "enabled": enabled, "display_name": "Сводка дня"}
+    assert calls == 3
+    async with database_sessions() as session:
+        active = await session.get_one(Source, source_id)
+        assert active.created_at == registered
+        assert active.status == SourceStatus.ACTIVE and active.access == SourceAccess.PUBLIC
+        assert active.external_id == "@briefs" and active.observation_number == 0
+
+
+@pytest.mark.postgres
+@pytest.mark.usefixtures("unavailable_telegram_preview")
+async def test_candidate_change_during_telegram_recheck_prevents_activation(
+    source_client: AsyncClient,
+    database_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = await _editor(source_client)
+    path = "/api/v1/sources/external"
+    candidate = await source_client.post(path, headers=headers, json={"url": "@briefs"})
+    source_id = UUID(candidate.json()["id"])
+
+    async def preview(
+        _fetch: Fetch, username: str, *, cursor: str | None, include_content: bool
+    ) -> SourceBatch:
+        from aelev_media_engine.sources.service import confirm_provider_source
+
+        async with database_sessions.begin() as session:
+            await confirm_provider_source(
+                session,
+                "telegram",
+                "-1001234567890",
+                provisional_id="@briefs",
+                confirmed_url="https://t.me/briefs",
+                now=utc_now(),
+            )
+        return SourceBatch((), None, preview=SourcePreview(title="Старое название"))
+
+    monkeypatch.setattr(telegram_sources, "read_telegram_preview", preview)
+    result = await source_client.put(
+        f"{path}/{source_id}/enabled", headers=headers, json={"enabled": True}
+    )
+    assert result.status_code == 409, result.text
+    async with database_sessions() as session:
+        current = await session.get_one(Source, source_id)
+        assert current.external_id == "-1001234567890"
+        assert (
+            current.status == SourceStatus.CANDIDATE and current.display_name != "Старое название"
+        )

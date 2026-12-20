@@ -15,6 +15,15 @@ class SourceUnavailable(SourceAdapterError):
     """Источник снят с публикации, удалён или доступ к нему отозван."""
 
 
+class FeedFormatError(SourceAdapterError):
+    def __init__(self, *, html: bool = False, position: tuple[int, int] | None = None) -> None:
+        self.html = html
+        detail = "Сайт вернул HTML вместо ленты RSS или Atom" if html else "Ошибка XML в ленте"
+        if position:
+            detail += f". Строка {position[0]}, столбец {position[1] + 1}"
+        super().__init__(detail)
+
+
 class SourceRateLimited(SourceAdapterError):
     def __init__(self, retry_at: datetime | None = None) -> None:
         super().__init__("Поставщик ограничил частоту запросов")

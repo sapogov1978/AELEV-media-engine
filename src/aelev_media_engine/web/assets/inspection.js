@@ -12,6 +12,7 @@ const states = {
   unavailable: "Материал недоступен", accepted: "Редактор принял", rejected: "Редактор отклонил",
 };
 const failures = {
+  feed_html: "Сайт вернул HTML вместо ленты RSS или Atom", feed_xml: "Ошибка XML в ленте",
   handler_error: "Ошибка обработки", invalid_payload: "Некорректные данные задания",
   lease_expired: "Истёк срок выполнения", deferred: "Выполнение отложено",
 };

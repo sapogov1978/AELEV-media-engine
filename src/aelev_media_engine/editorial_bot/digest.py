@@ -3,7 +3,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Literal, Self
 from uuid import UUID
 
@@ -21,11 +21,7 @@ from pydantic import (
 from sqlalchemy import DateTime, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from aelev_media_engine.editorial.queues import (
-    QueueState,
-    read_development_queue,
-    read_external_queue,
-)
+from aelev_media_engine.editorial.queues import count_pending_reviews
 from aelev_media_engine.editorial.selection_models import EditorialSelection
 from aelev_media_engine.editorial_bot.dialog_keys import dialog_button
 from aelev_media_engine.editorial_bot.digest_models import EditorialBotDelivery
@@ -37,7 +33,11 @@ from aelev_media_engine.runtime_environment import runtime_environment
 from aelev_media_engine.security import egress
 from aelev_media_engine.security.access import Principal, principal_for_actor, record_audit
 from aelev_media_engine.security.models import EDITOR_ROLES, Actor, ActorRole
-from aelev_media_engine.sources.editorial import EditorialSource, list_editorial_sources
+from aelev_media_engine.sources.editorial import (
+    EditorialSource,
+    count_pending_originals,
+    list_editorial_sources,
+)
 from aelev_media_engine.sources.models import Source, SourceRevision
 from aelev_media_engine.sources.schemas import SourceKind
 from aelev_media_engine.worker import (
@@ -53,8 +53,7 @@ from aelev_media_engine.worker import (
 DIGEST_KIND = "editorial.bot_digest"
 _TOKEN = re.compile(r"[1-9][0-9]{0,18}:[A-Za-z0-9_-]{20,128}")
 _BOT_ORIGIN = "https://api.telegram.org"
-_SCAN_LIMIT = 30
-_CARD_LIMIT = 5
+_URGENT_SCAN_LIMIT = 30
 _RETRY_SECONDS = 60
 
 
@@ -218,7 +217,7 @@ async def enqueue_due_editorial_digest(
     urgent_ids: list[UUID] = []
     if settings.urgent_topics:
         candidates = await list_editorial_sources(
-            session, kind=SourceKind.EXTERNAL, limit=_SCAN_LIMIT
+            session, kind=SourceKind.EXTERNAL, limit=_URGENT_SCAN_LIMIT
         )
         urgent = await _urgent_candidates(session, _pending(candidates, now), settings, now)
         urgent_ids = [item.id for item in candidates if item.id in urgent]
@@ -276,43 +275,28 @@ async def _notification_text(
     settings: DigestSettings,
     now: datetime,
 ) -> str | None:
-    review = 0
     if item.day is not None:
         local = await _local_now(session, now)
         if item.day != local.date() or local.time() < settings.at:
             return None
-        external = await read_external_queue(session, principal, limit=_SCAN_LIMIT, offset=0)
-        candidates = _pending(external.candidates, now)
-        review = sum(row.state is QueueState.REVIEW_PENDING for row in external.items)
-    else:
-        sources = await list_editorial_sources(session, kind=SourceKind.EXTERNAL, limit=_SCAN_LIMIT)
-        candidates = _pending(sources, now)
-    urgent = await _urgent_candidates(session, candidates, settings, now)
-    if item.revision_id is not None:
-        source = next((row for row in candidates if row.id == item.revision_id), None)
-        if source is None or source.id not in urgent:
+        originals = await count_pending_originals(session, now)
+        development, external = await count_pending_reviews(session, principal, now)
+        if not (originals or development or external):
             return None
-        return f"Срочный материал\n\n{_source_label(source)}"
+        return (
+            "Подборка редакции\n\n"
+            f"Оригиналы на согласовании — {originals}\n"
+            f"Новости разработки на проверке — {development}\n"
+            f"Внешние черновики на проверке — {external}"
+        )
 
-    development = await read_development_queue(session, principal, limit=_SCAN_LIMIT, offset=0)
-    waiting = sum(row.state is QueueState.REVIEW_PENDING for row in development.items)
-    if not candidates and not (waiting or review):
-        return None
-    oldest = datetime.min.replace(tzinfo=UTC)
-    ordered = sorted(
-        candidates,
-        key=lambda row: (row.id in urgent, row.published_at or oldest, row.id),
-        reverse=True,
+    sources = await list_editorial_sources(
+        session, kind=SourceKind.EXTERNAL, limit=1, revision_id=item.revision_id
     )
-    rows = ["Подборка редакции"]
-    if waiting or review:
-        rows.append(f"Ждут проверки. Новости разработки — {waiting}. Внешние черновики — {review}.")
-    for candidate in ordered[:_CARD_LIMIT]:
-        label = _source_label(candidate)
-        if candidate.id in urgent:
-            label = f"Срочно · {label}"
-        rows.append(label)
-    return "\n\n".join(rows)
+    candidates = _pending(sources, now)
+    if item.revision_id not in await _urgent_candidates(session, candidates, settings, now):
+        return None
+    return f"Срочный материал\n\n{_source_label(candidates[0])}"
 
 
 async def _telegram_retry_after(response: httpcore.Response) -> int:
